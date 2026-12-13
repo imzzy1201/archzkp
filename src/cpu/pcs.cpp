@@ -1,0 +1,3229 @@
+#include "archzkp/pcs/pcs.hpp"
+
+#include <algorithm>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <stdexcept>
+#include <string>
+
+#if defined(_OPENMP)
+#include <omp.h>
+#endif
+
+#if !defined(_WIN32)
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+namespace archzkp {
+
+namespace {
+
+constexpr uint64_t kMaxCachedCodewordElems = 1ULL << 25;  // 32M elements
+constexpr char kVaultHdrMagic[8] = {'A', 'Z', 'K', 'P', 'V', 'L', 'T', '1'};
+constexpr char kVaultQuotaMagic[8] = {'A', 'Z', 'K', 'P', 'Q', 'T', 'A', '1'};
+
+inline ExtField squeeze_ext_nonzero(Transcript& tr, std::string_view label) {
+    for (uint64_t attempt = 0;; ++attempt) {
+        std::string lbl(label);
+        if (attempt > 0ULL) {
+            lbl += "#";
+            lbl += std::to_string(attempt);
+        }
+        const ExtField e = tr.squeeze_ext(lbl);
+        if (!e.is_zero()) {
+            return e;
+        }
+    }
+}
+
+// Rejection-free uniform integer in [0, bound) where bound is a power of 2 <= 2^32.
+inline uint64_t squeeze_uniform_pow2(Transcript& tr, std::string_view label, uint64_t bound) {
+    if (bound <= 1ULL) return 0ULL;
+    ARCHZKP_CHECK(is_pow2_u64(bound));
+    const uint64_t limit = GOLDILOCKS_P - (GOLDILOCKS_P % bound);
+    for (uint64_t attempt = 0;; ++attempt) {
+        std::string lbl(label);
+        if (attempt > 0ULL) {
+            lbl += "#";
+            lbl += std::to_string(attempt);
+        }
+        const uint64_t r = tr.squeeze_fp(lbl).v;
+        if (r < limit) {
+            return r & (bound - 1ULL);
+        }
+    }
+}
+
+// Evaluate degree-2 polynomial given values at {0, 1, 2} at x in E:
+//   p(x) = v0 * (x-1)(x-2)/2 - v1 * x(x-2) + v2 * x(x-1)/2
+inline ExtField eval_quad_012(ExtField v0, ExtField v1, ExtField v2, ExtField x) {
+    static const Fp kInv2 = Fp::from_raw_unchecked(2ULL).inv();
+    const ExtField one = ExtField::one();
+    const ExtField two(Fp::from_raw_unchecked(2ULL));
+    const ExtField xm1 = x - one;
+    const ExtField xm2 = x - two;
+    const ExtField l0 = (xm1 * xm2) * kInv2;
+    const ExtField l1 = -(x * xm2);
+    const ExtField l2 = (x * xm1) * kInv2;
+    return v0 * l0 + v1 * l1 + v2 * l2;
+}
+
+inline ExtField eq_at_points_local(std::span<const ExtField> a, std::span<const ExtField> b) {
+    ARCHZKP_CHECK(a.size() == b.size());
+    ExtField acc = ExtField::one();
+    const ExtField one = ExtField::one();
+    for (size_t i = 0; i < a.size(); ++i) {
+        acc *= (a[i] * b[i] + (one - a[i]) * (one - b[i]));
+    }
+    return acc;
+}
+
+// Compute inner product sum_r w[r] * a[r] where a is Fp and w is ExtField.
+inline ExtField dot_ext_fp(std::span<const ExtField> w, std::span<const Fp> a) {
+    ARCHZKP_CHECK(w.size() == a.size());
+    ExtField acc = ExtField::zero();
+    for (size_t i = 0; i < w.size(); ++i) {
+        acc += w[i] * a[i];
+    }
+    return acc;
+}
+
+// Evaluate P(x) for P in E[X] at a base-field point x in F_P (3x fewer F_P muls than ExtField * ExtField).
+inline ExtField eval_univariate_ext_at_fp(std::span<const ExtField> coeffs, Fp x) noexcept {
+    ExtField acc = ExtField::zero();
+    for (size_t i = coeffs.size(); i > 0; --i) {
+        acc = acc * x + coeffs[i - 1];
+    }
+    return acc;
+}
+
+// 4-way ILP-pipelined batch Horner evaluation of P in E[X] at q base-field points xs[0..q-1].
+// Zero heap allocation, zero OpenMP thread-pool jitter, L2-cache resident on coeffs.
+void eval_univariate_ext_at_fp_batch(std::span<const ExtField> coeffs,
+                                     std::span<const Fp> xs,
+                                     std::span<ExtField> out) noexcept {
+    const size_t q = xs.size();
+    const size_t k = coeffs.size();
+    if (k == 0) {
+        std::fill(out.begin(), out.end(), ExtField::zero());
+        return;
+    }
+    size_t idx = 0;
+    for (; idx + 4 <= q; idx += 4) {
+        const Fp x0 = xs[idx + 0];
+        const Fp x1 = xs[idx + 1];
+        const Fp x2 = xs[idx + 2];
+        const Fp x3 = xs[idx + 3];
+        const ExtField top = coeffs[k - 1];
+        ExtField a0 = top, a1 = top, a2 = top, a3 = top;
+        for (size_t i = k - 1; i > 0; --i) {
+            const ExtField c = coeffs[i - 1];
+            a0 = a0 * x0 + c;
+            a1 = a1 * x1 + c;
+            a2 = a2 * x2 + c;
+            a3 = a3 * x3 + c;
+        }
+        out[idx + 0] = a0;
+        out[idx + 1] = a1;
+        out[idx + 2] = a2;
+        out[idx + 3] = a3;
+    }
+    for (; idx < q; ++idx) {
+        out[idx] = eval_univariate_ext_at_fp(coeffs, xs[idx]);
+    }
+}
+
+// Plain-round degree-2 hiding polynomial U(X_0..X_{l-1}) = sum_j u_j(X_j) prod_{i>j} X_i.
+// Uses 2*l + 1 consecutive mask slots starting at slot_base:
+//   j < l - 1: u_{j,1} = mask[slot_base + 2*j], u_{j,2} = mask[slot_base + 2*j + 1]
+//   j = l - 1: u_{l-1,0} = mask[slot_base + 2*(l-1)], u_{l-1,1} = +1, u_{l-1,2} = +2
+struct PlainQuadHidingPoly {
+    uint32_t num_vars = 0;
+    uint32_t slot_base = 0;
+    std::vector<ExtField> u;  // 2 * num_vars + 1 mask values (prover only)
+
+    ExtField total_sum() const {
+        if (num_vars == 0U) return ExtField::zero();
+        ExtField acc = ExtField::zero();
+        Fp pow2 = Fp::one();
+        const Fp two = Fp::from_raw_unchecked(2ULL);
+        for (uint32_t j = 0; j + 1U < num_vars; ++j) {
+            acc += (u[2U * j] + u[2U * j + 1U]) * pow2;
+            pow2 *= two;
+        }
+        const size_t last = 2U * (num_vars - 1U);
+        const ExtField last_sum = u[last] + u[last] + u[last + 1U] + u[last + 2U];
+        acc += last_sum * pow2;
+        return acc;
+    }
+
+    // Evaluate round r's hiding polynomial at X_r in {0, 1, 2} given prefix_u = sum_{m<r} u_m(g_m) prod_{m<i<r} g_i.
+    std::array<ExtField, 3> round_evals(uint32_t r, ExtField prefix_u) const {
+        ExtField future_sum = ExtField::zero();
+        Fp pow2 = Fp::one();
+        const Fp two = Fp::from_raw_unchecked(2ULL);
+        for (uint32_t m = r + 1U; m < num_vars; ++m) {
+            ExtField um_sum;
+            if (m + 1U < num_vars) {
+                um_sum = u[2U * m] + u[2U * m + 1U];
+            } else {
+                const size_t last = 2U * (num_vars - 1U);
+                um_sum = u[last] + u[last] + u[last + 1U] + u[last + 2U];
+            }
+            future_sum += um_sum * pow2;
+            pow2 *= two;
+        }
+
+        ExtField u0 = ExtField::zero();
+        ExtField u1 = ExtField::zero();
+        ExtField u2 = ExtField::zero();
+        if (r + 1U < num_vars) {
+            const ExtField c1 = u[2U * r];
+            const ExtField c2 = u[2U * r + 1U];
+            u0 = ExtField::zero();
+            u1 = c1 + c2;
+            u2 = c1 * Fp::from_raw_unchecked(2ULL) + c2 * Fp::from_raw_unchecked(4ULL);
+        } else {
+            const size_t last = 2U * (num_vars - 1U);
+            const ExtField c0 = u[last];
+            const ExtField c1 = u[last + 1U];
+            const ExtField c2 = u[last + 2U];
+            u0 = c0;
+            u1 = c0 + c1 + c2;
+            u2 = c0 + c1 * Fp::from_raw_unchecked(2ULL) + c2 * Fp::from_raw_unchecked(4ULL);
+        }
+
+        const ExtField e0 = u0 + future_sum;
+        const ExtField e1 = prefix_u + u1 + future_sum;
+        const ExtField e2 = prefix_u + prefix_u + u2 + future_sum;
+        return {e0, e1, e2};
+    }
+
+    ExtField eval_ur(uint32_t r, ExtField g) const {
+        const ExtField g2 = g * g;
+        if (r + 1U < num_vars) {
+            return u[2U * r] * g + u[2U * r + 1U] * g2;
+        }
+        const size_t last = 2U * (num_vars - 1U);
+        return u[last] + u[last + 1U] * g + u[last + 2U] * g2;
+    }
+
+    // Add scale * U(gammas) linear weights onto mc_vec[slot_base .. slot_base + 2*l].
+    static void accumulate_mask_weights(uint32_t num_vars,
+                                        uint32_t slot_base,
+                                        std::span<const ExtField> gammas,
+                                        ExtField scale,
+                                        std::span<ExtField> mc_vec) {
+        if (num_vars == 0U) return;
+        ARCHZKP_CHECK(gammas.size() == num_vars);
+        std::vector<ExtField> tails(num_vars, ExtField::one());
+        for (int j = static_cast<int>(num_vars) - 2; j >= 0; --j) {
+            tails[static_cast<size_t>(j)] = tails[static_cast<size_t>(j + 1)] * gammas[static_cast<size_t>(j + 1)];
+        }
+        for (uint32_t j = 0; j + 1U < num_vars; ++j) {
+            const ExtField sc = scale * tails[j];
+            const ExtField g = gammas[j];
+            mc_vec[slot_base + 2U * j] += sc * g;
+            mc_vec[slot_base + 2U * j + 1U] += sc * (g * g);
+        }
+        const size_t last = slot_base + 2U * (num_vars - 1U);
+        const ExtField g = gammas[num_vars - 1U];
+        mc_vec[last] += scale;
+        mc_vec[last + 1U] += scale * g;
+        mc_vec[last + 2U] += scale * (g * g);
+    }
+};
+
+// Compact representation of one rank-1 matrix weight term on tree t:
+//   scale * (q_row[row_start .. row_start + eq_row.size()) outer eq(full_col_point))
+struct TensorMatrixTerm {
+    uint64_t row_start = 0;
+    std::vector<ExtField> eq_row;
+    std::vector<ExtField> full_col_point;  // len = log2_k_msg
+    ExtField scale = ExtField::one();
+};
+
+// Arbitrary non-tensor bilinear term on tree t (fallback for BilinearClaimTerm):
+//   scale * (q_row outer q_col)
+struct DenseMatrixTerm {
+    std::vector<ExtField> q_row;  // len = m_rows
+    std::vector<ExtField> q_col;  // len = k_data
+    ExtField scale = ExtField::one();
+};
+
+// Internal auxiliary Merkle tree over (num_rows) ExtField rows of length k_msg (encoded to n_code = rate_inv * k_msg).
+struct AuxExtTree {
+    uint32_t tree_tag = 0;
+    uint32_t num_rows = 0;
+    uint64_t k_msg = 0;
+    uint64_t n_code = 0;
+    uint32_t rate_inv = 8;
+    Digest256 root{};
+    std::vector<ExtField> codeword;  // num_rows * n_code (row-major)
+    std::vector<Salt128> salts;      // n_code
+    std::vector<Digest256> tree_nodes;  // 2 * n_code
+
+    static AuxExtTree commit(uint32_t tree_tag,
+                             std::span<const ExtField> coeffs_row_major,
+                             uint32_t num_rows,
+                             uint64_t k_msg,
+                             uint32_t rate_inv,
+                             const PrfDeriver& prf,
+                             bool prefer_cuda) {
+        AuxExtTree t;
+        t.tree_tag = tree_tag;
+        t.num_rows = num_rows;
+        t.k_msg = k_msg;
+        t.rate_inv = rate_inv;
+        t.n_code = k_msg * static_cast<uint64_t>(rate_inv);
+        ARCHZKP_CHECK(coeffs_row_major.size() == static_cast<size_t>(num_rows) * static_cast<size_t>(k_msg));
+
+        t.codeword.resize(static_cast<size_t>(num_rows) * static_cast<size_t>(t.n_code));
+        rs_encode_rows_ext(coeffs_row_major, num_rows, static_cast<size_t>(k_msg), rate_inv,
+                           t.codeword, prefer_cuda);
+
+        t.salts.resize(static_cast<size_t>(t.n_code));
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (t.n_code >= 1024)
+#endif
+        for (int64_t col = 0; col < static_cast<int64_t>(t.n_code); ++col) {
+            t.salts[static_cast<size_t>(col)] = prf.derive_column_salt(tree_tag, static_cast<uint64_t>(col));
+        }
+
+        std::vector<Digest256> leaves(static_cast<size_t>(t.n_code));
+#if defined(ARCHZKP_CUDA_ENABLED)
+        if (prefer_cuda && t.n_code >= 256 && is_cuda_available()) {
+            cuda::cuda_hash_aux_tree_leaves_ext(tree_tag, num_rows, t.n_code, t.codeword, t.salts, leaves);
+        } else
+#endif
+        {
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (t.n_code >= 512)
+#endif
+            for (int64_t col = 0; col < static_cast<int64_t>(t.n_code); ++col) {
+                std::vector<ExtField> col_vals(num_rows);
+                for (uint32_t r = 0; r < num_rows; ++r) {
+                    col_vals[r] = t.codeword[static_cast<size_t>(r) * static_cast<size_t>(t.n_code) +
+                                             static_cast<size_t>(col)];
+                }
+                leaves[static_cast<size_t>(col)] = hash_aux_tree_leaf_ext(
+                    tree_tag, num_rows, t.n_code, static_cast<uint64_t>(col),
+                    t.salts[static_cast<size_t>(col)], col_vals);
+            }
+        }
+
+        build_merkle_tree_from_leaves(leaves, t.tree_nodes, prefer_cuda);
+        t.root = t.tree_nodes[1];
+        return t;
+    }
+
+    // Specialized commit for B_0 (length k_msg -> n_code) + optional periodic B_1 (length k_zk -> n_zk_code).
+    static AuxExtTree commit_b0_b1(uint32_t tree_tag,
+                                   std::span<const ExtField> b0_coeffs,
+                                   std::span<const ExtField> b1_coeffs,  // empty if !has_periodic_mask
+                                   uint64_t k_msg,
+                                   uint64_t k_zk,
+                                   uint32_t rate_inv,
+                                   const PrfDeriver& prf,
+                                   bool prefer_cuda) {
+        const bool has_b1 = !b1_coeffs.empty();
+        AuxExtTree t;
+        t.tree_tag = tree_tag;
+        t.num_rows = has_b1 ? 2U : 1U;
+        t.k_msg = k_msg;
+        t.rate_inv = rate_inv;
+        t.n_code = k_msg * static_cast<uint64_t>(rate_inv);
+
+        std::vector<ExtField> b0_cw(static_cast<size_t>(t.n_code));
+        rs_encode_rows_ext(b0_coeffs, 1, static_cast<size_t>(k_msg), rate_inv, b0_cw, prefer_cuda);
+
+        std::vector<ExtField> b1_cw;
+        uint64_t n_zk_code = 0;
+        if (has_b1) {
+            n_zk_code = k_zk * static_cast<uint64_t>(rate_inv);
+            b1_cw.resize(static_cast<size_t>(n_zk_code));
+            rs_encode_rows_ext(b1_coeffs, 1, static_cast<size_t>(k_zk), rate_inv, b1_cw, prefer_cuda);
+        }
+
+        t.codeword.resize(static_cast<size_t>(t.num_rows) * static_cast<size_t>(t.n_code));
+        std::memcpy(t.codeword.data(), b0_cw.data(), b0_cw.size() * sizeof(ExtField));
+        if (has_b1) {
+            ExtField* dst = t.codeword.data() + t.n_code;
+            const uint64_t mask = n_zk_code - 1ULL;
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (t.n_code >= 2048)
+#endif
+            for (int64_t col = 0; col < static_cast<int64_t>(t.n_code); ++col) {
+                dst[static_cast<size_t>(col)] = b1_cw[static_cast<size_t>(static_cast<uint64_t>(col) & mask)];
+            }
+        }
+
+        t.salts.resize(static_cast<size_t>(t.n_code));
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (t.n_code >= 1024)
+#endif
+        for (int64_t col = 0; col < static_cast<int64_t>(t.n_code); ++col) {
+            t.salts[static_cast<size_t>(col)] = prf.derive_column_salt(tree_tag, static_cast<uint64_t>(col));
+        }
+
+        std::vector<Digest256> leaves(static_cast<size_t>(t.n_code));
+#if defined(ARCHZKP_CUDA_ENABLED)
+        if (prefer_cuda && t.n_code >= 256 && is_cuda_available()) {
+            cuda::cuda_hash_aux_tree_leaves_ext(tree_tag, t.num_rows, t.n_code, t.codeword, t.salts, leaves);
+        } else
+#endif
+        {
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (t.n_code >= 512)
+#endif
+            for (int64_t col = 0; col < static_cast<int64_t>(t.n_code); ++col) {
+                ExtField col_vals[2];
+                col_vals[0] = t.codeword[static_cast<size_t>(col)];
+                if (has_b1) {
+                    col_vals[1] = t.codeword[static_cast<size_t>(t.n_code) + static_cast<size_t>(col)];
+                }
+                leaves[static_cast<size_t>(col)] = hash_aux_tree_leaf_ext(
+                    tree_tag, t.num_rows, t.n_code, static_cast<uint64_t>(col),
+                    t.salts[static_cast<size_t>(col)],
+                    std::span<const ExtField>(col_vals, t.num_rows));
+            }
+        }
+
+        build_merkle_tree_from_leaves(leaves, t.tree_nodes, prefer_cuda);
+        t.root = t.tree_nodes[1];
+        return t;
+    }
+
+    void open_columns(std::span<const uint64_t> col_indices,
+                      uint32_t cap_depth,
+                      CapMerkleOpening& merkle_out,
+                      std::vector<ExtField>& cols_out) const {
+        const size_t q = col_indices.size();
+        std::vector<Salt128> opened_salts(q);
+        cols_out.resize(q * static_cast<size_t>(num_rows));
+        for (size_t k = 0; k < q; ++k) {
+            const uint64_t pos = col_indices[k];
+            ARCHZKP_CHECK(pos < n_code);
+            opened_salts[k] = salts[static_cast<size_t>(pos)];
+            for (uint32_t r = 0; r < num_rows; ++r) {
+                cols_out[k * static_cast<size_t>(num_rows) + r] =
+                    codeword[static_cast<size_t>(r) * static_cast<size_t>(n_code) + static_cast<size_t>(pos)];
+            }
+        }
+        merkle_out = extract_cap_merkle_opening(tree_nodes, n_code, cap_depth, col_indices, opened_salts);
+    }
+};
+
+// Materialize full column weight vector q_col (length k_msg) on Prover from TensorMatrixTerms + DenseMatrixTerms
+// given folded row weights w_row (length m_rows).
+std::vector<ExtField> materialize_folded_q_col(const JointMatrixLayout& layout,
+                                               std::span<const TensorMatrixTerm> tensor_terms,
+                                               std::span<const DenseMatrixTerm> dense_terms,
+                                               std::span<const ExtField> w_row,
+                                               ExtField tree_scale) {
+    std::vector<ExtField> q_col(static_cast<size_t>(layout.k_msg), ExtField::zero());
+    for (const auto& tm : tensor_terms) {
+        ExtField row_dot = ExtField::zero();
+        for (size_t r = 0; r < tm.eq_row.size(); ++r) {
+            row_dot += w_row[static_cast<size_t>(tm.row_start) + r] * tm.eq_row[r];
+        }
+        const ExtField eff = tree_scale * tm.scale * row_dot;
+        if (eff.is_zero()) continue;
+        // Materialize eq on data bits only (bits >= log2_k_data are 0 => factor (1 - 0) = 1 on [0..k_data))
+        const auto eq_col = build_eq_table(std::span<const ExtField>(tm.full_col_point).first(layout.log2_k_data));
+        for (size_t c = 0; c < eq_col.size(); ++c) {
+            q_col[c] += eff * eq_col[c];
+        }
+    }
+    for (const auto& dm : dense_terms) {
+        const ExtField row_dot = ExtField::dot_n(w_row, dm.q_row);
+        const ExtField eff = tree_scale * dm.scale * row_dot;
+        if (eff.is_zero()) continue;
+        for (size_t c = 0; c < dm.q_col.size(); ++c) {
+            q_col[c] += eff * dm.q_col[c];
+        }
+    }
+    return q_col;
+}
+
+// Compute sum_{r, c} W[r, c] * A[r, c] and run log2_m_rows plain degree-2 Sum-Check rounds over rows.
+// Returns (row_gammas, w_row, cur_end).
+struct RowMergeOutcome {
+    std::vector<ExtField> gammas;
+    std::vector<ExtField> w_row;
+    ExtField eps_row = ExtField::one();
+    ExtField pp_row = ExtField::one();
+    ExtField cur_end = ExtField::zero();
+    uint32_t u_slot_base = 0;
+};
+
+// Compute per-row dot products d[r] = <W[r, :], A[r, :]> directly without materializing M x K_data W!
+// Actually, to fold W and A across rows in Sum-Check rounds, notice that each claim i has:
+//   W_i[r, c] = scale_i * q_row_i[r] * q_col_i[c]
+// So <W_i[r, :], A[r, :]> = scale_i * q_row_i[r] * <q_col_i, A[r, :]>, AND AFTER folding rows by gamma_b:
+//   W_i^{(next)}[r', c] = scale_i * q_row_i^{(next)}[r'] * q_col_i[c],
+//   A^{(next)}[r', c]   = A[2*r', c] + gamma_b * (A[2*r' + 1, c] - A[2*r', c])!
+// WAIT A SECOND! Look at the cross-product linearity:
+//   <q_col_i, A^{(next)}[r', :]> = <q_col_i, A[2*r', :]> + gamma_b * (<q_col_i, A[2*r'+1, :]> - <q_col_i, A[2*r', :]>)!!
+// THAT MEANS WE NEVER EVEN NEED TO FOLD THE HUGE MATRIX A DURING ROW-MERGE SUM-CHECK!!
+// We ONLY compute the tiny scalar vector a_proj_i[r] = <q_col_i, A[r, :]> ONCE per claim i (length M_rows),
+// and run the entire log2_m_rows Sum-Check on length-M_rows vectors (size 512..1024) in MICROSECONDS!!
+RowMergeOutcome run_prover_row_merge_sumcheck(uint32_t tree_idx,
+                                              const JointMasterTree& tree,
+                                              std::span<const TensorMatrixTerm> tensor_terms,
+                                              std::span<const DenseMatrixTerm> dense_terms,
+                                              ExtField pub_c,
+                                              ExtField diff_pub_minus_c,
+                                              bool is_masked,
+                                              uint32_t u_slot_base,
+                                              const std::vector<ExtField>& u_mask_vals,
+                                              RowMergeSumCheckProof& prf_out,
+                                              Transcript& tr) {
+    const auto& layout = tree.layout();
+    const uint32_t ell = layout.log2_m_rows;
+    const size_t m_pow2 = static_cast<size_t>(layout.m_rows_pow2);
+    const size_t m_act = static_cast<size_t>(layout.m_rows);
+    const size_t k_msg = static_cast<size_t>(layout.k_msg);
+    const size_t k_data = static_cast<size_t>(layout.k_data);
+
+    RowMergeOutcome out;
+    out.u_slot_base = u_slot_base;
+    prf_out.is_masked = is_masked;
+    prf_out.round_evals.clear();
+
+    if (ell == 0U) {
+        out.w_row = {ExtField::one()};
+        out.eps_row = ExtField::one();
+        out.pp_row = ExtField::one();
+        out.cur_end = pub_c;
+        return out;
+    }
+
+    // Precompute compact per-claim (q_row_i, a_proj_i) vectors of length m_pow2!
+    struct CompactClaim {
+        std::vector<ExtField> q_row;
+        std::vector<ExtField> a_proj;
+    };
+    std::vector<CompactClaim> cclaims;
+    cclaims.reserve(tensor_terms.size() + dense_terms.size());
+
+    for (const auto& tm : tensor_terms) {
+        CompactClaim cc;
+        cc.q_row.assign(m_pow2, ExtField::zero());
+        for (size_t r = 0; r < tm.eq_row.size(); ++r) {
+            cc.q_row[static_cast<size_t>(tm.row_start) + r] = tm.scale * tm.eq_row[r];
+        }
+        cc.a_proj.assign(m_pow2, ExtField::zero());
+        const auto eq_col = build_eq_table(std::span<const ExtField>(tm.full_col_point).first(layout.log2_k_data));
+        // Only rows in [row_start .. row_start + eq_row.size()) have nonzero q_row,
+        // wait: if q_row is 0 on other rows, after folding row 2r and 2r+1, q_row_next can still pair with row 2r+1!
+        // Specifically, we MUST compute a_proj[r] for ALL r in [0, m_act) because A[r] mixes across the binary tree!
+        // WAIT: Look at the sparsity optimization: if a claim only touches rows in an aligned power-of-2 block
+        // (like large tables) or 1 row (small tables), actually computing a_proj for rows outside its block is only needed
+        // at the bits where its q_row mixes with other rows! Computing a_proj[r] for all r in [0..m_act) is exact and
+        // takes only O(m_act * active_col_span) (only L_t elements per row for small tables!).
+        // Check: eq_col is ONLY nonzero on the table's aligned columns! Let's find [c_begin, c_end) where eq_col != 0!
+        size_t c_begin = 0, c_end = eq_col.size();
+        while (c_begin < c_end && eq_col[c_begin].is_zero()) ++c_begin;
+        while (c_end > c_begin && eq_col[c_end - 1].is_zero()) --c_end;
+        const size_t span_len = c_end - c_begin;
+        if (span_len > 0) {
+            if (!layout.is_ext) {
+                const auto cfp = tree.coeffs_fp();
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (m_act * span_len >= 16384)
+#endif
+                for (int64_t r = 0; r < static_cast<int64_t>(m_act); ++r) {
+                    const Fp* row_ptr = cfp.data() + static_cast<size_t>(r) * k_msg + c_begin;
+                    ExtField acc = ExtField::zero();
+                    for (size_t c = 0; c < span_len; ++c) {
+                        acc += eq_col[c_begin + c] * row_ptr[c];
+                    }
+                    cc.a_proj[static_cast<size_t>(r)] = acc;
+                }
+            } else {
+                const auto cext = tree.coeffs_ext();
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (m_act * span_len >= 16384)
+#endif
+                for (int64_t r = 0; r < static_cast<int64_t>(m_act); ++r) {
+                    const ExtField* row_ptr = cext.data() + static_cast<size_t>(r) * k_msg + c_begin;
+                    cc.a_proj[static_cast<size_t>(r)] = ExtField::dot_n(
+                        std::span<const ExtField>(eq_col.data() + c_begin, span_len),
+                        std::span<const ExtField>(row_ptr, span_len));
+                }
+            }
+        }
+        cclaims.push_back(std::move(cc));
+    }
+
+    for (const auto& dm : dense_terms) {
+        CompactClaim cc;
+        cc.q_row.assign(m_pow2, ExtField::zero());
+        for (size_t r = 0; r < dm.q_row.size(); ++r) {
+            cc.q_row[r] = dm.scale * dm.q_row[r];
+        }
+        cc.a_proj.assign(m_pow2, ExtField::zero());
+        if (!layout.is_ext) {
+            const auto cfp = tree.coeffs_fp();
+            for (size_t r = 0; r < m_act; ++r) {
+                cc.a_proj[r] = dot_ext_fp(dm.q_col, std::span<const Fp>(cfp.data() + r * k_msg, k_data));
+            }
+        } else {
+            const auto cext = tree.coeffs_ext();
+            for (size_t r = 0; r < m_act; ++r) {
+                cc.a_proj[r] = ExtField::dot_n(dm.q_col, std::span<const ExtField>(cext.data() + r * k_msg, k_data));
+            }
+        }
+        cclaims.push_back(std::move(cc));
+    }
+
+    PlainQuadHidingPoly hpoly;
+    hpoly.num_vars = ell;
+    hpoly.slot_base = u_slot_base;
+    if (is_masked) {
+        hpoly.u = u_mask_vals;
+        prf_out.hs = hpoly.total_sum();
+        tr.absorb_ext("pcs/t" + std::to_string(tree_idx) + "/rm_hs", prf_out.hs);
+    } else {
+        prf_out.hs = ExtField::zero();
+    }
+
+    out.eps_row = squeeze_ext_nonzero(tr, "pcs/t" + std::to_string(tree_idx) + "/rm_eps");
+    ExtField cur = prf_out.hs + out.eps_row * pub_c;
+    ExtField prefix_u = ExtField::zero();
+    ExtField prod_gamma = ExtField::one();
+
+    out.gammas.resize(ell);
+    prf_out.round_evals.resize(ell);
+    size_t cur_len = m_pow2;
+
+    for (uint32_t j = 0; j < ell; ++j) {
+        const size_t half = cur_len >> 1;
+        ExtField f0 = ExtField::zero();
+        ExtField f1 = ExtField::zero();
+        ExtField f2 = ExtField::zero();
+
+        for (const auto& cc : cclaims) {
+            for (size_t idx = 0; idx < half; ++idx) {
+                const ExtField q0 = cc.q_row[2 * idx];
+                const ExtField q1 = cc.q_row[2 * idx + 1];
+                const ExtField a0 = cc.a_proj[2 * idx];
+                const ExtField a1 = cc.a_proj[2 * idx + 1];
+                const ExtField q2 = (q1 + q1) - q0;
+                const ExtField a2 = (a1 + a1) - a0;
+                f0 += q0 * a0;
+                f1 += q1 * a1;
+                f2 += q2 * a2;
+            }
+        }
+
+        std::array<ExtField, 3> u_ev = {ExtField::zero(), ExtField::zero(), ExtField::zero()};
+        if (is_masked) {
+            u_ev = hpoly.round_evals(j, prefix_u);
+        }
+
+        // Shift by K * X where K = eps_row * diff_pub_minus_c * prod_{i < j} gamma_i
+        const ExtField shift_k = out.eps_row * diff_pub_minus_c * prod_gamma;
+        const ExtField h0 = u_ev[0] + out.eps_row * f0;
+        const ExtField h1 = u_ev[1] + out.eps_row * f1 + shift_k;
+        const ExtField h2 = u_ev[2] + out.eps_row * f2 + (shift_k + shift_k);
+        ARCHZKP_CHECK(h0 + h1 == cur);
+
+        prf_out.round_evals[j] = {h0, h2};
+        tr.absorb_ext("pcs/t" + std::to_string(tree_idx) + "/rm_r" + std::to_string(j) + "_h0", h0);
+        tr.absorb_ext("pcs/t" + std::to_string(tree_idx) + "/rm_r" + std::to_string(j) + "_h2", h2);
+
+        const ExtField gj = tr.squeeze_ext("pcs/t" + std::to_string(tree_idx) + "/rm_g" + std::to_string(j));
+        out.gammas[j] = gj;
+        cur = eval_quad_012(h0, cur - h0, h2, gj);
+
+        if (is_masked) {
+            prefix_u = prefix_u * gj + hpoly.eval_ur(j, gj);
+        }
+        prod_gamma *= gj;
+
+        // Fold each compact claim's q_row and a_proj along bit j
+        for (auto& cc : cclaims) {
+            for (size_t idx = 0; idx < half; ++idx) {
+                cc.q_row[idx] = cc.q_row[2 * idx] + gj * (cc.q_row[2 * idx + 1] - cc.q_row[2 * idx]);
+                cc.a_proj[idx] = cc.a_proj[2 * idx] + gj * (cc.a_proj[2 * idx + 1] - cc.a_proj[2 * idx]);
+            }
+            cc.q_row.resize(half);
+            cc.a_proj.resize(half);
+        }
+        cur_len = half;
+    }
+
+    out.pp_row = prod_gamma;
+    out.cur_end = cur;
+    const auto w_full = build_eq_table(out.gammas);
+    out.w_row.assign(w_full.begin(), w_full.begin() + static_cast<ptrdiff_t>(m_act));
+    return out;
+}
+
+RowMergeOutcome run_verifier_row_merge_sumcheck(uint32_t tree_idx,
+                                                const JointMatrixLayout& layout,
+                                                ExtField pub_c,
+                                                bool is_masked,
+                                                uint32_t u_slot_base,
+                                                const RowMergeSumCheckProof& prf,
+                                                Transcript& tr) {
+    const uint32_t ell = layout.log2_m_rows;
+    const size_t m_act = static_cast<size_t>(layout.m_rows);
+    RowMergeOutcome out;
+    out.u_slot_base = u_slot_base;
+
+    if (ell == 0U) {
+        if (!prf.round_evals.empty()) {
+            throw std::runtime_error("Expected 0 row-merge rounds for 1-row matrix");
+        }
+        out.w_row = {ExtField::one()};
+        out.eps_row = ExtField::one();
+        out.pp_row = ExtField::one();
+        out.cur_end = pub_c;
+        return out;
+    }
+
+    if (prf.round_evals.size() != ell) {
+        throw std::runtime_error("Row-merge Sum-Check round count mismatch");
+    }
+    if (is_masked) {
+        tr.absorb_ext("pcs/t" + std::to_string(tree_idx) + "/rm_hs", prf.hs);
+    }
+
+    out.eps_row = squeeze_ext_nonzero(tr, "pcs/t" + std::to_string(tree_idx) + "/rm_eps");
+    ExtField cur = (is_masked ? prf.hs : ExtField::zero()) + out.eps_row * pub_c;
+    ExtField prod_gamma = ExtField::one();
+    out.gammas.resize(ell);
+
+    for (uint32_t j = 0; j < ell; ++j) {
+        const ExtField h0 = prf.round_evals[j][0];
+        const ExtField h2 = prf.round_evals[j][1];
+        const ExtField h1 = cur - h0;  // h(1) omitted from wire!
+        tr.absorb_ext("pcs/t" + std::to_string(tree_idx) + "/rm_r" + std::to_string(j) + "_h0", h0);
+        tr.absorb_ext("pcs/t" + std::to_string(tree_idx) + "/rm_r" + std::to_string(j) + "_h2", h2);
+        const ExtField gj = tr.squeeze_ext("pcs/t" + std::to_string(tree_idx) + "/rm_g" + std::to_string(j));
+        out.gammas[j] = gj;
+        cur = eval_quad_012(h0, h1, h2, gj);
+        prod_gamma *= gj;
+    }
+
+    out.pp_row = prod_gamma;
+    out.cur_end = cur;
+    const auto w_full = build_eq_table(out.gammas);
+    out.w_row.assign(w_full.begin(), w_full.begin() + static_cast<ptrdiff_t>(m_act));
+    return out;
+}
+
+// ============================================================================
+// POSIX Atomic File Helpers for ModelVault (0600 + fsync + dir fsync + flock)
+// ============================================================================
+
+#if !defined(_WIN32)
+void fsync_directory(const std::string& dir_path) {
+    const int dfd = ::open(dir_path.c_str(), O_RDONLY | O_DIRECTORY);
+    if (dfd < 0) {
+        throw std::runtime_error("ModelVault: failed to open directory for fsync: " + dir_path);
+    }
+    const int rc = ::fsync(dfd);
+    ::close(dfd);
+    if (rc != 0) {
+        throw std::runtime_error("ModelVault: dir fsync failed: " + dir_path);
+    }
+}
+
+void atomic_write_file_0600(const std::string& dir_path,
+                            const std::string& filename,
+                            std::span<const uint8_t> data) {
+    const std::string target = dir_path + "/" + filename;
+    const std::string tmp = dir_path + "/." + filename + ".tmp." + std::to_string(::getpid());
+    ::unlink(tmp.c_str());
+
+    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd < 0) {
+        throw std::runtime_error("ModelVault: failed to create temp file (0600): " + tmp);
+    }
+    size_t written = 0;
+    while (written < data.size()) {
+        const ssize_t n = ::write(fd, data.data() + written, data.size() - written);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            ::unlink(tmp.c_str());
+            throw std::runtime_error("ModelVault: write failed: " + tmp);
+        }
+        written += static_cast<size_t>(n);
+    }
+    if (::fsync(fd) != 0) {
+        ::close(fd);
+        ::unlink(tmp.c_str());
+        throw std::runtime_error("ModelVault: fsync failed: " + tmp);
+    }
+    if (::fchmod(fd, 0600) != 0) {
+        ::close(fd);
+        ::unlink(tmp.c_str());
+        throw std::runtime_error("ModelVault: fchmod 0600 failed: " + tmp);
+    }
+    ::close(fd);
+
+    if (::rename(tmp.c_str(), target.c_str()) != 0) {
+        ::unlink(tmp.c_str());
+        throw std::runtime_error("ModelVault: atomic rename failed: " + target);
+    }
+    fsync_directory(dir_path);
+}
+
+class ScopedFileLock {
+public:
+    explicit ScopedFileLock(const std::string& lock_path) {
+        fd_ = ::open(lock_path.c_str(), O_CREAT | O_RDWR, 0600);
+        if (fd_ < 0) {
+            throw std::runtime_error("ModelVault: failed to open lock file: " + lock_path);
+        }
+        if (::flock(fd_, LOCK_EX | LOCK_NB) != 0) {
+            ::close(fd_);
+            fd_ = -1;
+            throw std::runtime_error("ModelVault: concurrent vault access locked: " + lock_path);
+        }
+    }
+    ~ScopedFileLock() {
+        if (fd_ >= 0) {
+            ::flock(fd_, LOCK_UN);
+            ::close(fd_);
+        }
+    }
+    ScopedFileLock(const ScopedFileLock&) = delete;
+    ScopedFileLock& operator=(const ScopedFileLock&) = delete;
+
+private:
+    int fd_ = -1;
+};
+#else
+void atomic_write_file_0600(const std::string& dir_path,
+                            const std::string& filename,
+                            std::span<const uint8_t> data) {
+    const std::filesystem::path target = std::filesystem::path(dir_path) / filename;
+    const std::filesystem::path tmp = std::filesystem::path(dir_path) / ("." + filename + ".tmp");
+    {
+        std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+        if (!ofs) throw std::runtime_error("ModelVault: failed to open temp file");
+        ofs.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+        ofs.flush();
+        if (!ofs) throw std::runtime_error("ModelVault: failed writing temp file");
+    }
+    std::filesystem::rename(tmp, target);
+}
+
+class ScopedFileLock {
+public:
+    explicit ScopedFileLock(const std::string&) {}
+};
+#endif
+
+std::vector<uint8_t> encode_quota_payload(uint64_t used_queries, uint64_t max_queries, const Digest256& root) {
+    BinaryWriter w;
+    w.write_fixed_magic(kVaultQuotaMagic);
+    w.write_u64_le(used_queries);
+    w.write_u64_le(max_queries);
+    write_digest(w, root);
+    const Digest256 mac = blake2b_256(w.data());
+    write_digest(w, mac);
+    return w.data();
+}
+
+void decode_quota_payload(std::span<const uint8_t> raw,
+                          uint64_t& used_out,
+                          uint64_t& max_out,
+                          Digest256& root_out) {
+    if (raw.size() != 8 + 8 + 8 + 32 + 32) {
+        throw std::runtime_error("ModelVault: corrupted quota_state.bin length");
+    }
+    const Digest256 expected_mac = blake2b_256(raw.first(raw.size() - 32));
+    BinaryReader r(raw);
+    r.expect_fixed_magic(kVaultQuotaMagic);
+    used_out = r.read_u64_le();
+    max_out = r.read_u64_le();
+    root_out = read_digest(r);
+    const Digest256 got_mac = read_digest(r);
+    if (got_mac != expected_mac) {
+        throw std::runtime_error("ModelVault: quota_state.bin integrity checksum mismatch");
+    }
+}
+
+}  // namespace
+
+// ============================================================================
+// TableRegistration & JointMatrixLayout
+// ============================================================================
+
+TableRegistration TableRegistration::make(std::string name, std::vector<uint32_t> shape) {
+    if (name.empty()) {
+        throw std::invalid_argument("TableRegistration name must be non-empty");
+    }
+    uint64_t prod = 1ULL;
+    for (uint32_t d : shape) {
+        if (d == 0U || !is_pow2_u64(d)) {
+            throw std::invalid_argument("TableRegistration dimension must be a power of 2");
+        }
+        if (prod > (std::numeric_limits<uint64_t>::max() / static_cast<uint64_t>(d))) {
+            throw std::overflow_error("TableRegistration shape product overflows uint64_t");
+        }
+        prod *= static_cast<uint64_t>(d);
+    }
+    return TableRegistration{std::move(name), std::move(shape), prod};
+}
+
+JointMatrixLayout JointMatrixLayout::build(uint32_t tree_id,
+                                           bool is_ext,
+                                           std::span<const TableRegistration> regs,
+                                           uint64_t target_k_data,
+                                           uint64_t b_tail,
+                                           const RegimeParams& regime,
+                                           bool attach_periodic_mask,
+                                           uint64_t min_mask_slots) {
+    if (regs.empty()) {
+        throw std::invalid_argument("JointMatrixLayout::build requires at least 1 table");
+    }
+    if (target_k_data == 0ULL || !is_pow2_u64(target_k_data) ||
+        target_k_data > (1ULL << GOLDILOCKS_TWO_ADICITY)) {
+        throw std::invalid_argument("JointMatrixLayout target_k_data must be a power of 2 <= 2^32");
+    }
+    if (b_tail < static_cast<uint64_t>(regime.q_pcs) || b_tail > (1ULL << GOLDILOCKS_TWO_ADICITY)) {
+        throw std::invalid_argument("JointMatrixLayout b_tail out of valid range [q_pcs, 2^32]");
+    }
+    if (!is_pow2_u64(regime.rs_rate_inv) || regime.rs_rate_inv < 2U || regime.rs_rate_inv > 1024U) {
+        throw std::invalid_argument("Invalid rs_rate_inv in RegimeParams");
+    }
+    if (min_mask_slots > (1ULL << 30)) {
+        throw std::invalid_argument("JointMatrixLayout min_mask_slots exceeds 2^30 limit");
+    }
+
+    JointMatrixLayout lay;
+    lay.tree_id = tree_id;
+    lay.is_ext = is_ext;
+    lay.has_periodic_mask = attach_periodic_mask;
+    lay.k_data = target_k_data;
+    lay.log2_k_data = log2_exact_u64(target_k_data);
+    lay.b_tail = b_tail;
+    lay.rate_inv = regime.rs_rate_inv;
+
+    if (attach_periodic_mask) {
+        const uint64_t min_k_zk = std::max<uint64_t>(
+            regime.periodic_mask_n_zk,
+            next_pow2_u64(min_mask_slots + static_cast<uint64_t>(regime.q_pcs) + 16ULL));
+        lay.k_zk = next_pow2_u64(min_k_zk);
+        if (lay.k_zk > (1ULL << GOLDILOCKS_TWO_ADICITY) / static_cast<uint64_t>(lay.rate_inv)) {
+            throw std::invalid_argument("JointMatrixLayout n_zk_code exceeds Goldilocks 2^32 NTT limit");
+        }
+        lay.n_zk_code = lay.k_zk * static_cast<uint64_t>(lay.rate_inv);
+    }
+
+    uint64_t min_k_msg = next_pow2_u64(lay.k_data + lay.b_tail);
+    if (attach_periodic_mask && min_k_msg < lay.k_zk) {
+        min_k_msg = lay.k_zk;
+    }
+    // Ensure n_code = rate_inv * k_msg > q_pcs without overflow
+    const uint64_t max_k_msg = (1ULL << GOLDILOCKS_TWO_ADICITY) / static_cast<uint64_t>(lay.rate_inv);
+    while (min_k_msg <= max_k_msg &&
+           min_k_msg * static_cast<uint64_t>(lay.rate_inv) <= static_cast<uint64_t>(regime.q_pcs)) {
+        min_k_msg <<= 1U;
+    }
+    if (min_k_msg > max_k_msg) {
+        throw std::invalid_argument("JointMatrixLayout n_code exceeds Goldilocks 2^32 NTT limit");
+    }
+    lay.k_msg = min_k_msg;
+    lay.log2_k_msg = log2_exact_u64(lay.k_msg);
+    lay.n_code = lay.k_msg * static_cast<uint64_t>(lay.rate_inv);
+    lay.tree_depth = log2_exact_u64(lay.n_code);
+
+    // Deterministic aligned flat-slice packing into M_rows x k_data:
+    // Each table of size L_t = 2^l_t is aligned to min(L_t, k_data), guaranteeing:
+    //   - Large tables (L_t >= k_data): span contiguous full rows [row_start .. row_start + L_t/k_data), col_start = 0.
+    //   - Small tables (L_t < k_data): live entirely inside 1 row at aligned [col_start .. col_start + L_t).
+    uint64_t cursor = 0;
+    lay.tables.reserve(regs.size());
+    for (size_t i = 0; i < regs.size(); ++i) {
+        const auto& reg = regs[i];
+        uint64_t prod = 1ULL;
+        for (uint32_t d : reg.shape) {
+            if (d == 0U || !is_pow2_u64(d)) {
+                throw std::invalid_argument("Non-power-of-2 shape dim in table: " + reg.name);
+            }
+            if (prod > (std::numeric_limits<uint64_t>::max() / static_cast<uint64_t>(d))) {
+                throw std::overflow_error("Table shape product overflow in: " + reg.name);
+            }
+            prod *= static_cast<uint64_t>(d);
+        }
+        if (prod != reg.num_elems) {
+            throw std::invalid_argument("TableRegistration num_elems mismatch in: " + reg.name);
+        }
+        const uint64_t align = std::min<uint64_t>(prod, lay.k_data);
+        if (cursor > std::numeric_limits<uint64_t>::max() - align) {
+            throw std::overflow_error("JointMatrixLayout cursor alignment overflow");
+        }
+        cursor = (cursor + align - 1ULL) & ~(align - 1ULL);
+        if (cursor > std::numeric_limits<uint64_t>::max() - prod) {
+            throw std::overflow_error("JointMatrixLayout total element count overflow");
+        }
+
+        PackedTableEntry entry;
+        entry.table_id = static_cast<uint32_t>(i);
+        entry.name = reg.name;
+        entry.shape = reg.shape;
+        entry.num_elems = prod;
+        entry.log2_elems = log2_exact_u64(prod);
+        entry.row_start = cursor / lay.k_data;
+        entry.col_start = cursor % lay.k_data;
+        entry.num_rows = (prod <= lay.k_data) ? 1ULL : (prod / lay.k_data);
+        lay.tables.push_back(std::move(entry));
+
+        cursor += prod;
+    }
+
+    lay.m_rows = (cursor + lay.k_data - 1ULL) / lay.k_data;
+    if (lay.m_rows == 0ULL) lay.m_rows = 1ULL;
+    lay.m_rows_pow2 = next_pow2_u64(lay.m_rows);
+    lay.log2_m_rows = log2_exact_u64(lay.m_rows_pow2);
+
+    lay.validate(regime);
+    return lay;
+}
+
+void JointMatrixLayout::validate(const RegimeParams& regime) const {
+    ARCHZKP_CHECK(m_rows >= 1ULL && m_rows_pow2 == next_pow2_u64(m_rows));
+    ARCHZKP_CHECK(log2_m_rows == log2_exact_u64(m_rows_pow2));
+    ARCHZKP_CHECK(is_pow2_u64(k_data) && log2_k_data == log2_exact_u64(k_data));
+    ARCHZKP_CHECK(b_tail >= static_cast<uint64_t>(regime.q_pcs));
+    ARCHZKP_CHECK(is_pow2_u64(k_msg) && k_msg >= k_data + b_tail && log2_k_msg == log2_exact_u64(k_msg));
+    ARCHZKP_CHECK(rate_inv == regime.rs_rate_inv);
+    ARCHZKP_CHECK(n_code == k_msg * static_cast<uint64_t>(rate_inv));
+    ARCHZKP_CHECK(tree_depth == log2_exact_u64(n_code));
+    if (has_periodic_mask) {
+        ARCHZKP_CHECK(is_pow2_u64(k_zk) && k_zk <= k_msg);
+        ARCHZKP_CHECK(k_zk > static_cast<uint64_t>(regime.q_pcs));
+        ARCHZKP_CHECK(n_zk_code == k_zk * static_cast<uint64_t>(rate_inv));
+        ARCHZKP_CHECK((n_code % n_zk_code) == 0ULL);
+    } else {
+        ARCHZKP_CHECK(k_zk == 0ULL && n_zk_code == 0ULL);
+    }
+}
+
+void JointMatrixLayout::absorb_into(Transcript& tr, std::string_view prefix) const {
+    const std::string p(prefix);
+    tr.absorb_u64(p + "/tree_id", tree_id);
+    tr.absorb_u64(p + "/is_ext", is_ext ? 1ULL : 0ULL);
+    tr.absorb_u64(p + "/has_pmask", has_periodic_mask ? 1ULL : 0ULL);
+    tr.absorb_u64(p + "/m_rows", m_rows);
+    tr.absorb_u64(p + "/k_data", k_data);
+    tr.absorb_u64(p + "/b_tail", b_tail);
+    tr.absorb_u64(p + "/k_msg", k_msg);
+    tr.absorb_u64(p + "/rate_inv", rate_inv);
+    tr.absorb_u64(p + "/n_code", n_code);
+    tr.absorb_u64(p + "/k_zk", k_zk);
+    tr.absorb_u64(p + "/num_tables", tables.size());
+    for (const auto& t : tables) {
+        const std::string tp = p + "/tbl" + std::to_string(t.table_id);
+        tr.absorb_bytes(tp + "/name",
+                        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(t.name.data()), t.name.size()));
+        tr.absorb_u64(tp + "/num_elems", t.num_elems);
+        tr.absorb_u64(tp + "/row_start", t.row_start);
+        tr.absorb_u64(tp + "/num_rows", t.num_rows);
+        tr.absorb_u64(tp + "/col_start", t.col_start);
+    }
+}
+
+void JointMatrixLayout::table_point_to_tensor_weights(uint32_t table_id,
+                                                      std::span<const ExtField> point,
+                                                      uint64_t& row_start_out,
+                                                      std::vector<ExtField>& eq_row_out,
+                                                      std::vector<ExtField>& full_col_point_out) const {
+    if (table_id >= tables.size()) {
+        throw std::out_of_range("JointMatrixLayout: table_id out of range");
+    }
+    const auto& entry = tables[table_id];
+    if (point.size() != entry.log2_elems) {
+        throw std::invalid_argument("JointMatrixLayout: MLE point length mismatch for table " + entry.name);
+    }
+
+    row_start_out = entry.row_start;
+    full_col_point_out.assign(log2_k_msg, ExtField::zero());
+
+    if (entry.num_elems >= k_data) {
+        // Low log2_k_data bits index columns [0..k_data), high bits index rows [0..num_rows).
+        for (uint32_t b = 0; b < log2_k_data; ++b) {
+            full_col_point_out[b] = point[b];
+        }
+        eq_row_out = build_eq_table(point.subspan(log2_k_data));
+    } else {
+        // Entire table fits inside 1 row at aligned col_start (multiple of entry.num_elems).
+        eq_row_out = {ExtField::one()};
+        for (uint32_t b = 0; b < entry.log2_elems; ++b) {
+            full_col_point_out[b] = point[b];
+        }
+        for (uint32_t b = entry.log2_elems; b < log2_k_data; ++b) {
+            const bool bit_set = ((entry.col_start >> b) & 1ULL) != 0ULL;
+            full_col_point_out[b] = bit_set ? ExtField::one() : ExtField::zero();
+        }
+    }
+    // Bits [log2_k_data .. log2_k_msg) stay 0 => eq(0, bit) == 1 iff col < k_data (strictly 0 on blinding tail!).
+}
+
+// ============================================================================
+// Domain-Separated Leaf Hashing & Fixed-Depth Cap-Layer Merkle Proofs
+// ============================================================================
+
+Digest256 hash_master_leaf_fp(const JointMatrixLayout& layout,
+                              uint64_t col_idx,
+                              const Salt128& salt,
+                              const ExtField* periodic_mask_cell,
+                              std::span<const Fp> col_vals) {
+    ARCHZKP_CHECK(!layout.is_ext);
+    ARCHZKP_CHECK(col_vals.size() == layout.m_rows);
+    ARCHZKP_CHECK(layout.has_periodic_mask == (periodic_mask_cell != nullptr));
+
+    Blake2bState st;
+    st.init(32);
+    st.update_u8(0x00);  // Strictly disjoint from internal node prefix 0x01
+    static constexpr uint8_t kTag[7] = {'A', 'Z', 'K', 'P', 'L', 'F', '1'};
+    st.update(kTag);
+    st.update_u32_le(layout.tree_id);
+    const uint32_t flags = (layout.is_ext ? 1U : 0U) | (layout.has_periodic_mask ? 2U : 0U);
+    st.update_u32_le(flags);
+    st.update_u64_le(layout.m_rows);
+    st.update_u64_le(layout.k_msg);
+    st.update_u64_le(layout.n_code);
+    st.update_u64_le(col_idx);
+    st.update(salt);
+    if (periodic_mask_cell != nullptr) {
+        st.update_u64_le(periodic_mask_cell->c0.v);
+        st.update_u64_le(periodic_mask_cell->c1.v);
+        st.update_u64_le(periodic_mask_cell->c2.v);
+    }
+    for (const Fp& x : col_vals) {
+        st.update_u64_le(x.v);
+    }
+    return st.finalize_256();
+}
+
+Digest256 hash_master_leaf_ext(const JointMatrixLayout& layout,
+                               uint64_t col_idx,
+                               const Salt128& salt,
+                               const ExtField* periodic_mask_cell,
+                               std::span<const ExtField> col_vals) {
+    ARCHZKP_CHECK(layout.is_ext);
+    ARCHZKP_CHECK(col_vals.size() == layout.m_rows);
+    ARCHZKP_CHECK(layout.has_periodic_mask == (periodic_mask_cell != nullptr));
+
+    Blake2bState st;
+    st.init(32);
+    st.update_u8(0x00);
+    static constexpr uint8_t kTag[7] = {'A', 'Z', 'K', 'P', 'L', 'F', '1'};
+    st.update(kTag);
+    st.update_u32_le(layout.tree_id);
+    const uint32_t flags = (layout.is_ext ? 1U : 0U) | (layout.has_periodic_mask ? 2U : 0U);
+    st.update_u32_le(flags);
+    st.update_u64_le(layout.m_rows);
+    st.update_u64_le(layout.k_msg);
+    st.update_u64_le(layout.n_code);
+    st.update_u64_le(col_idx);
+    st.update(salt);
+    if (periodic_mask_cell != nullptr) {
+        st.update_u64_le(periodic_mask_cell->c0.v);
+        st.update_u64_le(periodic_mask_cell->c1.v);
+        st.update_u64_le(periodic_mask_cell->c2.v);
+    }
+    for (const ExtField& e : col_vals) {
+        st.update_u64_le(e.c0.v);
+        st.update_u64_le(e.c1.v);
+        st.update_u64_le(e.c2.v);
+    }
+    return st.finalize_256();
+}
+
+Digest256 hash_aux_tree_leaf_ext(uint32_t tree_tag,
+                                 uint32_t num_rows,
+                                 uint64_t n_code,
+                                 uint64_t col_idx,
+                                 const Salt128& salt,
+                                 std::span<const ExtField> col_vals) {
+    ARCHZKP_CHECK(col_vals.size() == num_rows);
+    Blake2bState st;
+    st.init(32);
+    st.update_u8(0x00);
+    static constexpr uint8_t kTag[7] = {'A', 'Z', 'K', 'P', 'A', 'X', '1'};
+    st.update(kTag);
+    st.update_u32_le(tree_tag);
+    st.update_u32_le(num_rows);
+    st.update_u64_le(n_code);
+    st.update_u64_le(col_idx);
+    st.update(salt);
+    for (const ExtField& e : col_vals) {
+        st.update_u64_le(e.c0.v);
+        st.update_u64_le(e.c1.v);
+        st.update_u64_le(e.c2.v);
+    }
+    return st.finalize_256();
+}
+
+void CapMerkleOpening::serialize(BinaryWriter& w) const {
+    const uint32_t h = effective_cap_depth(tree_depth, cap_depth);
+    ARCHZKP_CHECK(cap_nodes.size() == (size_t(1) << h));
+    const size_t q = col_salts.size();
+    const size_t steps = static_cast<size_t>(tree_depth - h);
+    ARCHZKP_CHECK(sibling_hashes.size() == q * steps);
+    for (const auto& d : cap_nodes) write_digest(w, d);
+    for (const auto& s : col_salts) write_salt(w, s);
+    for (const auto& d : sibling_hashes) write_digest(w, d);
+}
+
+CapMerkleOpening CapMerkleOpening::deserialize(BinaryReader& r,
+                                               uint32_t tree_depth,
+                                               uint32_t cap_depth,
+                                               uint32_t q_pcs) {
+    if (tree_depth > GOLDILOCKS_TWO_ADICITY) {
+        throw std::invalid_argument("CapMerkleOpening::deserialize tree_depth > 32");
+    }
+    const uint32_t h = effective_cap_depth(tree_depth, cap_depth);
+    if (h > 20U) {
+        throw std::invalid_argument("CapMerkleOpening::deserialize cap_depth > 20");
+    }
+    CapMerkleOpening out;
+    out.tree_depth = tree_depth;
+    out.cap_depth = h;
+    out.cap_nodes.resize(size_t(1) << h);
+    for (auto& d : out.cap_nodes) d = read_digest(r);
+    out.col_salts.resize(q_pcs);
+    for (auto& s : out.col_salts) s = read_salt(r);
+    const size_t steps = static_cast<size_t>(tree_depth - h);
+    out.sibling_hashes.resize(static_cast<size_t>(q_pcs) * steps);
+    for (auto& d : out.sibling_hashes) d = read_digest(r);
+    return out;
+}
+
+CapMerkleOpening extract_cap_merkle_opening(std::span<const Digest256> tree_nodes,
+                                            uint64_t n_code,
+                                            uint32_t requested_cap_depth,
+                                            std::span<const uint64_t> col_indices,
+                                            std::span<const Salt128> col_salts) {
+    ARCHZKP_CHECK(is_pow2_u64(n_code) && tree_nodes.size() == 2ULL * n_code);
+    ARCHZKP_CHECK(col_indices.size() == col_salts.size());
+    const uint32_t depth = log2_exact_u64(n_code);
+    const uint32_t h = CapMerkleOpening::effective_cap_depth(depth, requested_cap_depth);
+    const size_t cap_start = size_t(1) << h;
+    const size_t steps = static_cast<size_t>(depth - h);
+
+    CapMerkleOpening op;
+    op.tree_depth = depth;
+    op.cap_depth = h;
+    op.cap_nodes.assign(tree_nodes.begin() + static_cast<ptrdiff_t>(cap_start),
+                        tree_nodes.begin() + static_cast<ptrdiff_t>(2 * cap_start));
+    op.col_salts.assign(col_salts.begin(), col_salts.end());
+    op.sibling_hashes.reserve(col_indices.size() * steps);
+
+    for (uint64_t pos : col_indices) {
+        ARCHZKP_CHECK(pos < n_code);
+        uint64_t idx = n_code + pos;
+        for (size_t s = 0; s < steps; ++s) {
+            op.sibling_hashes.push_back(tree_nodes[static_cast<size_t>(idx ^ 1ULL)]);
+            idx >>= 1U;
+        }
+    }
+    return op;
+}
+
+bool verify_cap_root(const Digest256& expected_root, std::span<const Digest256> cap_nodes) {
+    if (cap_nodes.empty() || !is_pow2_u64(cap_nodes.size())) return false;
+    if (cap_nodes.size() == 1) {
+        return cap_nodes[0] == expected_root;
+    }
+    std::vector<Digest256> cur(cap_nodes.begin(), cap_nodes.end());
+    while (cur.size() > 1) {
+        const size_t half = cur.size() >> 1;
+        std::vector<Digest256> next(half);
+        for (size_t i = 0; i < half; ++i) {
+            next[i] = blake2b_merkle_node(cur[2 * i], cur[2 * i + 1]);
+        }
+        cur = std::move(next);
+    }
+    return cur[0] == expected_root;
+}
+
+bool verify_cap_merkle_opening(const Digest256& expected_root,
+                               const CapMerkleOpening& opening,
+                               std::span<const uint64_t> col_indices,
+                               std::span<const Digest256> leaf_hashes) {
+    if (col_indices.size() != leaf_hashes.size() || col_indices.size() != opening.col_salts.size()) {
+        return false;
+    }
+    if (opening.cap_depth > opening.tree_depth) return false;
+    const size_t cap_size = size_t(1) << opening.cap_depth;
+    if (opening.cap_nodes.size() != cap_size) return false;
+    if (!verify_cap_root(expected_root, opening.cap_nodes)) return false;
+
+    const uint64_t n_code = 1ULL << opening.tree_depth;
+    const size_t steps = static_cast<size_t>(opening.tree_depth - opening.cap_depth);
+    if (opening.sibling_hashes.size() != col_indices.size() * steps) return false;
+
+    for (size_t k = 0; k < col_indices.size(); ++k) {
+        const uint64_t pos = col_indices[k];
+        if (pos >= n_code) return false;
+        Digest256 cur = leaf_hashes[k];
+        uint64_t idx = n_code + pos;
+        const size_t sib_off = k * steps;
+        for (size_t s = 0; s < steps; ++s) {
+            const Digest256& sib = opening.sibling_hashes[sib_off + s];
+            if (idx & 1ULL) {
+                cur = blake2b_merkle_node(sib, cur);
+            } else {
+                cur = blake2b_merkle_node(cur, sib);
+            }
+            idx >>= 1U;
+        }
+        const size_t cap_idx = static_cast<size_t>(idx - cap_size);
+        if (cap_idx >= cap_size || cur != opening.cap_nodes[cap_idx]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// ============================================================================
+// JointMasterTree
+// ============================================================================
+
+JointMasterTree JointMasterTree::commit_fp(const JointMatrixLayout& layout,
+                                           const Seed256& prf_seed,
+                                           std::span<const std::span<const Fp>> table_datas,
+                                           bool prefer_cuda) {
+    ARCHZKP_CHECK(!layout.is_ext);
+    ARCHZKP_CHECK(table_datas.size() == layout.tables.size());
+
+    JointMasterTree tree;
+    tree.layout_ = layout;
+    tree.prf_seed_ = prf_seed;
+    const PrfDeriver prf(prf_seed);
+
+    const size_t m_rows = static_cast<size_t>(layout.m_rows);
+    const size_t k_msg = static_cast<size_t>(layout.k_msg);
+    const size_t k_data = static_cast<size_t>(layout.k_data);
+    const size_t b_tail = static_cast<size_t>(layout.b_tail);
+    const size_t n_code = static_cast<size_t>(layout.n_code);
+
+    tree.coeffs_fp_.assign(m_rows * k_msg, Fp::zero());
+
+    // Pack all logical tables at their aligned flat-slice offsets
+    for (size_t i = 0; i < layout.tables.size(); ++i) {
+        const auto& e = layout.tables[i];
+        ARCHZKP_CHECK(table_datas[i].size() == e.num_elems);
+        if (e.num_elems <= layout.k_data) {
+            Fp* dst = tree.coeffs_fp_.data() + static_cast<size_t>(e.row_start) * k_msg +
+                      static_cast<size_t>(e.col_start);
+            std::memcpy(dst, table_datas[i].data(), static_cast<size_t>(e.num_elems) * sizeof(Fp));
+        } else {
+            for (uint64_t r = 0; r < e.num_rows; ++r) {
+                Fp* dst = tree.coeffs_fp_.data() + static_cast<size_t>(e.row_start + r) * k_msg;
+                const Fp* src = table_datas[i].data() + static_cast<size_t>(r * layout.k_data);
+                std::memcpy(dst, src, k_data * sizeof(Fp));
+            }
+        }
+    }
+
+    // Fill deterministic per-row PRF blinding tails [k_data .. k_data + b_tail)
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (m_rows >= 4)
+#endif
+    for (int64_t r = 0; r < static_cast<int64_t>(m_rows); ++r) {
+        Fp* tail_ptr = tree.coeffs_fp_.data() + static_cast<size_t>(r) * k_msg + k_data;
+        prf.fill_fp_blinders(layout.tree_id, static_cast<uint64_t>(r), std::span<Fp>(tail_ptr, b_tail));
+    }
+
+    // Optional short periodic extension mask row (x mod n_zk_code)
+    if (layout.has_periodic_mask) {
+        const size_t k_zk = static_cast<size_t>(layout.k_zk);
+        const size_t n_zk = static_cast<size_t>(layout.n_zk_code);
+        tree.periodic_mask_coeffs_.resize(k_zk);
+        const uint32_t stream_id = 0x80000000U | layout.tree_id;
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (k_zk >= 256)
+#endif
+        for (int64_t i = 0; i < static_cast<int64_t>(k_zk); ++i) {
+            tree.periodic_mask_coeffs_[static_cast<size_t>(i)] =
+                prf.derive_ext_blinder(stream_id, static_cast<uint64_t>(i));
+        }
+        tree.periodic_mask_cw_.resize(n_zk);
+        rs_encode_rows_ext(tree.periodic_mask_coeffs_, 1, k_zk, layout.rate_inv,
+                           tree.periodic_mask_cw_, prefer_cuda);
+    }
+
+    // RS-encode rows at rate_inv = 8
+    std::vector<Fp> cw(m_rows * n_code);
+    rs_encode_rows_fp(tree.coeffs_fp_, m_rows, k_msg, layout.rate_inv, cw, prefer_cuda);
+
+    // Derive column salts
+    std::vector<Salt128> salts(n_code);
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (n_code >= 1024)
+#endif
+    for (int64_t col = 0; col < static_cast<int64_t>(n_code); ++col) {
+        salts[static_cast<size_t>(col)] = prf.derive_column_salt(layout.tree_id, static_cast<uint64_t>(col));
+    }
+
+    // Hash vertical column slices (+ periodic mask cell) into leaves
+    std::vector<Digest256> leaves(n_code);
+#if defined(ARCHZKP_CUDA_ENABLED)
+    if (prefer_cuda && n_code >= 256 && is_cuda_available()) {
+        cuda::cuda_hash_master_leaves_fp(layout, cw, tree.periodic_mask_cw_, salts, leaves);
+    } else
+#endif
+    {
+        const uint64_t zk_mask = layout.has_periodic_mask ? (layout.n_zk_code - 1ULL) : 0ULL;
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (n_code >= 512)
+#endif
+        for (int64_t col = 0; col < static_cast<int64_t>(n_code); ++col) {
+            std::vector<Fp> col_vals(m_rows);
+            for (size_t r = 0; r < m_rows; ++r) {
+                col_vals[r] = cw[r * n_code + static_cast<size_t>(col)];
+            }
+            const ExtField* pmask = layout.has_periodic_mask
+                                        ? &tree.periodic_mask_cw_[static_cast<size_t>(static_cast<uint64_t>(col) & zk_mask)]
+                                        : nullptr;
+            leaves[static_cast<size_t>(col)] = hash_master_leaf_fp(
+                layout, static_cast<uint64_t>(col), salts[static_cast<size_t>(col)], pmask, col_vals);
+        }
+    }
+
+    build_merkle_tree_from_leaves(leaves, tree.tree_nodes_, prefer_cuda);
+    tree.root_ = tree.tree_nodes_[1];
+
+    if (cw.size() <= kMaxCachedCodewordElems) {
+        tree.codeword_fp_ = std::move(cw);
+    }
+    return tree;
+}
+
+JointMasterTree JointMasterTree::commit_ext(const JointMatrixLayout& layout,
+                                            const Seed256& prf_seed,
+                                            std::span<const std::span<const ExtField>> table_datas,
+                                            bool prefer_cuda) {
+    ARCHZKP_CHECK(layout.is_ext);
+    ARCHZKP_CHECK(table_datas.size() == layout.tables.size());
+
+    JointMasterTree tree;
+    tree.layout_ = layout;
+    tree.prf_seed_ = prf_seed;
+    const PrfDeriver prf(prf_seed);
+
+    const size_t m_rows = static_cast<size_t>(layout.m_rows);
+    const size_t k_msg = static_cast<size_t>(layout.k_msg);
+    const size_t k_data = static_cast<size_t>(layout.k_data);
+    const size_t b_tail = static_cast<size_t>(layout.b_tail);
+    const size_t n_code = static_cast<size_t>(layout.n_code);
+
+    tree.coeffs_ext_.assign(m_rows * k_msg, ExtField::zero());
+
+    for (size_t i = 0; i < layout.tables.size(); ++i) {
+        const auto& e = layout.tables[i];
+        ARCHZKP_CHECK(table_datas[i].size() == e.num_elems);
+        if (e.num_elems <= layout.k_data) {
+            ExtField* dst = tree.coeffs_ext_.data() + static_cast<size_t>(e.row_start) * k_msg +
+                            static_cast<size_t>(e.col_start);
+            std::memcpy(dst, table_datas[i].data(), static_cast<size_t>(e.num_elems) * sizeof(ExtField));
+        } else {
+            for (uint64_t r = 0; r < e.num_rows; ++r) {
+                ExtField* dst = tree.coeffs_ext_.data() + static_cast<size_t>(e.row_start + r) * k_msg;
+                const ExtField* src = table_datas[i].data() + static_cast<size_t>(r * layout.k_data);
+                std::memcpy(dst, src, k_data * sizeof(ExtField));
+            }
+        }
+    }
+
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (m_rows >= 4)
+#endif
+    for (int64_t r = 0; r < static_cast<int64_t>(m_rows); ++r) {
+        const uint32_t stream_id = 0x40000000U | (layout.tree_id << 16) | static_cast<uint32_t>(r);
+        for (size_t j = 0; j < b_tail; ++j) {
+            tree.coeffs_ext_[static_cast<size_t>(r) * k_msg + k_data + j] =
+                prf.derive_ext_blinder(stream_id, static_cast<uint64_t>(j));
+        }
+    }
+
+    if (layout.has_periodic_mask) {
+        const size_t k_zk = static_cast<size_t>(layout.k_zk);
+        const size_t n_zk = static_cast<size_t>(layout.n_zk_code);
+        tree.periodic_mask_coeffs_.resize(k_zk);
+        const uint32_t stream_id = 0x80000000U | layout.tree_id;
+        for (size_t i = 0; i < k_zk; ++i) {
+            tree.periodic_mask_coeffs_[i] = prf.derive_ext_blinder(stream_id, static_cast<uint64_t>(i));
+        }
+        tree.periodic_mask_cw_.resize(n_zk);
+        rs_encode_rows_ext(tree.periodic_mask_coeffs_, 1, k_zk, layout.rate_inv,
+                           tree.periodic_mask_cw_, prefer_cuda);
+    }
+
+    std::vector<ExtField> cw(m_rows * n_code);
+    rs_encode_rows_ext(tree.coeffs_ext_, m_rows, k_msg, layout.rate_inv, cw, prefer_cuda);
+
+    std::vector<Salt128> salts(n_code);
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (n_code >= 1024)
+#endif
+    for (int64_t col = 0; col < static_cast<int64_t>(n_code); ++col) {
+        salts[static_cast<size_t>(col)] = prf.derive_column_salt(layout.tree_id, static_cast<uint64_t>(col));
+    }
+
+    std::vector<Digest256> leaves(n_code);
+#if defined(ARCHZKP_CUDA_ENABLED)
+    if (prefer_cuda && n_code >= 256 && is_cuda_available()) {
+        cuda::cuda_hash_master_leaves_ext(layout, cw, tree.periodic_mask_cw_, salts, leaves);
+    } else
+#endif
+    {
+        const uint64_t zk_mask = layout.has_periodic_mask ? (layout.n_zk_code - 1ULL) : 0ULL;
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (n_code >= 512)
+#endif
+        for (int64_t col = 0; col < static_cast<int64_t>(n_code); ++col) {
+            std::vector<ExtField> col_vals(m_rows);
+            for (size_t r = 0; r < m_rows; ++r) {
+                col_vals[r] = cw[r * n_code + static_cast<size_t>(col)];
+            }
+            const ExtField* pmask = layout.has_periodic_mask
+                                        ? &tree.periodic_mask_cw_[static_cast<size_t>(static_cast<uint64_t>(col) & zk_mask)]
+                                        : nullptr;
+            leaves[static_cast<size_t>(col)] = hash_master_leaf_ext(
+                layout, static_cast<uint64_t>(col), salts[static_cast<size_t>(col)], pmask, col_vals);
+        }
+    }
+
+    build_merkle_tree_from_leaves(leaves, tree.tree_nodes_, prefer_cuda);
+    tree.root_ = tree.tree_nodes_[1];
+
+    if (cw.size() * 3ULL <= kMaxCachedCodewordElems) {
+        tree.codeword_ext_ = std::move(cw);
+    }
+    return tree;
+}
+
+std::vector<Digest256> JointMasterTree::cap_layer(uint32_t requested_cap_depth) const {
+    const uint32_t h = CapMerkleOpening::effective_cap_depth(layout_.tree_depth, requested_cap_depth);
+    const size_t cap_start = size_t(1) << h;
+    return std::vector<Digest256>(tree_nodes_.begin() + static_cast<ptrdiff_t>(cap_start),
+                                  tree_nodes_.begin() + static_cast<ptrdiff_t>(2 * cap_start));
+}
+
+std::vector<Fp> JointMasterTree::extract_table_fp(uint32_t table_id) const {
+    ARCHZKP_CHECK(!layout_.is_ext && table_id < layout_.tables.size());
+    const auto& e = layout_.tables[table_id];
+    const size_t k_msg = static_cast<size_t>(layout_.k_msg);
+    const size_t k_data = static_cast<size_t>(layout_.k_data);
+    std::vector<Fp> out(static_cast<size_t>(e.num_elems));
+    if (e.num_elems <= layout_.k_data) {
+        const Fp* src = coeffs_fp_.data() + static_cast<size_t>(e.row_start) * k_msg +
+                        static_cast<size_t>(e.col_start);
+        std::memcpy(out.data(), src, out.size() * sizeof(Fp));
+    } else {
+        for (uint64_t r = 0; r < e.num_rows; ++r) {
+            const Fp* src = coeffs_fp_.data() + static_cast<size_t>(e.row_start + r) * k_msg;
+            std::memcpy(out.data() + static_cast<size_t>(r * layout_.k_data), src, k_data * sizeof(Fp));
+        }
+    }
+    return out;
+}
+
+std::vector<ExtField> JointMasterTree::extract_table_ext(uint32_t table_id) const {
+    ARCHZKP_CHECK(layout_.is_ext && table_id < layout_.tables.size());
+    const auto& e = layout_.tables[table_id];
+    const size_t k_msg = static_cast<size_t>(layout_.k_msg);
+    const size_t k_data = static_cast<size_t>(layout_.k_data);
+    std::vector<ExtField> out(static_cast<size_t>(e.num_elems));
+    if (e.num_elems <= layout_.k_data) {
+        const ExtField* src = coeffs_ext_.data() + static_cast<size_t>(e.row_start) * k_msg +
+                              static_cast<size_t>(e.col_start);
+        std::memcpy(out.data(), src, out.size() * sizeof(ExtField));
+    } else {
+        for (uint64_t r = 0; r < e.num_rows; ++r) {
+            const ExtField* src = coeffs_ext_.data() + static_cast<size_t>(e.row_start + r) * k_msg;
+            std::memcpy(out.data() + static_cast<size_t>(r * layout_.k_data), src, k_data * sizeof(ExtField));
+        }
+    }
+    return out;
+}
+
+ExtField JointMasterTree::eval_table_mle(uint32_t table_id, std::span<const ExtField> point) const {
+    if (!layout_.is_ext) {
+        const auto data = extract_table_fp(table_id);
+        return mle_eval_fp(data, point);
+    }
+    const auto data = extract_table_ext(table_id);
+    return mle_eval_ext(data, point);
+}
+
+void JointMasterTree::open_columns(std::span<const uint64_t> col_indices,
+                                   uint32_t requested_cap_depth,
+                                   CapMerkleOpening& merkle_out,
+                                   std::vector<Fp>& fp_cols_out,
+                                   std::vector<ExtField>& ext_cols_out,
+                                   std::vector<ExtField>& periodic_mask_out) const {
+    const size_t q = col_indices.size();
+    const size_t m_rows = static_cast<size_t>(layout_.m_rows);
+    const size_t k_msg = static_cast<size_t>(layout_.k_msg);
+    const size_t n_code = static_cast<size_t>(layout_.n_code);
+    const PrfDeriver prf(prf_seed_);
+
+    std::vector<Salt128> salts(q);
+    for (size_t k = 0; k < q; ++k) {
+        ARCHZKP_CHECK(col_indices[k] < layout_.n_code);
+        salts[k] = prf.derive_column_salt(layout_.tree_id, col_indices[k]);
+    }
+    merkle_out = extract_cap_merkle_opening(tree_nodes_, layout_.n_code, requested_cap_depth, col_indices, salts);
+
+    fp_cols_out.clear();
+    ext_cols_out.clear();
+    periodic_mask_out.clear();
+
+    if (!layout_.is_ext) {
+        fp_cols_out.resize(q * m_rows);
+        if (!codeword_fp_.empty()) {
+            for (size_t k = 0; k < q; ++k) {
+                const size_t pos = static_cast<size_t>(col_indices[k]);
+                for (size_t r = 0; r < m_rows; ++r) {
+                    fp_cols_out[k * m_rows + r] = codeword_fp_[r * n_code + pos];
+                }
+            }
+        } else {
+            std::vector<Fp> xs(q);
+            for (size_t k = 0; k < q; ++k) {
+                xs[k] = ntt_domain_point(layout_.n_code, col_indices[k]);
+            }
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (m_rows >= 4)
+#endif
+            for (int64_t r = 0; r < static_cast<int64_t>(m_rows); ++r) {
+                const std::span<const Fp> row(coeffs_fp_.data() + static_cast<size_t>(r) * k_msg, k_msg);
+                for (size_t k = 0; k < q; ++k) {
+                    fp_cols_out[k * m_rows + static_cast<size_t>(r)] = eval_univariate_fp(row, xs[k]);
+                }
+            }
+        }
+    } else {
+        ext_cols_out.resize(q * m_rows);
+        if (!codeword_ext_.empty()) {
+            for (size_t k = 0; k < q; ++k) {
+                const size_t pos = static_cast<size_t>(col_indices[k]);
+                for (size_t r = 0; r < m_rows; ++r) {
+                    ext_cols_out[k * m_rows + r] = codeword_ext_[r * n_code + pos];
+                }
+            }
+        } else {
+            std::vector<Fp> xs(q);
+            for (size_t k = 0; k < q; ++k) {
+                xs[k] = ntt_domain_point(layout_.n_code, col_indices[k]);
+            }
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (m_rows >= 4)
+#endif
+            for (int64_t r = 0; r < static_cast<int64_t>(m_rows); ++r) {
+                const std::span<const ExtField> row(coeffs_ext_.data() + static_cast<size_t>(r) * k_msg, k_msg);
+                for (size_t k = 0; k < q; ++k) {
+                    ext_cols_out[k * m_rows + static_cast<size_t>(r)] = eval_univariate_ext_at_fp(row, xs[k]);
+                }
+            }
+        }
+    }
+
+    if (layout_.has_periodic_mask) {
+        periodic_mask_out.resize(q);
+        const uint64_t zk_mask = layout_.n_zk_code - 1ULL;
+        for (size_t k = 0; k < q; ++k) {
+            periodic_mask_out[k] = periodic_mask_cw_[static_cast<size_t>(col_indices[k] & zk_mask)];
+        }
+    }
+}
+
+std::vector<ExtField> JointMasterTree::combine_rows(std::span<const ExtField> w_row, bool prefer_cuda) const {
+    const size_t m_rows = static_cast<size_t>(layout_.m_rows);
+    const size_t k_msg = static_cast<size_t>(layout_.k_msg);
+    ARCHZKP_CHECK(w_row.size() == m_rows);
+    std::vector<ExtField> out(k_msg, ExtField::zero());
+
+#if defined(ARCHZKP_CUDA_ENABLED)
+    if (prefer_cuda && m_rows * k_msg >= 4096 && is_cuda_available()) {
+        if (!layout_.is_ext) {
+            cuda::cuda_combine_rows_fp(coeffs_fp_, m_rows, k_msg, w_row, out);
+        } else {
+            cuda::cuda_combine_rows_ext(coeffs_ext_, m_rows, k_msg, w_row, out);
+        }
+        return out;
+    }
+#else
+    (void)prefer_cuda;
+#endif
+
+    if (!layout_.is_ext) {
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (k_msg >= 1024)
+#endif
+        for (int64_t c = 0; c < static_cast<int64_t>(k_msg); ++c) {
+            ExtField acc = ExtField::zero();
+            for (size_t r = 0; r < m_rows; ++r) {
+                acc += w_row[r] * coeffs_fp_[r * k_msg + static_cast<size_t>(c)];
+            }
+            out[static_cast<size_t>(c)] = acc;
+        }
+    } else {
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (k_msg >= 1024)
+#endif
+        for (int64_t c = 0; c < static_cast<int64_t>(k_msg); ++c) {
+            ExtField acc = ExtField::zero();
+            for (size_t r = 0; r < m_rows; ++r) {
+                acc += w_row[r] * coeffs_ext_[r * k_msg + static_cast<size_t>(c)];
+            }
+            out[static_cast<size_t>(c)] = acc;
+        }
+    }
+    return out;
+}
+
+// ============================================================================
+// LinearForm
+// ============================================================================
+
+void LinearForm::add_mask(uint32_t slot, ExtField coeff) {
+    if (!coeff.is_zero()) {
+        mask_terms.emplace_back(slot, coeff);
+    }
+}
+
+void LinearForm::add_hidden(const HiddenScalarRef& h, ExtField coeff) {
+    if (coeff.is_zero()) return;
+    // hidden = shown - factor * mask[slot]
+    const_term += coeff * h.shown;
+    mask_terms.emplace_back(h.slot, -(coeff * h.factor));
+}
+
+void LinearForm::add_table_eval(uint32_t tree_idx,
+                                uint32_t table_id,
+                                std::span<const ExtField> point,
+                                ExtField coeff) {
+    if (coeff.is_zero()) return;
+    table_terms.push_back(TableEvalClaimTerm{
+        tree_idx, table_id, std::vector<ExtField>(point.begin(), point.end()), coeff});
+}
+
+void LinearForm::add_bilinear(uint32_t tree_idx,
+                              std::span<const ExtField> q_row,
+                              std::span<const ExtField> q_col,
+                              ExtField coeff) {
+    if (coeff.is_zero()) return;
+    bilinear_terms.push_back(BilinearClaimTerm{
+        tree_idx,
+        std::vector<ExtField>(q_row.begin(), q_row.end()),
+        std::vector<ExtField>(q_col.begin(), q_col.end()),
+        coeff});
+}
+
+void LinearForm::add_scaled(const LinearForm& other, ExtField scale) {
+    if (scale.is_zero()) return;
+    const_term += scale * other.const_term;
+    for (const auto& [slot, c] : other.mask_terms) {
+        add_mask(slot, scale * c);
+    }
+    for (const auto& t : other.table_terms) {
+        add_table_eval(t.tree_idx, t.table_id, t.point, scale * t.coeff);
+    }
+    for (const auto& b : other.bilinear_terms) {
+        add_bilinear(b.tree_idx, b.q_row, b.q_col, scale * b.coeff);
+    }
+}
+
+// ============================================================================
+// Code-Switch Schedule & Proof Wire Serialization
+// ============================================================================
+
+std::vector<CodeSwitchStepShape> compute_code_switch_schedule(uint64_t k_msg,
+                                                              const RegimeParams& regime) {
+    ARCHZKP_CHECK(is_pow2_u64(k_msg));
+    const uint32_t fold = regime.code_switch_fold;
+    ARCHZKP_CHECK(is_pow2_u64(fold) && fold >= 2U);
+
+    std::vector<CodeSwitchStepShape> sched;
+    uint64_t k_cur = k_msg;
+    // Stop recursion when k_cur <= code_switch_base_limit OR k_next <= q_pcs (preserving Vandermonde ZK rank).
+    const uint64_t zk_min_next = static_cast<uint64_t>(regime.q_pcs) + 2ULL;
+    while (k_cur > static_cast<uint64_t>(regime.code_switch_base_limit)) {
+        if (k_cur < static_cast<uint64_t>(fold)) break;
+        const uint64_t k_next = k_cur / static_cast<uint64_t>(fold);
+        if (k_next < zk_min_next) break;
+        CodeSwitchStepShape step;
+        step.fold_factor = fold;
+        step.k_cur = k_cur;
+        step.k_next = k_next;
+        step.n_cur = k_cur * static_cast<uint64_t>(regime.rs_rate_inv);
+        step.n_next = k_next * static_cast<uint64_t>(regime.rs_rate_inv);
+        sched.push_back(step);
+        k_cur = k_next;
+    }
+    return sched;
+}
+
+void RowMergeSumCheckProof::serialize(BinaryWriter& w) const {
+    if (has_row_sum_shown) {
+        write_ext_le(w, row_sum_shown);
+    }
+    if (!round_evals.empty()) {
+        if (is_masked) {
+            write_ext_le(w, hs);
+        }
+        for (const auto& r : round_evals) {
+            write_ext_le(w, r[0]);
+            write_ext_le(w, r[1]);
+        }
+    }
+}
+
+RowMergeSumCheckProof RowMergeSumCheckProof::deserialize(BinaryReader& r,
+                                                         uint32_t log2_m_rows,
+                                                         bool is_masked,
+                                                         bool has_row_sum_shown) {
+    RowMergeSumCheckProof p;
+    p.is_masked = is_masked;
+    p.has_row_sum_shown = has_row_sum_shown;
+    if (has_row_sum_shown) {
+        p.row_sum_shown = read_ext_canonical(r);
+    }
+    if (log2_m_rows > 0U) {
+        if (is_masked) {
+            p.hs = read_ext_canonical(r);
+        }
+        p.round_evals.resize(log2_m_rows);
+        for (uint32_t j = 0; j < log2_m_rows; ++j) {
+            p.round_evals[j][0] = read_ext_canonical(r);
+            p.round_evals[j][1] = read_ext_canonical(r);
+        }
+    }
+    return p;
+}
+
+size_t CodeSwitchRoundProof::exact_wire_bytes(uint32_t fold_factor,
+                                              uint64_t n_next,
+                                              uint32_t cap_depth,
+                                              uint32_t q_pcs) noexcept {
+    const uint32_t logf = log2_exact_u64(fold_factor);
+    const uint32_t depth = log2_exact_u64(n_next);
+    const size_t fixed_hdr = 32ULL + static_cast<size_t>(logf) * 48ULL + 24ULL;
+    const size_t merkle_bytes = CapMerkleOpening::exact_wire_bytes(depth, cap_depth, q_pcs);
+    const size_t cells_bytes = static_cast<size_t>(q_pcs) * static_cast<size_t>(fold_factor + 1U) * 24ULL;
+    return fixed_hdr + merkle_bytes + cells_bytes;
+}
+
+void CodeSwitchRoundProof::serialize(BinaryWriter& w) const {
+    ARCHZKP_CHECK(fold_sc_evals.size() == log2_fold);
+    write_digest(w, root);
+    for (const auto& r : fold_sc_evals) {
+        write_ext_le(w, r[0]);
+        write_ext_le(w, r[1]);
+    }
+    write_ext_le(w, tau_r);
+    merkle.serialize(w);
+    for (const auto& e : opened_cols) {
+        write_ext_le(w, e);
+    }
+}
+
+CodeSwitchRoundProof CodeSwitchRoundProof::deserialize(BinaryReader& r,
+                                                       uint32_t fold_factor,
+                                                       uint64_t k_next,
+                                                       uint64_t n_next,
+                                                       uint32_t cap_depth,
+                                                       uint32_t q_pcs) {
+    CodeSwitchRoundProof p;
+    p.fold_factor = fold_factor;
+    p.log2_fold = log2_exact_u64(fold_factor);
+    p.k_next = k_next;
+    p.n_next = n_next;
+    p.root = read_digest(r);
+    p.fold_sc_evals.resize(p.log2_fold);
+    for (uint32_t b = 0; b < p.log2_fold; ++b) {
+        p.fold_sc_evals[b][0] = read_ext_canonical(r);
+        p.fold_sc_evals[b][1] = read_ext_canonical(r);
+    }
+    p.tau_r = read_ext_canonical(r);
+    p.merkle = CapMerkleOpening::deserialize(r, log2_exact_u64(n_next), cap_depth, q_pcs);
+    p.opened_cols.resize(static_cast<size_t>(q_pcs) * static_cast<size_t>(fold_factor + 1U));
+    for (auto& e : p.opened_cols) {
+        e = read_ext_canonical(r);
+    }
+    return p;
+}
+
+size_t TreeOpeningProof::exact_wire_bytes(const JointMatrixLayout& layout,
+                                          const RegimeParams& regime,
+                                          bool has_mask_tree_in_session,
+                                          bool has_explicit_v0) noexcept {
+    size_t total = 0;
+    total += RowMergeSumCheckProof::exact_wire_bytes(
+        layout.log2_m_rows, has_mask_tree_in_session, has_explicit_v0);
+    total += 32ULL;  // b0_root
+    if (has_explicit_v0) total += 24ULL;  // v0_claim
+
+    const auto sched = compute_code_switch_schedule(layout.k_msg, regime);
+    uint64_t k_base = layout.k_msg;
+    for (const auto& st : sched) {
+        total += CodeSwitchRoundProof::exact_wire_bytes(st.fold_factor, st.n_next, regime.cap_depth, regime.q_pcs);
+        k_base = st.k_next;
+    }
+    total += static_cast<size_t>(k_base) * 24ULL;  // base_poly
+
+    total += CapMerkleOpening::exact_wire_bytes(layout.tree_depth, regime.cap_depth, regime.q_pcs);
+    total += static_cast<size_t>(regime.q_pcs) * static_cast<size_t>(layout.m_rows) * (layout.is_ext ? 24ULL : 8ULL);
+    if (layout.has_periodic_mask) {
+        total += static_cast<size_t>(regime.q_pcs) * 24ULL;  // master_opened_periodic
+    }
+
+    total += CapMerkleOpening::exact_wire_bytes(layout.tree_depth, regime.cap_depth, regime.q_pcs);
+    total += static_cast<size_t>(regime.q_pcs) * 24ULL;  // b0_opened
+    if (layout.has_periodic_mask) {
+        total += static_cast<size_t>(regime.q_pcs) * 24ULL;  // b1_opened
+    }
+    return total;
+}
+
+void TreeOpeningProof::serialize(BinaryWriter& w) const {
+    row_merge_sc.serialize(w);
+    write_digest(w, b0_root);
+    if (has_explicit_v0) {
+        write_ext_le(w, v0_claim);
+    }
+    for (const auto& rd : rounds) {
+        rd.serialize(w);
+    }
+    for (const auto& e : base_poly) {
+        write_ext_le(w, e);
+    }
+    master_merkle.serialize(w);
+    for (const auto& x : master_opened_fp) write_fp_le(w, x);
+    for (const auto& e : master_opened_ext) write_ext_le(w, e);
+    for (const auto& e : master_opened_periodic) write_ext_le(w, e);
+    b0_merkle.serialize(w);
+    for (const auto& e : b0_opened) write_ext_le(w, e);
+    for (const auto& e : b1_opened) write_ext_le(w, e);
+}
+
+TreeOpeningProof TreeOpeningProof::deserialize(BinaryReader& r,
+                                               const JointMatrixLayout& layout,
+                                               const RegimeParams& regime,
+                                               bool has_mask_tree_in_session,
+                                               bool has_explicit_v0) {
+    TreeOpeningProof p;
+    p.has_explicit_v0 = has_explicit_v0;
+    p.row_merge_sc = RowMergeSumCheckProof::deserialize(
+        r, layout.log2_m_rows, has_mask_tree_in_session, has_explicit_v0);
+    p.b0_root = read_digest(r);
+    if (has_explicit_v0) {
+        p.v0_claim = read_ext_canonical(r);
+    }
+    const auto sched = compute_code_switch_schedule(layout.k_msg, regime);
+    uint64_t k_base = layout.k_msg;
+    p.rounds.reserve(sched.size());
+    for (const auto& st : sched) {
+        p.rounds.push_back(CodeSwitchRoundProof::deserialize(
+            r, st.fold_factor, st.k_next, st.n_next, regime.cap_depth, regime.q_pcs));
+        k_base = st.k_next;
+    }
+    p.base_poly.resize(static_cast<size_t>(k_base));
+    for (auto& e : p.base_poly) e = read_ext_canonical(r);
+
+    p.master_merkle = CapMerkleOpening::deserialize(r, layout.tree_depth, regime.cap_depth, regime.q_pcs);
+    if (!layout.is_ext) {
+        p.master_opened_fp.resize(static_cast<size_t>(regime.q_pcs) * static_cast<size_t>(layout.m_rows));
+        for (auto& x : p.master_opened_fp) x = read_fp_canonical(r);
+    } else {
+        p.master_opened_ext.resize(static_cast<size_t>(regime.q_pcs) * static_cast<size_t>(layout.m_rows));
+        for (auto& e : p.master_opened_ext) e = read_ext_canonical(r);
+    }
+    if (layout.has_periodic_mask) {
+        p.master_opened_periodic.resize(regime.q_pcs);
+        for (auto& e : p.master_opened_periodic) e = read_ext_canonical(r);
+    }
+    p.b0_merkle = CapMerkleOpening::deserialize(r, layout.tree_depth, regime.cap_depth, regime.q_pcs);
+    p.b0_opened.resize(regime.q_pcs);
+    for (auto& e : p.b0_opened) e = read_ext_canonical(r);
+    if (layout.has_periodic_mask) {
+        p.b1_opened.resize(regime.q_pcs);
+        for (auto& e : p.b1_opened) e = read_ext_canonical(r);
+    }
+    return p;
+}
+
+size_t BatSigmaPcsProof::exact_wire_bytes(std::span<const JointMatrixLayout> layouts,
+                                          const RegimeParams& regime) noexcept {
+    size_t total = 24ULL + 8ULL;  // tau_init + pow_nonce
+    bool has_mask_tree = false;
+    uint64_t k_zk = 0;
+    for (const auto& lay : layouts) {
+        if (lay.has_periodic_mask) {
+            has_mask_tree = true;
+            k_zk = lay.k_zk;
+        }
+    }
+    total += static_cast<size_t>(k_zk) * 24ULL;  // m_blind
+    for (size_t t = 0; t < layouts.size(); ++t) {
+        const bool has_v0 = (t + 1 < layouts.size());
+        total += TreeOpeningProof::exact_wire_bytes(layouts[t], regime, has_mask_tree, has_v0);
+    }
+    return total;
+}
+
+void BatSigmaPcsProof::serialize(BinaryWriter& w) const {
+    write_ext_le(w, tau_init);
+    for (const auto& e : m_blind) write_ext_le(w, e);
+    w.write_u64_le(pow_nonce);
+    for (const auto& tp : tree_proofs) tp.serialize(w);
+}
+
+BatSigmaPcsProof BatSigmaPcsProof::deserialize(BinaryReader& r,
+                                               std::span<const JointMatrixLayout> layouts,
+                                               const RegimeParams& regime) {
+    BatSigmaPcsProof p;
+    p.tau_init = read_ext_canonical(r);
+    bool has_mask_tree = false;
+    uint64_t k_zk = 0;
+    for (const auto& lay : layouts) {
+        if (lay.has_periodic_mask) {
+            has_mask_tree = true;
+            k_zk = lay.k_zk;
+        }
+    }
+    p.m_blind.resize(static_cast<size_t>(k_zk));
+    for (auto& e : p.m_blind) e = read_ext_canonical(r);
+    p.pow_nonce = r.read_u64_le();
+    p.tree_proofs.reserve(layouts.size());
+    for (size_t t = 0; t < layouts.size(); ++t) {
+        const bool has_v0 = (t + 1 < layouts.size());
+        p.tree_proofs.push_back(TreeOpeningProof::deserialize(r, layouts[t], regime, has_mask_tree, has_v0));
+    }
+    return p;
+}
+
+// ============================================================================
+// ProverPcsSession
+// ============================================================================
+
+ProverPcsSession::ProverPcsSession(const RegimeParams& regime, const Seed256& session_seed, bool prefer_cuda)
+    : regime_(regime), session_seed_(session_seed), prefer_cuda_(prefer_cuda) {}
+
+uint32_t ProverPcsSession::register_tree(const JointMasterTree* tree, Transcript* tr) {
+    ARCHZKP_CHECK(!finalized_);
+    ARCHZKP_CHECK(tree != nullptr);
+    tree->layout().validate(regime_);
+    const uint32_t idx = static_cast<uint32_t>(trees_.size());
+    if (tree->layout().has_periodic_mask) {
+        if (mask_tree_idx_ != UINT32_MAX) {
+            throw std::invalid_argument("ProverPcsSession supports at most 1 periodic mask-bearing tree");
+        }
+        mask_tree_idx_ = idx;
+    }
+    trees_.push_back(tree);
+    if (tr != nullptr) {
+        tree->layout().absorb_into(*tr, "pcs_reg/t" + std::to_string(idx));
+        tr->absorb_digest("pcs_reg/t" + std::to_string(idx) + "/root", tree->root());
+    }
+    return idx;
+}
+
+const JointMasterTree& ProverPcsSession::tree(uint32_t tree_idx) const {
+    if (tree_idx >= trees_.size()) {
+        throw std::out_of_range("ProverPcsSession::tree: index out of range");
+    }
+    return *trees_[tree_idx];
+}
+
+uint64_t ProverPcsSession::max_mask_slots() const noexcept {
+    if (mask_tree_idx_ == UINT32_MAX) return 0ULL;
+    return trees_[mask_tree_idx_]->layout().max_usable_mask_slots(regime_.q_pcs);
+}
+
+uint32_t ProverPcsSession::alloc_mask_slots(size_t count) {
+    ARCHZKP_CHECK(!finalized_);
+    if (count == 0) return next_mask_slot_;
+    if (mask_tree_idx_ == UINT32_MAX) {
+        throw std::runtime_error("Cannot allocate scalar mask slots without a periodic-mask tree");
+    }
+    const uint64_t cap = max_mask_slots();
+    if (static_cast<uint64_t>(next_mask_slot_) + static_cast<uint64_t>(count) > cap) {
+        throw std::runtime_error("Periodic scalar mask bank capacity exceeded (need larger periodic_mask_n_zk)");
+    }
+    const uint32_t base = next_mask_slot_;
+    next_mask_slot_ += static_cast<uint32_t>(count);
+    return base;
+}
+
+ExtField ProverPcsSession::get_mask_value(uint32_t slot) const {
+    if (mask_tree_idx_ == UINT32_MAX || slot >= next_mask_slot_) {
+        throw std::out_of_range("ProverPcsSession::get_mask_value: invalid slot");
+    }
+    return trees_[mask_tree_idx_]->periodic_mask_coeffs()[slot];
+}
+
+HiddenScalarRef ProverPcsSession::mask_scalar(ExtField value, ExtField factor) {
+    const uint32_t slot = alloc_mask_slots(1);
+    const ExtField m = get_mask_value(slot);
+    return HiddenScalarRef{slot, value + factor * m, factor};
+}
+
+void ProverPcsSession::add_claim(LinearForm claim) {
+    ARCHZKP_CHECK(!finalized_);
+    claims_.push_back(std::move(claim));
+}
+
+void ProverPcsSession::add_open_public_claim(uint32_t tree_idx,
+                                             uint32_t table_id,
+                                             std::span<const ExtField> point,
+                                             ExtField v_pub) {
+    LinearForm f;
+    f.add_table_eval(tree_idx, table_id, point, ExtField::one());
+    f.add_const(-v_pub);
+    add_claim(std::move(f));
+}
+
+BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
+    ARCHZKP_CHECK(!finalized_);
+    ARCHZKP_CHECK(!trees_.empty());
+
+    const size_t num_trees = trees_.size();
+    const bool has_mask = has_mask_tree();
+    const size_t k_zk = has_mask ? static_cast<size_t>(trees_[mask_tree_idx_]->layout().k_zk) : 0ULL;
+
+    // Reserve mask slots needed by RowMergeSumCheck BEFORE setting finalized_ = true!
+    std::vector<uint32_t> tree_sum_slots(num_trees, UINT32_MAX);
+    std::vector<uint32_t> tree_u_slots(num_trees, UINT32_MAX);
+    if (has_mask) {
+        for (size_t t = 0; t < num_trees; ++t) {
+            if (t + 1 < num_trees) {
+                tree_sum_slots[t] = alloc_mask_slots(1);
+            }
+            const uint32_t ell_r = trees_[t]->layout().log2_m_rows;
+            if (ell_r > 0U) {
+                tree_u_slots[t] = alloc_mask_slots(static_cast<size_t>(2U * ell_r + 1U));
+            }
+        }
+    }
+    finalized_ = true;
+
+    // Step 0: Bind session metadata & squeeze BAT-sigma challenge chi
+    tr.absorb_u64("pcs/num_trees", num_trees);
+    tr.absorb_u64("pcs/regime", static_cast<uint64_t>(regime_.regime));
+    tr.absorb_u64("pcs/q_pcs", regime_.q_pcs);
+    tr.absorb_u64("pcs/pow_bits", regime_.pow_bits);
+    tr.absorb_u64("pcs/num_claims", claims_.size());
+    for (size_t t = 0; t < num_trees; ++t) {
+        trees_[t]->layout().absorb_into(tr, "pcs/t" + std::to_string(t));
+        tr.absorb_digest("pcs/t" + std::to_string(t) + "/root", trees_[t]->root());
+    }
+
+    const ExtField chi = tr.squeeze_ext("pcs/bat_sigma_chi");
+
+    // Accumulate all claims weighted by chi^i
+    ExtField c0 = ExtField::zero();
+    std::vector<ExtField> mc_base(k_zk, ExtField::zero());
+    std::vector<std::vector<TensorMatrixTerm>> tree_tensors(num_trees);
+    std::vector<std::vector<DenseMatrixTerm>> tree_denses(num_trees);
+
+    ExtField chi_pow = ExtField::one();
+    for (const auto& cl : claims_) {
+        c0 += chi_pow * cl.const_term;
+        for (const auto& [slot, coeff] : cl.mask_terms) {
+            ARCHZKP_CHECK(has_mask && slot < next_mask_slot_);
+            mc_base[slot] += chi_pow * coeff;
+        }
+        for (const auto& tm : cl.table_terms) {
+            ARCHZKP_CHECK(tm.tree_idx < num_trees);
+            TensorMatrixTerm tt;
+            trees_[tm.tree_idx]->layout().table_point_to_tensor_weights(
+                tm.table_id, tm.point, tt.row_start, tt.eq_row, tt.full_col_point);
+            tt.scale = chi_pow * tm.coeff;
+            tree_tensors[tm.tree_idx].push_back(std::move(tt));
+        }
+        for (const auto& dm : cl.bilinear_terms) {
+            ARCHZKP_CHECK(dm.tree_idx < num_trees);
+            const auto& lay = trees_[dm.tree_idx]->layout();
+            ARCHZKP_CHECK(dm.q_row.size() == lay.m_rows && dm.q_col.size() == lay.k_data);
+            tree_denses[dm.tree_idx].push_back(DenseMatrixTerm{dm.q_row, dm.q_col, chi_pow * dm.coeff});
+        }
+        chi_pow *= chi;
+    }
+
+    const ExtField tg_all = -c0;  // sum_t <W_t, A_t> + <mc_base, M_short> == tg_all
+
+    // Compute exact partial matrix sum S_t = <W_t, A_t> for each tree t < num_trees - 1
+    BatSigmaPcsProof proof;
+    proof.tree_proofs.resize(num_trees);
+
+    ExtField sum_s_shown_prev = ExtField::zero();
+    std::vector<RowMergeOutcome> rm_outcomes(num_trees);
+    std::vector<ExtField> tg_tree(num_trees, ExtField::zero());
+    std::vector<std::vector<ExtField>> mc_tree(num_trees, std::vector<ExtField>(k_zk, ExtField::zero()));
+
+    // Step 1: Per-tree Row-Merge ZK Sum-Check
+    for (size_t t = 0; t < num_trees; ++t) {
+        const auto& lay = trees_[t]->layout();
+        auto& tp = proof.tree_proofs[t];
+        const bool is_non_last = (t + 1 < num_trees);
+        tp.has_explicit_v0 = is_non_last;
+        tp.row_merge_sc.has_row_sum_shown = is_non_last;
+
+        ExtField pub_c_t = ExtField::zero();
+        ExtField diff_pub_minus_c_t = ExtField::zero();
+
+        if (is_non_last) {
+            // Evaluate exact S_t = sum_{i} scale_i * eval(table_i, pt_i) + bilinear
+            ExtField s_t = ExtField::zero();
+            for (const auto& tm : tree_tensors[t]) {
+                // Recompute inner product using eq_row and eq_col
+                const auto eq_col = build_eq_table(std::span<const ExtField>(tm.full_col_point).first(lay.log2_k_data));
+                ExtField acc = ExtField::zero();
+                if (!lay.is_ext) {
+                    const auto cfp = trees_[t]->coeffs_fp();
+                    for (size_t r = 0; r < tm.eq_row.size(); ++r) {
+                        const Fp* row_ptr = cfp.data() + (tm.row_start + r) * lay.k_msg;
+                        acc += tm.eq_row[r] * dot_ext_fp(eq_col, std::span<const Fp>(row_ptr, lay.k_data));
+                    }
+                } else {
+                    const auto cext = trees_[t]->coeffs_ext();
+                    for (size_t r = 0; r < tm.eq_row.size(); ++r) {
+                        const ExtField* row_ptr = cext.data() + (tm.row_start + r) * lay.k_msg;
+                        acc += tm.eq_row[r] * ExtField::dot_n(eq_col, std::span<const ExtField>(row_ptr, lay.k_data));
+                    }
+                }
+                s_t += tm.scale * acc;
+            }
+            for (const auto& dm : tree_denses[t]) {
+                ExtField acc = ExtField::zero();
+                if (!lay.is_ext) {
+                    const auto cfp = trees_[t]->coeffs_fp();
+                    for (size_t r = 0; r < lay.m_rows; ++r) {
+                        acc += dm.q_row[r] * dot_ext_fp(dm.q_col, std::span<const Fp>(cfp.data() + r * lay.k_msg, lay.k_data));
+                    }
+                } else {
+                    const auto cext = trees_[t]->coeffs_ext();
+                    for (size_t r = 0; r < lay.m_rows; ++r) {
+                        acc += dm.q_row[r] * ExtField::dot_n(dm.q_col, std::span<const ExtField>(cext.data() + r * lay.k_msg, lay.k_data));
+                    }
+                }
+                s_t += dm.scale * acc;
+            }
+
+            if (has_mask) {
+                const ExtField m_s = trees_[mask_tree_idx_]->periodic_mask_coeffs()[tree_sum_slots[t]];
+                tp.row_merge_sc.row_sum_shown = s_t + m_s;
+                diff_pub_minus_c_t = m_s;
+            } else {
+                tp.row_merge_sc.row_sum_shown = s_t;
+                diff_pub_minus_c_t = ExtField::zero();
+            }
+            pub_c_t = tp.row_merge_sc.row_sum_shown;
+            sum_s_shown_prev += tp.row_merge_sc.row_sum_shown;
+            tr.absorb_ext("pcs/t" + std::to_string(t) + "/row_sum_shown", tp.row_merge_sc.row_sum_shown);
+        } else {
+            // Last tree absorbs remainder: C_{T-1} = tg_all - sum_{k < T-1} S_k - <mc_base, M_short>
+            pub_c_t = tg_all - sum_s_shown_prev;
+            if (has_mask) {
+                const auto m_coeffs = trees_[mask_tree_idx_]->periodic_mask_coeffs();
+                ExtField diff = ExtField::dot_n(mc_base, m_coeffs);
+                for (size_t k = 0; k + 1 < num_trees; ++k) {
+                    diff -= m_coeffs[tree_sum_slots[k]];
+                }
+                diff_pub_minus_c_t = diff;
+            }
+        }
+
+        std::vector<ExtField> u_vals;
+        if (has_mask && lay.log2_m_rows > 0U) {
+            const size_t cnt = static_cast<size_t>(2U * lay.log2_m_rows + 1U);
+            const auto m_coeffs = trees_[mask_tree_idx_]->periodic_mask_coeffs();
+            u_vals.assign(m_coeffs.begin() + tree_u_slots[t], m_coeffs.begin() + tree_u_slots[t] + static_cast<ptrdiff_t>(cnt));
+        }
+
+        rm_outcomes[t] = run_prover_row_merge_sumcheck(
+            static_cast<uint32_t>(t), *trees_[t], tree_tensors[t], tree_denses[t],
+            pub_c_t, diff_pub_minus_c_t, has_mask, tree_u_slots[t], u_vals, tp.row_merge_sc, tr);
+
+        const ExtField inv_eps = rm_outcomes[t].eps_row.inv();
+        tg_tree[t] = inv_eps * rm_outcomes[t].cur_end;
+
+        if (has_mask) {
+            if (lay.log2_m_rows > 0U) {
+                PlainQuadHidingPoly::accumulate_mask_weights(
+                    lay.log2_m_rows, tree_u_slots[t], rm_outcomes[t].gammas, inv_eps, mc_tree[t]);
+            }
+            if (is_non_last) {
+                mc_tree[t][tree_sum_slots[t]] += rm_outcomes[t].pp_row;
+            } else {
+                for (size_t s = 0; s < k_zk; ++s) {
+                    mc_tree[t][s] += rm_outcomes[t].pp_row * mc_base[s];
+                }
+                for (size_t k = 0; k + 1 < num_trees; ++k) {
+                    mc_tree[t][tree_sum_slots[k]] -= rm_outcomes[t].pp_row;
+                }
+            }
+        }
+    }
+
+    // Combine all trees' post-row-merge equations with powers of random rho_merge (prevents cross-tree cancellation!)
+    const ExtField rho_merge = (num_trees > 1) ? squeeze_ext_nonzero(tr, "pcs/rho_merge") : ExtField::one();
+    std::vector<ExtField> tree_scales(num_trees, ExtField::one());
+    for (size_t t = 1; t < num_trees; ++t) {
+        tree_scales[t] = tree_scales[t - 1] * rho_merge;
+    }
+
+    ExtField tg_final = ExtField::zero();
+    std::vector<ExtField> mc_final(k_zk, ExtField::zero());
+    for (size_t t = 0; t < num_trees; ++t) {
+        tg_final += tree_scales[t] * tg_tree[t];
+        for (size_t s = 0; s < k_zk; ++s) {
+            mc_final[s] += tree_scales[t] * mc_tree[t][s];
+        }
+    }
+
+    // Step 2: Sample & commit blinding polynomials B_{0, t} (and B_1 on mask tree)
+    const PrfDeriver sess_prf(session_seed_);
+    std::vector<std::vector<ExtField>> b0_polys(num_trees);
+    std::vector<ExtField> b1_poly;
+    std::vector<AuxExtTree> b0_trees(num_trees);
+    std::vector<std::vector<ExtField>> q_col_trees(num_trees);
+
+    proof.tau_init = ExtField::zero();
+    for (size_t t = 0; t < num_trees; ++t) {
+        const auto& lay = trees_[t]->layout();
+        const size_t k_msg = static_cast<size_t>(lay.k_msg);
+        b0_polys[t].resize(k_msg);
+        const uint32_t b0_stream = 0x10000000U | static_cast<uint32_t>(t);
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (k_msg >= 512)
+#endif
+        for (int64_t i = 0; i < static_cast<int64_t>(k_msg); ++i) {
+            b0_polys[t][static_cast<size_t>(i)] = sess_prf.derive_ext_blinder(b0_stream, static_cast<uint64_t>(i));
+        }
+
+        std::span<const ExtField> b1_span;
+        if (lay.has_periodic_mask) {
+            b1_poly.resize(k_zk);
+            const uint32_t b1_stream = 0x11000000U | static_cast<uint32_t>(t);
+            for (size_t i = 0; i < k_zk; ++i) {
+                b1_poly[i] = sess_prf.derive_ext_blinder(b1_stream, static_cast<uint64_t>(i));
+            }
+            b1_span = b1_poly;
+        }
+
+        const uint32_t b0_tree_tag = 0x20000000U | static_cast<uint32_t>(t);
+        b0_trees[t] = AuxExtTree::commit_b0_b1(
+            b0_tree_tag, b0_polys[t], b1_span, lay.k_msg, lay.k_zk, lay.rate_inv, sess_prf, prefer_cuda_);
+        proof.tree_proofs[t].b0_root = b0_trees[t].root;
+        tr.absorb_digest("pcs/t" + std::to_string(t) + "/b0_root", b0_trees[t].root);
+
+        q_col_trees[t] = materialize_folded_q_col(
+            lay, tree_tensors[t], tree_denses[t], rm_outcomes[t].w_row, tree_scales[t]);
+        proof.tau_init += ExtField::dot_n(b0_polys[t], q_col_trees[t]);
+    }
+    if (has_mask) {
+        proof.tau_init += ExtField::dot_n(b1_poly, mc_final);
+    }
+
+    tr.absorb_ext("pcs/tau_init", proof.tau_init);
+    const ExtField lambda_init = squeeze_ext_nonzero(tr, "pcs/lambda_init");
+
+    ExtField m_blind_dot_mc = ExtField::zero();
+    if (has_mask) {
+        const auto m_coeffs = trees_[mask_tree_idx_]->periodic_mask_coeffs();
+        proof.m_blind.resize(k_zk);
+        for (size_t i = 0; i < k_zk; ++i) {
+            proof.m_blind[i] = b1_poly[i] + lambda_init * m_coeffs[i];
+        }
+        tr.absorb_ext_vec("pcs/m_blind", proof.m_blind);
+        m_blind_dot_mc = ExtField::dot_n(proof.m_blind, mc_final);
+    }
+
+    // Step 3: Recursive 16x Fold + Code-Switch Commit & Fold Rounds (Pass 1)
+    std::vector<std::vector<AuxExtTree>> fold_trees(num_trees);
+    ExtField v0_sum_prev = ExtField::zero();
+
+    for (size_t t = 0; t < num_trees; ++t) {
+        const auto& lay = trees_[t]->layout();
+        auto& tp = proof.tree_proofs[t];
+
+        // Form u^(0) = B_{0, t} + lambda_init * (w_R^T * A_t)
+        const auto row_comb = trees_[t]->combine_rows(rm_outcomes[t].w_row, prefer_cuda_);
+        std::vector<ExtField> u_cur(static_cast<size_t>(lay.k_msg));
+        for (size_t i = 0; i < u_cur.size(); ++i) {
+            u_cur[i] = b0_polys[t][i] + lambda_init * row_comb[i];
+        }
+        std::vector<ExtField> q_cur = std::move(q_col_trees[t]);
+
+        ExtField v_cur = ExtField::dot_n(u_cur, q_cur);
+        if (tp.has_explicit_v0) {
+            tp.v0_claim = v_cur;
+            v0_sum_prev += v_cur;
+            tr.absorb_ext("pcs/t" + std::to_string(t) + "/v0_claim", v_cur);
+        } else {
+            const ExtField v_expected = proof.tau_init + lambda_init * tg_final - m_blind_dot_mc - v0_sum_prev;
+            ARCHZKP_CHECK(v_cur == v_expected);
+        }
+
+        const auto sched = compute_code_switch_schedule(lay.k_msg, regime_);
+        tp.rounds.resize(sched.size());
+        fold_trees[t].resize(sched.size());
+
+        for (size_t r = 0; r < sched.size(); ++r) {
+            const uint32_t F = sched[r].fold_factor;
+            const uint32_t logF = log2_exact_u64(F);
+            const size_t k_next = static_cast<size_t>(sched[r].k_next);
+            auto& rp = tp.rounds[r];
+            rp.fold_factor = F;
+            rp.log2_fold = logF;
+            rp.k_next = sched[r].k_next;
+            rp.n_next = sched[r].n_next;
+
+            // Reshape u_cur by stride-F into F rows U_0..U_{F-1} + 1 fresh random blinding row B^(r)
+            std::vector<ExtField> mat((static_cast<size_t>(F) + 1ULL) * k_next);
+            for (size_t c = 0; c < k_next; ++c) {
+                for (uint32_t s = 0; s < F; ++s) {
+                    mat[static_cast<size_t>(s) * k_next + c] = u_cur[c * F + s];
+                }
+            }
+            const uint32_t br_stream = 0x30000000U | (static_cast<uint32_t>(t) << 8) | static_cast<uint32_t>(r);
+            for (size_t c = 0; c < k_next; ++c) {
+                mat[static_cast<size_t>(F) * k_next + c] = sess_prf.derive_ext_blinder(br_stream, static_cast<uint64_t>(c));
+            }
+
+            const uint32_t fold_tree_tag = 0x50000000U | (static_cast<uint32_t>(t) << 8) | static_cast<uint32_t>(r);
+            fold_trees[t][r] = AuxExtTree::commit(
+                fold_tree_tag, mat, F + 1U, sched[r].k_next, lay.rate_inv, sess_prf, prefer_cuda_);
+            rp.root = fold_trees[t][r].root;
+            const std::string rpref = "pcs/t" + std::to_string(t) + "/cs" + std::to_string(r);
+            tr.absorb_digest(rpref + "/root", rp.root);
+
+            // Reshape q_cur by stride-F into F rows Q_0..Q_{F-1} and run logF-round degree-2 Sum-Check
+            std::vector<std::vector<ExtField>> u_rows(F, std::vector<ExtField>(k_next));
+            std::vector<std::vector<ExtField>> q_rows(F, std::vector<ExtField>(k_next));
+            for (uint32_t s = 0; s < F; ++s) {
+                std::memcpy(u_rows[s].data(), mat.data() + static_cast<size_t>(s) * k_next, k_next * sizeof(ExtField));
+                for (size_t c = 0; c < k_next; ++c) {
+                    q_rows[s][c] = q_cur[c * F + s];
+                }
+            }
+
+            rp.fold_sc_evals.resize(logF);
+            ExtField cur_sc = v_cur;
+            size_t cur_rows = F;
+            for (uint32_t b = 0; b < logF; ++b) {
+                const size_t half = cur_rows >> 1;
+                ExtField h0 = ExtField::zero();
+                ExtField h1 = ExtField::zero();
+                ExtField h2 = ExtField::zero();
+                for (size_t idx = 0; idx < half; ++idx) {
+                    const auto& u0 = u_rows[2 * idx];
+                    const auto& u1 = u_rows[2 * idx + 1];
+                    const auto& q0 = q_rows[2 * idx];
+                    const auto& q1 = q_rows[2 * idx + 1];
+                    h0 += ExtField::dot_n(u0, q0);
+                    h1 += ExtField::dot_n(u1, q1);
+                    ExtField acc2 = ExtField::zero();
+                    for (size_t c = 0; c < k_next; ++c) {
+                        const ExtField u2c = (u1[c] + u1[c]) - u0[c];
+                        const ExtField q2c = (q1[c] + q1[c]) - q0[c];
+                        acc2 += u2c * q2c;
+                    }
+                    h2 += acc2;
+                }
+                ARCHZKP_CHECK(h0 + h1 == cur_sc);
+                rp.fold_sc_evals[b] = {h0, h2};
+                tr.absorb_ext(rpref + "/sc" + std::to_string(b) + "_h0", h0);
+                tr.absorb_ext(rpref + "/sc" + std::to_string(b) + "_h2", h2);
+                const ExtField gb = tr.squeeze_ext(rpref + "/sc" + std::to_string(b) + "_g");
+                cur_sc = eval_quad_012(h0, cur_sc - h0, h2, gb);
+
+                for (size_t idx = 0; idx < half; ++idx) {
+                    for (size_t c = 0; c < k_next; ++c) {
+                        u_rows[idx][c] = u_rows[2 * idx][c] + gb * (u_rows[2 * idx + 1][c] - u_rows[2 * idx][c]);
+                        q_rows[idx][c] = q_rows[2 * idx][c] + gb * (q_rows[2 * idx + 1][c] - q_rows[2 * idx][c]);
+                    }
+                }
+                cur_rows = half;
+            }
+
+            // Fold in blinding row B^(r)
+            const std::span<const ExtField> b_r(mat.data() + static_cast<size_t>(F) * k_next, k_next);
+            rp.tau_r = ExtField::dot_n(b_r, q_rows[0]);
+            tr.absorb_ext(rpref + "/tau_r", rp.tau_r);
+            const ExtField lam_r = squeeze_ext_nonzero(tr, rpref + "/lam_r");
+
+            u_cur.resize(k_next);
+            for (size_t c = 0; c < k_next; ++c) {
+                u_cur[c] = b_r[c] + lam_r * u_rows[0][c];
+            }
+            q_cur = std::move(q_rows[0]);
+            v_cur = rp.tau_r + lam_r * cur_sc;
+        }
+
+        // Base case polynomial
+        tp.base_poly = std::move(u_cur);
+        ARCHZKP_CHECK(ExtField::dot_n(tp.base_poly, q_cur) == v_cur);
+        tr.absorb_ext_vec("pcs/t" + std::to_string(t) + "/base_poly", tp.base_poly);
+    }
+
+    // Step 4: Fiat-Shamir PoW Grinding + Lifted Collision-Free Coset Column Openings (Pass 2)
+    proof.pow_nonce = tr.grind_pow("pcs/open_pow", regime_.pow_bits, prefer_cuda_);
+
+    for (size_t t = 0; t < num_trees; ++t) {
+        const auto& lay = trees_[t]->layout();
+        auto& tp = proof.tree_proofs[t];
+        const auto sched = compute_code_switch_schedule(lay.k_msg, regime_);
+        const uint64_t n_base = sched.empty() ? lay.n_code : sched.back().n_next;
+        const uint64_t n_min = lay.has_periodic_mask ? std::min<uint64_t>(n_base, lay.n_zk_code) : n_base;
+        const uint64_t lift_ratio = lay.n_code / n_min;
+
+        const auto base_cols = tr.squeeze_distinct_indices(
+            "pcs/t" + std::to_string(t) + "/base_cols", n_min, regime_.q_pcs);
+        std::vector<uint64_t> col0(regime_.q_pcs);
+        for (uint32_t k = 0; k < regime_.q_pcs; ++k) {
+            const uint64_t shift = squeeze_uniform_pow2(
+                tr, "pcs/t" + std::to_string(t) + "/lift_" + std::to_string(k), lift_ratio);
+            col0[k] = base_cols[k] + shift * n_min;
+        }
+
+        trees_[t]->open_columns(col0, regime_.cap_depth, tp.master_merkle,
+                                tp.master_opened_fp, tp.master_opened_ext, tp.master_opened_periodic);
+
+        std::vector<ExtField> b0_all_cols;
+        b0_trees[t].open_columns(col0, regime_.cap_depth, tp.b0_merkle, b0_all_cols);
+        tp.b0_opened.resize(regime_.q_pcs);
+        if (lay.has_periodic_mask) {
+            tp.b1_opened.resize(regime_.q_pcs);
+            for (uint32_t k = 0; k < regime_.q_pcs; ++k) {
+                tp.b0_opened[k] = b0_all_cols[2 * k];
+                tp.b1_opened[k] = b0_all_cols[2 * k + 1];
+            }
+        } else {
+            tp.b0_opened = std::move(b0_all_cols);
+        }
+
+        for (size_t r = 0; r < sched.size(); ++r) {
+            const uint64_t n_next = sched[r].n_next;
+            std::vector<uint64_t> col_r(regime_.q_pcs);
+            for (uint32_t k = 0; k < regime_.q_pcs; ++k) {
+                col_r[k] = col0[k] & (n_next - 1ULL);
+            }
+            fold_trees[t][r].open_columns(col_r, regime_.cap_depth, tp.rounds[r].merkle, tp.rounds[r].opened_cols);
+        }
+    }
+
+    return proof;
+}
+
+// ============================================================================
+// VerifierPcsSession
+// ============================================================================
+
+VerifierPcsSession::VerifierPcsSession(const RegimeParams& regime) : regime_(regime) {}
+
+uint32_t VerifierPcsSession::register_tree(const MasterTreeCommitment& comm, Transcript* tr) {
+    ARCHZKP_CHECK(!finalized_);
+    comm.layout.validate(regime_);
+    const uint32_t idx = static_cast<uint32_t>(trees_.size());
+    if (comm.layout.has_periodic_mask) {
+        if (mask_tree_idx_ != UINT32_MAX) {
+            throw std::invalid_argument("VerifierPcsSession supports at most 1 periodic mask-bearing tree");
+        }
+        mask_tree_idx_ = idx;
+    }
+    trees_.push_back(comm);
+    if (tr != nullptr) {
+        comm.layout.absorb_into(*tr, "pcs_reg/t" + std::to_string(idx));
+        tr->absorb_digest("pcs_reg/t" + std::to_string(idx) + "/root", comm.root);
+    }
+    return idx;
+}
+
+const MasterTreeCommitment& VerifierPcsSession::tree(uint32_t tree_idx) const {
+    if (tree_idx >= trees_.size()) {
+        throw std::out_of_range("VerifierPcsSession::tree: index out of range");
+    }
+    return trees_[tree_idx];
+}
+
+uint64_t VerifierPcsSession::max_mask_slots() const noexcept {
+    if (mask_tree_idx_ == UINT32_MAX) return 0ULL;
+    return trees_[mask_tree_idx_].layout.max_usable_mask_slots(regime_.q_pcs);
+}
+
+uint32_t VerifierPcsSession::alloc_mask_slots(size_t count) {
+    ARCHZKP_CHECK(!finalized_);
+    if (count == 0) return next_mask_slot_;
+    if (mask_tree_idx_ == UINT32_MAX) {
+        throw std::runtime_error("Verifier: cannot allocate scalar mask slots without periodic-mask tree");
+    }
+    const uint64_t cap = max_mask_slots();
+    if (static_cast<uint64_t>(next_mask_slot_) + static_cast<uint64_t>(count) > cap) {
+        throw std::runtime_error("Verifier: periodic scalar mask bank capacity exceeded");
+    }
+    const uint32_t base = next_mask_slot_;
+    next_mask_slot_ += static_cast<uint32_t>(count);
+    return base;
+}
+
+void VerifierPcsSession::add_claim(LinearForm claim) {
+    ARCHZKP_CHECK(!finalized_);
+    claims_.push_back(std::move(claim));
+}
+
+void VerifierPcsSession::add_open_public_claim(uint32_t tree_idx,
+                                               uint32_t table_id,
+                                               std::span<const ExtField> point,
+                                               ExtField v_pub) {
+    LinearForm f;
+    f.add_table_eval(tree_idx, table_id, point, ExtField::one());
+    f.add_const(-v_pub);
+    add_claim(std::move(f));
+}
+
+void VerifierPcsSession::finalize_and_verify(const BatSigmaPcsProof& proof, Transcript& tr) {
+    ARCHZKP_CHECK(!finalized_);
+    ARCHZKP_CHECK(!trees_.empty());
+    if (proof.tree_proofs.size() != trees_.size()) {
+        throw std::runtime_error("BatSigmaPcsProof tree count mismatch");
+    }
+
+    const size_t num_trees = trees_.size();
+    const bool has_mask = has_mask_tree();
+    const size_t k_zk = has_mask ? static_cast<size_t>(trees_[mask_tree_idx_].layout.k_zk) : 0ULL;
+
+    if (proof.m_blind.size() != k_zk) {
+        throw std::runtime_error("BatSigmaPcsProof m_blind length mismatch");
+    }
+
+    std::vector<uint32_t> tree_sum_slots(num_trees, UINT32_MAX);
+    std::vector<uint32_t> tree_u_slots(num_trees, UINT32_MAX);
+    if (has_mask) {
+        for (size_t t = 0; t < num_trees; ++t) {
+            if (t + 1 < num_trees) {
+                tree_sum_slots[t] = alloc_mask_slots(1);
+            }
+            const uint32_t ell_r = trees_[t].layout.log2_m_rows;
+            if (ell_r > 0U) {
+                tree_u_slots[t] = alloc_mask_slots(static_cast<size_t>(2U * ell_r + 1U));
+            }
+        }
+    }
+    finalized_ = true;
+
+    // Step 0: Bind session metadata & squeeze BAT-sigma challenge chi
+    tr.absorb_u64("pcs/num_trees", num_trees);
+    tr.absorb_u64("pcs/regime", static_cast<uint64_t>(regime_.regime));
+    tr.absorb_u64("pcs/q_pcs", regime_.q_pcs);
+    tr.absorb_u64("pcs/pow_bits", regime_.pow_bits);
+    tr.absorb_u64("pcs/num_claims", claims_.size());
+    for (size_t t = 0; t < num_trees; ++t) {
+        trees_[t].layout.absorb_into(tr, "pcs/t" + std::to_string(t));
+        tr.absorb_digest("pcs/t" + std::to_string(t) + "/root", trees_[t].root);
+    }
+
+    const ExtField chi = tr.squeeze_ext("pcs/bat_sigma_chi");
+
+    ExtField c0 = ExtField::zero();
+    std::vector<ExtField> mc_base(k_zk, ExtField::zero());
+    std::vector<std::vector<TensorMatrixTerm>> tree_tensors(num_trees);
+    std::vector<std::vector<DenseMatrixTerm>> tree_denses(num_trees);
+
+    ExtField chi_pow = ExtField::one();
+    for (const auto& cl : claims_) {
+        c0 += chi_pow * cl.const_term;
+        for (const auto& [slot, coeff] : cl.mask_terms) {
+            if (!has_mask || slot >= next_mask_slot_) {
+                throw std::runtime_error("Verifier: invalid mask slot in claim");
+            }
+            mc_base[slot] += chi_pow * coeff;
+        }
+        for (const auto& tm : cl.table_terms) {
+            if (tm.tree_idx >= num_trees) {
+                throw std::runtime_error("Verifier: invalid tree_idx in table claim");
+            }
+            TensorMatrixTerm tt;
+            trees_[tm.tree_idx].layout.table_point_to_tensor_weights(
+                tm.table_id, tm.point, tt.row_start, tt.eq_row, tt.full_col_point);
+            tt.scale = chi_pow * tm.coeff;
+            tree_tensors[tm.tree_idx].push_back(std::move(tt));
+        }
+        for (const auto& dm : cl.bilinear_terms) {
+            if (dm.tree_idx >= num_trees) {
+                throw std::runtime_error("Verifier: invalid tree_idx in bilinear claim");
+            }
+            const auto& lay = trees_[dm.tree_idx].layout;
+            ARCHZKP_CHECK(dm.q_row.size() == lay.m_rows && dm.q_col.size() == lay.k_data);
+            tree_denses[dm.tree_idx].push_back(DenseMatrixTerm{dm.q_row, dm.q_col, chi_pow * dm.coeff});
+        }
+        chi_pow *= chi;
+    }
+
+    const ExtField tg_all = -c0;
+
+    // Step 1: Verify Per-Tree Row-Merge Sum-Checks
+    ExtField sum_s_shown_prev = ExtField::zero();
+    std::vector<RowMergeOutcome> rm_outcomes(num_trees);
+    std::vector<ExtField> tg_tree(num_trees, ExtField::zero());
+    std::vector<std::vector<ExtField>> mc_tree(num_trees, std::vector<ExtField>(k_zk, ExtField::zero()));
+
+    for (size_t t = 0; t < num_trees; ++t) {
+        const auto& lay = trees_[t].layout;
+        const auto& tp = proof.tree_proofs[t];
+        const bool is_non_last = (t + 1 < num_trees);
+
+        ExtField pub_c_t = ExtField::zero();
+        if (is_non_last) {
+            pub_c_t = tp.row_merge_sc.row_sum_shown;
+            sum_s_shown_prev += pub_c_t;
+            tr.absorb_ext("pcs/t" + std::to_string(t) + "/row_sum_shown", pub_c_t);
+        } else {
+            pub_c_t = tg_all - sum_s_shown_prev;
+        }
+
+        rm_outcomes[t] = run_verifier_row_merge_sumcheck(
+            static_cast<uint32_t>(t), lay, pub_c_t, has_mask, tree_u_slots[t], tp.row_merge_sc, tr);
+
+        const ExtField inv_eps = rm_outcomes[t].eps_row.inv();
+        tg_tree[t] = inv_eps * rm_outcomes[t].cur_end;
+
+        if (has_mask) {
+            if (lay.log2_m_rows > 0U) {
+                PlainQuadHidingPoly::accumulate_mask_weights(
+                    lay.log2_m_rows, tree_u_slots[t], rm_outcomes[t].gammas, inv_eps, mc_tree[t]);
+            }
+            if (is_non_last) {
+                mc_tree[t][tree_sum_slots[t]] += rm_outcomes[t].pp_row;
+            } else {
+                for (size_t s = 0; s < k_zk; ++s) {
+                    mc_tree[t][s] += rm_outcomes[t].pp_row * mc_base[s];
+                }
+                for (size_t k = 0; k + 1 < num_trees; ++k) {
+                    mc_tree[t][tree_sum_slots[k]] -= rm_outcomes[t].pp_row;
+                }
+            }
+        }
+    }
+
+    const ExtField rho_merge = (num_trees > 1) ? squeeze_ext_nonzero(tr, "pcs/rho_merge") : ExtField::one();
+    std::vector<ExtField> tree_scales(num_trees, ExtField::one());
+    for (size_t t = 1; t < num_trees; ++t) {
+        tree_scales[t] = tree_scales[t - 1] * rho_merge;
+    }
+
+    ExtField tg_final = ExtField::zero();
+    std::vector<ExtField> mc_final(k_zk, ExtField::zero());
+    for (size_t t = 0; t < num_trees; ++t) {
+        tg_final += tree_scales[t] * tg_tree[t];
+        for (size_t s = 0; s < k_zk; ++s) {
+            mc_final[s] += tree_scales[t] * mc_tree[t][s];
+        }
+    }
+
+    // Step 2: Absorb B_0 roots, tau_init, squeeze lambda_init, absorb m_blind
+    for (size_t t = 0; t < num_trees; ++t) {
+        tr.absorb_digest("pcs/t" + std::to_string(t) + "/b0_root", proof.tree_proofs[t].b0_root);
+    }
+    tr.absorb_ext("pcs/tau_init", proof.tau_init);
+    const ExtField lambda_init = squeeze_ext_nonzero(tr, "pcs/lambda_init");
+
+    ExtField m_blind_dot_mc = ExtField::zero();
+    if (has_mask) {
+        tr.absorb_ext_vec("pcs/m_blind", proof.m_blind);
+        m_blind_dot_mc = ExtField::dot_n(proof.m_blind, mc_final);
+    }
+
+    // Step 3: Verify Recursive Fold + Code-Switch Commit & Fold Rounds (O(C log K + K_base) fast verifier!)
+    struct RoundChallengeState {
+        std::vector<ExtField> w_r;
+        ExtField lam_r = ExtField::one();
+    };
+    std::vector<std::vector<RoundChallengeState>> all_round_chals(num_trees);
+    ExtField v0_sum_prev = ExtField::zero();
+
+    for (size_t t = 0; t < num_trees; ++t) {
+        const auto& lay = trees_[t].layout;
+        const auto& tp = proof.tree_proofs[t];
+        const bool is_non_last = (t + 1 < num_trees);
+
+        ExtField v_cur;
+        if (is_non_last) {
+            v_cur = tp.v0_claim;
+            v0_sum_prev += v_cur;
+            tr.absorb_ext("pcs/t" + std::to_string(t) + "/v0_claim", v_cur);
+        } else {
+            v_cur = proof.tau_init + lambda_init * tg_final - m_blind_dot_mc - v0_sum_prev;
+        }
+
+        // Collapse each TensorMatrixTerm's row weight once: eff_scale_k = tree_scale * scale_k * <w_R, eq_row_k>
+        struct FoldedTensorClaim {
+            ExtField eff_scale;
+            std::vector<ExtField> col_point;  // len = log2_k_msg
+        };
+        std::vector<FoldedTensorClaim> ft_claims;
+        ft_claims.reserve(tree_tensors[t].size());
+        for (const auto& tm : tree_tensors[t]) {
+            ExtField row_dot = ExtField::zero();
+            for (size_t r = 0; r < tm.eq_row.size(); ++r) {
+                row_dot += rm_outcomes[t].w_row[static_cast<size_t>(tm.row_start) + r] * tm.eq_row[r];
+            }
+            const ExtField eff = tree_scales[t] * tm.scale * row_dot;
+            if (!eff.is_zero()) {
+                ft_claims.push_back(FoldedTensorClaim{eff, tm.full_col_point});
+            }
+        }
+
+        // Optional dense fallback (only allocated if bilinear_terms were explicitly added)
+        std::vector<ExtField> dense_q_cur;
+        const bool has_dense = !tree_denses[t].empty();
+        if (has_dense) {
+            dense_q_cur.assign(static_cast<size_t>(lay.k_msg), ExtField::zero());
+            for (const auto& dm : tree_denses[t]) {
+                const ExtField eff = tree_scales[t] * dm.scale * ExtField::dot_n(rm_outcomes[t].w_row, dm.q_row);
+                for (size_t c = 0; c < dm.q_col.size(); ++c) {
+                    dense_q_cur[c] += eff * dm.q_col[c];
+                }
+            }
+        }
+
+        const auto sched = compute_code_switch_schedule(lay.k_msg, regime_);
+        if (tp.rounds.size() != sched.size()) {
+            throw std::runtime_error("Verifier: Code-Switch round count mismatch");
+        }
+        all_round_chals[t].resize(sched.size());
+
+        uint32_t bit_offset = 0;
+        for (size_t r = 0; r < sched.size(); ++r) {
+            const uint32_t F = sched[r].fold_factor;
+            const uint32_t logF = log2_exact_u64(F);
+            const auto& rp = tp.rounds[r];
+            if (rp.fold_factor != F || rp.k_next != sched[r].k_next || rp.n_next != sched[r].n_next ||
+                rp.fold_sc_evals.size() != logF) {
+                throw std::runtime_error("Verifier: malformed CodeSwitchRoundProof metadata");
+            }
+
+            const std::string rpref = "pcs/t" + std::to_string(t) + "/cs" + std::to_string(r);
+            tr.absorb_digest(rpref + "/root", rp.root);
+
+            ExtField cur_sc = v_cur;
+            std::vector<ExtField> g_vec(logF);
+            for (uint32_t b = 0; b < logF; ++b) {
+                const ExtField h0 = rp.fold_sc_evals[b][0];
+                const ExtField h2 = rp.fold_sc_evals[b][1];
+                const ExtField h1 = cur_sc - h0;  // h(1) omitted!
+                tr.absorb_ext(rpref + "/sc" + std::to_string(b) + "_h0", h0);
+                tr.absorb_ext(rpref + "/sc" + std::to_string(b) + "_h2", h2);
+                const ExtField gb = tr.squeeze_ext(rpref + "/sc" + std::to_string(b) + "_g");
+                g_vec[b] = gb;
+                cur_sc = eval_quad_012(h0, h1, h2, gb);
+            }
+
+            all_round_chals[t][r].w_r = build_eq_table(g_vec);
+            tr.absorb_ext(rpref + "/tau_r", rp.tau_r);
+            all_round_chals[t][r].lam_r = squeeze_ext_nonzero(tr, rpref + "/lam_r");
+            v_cur = rp.tau_r + all_round_chals[t][r].lam_r * cur_sc;
+
+            // Fold tensor column claims in O(logF) per claim (NO length-K_cur allocation!)
+            for (auto& ft : ft_claims) {
+                const auto sub_pt = std::span<const ExtField>(ft.col_point).subspan(bit_offset, logF);
+                ft.eff_scale *= eq_at_points_local(g_vec, sub_pt);
+            }
+            if (has_dense) {
+                const size_t k_next = static_cast<size_t>(sched[r].k_next);
+                std::vector<ExtField> next_dense(k_next, ExtField::zero());
+                for (size_t c = 0; c < k_next; ++c) {
+                    ExtField acc = ExtField::zero();
+                    for (uint32_t s = 0; s < F; ++s) {
+                        acc += all_round_chals[t][r].w_r[s] * dense_q_cur[c * F + s];
+                    }
+                    next_dense[c] = acc;
+                }
+                dense_q_cur = std::move(next_dense);
+            }
+            bit_offset += logF;
+        }
+
+        // Verify base polynomial degree bound & exact inner product <base_poly, q_base> == v_cur!
+        const uint64_t k_base = sched.empty() ? lay.k_msg : sched.back().k_next;
+        if (tp.base_poly.size() != k_base) {
+            throw std::runtime_error("Verifier: base_poly degree/length violation");
+        }
+        tr.absorb_ext_vec("pcs/t" + std::to_string(t) + "/base_poly", tp.base_poly);
+
+        std::vector<ExtField> q_base(static_cast<size_t>(k_base), ExtField::zero());
+        if (has_dense) {
+            ARCHZKP_CHECK(dense_q_cur.size() == k_base);
+            q_base = std::move(dense_q_cur);
+        }
+        const uint32_t rem_bits = lay.log2_k_msg - bit_offset;
+        ARCHZKP_CHECK((1ULL << rem_bits) == k_base);
+        for (const auto& ft : ft_claims) {
+            if (ft.eff_scale.is_zero()) continue;
+            const auto eq_rem = build_eq_table(std::span<const ExtField>(ft.col_point).subspan(bit_offset, rem_bits));
+            for (size_t c = 0; c < eq_rem.size(); ++c) {
+                q_base[c] += ft.eff_scale * eq_rem[c];
+            }
+        }
+        if (ExtField::dot_n(tp.base_poly, q_base) != v_cur) {
+            throw std::runtime_error("Verifier: base_poly inner product check failed on tree " + std::to_string(t));
+        }
+    }
+
+    // Step 4: Verify Fiat-Shamir PoW & ALL Cap-Layer Merkle Proofs & Fold/Code-Switch Consistency!
+    if (!tr.verify_pow("pcs/open_pow", regime_.pow_bits, proof.pow_nonce)) {
+        throw std::runtime_error("Verifier: Fiat-Shamir PoW verification failed");
+    }
+
+    for (size_t t = 0; t < num_trees; ++t) {
+        const auto& lay = trees_[t].layout;
+        const auto& tp = proof.tree_proofs[t];
+        const auto sched = compute_code_switch_schedule(lay.k_msg, regime_);
+        const uint64_t n_base = sched.empty() ? lay.n_code : sched.back().n_next;
+        const uint64_t n_min = lay.has_periodic_mask ? std::min<uint64_t>(n_base, lay.n_zk_code) : n_base;
+        const uint64_t lift_ratio = lay.n_code / n_min;
+        const size_t q = regime_.q_pcs;
+        const size_t m_rows = static_cast<size_t>(lay.m_rows);
+
+        const auto base_cols = tr.squeeze_distinct_indices(
+            "pcs/t" + std::to_string(t) + "/base_cols", n_min, regime_.q_pcs);
+        std::vector<uint64_t> col0(q);
+        for (size_t k = 0; k < q; ++k) {
+            const uint64_t shift = squeeze_uniform_pow2(
+                tr, "pcs/t" + std::to_string(t) + "/lift_" + std::to_string(k), lift_ratio);
+            col0[k] = base_cols[k] + shift * n_min;
+        }
+
+        // 4.1 Verify Master Tree Cap-Layer Merkle Opening
+        if (lay.has_periodic_mask && tp.master_opened_periodic.size() != q) {
+            throw std::runtime_error("Verifier: master_opened_periodic size mismatch");
+        }
+        std::vector<Digest256> master_leaves(q);
+        if (!lay.is_ext) {
+            if (tp.master_opened_fp.size() != q * m_rows) {
+                throw std::runtime_error("Verifier: master_opened_fp size mismatch");
+            }
+            for (size_t k = 0; k < q; ++k) {
+                const ExtField* pmask = lay.has_periodic_mask ? &tp.master_opened_periodic[k] : nullptr;
+                master_leaves[k] = hash_master_leaf_fp(
+                    lay, col0[k], tp.master_merkle.col_salts[k], pmask,
+                    std::span<const Fp>(tp.master_opened_fp.data() + k * m_rows, m_rows));
+            }
+        } else {
+            if (tp.master_opened_ext.size() != q * m_rows) {
+                throw std::runtime_error("Verifier: master_opened_ext size mismatch");
+            }
+            for (size_t k = 0; k < q; ++k) {
+                const ExtField* pmask = lay.has_periodic_mask ? &tp.master_opened_periodic[k] : nullptr;
+                master_leaves[k] = hash_master_leaf_ext(
+                    lay, col0[k], tp.master_merkle.col_salts[k], pmask,
+                    std::span<const ExtField>(tp.master_opened_ext.data() + k * m_rows, m_rows));
+            }
+        }
+        if (!verify_cap_merkle_opening(trees_[t].root, tp.master_merkle, col0, master_leaves)) {
+            throw std::runtime_error("Verifier: Master Tree Cap-Layer Merkle verification failed");
+        }
+
+        // 4.2 Verify B_0 (+ B_1) Tree Cap-Layer Merkle Opening
+        if (tp.b0_opened.size() != q || (lay.has_periodic_mask && tp.b1_opened.size() != q)) {
+            throw std::runtime_error("Verifier: B_0/B_1 opened columns size mismatch");
+        }
+        const uint32_t b0_tree_tag = 0x20000000U | static_cast<uint32_t>(t);
+        const uint32_t b0_rows = lay.has_periodic_mask ? 2U : 1U;
+        std::vector<Digest256> b0_leaves(q);
+        for (size_t k = 0; k < q; ++k) {
+            ExtField vals[2];
+            vals[0] = tp.b0_opened[k];
+            if (lay.has_periodic_mask) vals[1] = tp.b1_opened[k];
+            b0_leaves[k] = hash_aux_tree_leaf_ext(
+                b0_tree_tag, b0_rows, lay.n_code, col0[k], tp.b0_merkle.col_salts[k],
+                std::span<const ExtField>(vals, b0_rows));
+        }
+        if (!verify_cap_merkle_opening(tp.b0_root, tp.b0_merkle, col0, b0_leaves)) {
+            throw std::runtime_error("Verifier: B_0 Tree Cap-Layer Merkle verification failed");
+        }
+
+        // 4.3 Verify Periodic Mask Row consistency: B_1(y) + lambda_init * M_short(y) == m_blind(y)
+        if (lay.has_periodic_mask) {
+            const uint64_t zk_mask = lay.n_zk_code - 1ULL;
+            const bool use_zk_ntt = (k_zk >= 256 && q >= 4ULL * static_cast<size_t>(log2_exact_u64(k_zk)));
+            std::vector<ExtField> m_blind_cw;
+            std::vector<ExtField> m_blind_evals;
+            if (use_zk_ntt) {
+                m_blind_cw.resize(static_cast<size_t>(lay.n_zk_code));
+                rs_encode_rows_ext(proof.m_blind, 1, k_zk, lay.rate_inv, m_blind_cw, /*prefer_cuda=*/false);
+            } else {
+                std::vector<Fp> y_pts(q);
+                for (size_t k = 0; k < q; ++k) {
+                    y_pts[k] = ntt_domain_point(lay.n_zk_code, col0[k] & zk_mask);
+                }
+                m_blind_evals.resize(q);
+                eval_univariate_ext_at_fp_batch(proof.m_blind, y_pts, m_blind_evals);
+            }
+            for (size_t k = 0; k < q; ++k) {
+                const ExtField lhs = tp.b1_opened[k] + lambda_init * tp.master_opened_periodic[k];
+                const ExtField rhs =
+                    use_zk_ntt ? m_blind_cw[static_cast<size_t>(col0[k] & zk_mask)] : m_blind_evals[k];
+                if (lhs != rhs) {
+                    throw std::runtime_error("Verifier: Periodic mask row opening consistency check failed");
+                }
+            }
+        }
+
+        // 4.4 Verify all Recursive Code-Switch Trees' Cap-Layer Merkle Openings
+        for (size_t r = 0; r < sched.size(); ++r) {
+            const uint32_t F = sched[r].fold_factor;
+            const uint64_t n_next = sched[r].n_next;
+            const auto& rp = tp.rounds[r];
+            if (rp.opened_cols.size() != q * static_cast<size_t>(F + 1U)) {
+                throw std::runtime_error("Verifier: Code-Switch opened_cols size mismatch");
+            }
+            const uint32_t fold_tree_tag = 0x50000000U | (static_cast<uint32_t>(t) << 8) | static_cast<uint32_t>(r);
+            std::vector<uint64_t> col_r(q);
+            std::vector<Digest256> leaves_r(q);
+            for (size_t k = 0; k < q; ++k) {
+                col_r[k] = col0[k] & (n_next - 1ULL);
+                leaves_r[k] = hash_aux_tree_leaf_ext(
+                    fold_tree_tag, F + 1U, n_next, col_r[k], rp.merkle.col_salts[k],
+                    std::span<const ExtField>(rp.opened_cols.data() + k * (F + 1U), F + 1U));
+            }
+            if (!verify_cap_merkle_opening(rp.root, rp.merkle, col_r, leaves_r)) {
+                throw std::runtime_error("Verifier: Code-Switch Round " + std::to_string(r) +
+                                         " Cap-Layer Merkle verification failed");
+            }
+        }
+
+        // 4.5 Verify EXACT algebraic Fold + Code-Switch chain across all q_pcs columns!
+        const uint64_t k_base_eval = static_cast<uint64_t>(tp.base_poly.size());
+        const bool use_base_ntt =
+            (k_base_eval >= 256ULL && q >= 4ULL * static_cast<size_t>(log2_exact_u64(k_base_eval)));
+        std::vector<ExtField> base_cw;
+        std::vector<ExtField> base_evals;
+        if (use_base_ntt) {
+            base_cw.resize(static_cast<size_t>(n_base));
+            rs_encode_rows_ext(tp.base_poly, 1, static_cast<size_t>(k_base_eval), lay.rate_inv,
+                               base_cw, /*prefer_cuda=*/false);
+        } else {
+            std::vector<Fp> base_pts(q);
+            for (size_t k = 0; k < q; ++k) {
+                const uint64_t pos_base = sched.empty() ? col0[k] : (col0[k] & (n_base - 1ULL));
+                base_pts[k] = ntt_domain_point(sched.empty() ? lay.n_code : n_base, pos_base);
+            }
+            base_evals.resize(q);
+            eval_univariate_ext_at_fp_batch(tp.base_poly, base_pts, base_evals);
+        }
+
+        for (size_t k = 0; k < q; ++k) {
+            ExtField row_dot = ExtField::zero();
+            if (!lay.is_ext) {
+                row_dot = dot_ext_fp(rm_outcomes[t].w_row,
+                                     std::span<const Fp>(tp.master_opened_fp.data() + k * m_rows, m_rows));
+            } else {
+                row_dot = ExtField::dot_n(rm_outcomes[t].w_row,
+                                          std::span<const ExtField>(tp.master_opened_ext.data() + k * m_rows, m_rows));
+            }
+            ExtField lhs = tp.b0_opened[k] + lambda_init * row_dot;
+
+            if (sched.empty()) {
+                const ExtField rhs = use_base_ntt ? base_cw[static_cast<size_t>(col0[k])] : base_evals[k];
+                if (lhs != rhs) {
+                    throw std::runtime_error("Verifier: Pass-0 base-case polynomial opening mismatch");
+                }
+            } else {
+                // Level 0 -> Round 0: u^(0)(x_0) == sum_{s=0}^{F-1} x_0^s * U_s^(0)(x_0^F)
+                for (size_t r = 0; r < sched.size(); ++r) {
+                    const uint32_t F = sched[r].fold_factor;
+                    const uint64_t n_cur = sched[r].n_cur;
+                    const uint64_t pos_cur = col0[k] & (n_cur - 1ULL);
+                    const Fp x_cur = ntt_domain_point(n_cur, pos_cur);
+                    const auto& rp = tp.rounds[r];
+                    const ExtField* col_ptr = rp.opened_cols.data() + k * (F + 1U);
+
+                    // Horner evaluation of sum_{s=0}^{F-1} x_cur^s * U_s(x_cur^F)
+                    ExtField rhs = ExtField::zero();
+                    for (int s = static_cast<int>(F) - 1; s >= 0; --s) {
+                        rhs = rhs * x_cur + col_ptr[static_cast<size_t>(s)];
+                    }
+                    if (lhs != rhs) {
+                        throw std::runtime_error("Verifier: Code-Switch coset consistency failed at round " +
+                                                 std::to_string(r));
+                    }
+
+                    // Fold 16 rows + blinding row B^(r) for next level!
+                    const auto& ch = all_round_chals[t][r];
+                    ExtField folded_u = ExtField::zero();
+                    for (uint32_t s = 0; s < F; ++s) {
+                        folded_u += ch.w_r[s] * col_ptr[s];
+                    }
+                    lhs = col_ptr[F] + ch.lam_r * folded_u;
+                }
+
+                // Final level: folded Round R-1 == base_poly(omega_{n_base}^{col_base})
+                const uint64_t pos_base = col0[k] & (n_base - 1ULL);
+                const ExtField rhs_base = use_base_ntt ? base_cw[static_cast<size_t>(pos_base)] : base_evals[k];
+                if (lhs != rhs_base) {
+                    throw std::runtime_error("Verifier: Final base-case Code-Switch opening mismatch");
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 32-Byte PRF Seed ModelVault (Atomic POSIX fsync + 0600 + Quota Enforcement)
+// ============================================================================
+
+ModelVault::ModelVault(std::string dir_path) : dir_path_(std::move(dir_path)) {
+    if (dir_path_.empty()) {
+        throw std::invalid_argument("ModelVault dir_path must be non-empty");
+    }
+}
+
+void ModelVault::create(const ModelVaultHeader& header) const {
+    if (header.tier_id.empty()) {
+        throw std::invalid_argument("ModelVaultHeader tier_id must be non-empty");
+    }
+    if (header.pow_bits > 32U) {
+        throw std::invalid_argument("ModelVaultHeader pow_bits > 32");
+    }
+    if (header.cap_depth > 20U) {
+        throw std::invalid_argument("ModelVaultHeader cap_depth > 20");
+    }
+    if (header.used_queries > header.max_queries) {
+        throw std::invalid_argument("ModelVaultHeader used_queries > max_queries");
+    }
+    if (header.cap_nodes.size() != (size_t(1) << header.cap_depth)) {
+        throw std::invalid_argument("ModelVaultHeader cap_nodes size != 2^cap_depth");
+    }
+    if (!verify_cap_root(header.root, header.cap_nodes)) {
+        throw std::invalid_argument("ModelVaultHeader cap_nodes do not hash to root");
+    }
+
+    const std::filesystem::path dir(dir_path_);
+    const std::filesystem::path hdr_path = dir / "vault_header.bin";
+    const std::filesystem::path quota_path = dir / "quota_state.bin";
+    if (std::filesystem::exists(hdr_path) || std::filesystem::exists(quota_path)) {
+        throw std::runtime_error("ModelVault already initialized at " + dir_path_ +
+                                 "; refusing to overwrite or reset query quota");
+    }
+
+#if !defined(_WIN32)
+    if (!std::filesystem::exists(dir)) {
+        if (::mkdir(dir_path_.c_str(), 0700) != 0 && errno != EEXIST) {
+            throw std::runtime_error("ModelVault: mkdir 0700 failed: " + dir_path_);
+        }
+    } else {
+        ::chmod(dir_path_.c_str(), 0700);
+    }
+#else
+    std::filesystem::create_directories(dir);
+#endif
+
+    ScopedFileLock lock(dir_path_ + "/.vault.lock");
+    if (std::filesystem::exists(hdr_path) || std::filesystem::exists(quota_path)) {
+        throw std::runtime_error("ModelVault already initialized (under lock): " + dir_path_);
+    }
+
+    BinaryWriter hw;
+    hw.write_fixed_magic(kVaultHdrMagic);
+    hw.write_bytes(header.prf_seed);
+    hw.write_string(header.tier_id);
+    hw.write_u8(static_cast<uint8_t>(header.regime));
+    hw.write_u32_le(header.pow_bits);
+    hw.write_u64_le(header.max_queries);
+    hw.write_u32_le(header.cap_depth);
+    write_digest(hw, header.root);
+    for (const auto& d : header.cap_nodes) {
+        write_digest(hw, d);
+    }
+    const Digest256 hdr_mac = blake2b_256(hw.data());
+    write_digest(hw, hdr_mac);
+
+    const auto q_payload = encode_quota_payload(header.used_queries, header.max_queries, header.root);
+    atomic_write_file_0600(dir_path_, "vault_header.bin", hw.data());
+    atomic_write_file_0600(dir_path_, "quota_state.bin", q_payload);
+}
+
+ModelVaultHeader ModelVault::load() const {
+    const auto h_raw = BinaryReader::load_file(dir_path_ + "/vault_header.bin");
+    if (h_raw.size() < 40) {
+        throw std::runtime_error("ModelVault: truncated vault_header.bin");
+    }
+    const Digest256 expected_mac = blake2b_256(std::span<const uint8_t>(h_raw.data(), h_raw.size() - 32));
+
+    BinaryReader r(h_raw);
+    r.expect_fixed_magic(kVaultHdrMagic);
+    ModelVaultHeader hdr;
+    const auto seed_sp = r.read_bytes(32);
+    std::memcpy(hdr.prf_seed.data(), seed_sp.data(), 32);
+    hdr.tier_id = r.read_string();
+    const uint8_t reg_u8 = r.read_u8();
+    if (reg_u8 > 1U) throw std::runtime_error("ModelVault: invalid SecurityRegime byte");
+    hdr.regime = static_cast<SecurityRegime>(reg_u8);
+    hdr.pow_bits = r.read_u32_le();
+    if (hdr.pow_bits > 32U) throw std::runtime_error("ModelVault: invalid pow_bits");
+    hdr.max_queries = r.read_u64_le();
+    hdr.cap_depth = r.read_u32_le();
+    if (hdr.cap_depth > 20U) throw std::runtime_error("ModelVault: invalid cap_depth");
+    hdr.root = read_digest(r);
+    hdr.cap_nodes.resize(size_t(1) << hdr.cap_depth);
+    for (auto& d : hdr.cap_nodes) d = read_digest(r);
+    const Digest256 got_mac = read_digest(r);
+    if (!r.eof() || got_mac != expected_mac) {
+        throw std::runtime_error("ModelVault: vault_header.bin integrity checksum mismatch");
+    }
+    if (!verify_cap_root(hdr.root, hdr.cap_nodes)) {
+        throw std::runtime_error("ModelVault: stored cap_nodes do not match root");
+    }
+
+    const auto q_raw = BinaryReader::load_file(dir_path_ + "/quota_state.bin");
+    uint64_t q_used = 0, q_max = 0;
+    Digest256 q_root{};
+    decode_quota_payload(q_raw, q_used, q_max, q_root);
+    if (q_max != hdr.max_queries || q_root != hdr.root || q_used > hdr.max_queries) {
+        throw std::runtime_error("ModelVault: quota_state.bin does not match vault_header.bin");
+    }
+    hdr.used_queries = q_used;
+    return hdr;
+}
+
+uint64_t ModelVault::consume_query_quota() const {
+    ScopedFileLock lock(dir_path_ + "/.vault.lock");
+    const ModelVaultHeader hdr = load();
+    if (hdr.max_queries == 0ULL) {
+        throw QuotaExhaustedError("ModelVault is permanently sealed (max_queries == 0; C_{M,0} cannot serve online queries)");
+    }
+    if (hdr.used_queries >= hdr.max_queries) {
+        throw QuotaExhaustedError("ModelVault query quota exhausted: " + std::to_string(hdr.used_queries) +
+                                  " / " + std::to_string(hdr.max_queries));
+    }
+    const uint64_t consumed_idx = hdr.used_queries;
+    const uint64_t new_used = consumed_idx + 1ULL;
+    const auto q_payload = encode_quota_payload(new_used, hdr.max_queries, hdr.root);
+    atomic_write_file_0600(dir_path_, "quota_state.bin", q_payload);
+    return consumed_idx;
+}
+
+uint64_t ModelVault::used_queries() const {
+    return load().used_queries;
+}
+
+uint64_t ModelVault::max_queries() const {
+    return load().max_queries;
+}
+
+}  // namespace archzkp

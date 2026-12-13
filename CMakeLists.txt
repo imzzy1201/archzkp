@@ -53,6 +53,7 @@ set(ARCHZKP_CPU_CANDIDATES
     src/cpu/pcs.cpp
     src/cpu/iop.cpp
     src/cpu/vm.cpp
+    src/cpu/setup_link.cpp
     src/cpu/pools.cpp
     src/cpu/protocol.cpp
 )

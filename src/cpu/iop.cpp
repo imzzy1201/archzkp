@@ -1,0 +1,2846 @@
+#include "archzkp/iop/iop.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+
+#if defined(_OPENMP)
+#include <omp.h>
+#endif
+
+namespace archzkp {
+
+namespace {
+
+inline ExtField squeeze_ext_nonzero(Transcript& tr, std::string_view label) {
+    for (uint64_t attempt = 0;; ++attempt) {
+        std::string lbl(label);
+        if (attempt > 0ULL) {
+            lbl += "#";
+            lbl += std::to_string(attempt);
+        }
+        const ExtField e = tr.squeeze_ext(lbl);
+        if (!e.is_zero()) {
+            return e;
+        }
+    }
+}
+
+inline uint64_t product_shape(std::span<const uint32_t> shape) {
+    uint64_t prod = 1ULL;
+    for (uint32_t d : shape) {
+        if (d == 0U || !is_pow2_u64(d)) {
+            throw std::invalid_argument("Shape dimension must be a power of 2");
+        }
+        prod *= static_cast<uint64_t>(d);
+    }
+    return prod;
+}
+
+// Compact bit extraction: given `x` and `mask`, pack the bits of `x` at positions where `mask` is 1.
+inline uint64_t compact_bits(uint64_t x, uint64_t mask) noexcept {
+    uint64_t res = 0ULL;
+    uint32_t out_bit = 0U;
+    while (mask != 0ULL) {
+        const uint32_t bit = static_cast<uint32_t>(std::countr_zero(mask));
+        res |= ((x >> bit) & 1ULL) << out_bit;
+        ++out_bit;
+        mask &= (mask - 1ULL);
+    }
+    return res;
+}
+
+// Unified ZK hiding polynomial for Gruen equality rounds (POINTWISE / EQ_EVAL) and plain rounds (SUM).
+// Layout of mask slots starting at `slot_base`:
+//   - If priv_degree > 0 (has Y variable):
+//       r in [0..ell-1], k in [1..degree]: slot_base + r * degree + (k - 1)
+//       Y constant u_{Y,0}:                slot_base + ell * degree
+//       Y degrees k in [1..priv_degree]:   slot_base + ell * degree + k
+//       Total slots = ell * degree + priv_degree + 1.
+//   - If priv_degree == 0 (no Y variable):
+//       If ell == 0: 1 slot for u_0 (constant).
+//       If ell > 0:
+//         r in [0..ell-2], k in [1..degree]: slot_base + r * degree + (k - 1)
+//         r = ell - 1, k in [0..degree]:     slot_base + (ell - 1) * degree + k
+//       Total slots = ell * degree + 1.
+struct ZkHidingPoly {
+    bool is_eq_mode = true;
+    uint32_t num_vars = 0;
+    uint32_t degree = 1;
+    uint32_t priv_degree = 0;
+    uint32_t slot_base = 0;
+    std::vector<ExtField> m;  // Prover-side mask values of length total_slots()
+
+    static size_t total_slots(uint32_t num_vars, uint32_t degree, uint32_t priv_degree) noexcept {
+        return static_cast<size_t>(num_vars) * static_cast<size_t>(degree) +
+               static_cast<size_t>(priv_degree) + 1ULL;
+    }
+
+    ExtField u_spatial(uint32_t r, uint32_t deg) const noexcept {
+        if (priv_degree > 0U) {
+            return (deg == 0U) ? ExtField::zero() : m[static_cast<size_t>(r) * degree + (deg - 1U)];
+        }
+        if (r + 1U < num_vars) {
+            return (deg == 0U) ? ExtField::zero() : m[static_cast<size_t>(r) * degree + (deg - 1U)];
+        }
+        return m[static_cast<size_t>(num_vars - 1U) * degree + deg];
+    }
+
+    ExtField u_y(uint32_t deg) const noexcept {
+        if (priv_degree == 0U) return ExtField::zero();
+        return m[static_cast<size_t>(num_vars) * degree + deg];
+    }
+
+    ExtField eval_u_spatial_at(uint32_t r, ExtField x) const noexcept {
+        ExtField acc = u_spatial(r, 0U);
+        ExtField xpow = x;
+        for (uint32_t k = 1U; k <= degree; ++k) {
+            acc += u_spatial(r, k) * xpow;
+            xpow *= x;
+        }
+        return acc;
+    }
+
+    ExtField sum_u_spatial_01(uint32_t r) const noexcept {
+        // u_r(0) + u_r(1) = 2*u_{r,0} + sum_{k=1}^d u_{r,k}
+        ExtField s = u_spatial(r, 0U);
+        s += s;
+        for (uint32_t k = 1U; k <= degree; ++k) {
+            s += u_spatial(r, k);
+        }
+        return s;
+    }
+
+    // Total hiding sum hs = phi_0 ... phi_{ell-1} phi_Y(U)
+    ExtField compute_hs(std::span<const ExtField> tau) const noexcept {
+        if (is_eq_mode) {
+            ExtField acc = (priv_degree > 0U) ? u_y(0U)
+                                              : ((num_vars > 0U) ? u_spatial(num_vars - 1U, 0U) : m[0]);
+            for (uint32_t r = 0; r < num_vars; ++r) {
+                ExtField s = ExtField::zero();
+                for (uint32_t k = 1U; k <= degree; ++k) {
+                    s += u_spatial(r, k);
+                }
+                acc += tau[r] * s;
+            }
+            return acc;
+        } else {
+            // Plain SUM mode:
+            //   U = sum_{r=0}^{ell-1} u_r(X_r) prod_{i>r} X_i + u_Y(Y)
+            //   hs = sum_{r=0}^{ell-1} 2^r * (u_r(0) + u_r(1)) + 2^ell * u_{Y,0}
+            ExtField acc = ExtField::zero();
+            Fp pow2 = Fp::one();
+            const Fp two = Fp::from_raw_unchecked(2ULL);
+            for (uint32_t r = 0; r < num_vars; ++r) {
+                acc += sum_u_spatial_01(r) * pow2;
+                pow2 *= two;
+            }
+            if (priv_degree > 0U) {
+                acc += u_y(0U) * pow2;
+            } else if (num_vars == 0U) {
+                acc += m[0];
+            }
+            return acc;
+        }
+    }
+
+    // For plain SUM mode: evaluate round r's hiding polynomial at X_r in {0..degree}
+    void plain_round_evals(uint32_t r, ExtField prefix_u, std::span<ExtField> out_0_to_d) const noexcept {
+        ExtField future_sum = ExtField::zero();
+        Fp pow2 = Fp::one();
+        const Fp two = Fp::from_raw_unchecked(2ULL);
+        for (uint32_t m_idx = r + 1U; m_idx < num_vars; ++m_idx) {
+            future_sum += sum_u_spatial_01(m_idx) * pow2;
+            pow2 *= two;
+        }
+        if (priv_degree > 0U) {
+            future_sum += u_y(0U) * pow2;
+        }
+        for (uint32_t x_val = 0U; x_val <= degree; ++x_val) {
+            const Fp xf = Fp::from_raw_unchecked(x_val);
+            const ExtField ux = eval_u_spatial_at(r, ExtField(xf));
+            out_0_to_d[x_val] = prefix_u * xf + ux + future_sum;
+        }
+    }
+
+    // Record exact linear form of U(gamma_0..gamma_{ell-1}, beta) onto `claim`.
+    static void add_eval_to_claim(bool is_eq_mode,
+                                  uint32_t num_vars,
+                                  uint32_t degree,
+                                  uint32_t priv_degree,
+                                  uint32_t slot_base,
+                                  std::span<const ExtField> gammas,
+                                  ExtField beta,
+                                  LinearForm& claim) {
+        std::vector<ExtField> tails(num_vars, ExtField::one());
+        if (!is_eq_mode && num_vars >= 2U) {
+            for (int r = static_cast<int>(num_vars) - 2; r >= 0; --r) {
+                tails[static_cast<size_t>(r)] = tails[static_cast<size_t>(r + 1)] * gammas[static_cast<size_t>(r + 1)];
+            }
+        }
+        if (priv_degree > 0U) {
+            for (uint32_t r = 0; r < num_vars; ++r) {
+                ExtField gpow = gammas[r];
+                for (uint32_t k = 1U; k <= degree; ++k) {
+                    claim.add_mask(slot_base + r * degree + (k - 1U), tails[r] * gpow);
+                    gpow *= gammas[r];
+                }
+            }
+            const uint32_t y_base = slot_base + num_vars * degree;
+            ExtField bpow = ExtField::one();
+            for (uint32_t k = 0U; k <= priv_degree; ++k) {
+                claim.add_mask(y_base + k, bpow);
+                bpow *= beta;
+            }
+        } else if (num_vars == 0U) {
+            claim.add_mask(slot_base, ExtField::one());
+        } else {
+            for (uint32_t r = 0; r + 1U < num_vars; ++r) {
+                ExtField gpow = gammas[r];
+                for (uint32_t k = 1U; k <= degree; ++k) {
+                    claim.add_mask(slot_base + r * degree + (k - 1U), tails[r] * gpow);
+                    gpow *= gammas[r];
+                }
+            }
+            const uint32_t last_base = slot_base + (num_vars - 1U) * degree;
+            ExtField gpow = ExtField::one();
+            for (uint32_t k = 0U; k <= degree; ++k) {
+                claim.add_mask(last_base + k, gpow);
+                gpow *= gammas[num_vars - 1U];
+            }
+        }
+    }
+};
+
+// Materialize affine column (scale * col + shift) over Fp (or ExtField if col is Ext).
+std::vector<ExtField> materialize_lookup_col_ext(const LookupAffineCol& lc, const ProverPcsSession& pcs) {
+    const uint64_t n = lc.is_public ? product_shape(lc.pub_col.full_shape) : lc.priv_col.domain_size();
+    std::vector<ExtField> out(static_cast<size_t>(n));
+    const ExtField shift_e(lc.shift);
+
+    if (lc.is_public) {
+        const uint64_t mask = lc.pub_col.bit_dep_mask();
+        const auto sub = lc.pub_col.materialize_sub_ext();
+        const bool is_full = (sub.size() == n);
+        for (uint64_t i = 0; i < n; ++i) {
+            const ExtField v = is_full ? sub[static_cast<size_t>(i)] : sub[static_cast<size_t>(compact_bits(i, mask))];
+            out[static_cast<size_t>(i)] = v * lc.scale + shift_e;
+        }
+    } else {
+        const uint64_t mask = lc.priv_col.bit_dep_mask();
+        const auto& tree = pcs.tree(lc.priv_col.tree_idx);
+        if (!lc.priv_col.is_ext) {
+            const auto sub = tree.extract_table_fp(lc.priv_col.table_id);
+            const bool is_full = (sub.size() == n);
+            for (uint64_t i = 0; i < n; ++i) {
+                const Fp v = is_full ? sub[static_cast<size_t>(i)] : sub[static_cast<size_t>(compact_bits(i, mask))];
+                out[static_cast<size_t>(i)] = ExtField(v * lc.scale + lc.shift);
+            }
+        } else {
+            const auto sub = tree.extract_table_ext(lc.priv_col.table_id);
+            const bool is_full = (sub.size() == n);
+            for (uint64_t i = 0; i < n; ++i) {
+                const ExtField v = is_full ? sub[static_cast<size_t>(i)] : sub[static_cast<size_t>(compact_bits(i, mask))];
+                out[static_cast<size_t>(i)] = v * lc.scale + shift_e;
+            }
+        }
+    }
+    return out;
+}
+
+void add_lookup_col_eval_to_claim(const LookupAffineCol& lc,
+                                  std::span<const ExtField> point,
+                                  ExtField weight,
+                                  LinearForm& claim) {
+    // Adds weight * (scale * col(point) + shift) onto claim
+    claim.add_const(weight * ExtField(lc.shift));
+    const ExtField eff = weight * lc.scale;
+    if (lc.is_public) {
+        claim.add_const(eff * lc.pub_col.eval_at_point(point));
+    } else {
+        const auto sub_pt = lc.priv_col.endpoint_sub_point(point);
+        claim.add_table_eval(lc.priv_col.tree_idx, lc.priv_col.table_id, sub_pt, eff);
+    }
+}
+
+// Fast specialized Gruen round polynomial evaluator for LogUp-GKR layer (CPU or CUDA):
+//   F(x) = (p0(x)*q1(x) + p1(x)*q0(x)) + lambda_k * (q0(x)*q1(x))
+void compute_logup_gkr_layer_round_evals(std::span<const ExtField> p0,
+                                         std::span<const ExtField> q0,
+                                         std::span<const ExtField> p1,
+                                         std::span<const ExtField> q1,
+                                         std::span<const ExtField> eq_lo,
+                                         std::span<const ExtField> eq_hi,
+                                         ExtField lambda_k,
+                                         bool prefer_cuda,
+                                         std::array<ExtField, 3>& evals_out) {
+    const size_t half = p0.size() >> 1;
+    ARCHZKP_CHECK(half == eq_lo.size() * eq_hi.size());
+#if defined(ARCHZKP_CUDA_ENABLED)
+    if (prefer_cuda && half >= 4096 && is_cuda_available()) {
+        cuda::cuda_logup_gkr_round_evals(p0, q0, p1, q1, eq_lo, eq_hi, lambda_k, evals_out);
+        return;
+    }
+#else
+    (void)prefer_cuda;
+#endif
+
+    const size_t n_lo = eq_lo.size();
+    const size_t n_hi = eq_hi.size();
+    ExtField f0 = ExtField::zero();
+    ExtField f1 = ExtField::zero();
+    ExtField f2 = ExtField::zero();
+
+    for (size_t hi = 0; hi < n_hi; ++hi) {
+        ExtField in0 = ExtField::zero();
+        ExtField in1 = ExtField::zero();
+        ExtField in2 = ExtField::zero();
+        const size_t base = hi * n_lo;
+        for (size_t lo = 0; lo < n_lo; ++lo) {
+            const size_t idx = base + lo;
+            const size_t i0 = 2 * idx;
+            const size_t i1 = 2 * idx + 1;
+            const ExtField w = eq_lo[lo];
+
+            const ExtField p0_0 = p0[i0], p0_1 = p0[i1];
+            const ExtField q0_0 = q0[i0], q0_1 = q0[i1];
+            const ExtField p1_0 = p1[i0], p1_1 = p1[i1];
+            const ExtField q1_0 = q1[i0], q1_1 = q1[i1];
+
+            const ExtField v0 = (p0_0 * q1_0 + p1_0 * q0_0) + lambda_k * (q0_0 * q1_0);
+            const ExtField v1 = (p0_1 * q1_1 + p1_1 * q0_1) + lambda_k * (q0_1 * q1_1);
+
+            const ExtField p0_2 = (p0_1 + p0_1) - p0_0;
+            const ExtField q0_2 = (q0_1 + q0_1) - q0_0;
+            const ExtField p1_2 = (p1_1 + p1_1) - p1_0;
+            const ExtField q1_2 = (q1_1 + q1_1) - q1_0;
+            const ExtField v2 = (p0_2 * q1_2 + p1_2 * q0_2) + lambda_k * (q0_2 * q1_2);
+
+            in0 += w * v0;
+            in1 += w * v1;
+            in2 += w * v2;
+        }
+        const ExtField wh = eq_hi[hi];
+        f0 += wh * in0;
+        f1 += wh * in1;
+        f2 += wh * in2;
+    }
+    evals_out = {f0, f1, f2};
+}
+
+}  // namespace
+
+// ============================================================================
+// LSB-First Multilinear Algebra & Univariate Interpolation
+// ============================================================================
+
+ExtField eq_at_points(std::span<const ExtField> a, std::span<const ExtField> b) {
+    ARCHZKP_CHECK(a.size() == b.size());
+    ExtField acc = ExtField::one();
+    const ExtField one = ExtField::one();
+    for (size_t i = 0; i < a.size(); ++i) {
+        acc *= (a[i] * b[i] + (one - a[i]) * (one - b[i]));
+    }
+    return acc;
+}
+
+ExtField eq_at_index(std::span<const ExtField> pt, uint64_t idx) {
+    ExtField acc = ExtField::one();
+    const ExtField one = ExtField::one();
+    for (size_t r = 0; r < pt.size(); ++r) {
+        acc *= (((idx >> r) & 1ULL) != 0ULL) ? pt[r] : (one - pt[r]);
+    }
+    return acc;
+}
+
+ExtField linear_index_mle(std::span<const ExtField> pt) {
+    ExtField acc = ExtField::zero();
+    Fp pow2 = Fp::one();
+    const Fp two = Fp::from_raw_unchecked(2ULL);
+    for (size_t r = 0; r < pt.size(); ++r) {
+        acc += pt[r] * pow2;
+        pow2 *= two;
+    }
+    return acc;
+}
+
+ExtField first_row_indicator_mle(std::span<const ExtField> pt) {
+    ExtField acc = ExtField::one();
+    const ExtField one = ExtField::one();
+    for (const auto& e : pt) {
+        acc *= (one - e);
+    }
+    return acc;
+}
+
+ExtField causal_ge_mle(std::span<const ExtField> pt_t, std::span<const ExtField> pt_j) {
+    ARCHZKP_CHECK(pt_t.size() == pt_j.size());
+    ExtField ge = ExtField::one();
+    const ExtField one = ExtField::one();
+    for (size_t r = 0; r < pt_t.size(); ++r) {
+        const ExtField x = pt_t[r];
+        const ExtField y = pt_j[r];
+        const ExtField gt_bit = x * (one - y);
+        const ExtField eq_bit = x * y + (one - x) * (one - y);
+        ge = gt_bit + eq_bit * ge;
+    }
+    return ge;
+}
+
+std::vector<std::vector<ExtField>> split_axis_points(std::span<const ExtField> point,
+                                                     std::span<const uint32_t> shape) {
+    std::vector<uint32_t> bits(shape.size());
+    uint32_t total = 0;
+    for (size_t i = 0; i < shape.size(); ++i) {
+        ARCHZKP_CHECK(is_pow2_u64(shape[i]));
+        bits[i] = log2_exact_u64(shape[i]);
+        total += bits[i];
+    }
+    ARCHZKP_CHECK(point.size() == total);
+    std::vector<std::vector<ExtField>> out(shape.size());
+    size_t cursor = 0;
+    // LSB-first: innermost axis (last) occupies lowest bits
+    for (int ax = static_cast<int>(shape.size()) - 1; ax >= 0; --ax) {
+        const size_t b = bits[static_cast<size_t>(ax)];
+        out[static_cast<size_t>(ax)].assign(point.begin() + static_cast<ptrdiff_t>(cursor),
+                                            point.begin() + static_cast<ptrdiff_t>(cursor + b));
+        cursor += b;
+    }
+    return out;
+}
+
+std::vector<ExtField> join_axis_points(std::span<const std::vector<ExtField>> axis_points) {
+    std::vector<ExtField> out;
+    for (int ax = static_cast<int>(axis_points.size()) - 1; ax >= 0; --ax) {
+        const auto& p = axis_points[static_cast<size_t>(ax)];
+        out.insert(out.end(), p.begin(), p.end());
+    }
+    return out;
+}
+
+std::vector<ExtField> slice_broadcast_point(std::span<const ExtField> full_point,
+                                            std::span<const uint32_t> full_shape,
+                                            std::span<const uint32_t> kept_axes) {
+    const auto per_axis = split_axis_points(full_point, full_shape);
+    std::vector<std::vector<ExtField>> sub;
+    sub.reserve(kept_axes.size());
+    for (size_t i = 0; i < kept_axes.size(); ++i) {
+        ARCHZKP_CHECK(kept_axes[i] < full_shape.size());
+        if (i > 0) ARCHZKP_CHECK(kept_axes[i - 1] < kept_axes[i]);
+        sub.push_back(per_axis[kept_axes[i]]);
+    }
+    return join_axis_points(sub);
+}
+
+uint64_t compute_bit_dependency_mask(std::span<const uint32_t> full_shape,
+                                     std::span<const uint32_t> kept_axes,
+                                     bool is_const) {
+    if (is_const) return 0ULL;
+    uint32_t total_bits = 0;
+    for (uint32_t d : full_shape) {
+        ARCHZKP_CHECK(is_pow2_u64(d));
+        total_bits += log2_exact_u64(d);
+    }
+    ARCHZKP_CHECK(total_bits <= 64U);
+    if (kept_axes.empty()) {
+        return (total_bits == 64U) ? ~0ULL : ((1ULL << total_bits) - 1ULL);
+    }
+    uint64_t mask = 0ULL;
+    uint32_t bit_pos = 0U;
+    for (int ax = static_cast<int>(full_shape.size()) - 1; ax >= 0; --ax) {
+        const uint32_t b = log2_exact_u64(full_shape[static_cast<size_t>(ax)]);
+        bool kept = false;
+        for (uint32_t k : kept_axes) {
+            if (k == static_cast<uint32_t>(ax)) {
+                kept = true;
+                break;
+            }
+        }
+        if (kept) {
+            for (uint32_t j = 0; j < b; ++j) {
+                mask |= (1ULL << (bit_pos + j));
+            }
+        }
+        bit_pos += b;
+    }
+    return mask;
+}
+
+ExtField eval_univariate_from_evals(std::span<const ExtField> evals_0_to_d, ExtField x) {
+    const size_t n = evals_0_to_d.size();
+    ARCHZKP_CHECK(n >= 2 && n <= 4);
+    const ExtField one = ExtField::one();
+    if (n == 2) {
+        return evals_0_to_d[0] + x * (evals_0_to_d[1] - evals_0_to_d[0]);
+    }
+    static const Fp kInv2 = Fp::from_raw_unchecked(2ULL).inv();
+    static const Fp kInv6 = Fp::from_raw_unchecked(6ULL).inv();
+    const ExtField two(Fp::from_raw_unchecked(2ULL));
+    const ExtField xm1 = x - one;
+    const ExtField xm2 = x - two;
+    if (n == 3) {
+        const ExtField l0 = (xm1 * xm2) * kInv2;
+        const ExtField l1 = -(x * xm2);
+        const ExtField l2 = (x * xm1) * kInv2;
+        return evals_0_to_d[0] * l0 + evals_0_to_d[1] * l1 + evals_0_to_d[2] * l2;
+    }
+    // n == 4 (cubic Lagrange over {0, 1, 2, 3})
+    const ExtField three(Fp::from_raw_unchecked(3ULL));
+    const ExtField xm3 = x - three;
+    const ExtField xm12 = xm1 * xm2;
+    const ExtField xm03 = x * xm3;
+    const ExtField l0 = -(xm12 * xm3) * kInv6;
+    const ExtField l1 = (xm03 * xm2) * kInv2;
+    const ExtField l2 = -(xm03 * xm1) * kInv2;
+    const ExtField l3 = (x * xm12) * kInv6;
+    return evals_0_to_d[0] * l0 + evals_0_to_d[1] * l1 + evals_0_to_d[2] * l2 + evals_0_to_d[3] * l3;
+}
+
+void evals_to_monomial_coeffs(std::span<const ExtField> evals_0_to_d, std::span<ExtField> coeffs_out) {
+    const size_t n = evals_0_to_d.size();
+    ARCHZKP_CHECK(n >= 2 && n <= 4 && coeffs_out.size() == n);
+    static const Fp kInv2 = Fp::from_raw_unchecked(2ULL).inv();
+    static const Fp kInv3 = Fp::from_raw_unchecked(3ULL).inv();
+    static const Fp kInv6 = Fp::from_raw_unchecked(6ULL).inv();
+
+    const ExtField v0 = evals_0_to_d[0];
+    const ExtField d1 = evals_0_to_d[1] - v0;
+    if (n == 2) {
+        coeffs_out[0] = v0;
+        coeffs_out[1] = d1;
+        return;
+    }
+    const ExtField d1_1 = evals_0_to_d[2] - evals_0_to_d[1];
+    const ExtField d2 = d1_1 - d1;
+    if (n == 3) {
+        coeffs_out[0] = v0;
+        coeffs_out[2] = d2 * kInv2;
+        coeffs_out[1] = d1 - coeffs_out[2];
+        return;
+    }
+    // n == 4: Newton forward differences -> monomial basis
+    const ExtField d1_2 = evals_0_to_d[3] - evals_0_to_d[2];
+    const ExtField d2_1 = d1_2 - d1_1;
+    const ExtField d3 = d2_1 - d2;
+    coeffs_out[0] = v0;
+    coeffs_out[3] = d3 * kInv6;
+    coeffs_out[2] = (d2 - d3) * kInv2;
+    coeffs_out[1] = d1 - d2 * kInv2 + d3 * kInv3;
+}
+
+// ============================================================================
+// PcsColRef & PublicCol
+// ============================================================================
+
+uint64_t PcsColRef::domain_size() const {
+    return product_shape(full_shape);
+}
+
+uint32_t PcsColRef::num_vars() const {
+    return log2_exact_u64(domain_size());
+}
+
+uint64_t PcsColRef::bit_dep_mask() const {
+    return compute_bit_dependency_mask(full_shape, kept_axes, is_single_elem);
+}
+
+std::vector<ExtField> PcsColRef::endpoint_sub_point(std::span<const ExtField> full_pt) const {
+    if (is_single_elem) return {};
+    if (kept_axes.empty()) {
+        return std::vector<ExtField>(full_pt.begin(), full_pt.end());
+    }
+    return slice_broadcast_point(full_pt, full_shape, kept_axes);
+}
+
+void PcsColRef::absorb_into(Transcript& tr, std::string_view prefix) const {
+    const std::string p(prefix);
+    tr.absorb_bytes(p + "/lbl",
+                    std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(label.data()), label.size()));
+    tr.absorb_u64(p + "/tree", tree_idx);
+    tr.absorb_u64(p + "/tbl", table_id);
+    tr.absorb_u64(p + "/flags", (is_single_elem ? 1ULL : 0ULL) | (is_ext ? 2ULL : 0ULL) | (is_virtual ? 4ULL : 0ULL));
+    tr.absorb_u64(p + "/ndim", full_shape.size());
+    for (size_t i = 0; i < full_shape.size(); ++i) tr.absorb_u64(p + "/d" + std::to_string(i), full_shape[i]);
+    tr.absorb_u64(p + "/nkept", kept_axes.size());
+    for (size_t i = 0; i < kept_axes.size(); ++i) tr.absorb_u64(p + "/k" + std::to_string(i), kept_axes[i]);
+}
+
+PublicCol PublicCol::const_one(std::vector<uint32_t> full_shape, std::string label) {
+    return const_fp(std::move(full_shape), Fp::one(), std::move(label));
+}
+
+PublicCol PublicCol::const_fp(std::vector<uint32_t> full_shape, Fp val, std::string label) {
+    PublicCol c;
+    c.kind = PublicColKind::CONST_FP;
+    c.label = std::move(label);
+    c.full_shape = std::move(full_shape);
+    c.const_fp_val = val;
+    c.const_ext_val = ExtField(val);
+    return c;
+}
+
+PublicCol PublicCol::const_ext(std::vector<uint32_t> full_shape, ExtField val, std::string label) {
+    PublicCol c;
+    c.kind = PublicColKind::CONST_EXT;
+    c.label = std::move(label);
+    c.full_shape = std::move(full_shape);
+    c.const_ext_val = val;
+    return c;
+}
+
+PublicCol PublicCol::physical_index(std::vector<uint32_t> full_shape,
+                                    std::vector<uint32_t> kept_axes,
+                                    std::string label) {
+    PublicCol c;
+    c.kind = PublicColKind::PHYSICAL_INDEX;
+    c.label = std::move(label);
+    c.full_shape = std::move(full_shape);
+    c.kept_axes = std::move(kept_axes);
+    return c;
+}
+
+PublicCol PublicCol::first_row(std::vector<uint32_t> full_shape,
+                               std::vector<uint32_t> kept_axes,
+                               std::string label) {
+    PublicCol c;
+    c.kind = PublicColKind::FIRST_ROW;
+    c.label = std::move(label);
+    c.full_shape = std::move(full_shape);
+    c.kept_axes = std::move(kept_axes);
+    return c;
+}
+
+PublicCol PublicCol::eq_point(std::vector<uint32_t> full_shape,
+                              std::vector<ExtField> target_pt,
+                              std::vector<uint32_t> kept_axes,
+                              std::string label) {
+    PublicCol c;
+    c.kind = PublicColKind::EQ_POINT;
+    c.label = std::move(label);
+    c.full_shape = std::move(full_shape);
+    c.kept_axes = std::move(kept_axes);
+    c.target_point = std::move(target_pt);
+    ARCHZKP_CHECK(c.target_point.size() == log2_exact_u64(c.sub_size()));
+    return c;
+}
+
+PublicCol PublicCol::lut_u16() {
+    PublicCol c;
+    c.kind = PublicColKind::LUT_U16;
+    c.label = "T_u16";
+    c.full_shape = {T_U16_SIZE};
+    return c;
+}
+
+PublicCol PublicCol::lut_fn_val() {
+    PublicCol c;
+    c.kind = PublicColKind::LUT_FN_VAL;
+    c.label = "T_fn.val";
+    c.full_shape = {T_FN_TOTAL_SIZE};
+    return c;
+}
+
+PublicCol PublicCol::lut_norm_dim() {
+    PublicCol c;
+    c.kind = PublicColKind::LUT_NORM_DIM;
+    c.label = "T_norm_scale.dim";
+    c.full_shape = {T_NORM_SCALE_MAX_DIM};
+    return c;
+}
+
+PublicCol PublicCol::lut_norm_scale() {
+    PublicCol c;
+    c.kind = PublicColKind::LUT_NORM_SCALE;
+    c.label = "T_norm_scale.scale";
+    c.full_shape = {T_NORM_SCALE_MAX_DIM};
+    return c;
+}
+
+PublicCol PublicCol::explicit_fp(std::string label,
+                                 std::vector<uint32_t> full_shape,
+                                 std::vector<Fp> data,
+                                 std::vector<uint32_t> kept_axes) {
+    PublicCol c;
+    c.kind = PublicColKind::EXPLICIT_FP;
+    c.label = std::move(label);
+    c.full_shape = std::move(full_shape);
+    c.kept_axes = std::move(kept_axes);
+    c.explicit_fp_data = std::move(data);
+    ARCHZKP_CHECK(c.explicit_fp_data.size() == c.sub_size());
+    return c;
+}
+
+uint64_t PublicCol::sub_size() const {
+    if (kind == PublicColKind::CONST_FP || kind == PublicColKind::CONST_EXT) return 1ULL;
+    if (kept_axes.empty()) return product_shape(full_shape);
+    uint64_t prod = 1ULL;
+    for (uint32_t ax : kept_axes) {
+        ARCHZKP_CHECK(ax < full_shape.size());
+        prod *= static_cast<uint64_t>(full_shape[ax]);
+    }
+    return prod;
+}
+
+uint64_t PublicCol::bit_dep_mask() const {
+    const bool is_const = (kind == PublicColKind::CONST_FP || kind == PublicColKind::CONST_EXT);
+    return compute_bit_dependency_mask(full_shape, kept_axes, is_const);
+}
+
+ExtField PublicCol::eval_at_point(std::span<const ExtField> full_pt) const {
+    if (kind == PublicColKind::CONST_FP) return ExtField(const_fp_val);
+    if (kind == PublicColKind::CONST_EXT) return const_ext_val;
+
+    const auto sub_pt = kept_axes.empty() ? std::vector<ExtField>(full_pt.begin(), full_pt.end())
+                                          : slice_broadcast_point(full_pt, full_shape, kept_axes);
+    switch (kind) {
+        case PublicColKind::PHYSICAL_INDEX:
+        case PublicColKind::LUT_U16:
+            return linear_index_mle(sub_pt);
+        case PublicColKind::FIRST_ROW:
+            return first_row_indicator_mle(sub_pt);
+        case PublicColKind::EQ_POINT:
+            return eq_at_points(target_point, sub_pt);
+        case PublicColKind::CAUSAL_GE: {
+            ARCHZKP_CHECK(sub_pt.size() % 2 == 0);
+            const size_t half = sub_pt.size() / 2;
+            const std::span<const ExtField> pt_j(sub_pt.data(), half);
+            const std::span<const ExtField> pt_t(sub_pt.data() + half, half);
+            return causal_ge_mle(pt_t, pt_j);
+        }
+        case PublicColKind::LUT_FN_VAL: {
+            const auto& luts = PublicLuts::instance();
+            std::vector<Fp> vals(luts.t_fn_out.size());
+            for (size_t i = 0; i < vals.size(); ++i) vals[i] = Fp::from_signed(luts.t_fn_out[i]);
+            return mle_eval_fp(vals, sub_pt);
+        }
+        case PublicColKind::LUT_NORM_DIM:
+            return linear_index_mle(sub_pt) + ExtField::one();
+        case PublicColKind::LUT_NORM_SCALE: {
+            const auto& luts = PublicLuts::instance();
+            std::vector<Fp> vals(T_NORM_SCALE_MAX_DIM);
+            for (uint32_t i = 0; i < T_NORM_SCALE_MAX_DIM; ++i) vals[i] = Fp(luts.t_norm_scale[i + 1U]);
+            return mle_eval_fp(vals, sub_pt);
+        }
+        case PublicColKind::EXPLICIT_FP:
+            return mle_eval_fp(explicit_fp_data, sub_pt);
+        default:
+            throw std::invalid_argument("Unsupported PublicColKind");
+    }
+}
+
+std::vector<Fp> PublicCol::materialize_sub_fp() const {
+    ARCHZKP_CHECK(is_base_field());
+    const size_t sz = static_cast<size_t>(sub_size());
+    switch (kind) {
+        case PublicColKind::CONST_FP:
+            return {const_fp_val};
+        case PublicColKind::PHYSICAL_INDEX:
+        case PublicColKind::LUT_U16: {
+            std::vector<Fp> out(sz);
+            for (size_t i = 0; i < sz; ++i) out[i] = Fp::from_raw_unchecked(i);
+            return out;
+        }
+        case PublicColKind::FIRST_ROW: {
+            std::vector<Fp> out(sz, Fp::zero());
+            if (!out.empty()) out[0] = Fp::one();
+            return out;
+        }
+        case PublicColKind::CAUSAL_GE: {
+            const size_t t_dim = 1ULL << (log2_exact_u64(sz) / 2U);
+            std::vector<Fp> out(sz, Fp::zero());
+            for (size_t t = 0; t < t_dim; ++t) {
+                for (size_t j = 0; j <= t; ++j) out[t * t_dim + j] = Fp::one();
+            }
+            return out;
+        }
+        case PublicColKind::LUT_FN_VAL: {
+            const auto& luts = PublicLuts::instance();
+            std::vector<Fp> out(luts.t_fn_out.size());
+            for (size_t i = 0; i < out.size(); ++i) out[i] = Fp::from_signed(luts.t_fn_out[i]);
+            return out;
+        }
+        case PublicColKind::LUT_NORM_DIM: {
+            std::vector<Fp> out(T_NORM_SCALE_MAX_DIM);
+            for (uint32_t i = 0; i < T_NORM_SCALE_MAX_DIM; ++i) out[i] = Fp::from_raw_unchecked(i + 1ULL);
+            return out;
+        }
+        case PublicColKind::LUT_NORM_SCALE: {
+            const auto& luts = PublicLuts::instance();
+            std::vector<Fp> out(T_NORM_SCALE_MAX_DIM);
+            for (uint32_t i = 0; i < T_NORM_SCALE_MAX_DIM; ++i) out[i] = Fp(luts.t_norm_scale[i + 1U]);
+            return out;
+        }
+        case PublicColKind::EXPLICIT_FP:
+            return explicit_fp_data;
+        default:
+            throw std::invalid_argument("PublicCol::materialize_sub_fp invalid kind");
+    }
+}
+
+std::vector<ExtField> PublicCol::materialize_sub_ext() const {
+    if (kind == PublicColKind::CONST_EXT) return {const_ext_val};
+    if (kind == PublicColKind::EQ_POINT) return build_eq_table(target_point);
+    const auto fp_vec = materialize_sub_fp();
+    std::vector<ExtField> out(fp_vec.size());
+    for (size_t i = 0; i < fp_vec.size(); ++i) out[i] = ExtField(fp_vec[i]);
+    return out;
+}
+
+void PublicCol::absorb_into(Transcript& tr, std::string_view prefix) const {
+    const std::string p(prefix);
+    tr.absorb_u64(p + "/kind", static_cast<uint64_t>(kind));
+    tr.absorb_bytes(p + "/lbl",
+                    std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(label.data()), label.size()));
+    tr.absorb_u64(p + "/ndim", full_shape.size());
+    for (size_t i = 0; i < full_shape.size(); ++i) tr.absorb_u64(p + "/d" + std::to_string(i), full_shape[i]);
+    tr.absorb_u64(p + "/nkept", kept_axes.size());
+    for (size_t i = 0; i < kept_axes.size(); ++i) tr.absorb_u64(p + "/k" + std::to_string(i), kept_axes[i]);
+    if (kind == PublicColKind::CONST_FP) {
+        tr.absorb_fp(p + "/cfp", const_fp_val);
+    } else if (kind == PublicColKind::CONST_EXT) {
+        tr.absorb_ext(p + "/cext", const_ext_val);
+    } else if (kind == PublicColKind::EQ_POINT) {
+        tr.absorb_ext_vec(p + "/tpt", target_point);
+    } else if (kind == PublicColKind::EXPLICIT_FP) {
+        tr.absorb_fp_vec(p + "/exp", explicit_fp_data);
+    }
+}
+
+// ============================================================================
+// ZeroCheckProof Serialization
+// ============================================================================
+
+void ZeroCheckProof::serialize(BinaryWriter& w) const {
+    ARCHZKP_CHECK(round_scalars.size() == static_cast<size_t>(num_vars) * static_cast<size_t>(degree));
+    ARCHZKP_CHECK(y_coeffs.size() == static_cast<size_t>(priv_degree));
+    ARCHZKP_CHECK(end_values.size() == static_cast<size_t>(num_end_values));
+    write_ext_le(w, hs);
+    for (const auto& e : round_scalars) write_ext_le(w, e);
+    for (const auto& e : y_coeffs) write_ext_le(w, e);
+    for (const auto& e : end_values) write_ext_le(w, e);
+}
+
+ZeroCheckProof ZeroCheckProof::deserialize(BinaryReader& r,
+                                           ZeroCheckMode mode,
+                                           uint32_t num_vars,
+                                           uint32_t degree,
+                                           uint32_t priv_degree,
+                                           uint32_t num_end_values) {
+    if (num_vars > 40U || degree < 1U || degree > 3U || priv_degree > 3U || num_end_values > 1024U) {
+        throw std::invalid_argument("ZeroCheckProof::deserialize parameter out of bounds");
+    }
+    ZeroCheckProof p;
+    p.mode = mode;
+    p.num_vars = num_vars;
+    p.degree = degree;
+    p.priv_degree = priv_degree;
+    p.num_end_values = num_end_values;
+    p.hs = read_ext_canonical(r);
+    p.round_scalars.resize(static_cast<size_t>(num_vars) * static_cast<size_t>(degree));
+    for (auto& e : p.round_scalars) e = read_ext_canonical(r);
+    p.y_coeffs.resize(priv_degree);
+    for (auto& e : p.y_coeffs) e = read_ext_canonical(r);
+    p.end_values.resize(num_end_values);
+    for (auto& e : p.end_values) e = read_ext_canonical(r);
+    return p;
+}
+
+// ============================================================================
+// Delayed-Extension Gruen ZeroCheck (Prover & Verifier)
+// ============================================================================
+
+std::pair<ZeroCheckProof, ZeroCheckOutput> prove_gruen_zerocheck(
+    std::string_view stmt_id,
+    ZeroCheckMode mode,
+    std::span<const uint32_t> full_shape,
+    std::span<const PcsColRef> priv_cols,
+    std::span<const PublicCol> pub_cols,
+    const PointwisePolyCallback& poly,
+    ProverPcsSession& pcs,
+    Transcript& tr,
+    const LinearForm* start_form_opt,
+    std::span<const ExtField> tau_given,
+    std::span<const VirtualExtColData> virtual_cols) {
+    ARCHZKP_CHECK(poly.degree >= 1U && poly.degree <= 3U);
+    ARCHZKP_CHECK(poly.priv_degree <= 3U);
+    if (!priv_cols.empty()) {
+        ARCHZKP_CHECK(poly.priv_degree >= 1U);
+    }
+    ARCHZKP_CHECK(static_cast<bool>(poly.eval_ext));
+
+    const uint64_t dom_sz = product_shape(full_shape);
+    const uint32_t ell = log2_exact_u64(dom_sz);
+    const bool is_eq_mode = (mode == ZeroCheckMode::POINTWISE || mode == ZeroCheckMode::EQ_EVAL);
+    const uint32_t d = poly.degree;
+    const uint32_t d_y = poly.priv_degree;
+    const uint32_t n_end = (d_y > 0U) ? static_cast<uint32_t>(priv_cols.size()) : 0U;
+
+    // Bind statement metadata into Transcript
+    const std::string sid(stmt_id);
+    tr.absorb_bytes("zc/stmt", std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(sid.data()), sid.size()));
+    tr.absorb_u64("zc/mode", static_cast<uint64_t>(mode));
+    tr.absorb_u64("zc/ell", ell);
+    tr.absorb_u64("zc/deg", d);
+    tr.absorb_u64("zc/pdeg", d_y);
+    tr.absorb_u64("zc/npriv", priv_cols.size());
+    for (size_t i = 0; i < priv_cols.size(); ++i) priv_cols[i].absorb_into(tr, "zc/p" + std::to_string(i));
+    tr.absorb_u64("zc/npub", pub_cols.size());
+    for (size_t i = 0; i < pub_cols.size(); ++i) pub_cols[i].absorb_into(tr, "zc/b" + std::to_string(i));
+
+    std::vector<ExtField> tau;
+    if (mode == ZeroCheckMode::POINTWISE) {
+        tau = tr.squeeze_ext_vec("zc/tau", ell);
+    } else if (mode == ZeroCheckMode::EQ_EVAL) {
+        ARCHZKP_CHECK(tau_given.size() == ell);
+        tau.assign(tau_given.begin(), tau_given.end());
+        tr.absorb_ext_vec("zc/tau_given", tau);
+    }
+
+    // Allocate shared periodic mask slots for U(X_0..X_{l-1}, Y) and for masked end values
+    const size_t u_slots_cnt = ZkHidingPoly::total_slots(ell, d, d_y);
+    const uint32_t u_slot_base = pcs.alloc_mask_slots(u_slots_cnt);
+    const uint32_t end_slot_base = (n_end > 0U) ? pcs.alloc_mask_slots(n_end) : 0U;
+
+    ZkHidingPoly hpoly;
+    hpoly.is_eq_mode = is_eq_mode;
+    hpoly.num_vars = ell;
+    hpoly.degree = d;
+    hpoly.priv_degree = d_y;
+    hpoly.slot_base = u_slot_base;
+    hpoly.m.resize(u_slots_cnt);
+    for (size_t i = 0; i < u_slots_cnt; ++i) {
+        hpoly.m[i] = pcs.get_mask_value(u_slot_base + static_cast<uint32_t>(i));
+    }
+
+    // Compute pub(C) and diff_c = pub(C) - C (pure linear form in mask slots / tables)
+    ExtField pub_c = ExtField::zero();
+    ExtField diff_pub_minus_c = ExtField::zero();
+    if (start_form_opt != nullptr) {
+        pub_c = start_form_opt->public_part();
+        // pub(C) - C = -sum(mask_terms) - sum(table_terms)
+        for (const auto& [slot, coeff] : start_form_opt->mask_terms) {
+            diff_pub_minus_c -= coeff * pcs.get_mask_value(slot);
+        }
+        for (const auto& tm : start_form_opt->table_terms) {
+            diff_pub_minus_c -= tm.coeff * pcs.tree(tm.tree_idx).eval_table_mle(tm.table_id, tm.point);
+        }
+    }
+
+    ZeroCheckProof prf;
+    prf.mode = mode;
+    prf.num_vars = ell;
+    prf.degree = d;
+    prf.priv_degree = d_y;
+    prf.num_end_values = n_end;
+    prf.hs = hpoly.compute_hs(tau);
+    prf.round_scalars.resize(static_cast<size_t>(ell) * static_cast<size_t>(d));
+
+    tr.absorb_ext("zc/hs", prf.hs);
+    const ExtField eps = squeeze_ext_nonzero(tr, "zc/eps");
+    ExtField cur = prf.hs + eps * pub_c;
+
+    // Prepare compact (lazy-broadcast!) column buffers, keeping base-field Fp columns in Fp for Round 0!
+    const size_t n_priv = priv_cols.size();
+    const size_t n_pub = pub_cols.size();
+    std::vector<uint64_t> priv_masks(n_priv);
+    std::vector<uint64_t> pub_masks(n_pub);
+
+    bool all_cols_fp = (poly.eval_fp || poly.eval_fp_to_ext);
+    std::vector<std::vector<Fp>> priv_fp(n_priv);
+    std::vector<std::vector<ExtField>> priv_ext(n_priv);
+    std::vector<std::vector<Fp>> pub_fp(n_pub);
+    std::vector<std::vector<ExtField>> pub_ext(n_pub);
+
+    size_t virt_cursor = 0;
+    for (size_t i = 0; i < n_priv; ++i) {
+        priv_masks[i] = priv_cols[i].bit_dep_mask();
+        if (priv_cols[i].is_virtual) {
+            ARCHZKP_CHECK(virt_cursor < virtual_cols.size());
+            all_cols_fp = false;
+            const auto sp = virtual_cols[virt_cursor++].data;
+            priv_ext[i].assign(sp.begin(), sp.end());
+        } else if (!priv_cols[i].is_ext) {
+            priv_fp[i] = pcs.tree(priv_cols[i].tree_idx).extract_table_fp(priv_cols[i].table_id);
+        } else {
+            all_cols_fp = false;
+            priv_ext[i] = pcs.tree(priv_cols[i].tree_idx).extract_table_ext(priv_cols[i].table_id);
+        }
+    }
+    ARCHZKP_CHECK(virt_cursor == virtual_cols.size());
+
+    for (size_t i = 0; i < n_pub; ++i) {
+        pub_masks[i] = pub_cols[i].bit_dep_mask();
+        if (pub_cols[i].is_base_field()) {
+            pub_fp[i] = pub_cols[i].materialize_sub_fp();
+        } else {
+            all_cols_fp = false;
+            pub_ext[i] = pub_cols[i].materialize_sub_ext();
+        }
+    }
+
+    auto lift_remaining_fp_to_ext = [&]() {
+        for (size_t i = 0; i < n_priv; ++i) {
+            if (!priv_fp[i].empty() && priv_ext[i].empty()) {
+                priv_ext[i].resize(priv_fp[i].size());
+                for (size_t k = 0; k < priv_fp[i].size(); ++k) priv_ext[i][k] = ExtField(priv_fp[i][k]);
+                priv_fp[i].clear();
+            }
+        }
+        for (size_t i = 0; i < n_pub; ++i) {
+            if (!pub_fp[i].empty() && pub_ext[i].empty()) {
+                pub_ext[i].resize(pub_fp[i].size());
+                for (size_t k = 0; k < pub_fp[i].size(); ++k) pub_ext[i][k] = ExtField(pub_fp[i][k]);
+                pub_fp[i].clear();
+            }
+        }
+    };
+
+    if (!all_cols_fp || ell == 0U) {
+        lift_remaining_fp_to_ext();
+    }
+
+    std::vector<ExtField> gammas(ell);
+    ExtField prefix_u = ExtField::zero();
+    ExtField prod_gamma = ExtField::one();
+
+    for (uint32_t r = 0; r < ell; ++r) {
+        const uint32_t rem = ell - 1U - r;
+        const size_t half_dom = size_t(1) << rem;
+        const uint64_t full_rem_mask = (rem == 64U) ? ~0ULL : ((1ULL << rem) - 1ULL);
+
+        // Gruen split-eq tables (ONLY O(sqrt(L)) memory, NEVER O(L)!)
+        std::vector<ExtField> eq_lo, eq_hi;
+        size_t n_lo = half_dom;
+        size_t n_hi = 1;
+        if (is_eq_mode) {
+            const uint32_t m_lo = rem / 2U;
+            const uint32_t m_hi = rem - m_lo;
+            eq_lo = build_eq_table(std::span<const ExtField>(tau).subspan(r + 1U, m_lo));
+            eq_hi = build_eq_table(std::span<const ExtField>(tau).subspan(r + 1U + m_lo, m_hi));
+            n_lo = eq_lo.size();
+            n_hi = eq_hi.size();
+        }
+
+        std::array<ExtField, 4> f_ev = {ExtField::zero(), ExtField::zero(), ExtField::zero(), ExtField::zero()};
+
+        if (r == 0U && all_cols_fp) {
+            // Delayed-Extension Round 0: evaluate directly over base-field Fp columns (zero ExtField witness RAM!)
+            for (size_t hi = 0; hi < n_hi; ++hi) {
+                std::array<ExtField, 4> inner = {ExtField::zero(), ExtField::zero(), ExtField::zero(), ExtField::zero()};
+                const size_t base = hi * n_lo;
+                std::vector<Fp> pv_buf(n_priv);
+                std::vector<Fp> bv_buf(n_pub);
+                std::vector<Fp> pv_step(n_priv);
+                std::vector<Fp> bv_step(n_pub);
+
+                for (size_t lo = 0; lo < n_lo; ++lo) {
+                    const uint64_t x = static_cast<uint64_t>(base + lo);
+                    const ExtField w_lo = is_eq_mode ? eq_lo[lo] : ExtField::one();
+
+                    // Preload x_0 = 0 and step = v1 - v0 for each column
+                    for (size_t c = 0; c < n_priv; ++c) {
+                        const uint64_t m_shift = priv_masks[c] >> 1U;
+                        const uint64_t cidx = (m_shift == full_rem_mask) ? x
+                                              : ((m_shift == 0ULL) ? 0ULL : compact_bits(x, m_shift));
+                        if ((priv_masks[c] & 1ULL) != 0ULL) {
+                            const Fp v0 = priv_fp[c][static_cast<size_t>(2ULL * cidx)];
+                            const Fp v1 = priv_fp[c][static_cast<size_t>(2ULL * cidx + 1ULL)];
+                            pv_buf[c] = v0;
+                            pv_step[c] = v1 - v0;
+                        } else {
+                            pv_buf[c] = priv_fp[c][static_cast<size_t>(cidx)];
+                            pv_step[c] = Fp::zero();
+                        }
+                    }
+                    for (size_t c = 0; c < n_pub; ++c) {
+                        const uint64_t m_shift = pub_masks[c] >> 1U;
+                        const uint64_t cidx = (m_shift == full_rem_mask) ? x
+                                              : ((m_shift == 0ULL) ? 0ULL : compact_bits(x, m_shift));
+                        if ((pub_masks[c] & 1ULL) != 0ULL) {
+                            const Fp v0 = pub_fp[c][static_cast<size_t>(2ULL * cidx)];
+                            const Fp v1 = pub_fp[c][static_cast<size_t>(2ULL * cidx + 1ULL)];
+                            bv_buf[c] = v0;
+                            bv_step[c] = v1 - v0;
+                        } else {
+                            bv_buf[c] = pub_fp[c][static_cast<size_t>(cidx)];
+                            bv_step[c] = Fp::zero();
+                        }
+                    }
+
+                    for (uint32_t k = 0U; k <= d; ++k) {
+                        if (poly.eval_fp) {
+                            const Fp val = poly.eval_fp(pv_buf.data(), bv_buf.data());
+                            inner[k] += w_lo * val;
+                        } else {
+                            const ExtField val = poly.eval_fp_to_ext(pv_buf.data(), bv_buf.data());
+                            inner[k] += w_lo * val;
+                        }
+                        if (k < d) {
+                            for (size_t c = 0; c < n_priv; ++c) pv_buf[c] += pv_step[c];
+                            for (size_t c = 0; c < n_pub; ++c) bv_buf[c] += bv_step[c];
+                        }
+                    }
+                }
+                const ExtField w_hi = is_eq_mode ? eq_hi[hi] : ExtField::one();
+                for (uint32_t k = 0U; k <= d; ++k) f_ev[k] += w_hi * inner[k];
+            }
+        } else {
+            // ExtField rounds with lazy broadcast (skipping inactive axes)
+            for (size_t hi = 0; hi < n_hi; ++hi) {
+                std::array<ExtField, 4> inner = {ExtField::zero(), ExtField::zero(), ExtField::zero(), ExtField::zero()};
+                const size_t base = hi * n_lo;
+                std::vector<ExtField> pv_buf(n_priv);
+                std::vector<ExtField> bv_buf(n_pub);
+                std::vector<ExtField> pv_step(n_priv);
+                std::vector<ExtField> bv_step(n_pub);
+
+                for (size_t lo = 0; lo < n_lo; ++lo) {
+                    const uint64_t x = static_cast<uint64_t>(base + lo);
+                    const ExtField w_lo = is_eq_mode ? eq_lo[lo] : ExtField::one();
+
+                    for (size_t c = 0; c < n_priv; ++c) {
+                        const uint64_t m_cur = priv_masks[c] >> r;
+                        const uint64_t m_shift = m_cur >> 1U;
+                        const uint64_t cidx = (m_shift == full_rem_mask) ? x
+                                              : ((m_shift == 0ULL) ? 0ULL : compact_bits(x, m_shift));
+                        if ((m_cur & 1ULL) != 0ULL) {
+                            const ExtField v0 = priv_ext[c][static_cast<size_t>(2ULL * cidx)];
+                            const ExtField v1 = priv_ext[c][static_cast<size_t>(2ULL * cidx + 1ULL)];
+                            pv_buf[c] = v0;
+                            pv_step[c] = v1 - v0;
+                        } else {
+                            pv_buf[c] = priv_ext[c][static_cast<size_t>(cidx)];
+                            pv_step[c] = ExtField::zero();
+                        }
+                    }
+                    for (size_t c = 0; c < n_pub; ++c) {
+                        const uint64_t m_cur = pub_masks[c] >> r;
+                        const uint64_t m_shift = m_cur >> 1U;
+                        const uint64_t cidx = (m_shift == full_rem_mask) ? x
+                                              : ((m_shift == 0ULL) ? 0ULL : compact_bits(x, m_shift));
+                        if ((m_cur & 1ULL) != 0ULL) {
+                            const ExtField v0 = pub_ext[c][static_cast<size_t>(2ULL * cidx)];
+                            const ExtField v1 = pub_ext[c][static_cast<size_t>(2ULL * cidx + 1ULL)];
+                            bv_buf[c] = v0;
+                            bv_step[c] = v1 - v0;
+                        } else {
+                            bv_buf[c] = pub_ext[c][static_cast<size_t>(cidx)];
+                            bv_step[c] = ExtField::zero();
+                        }
+                    }
+
+                    for (uint32_t k = 0U; k <= d; ++k) {
+                        inner[k] += w_lo * poly.eval_ext(pv_buf.data(), bv_buf.data());
+                        if (k < d) {
+                            for (size_t c = 0; c < n_priv; ++c) pv_buf[c] += pv_step[c];
+                            for (size_t c = 0; c < n_pub; ++c) bv_buf[c] += bv_step[c];
+                        }
+                    }
+                }
+                const ExtField w_hi = is_eq_mode ? eq_hi[hi] : ExtField::one();
+                for (uint32_t k = 0U; k <= d; ++k) f_ev[k] += w_hi * inner[k];
+            }
+        }
+
+        ExtField gamma_r = ExtField::zero();
+        if (is_eq_mode) {
+            // Gruen equality round: convert f_ev[0..d] to monomials (c_0..c_d), send g_k = u_{r,k} + eps * c_k (k=1..d)
+            if (r == 0U) {
+                const ExtField actual_claim = (ExtField::one() - tau[0]) * f_ev[0] + tau[0] * f_ev[1];
+                const ExtField expected_claim = pub_c - diff_pub_minus_c;
+                if (actual_claim != expected_claim) {
+                    throw std::runtime_error("Honest prover Gruen ZeroCheck witness violation in " + sid);
+                }
+            }
+            std::array<ExtField, 4> c_mono{};
+            evals_to_monomial_coeffs(std::span<const ExtField>(f_ev.data(), d + 1U),
+                                     std::span<ExtField>(c_mono.data(), d + 1U));
+            ExtField sum_g = ExtField::zero();
+            for (uint32_t k = 1U; k <= d; ++k) {
+                const ExtField gk = hpoly.u_spatial(r, k) + eps * c_mono[k];
+                prf.round_scalars[static_cast<size_t>(r) * d + (k - 1U)] = gk;
+                sum_g += gk;
+                tr.absorb_ext("zc/r" + std::to_string(r) + "_g" + std::to_string(k), gk);
+            }
+            const ExtField g0 = cur - tau[r] * sum_g;
+            gamma_r = tr.squeeze_ext("zc/g" + std::to_string(r));
+            gammas[r] = gamma_r;
+
+            // Evaluate g(gamma_r) via Horner
+            ExtField next_cur = prf.round_scalars[static_cast<size_t>(r) * d + (d - 1U)];
+            for (int k = static_cast<int>(d) - 2; k >= 0; --k) {
+                next_cur = next_cur * gamma_r + prf.round_scalars[static_cast<size_t>(r) * d + static_cast<size_t>(k)];
+            }
+            cur = next_cur * gamma_r + g0;
+        } else {
+            // Plain SUM round: send (h(0), h(2), [h(3)]) with h(1) = cur - h(0) OMITTED!
+            std::array<ExtField, 4> u_ev{};
+            hpoly.plain_round_evals(r, prefix_u, std::span<ExtField>(u_ev.data(), d + 1U));
+            const ExtField shift_k = eps * diff_pub_minus_c * prod_gamma;
+            std::array<ExtField, 4> h_ev{};
+            for (uint32_t k = 0U; k <= d; ++k) {
+                h_ev[k] = u_ev[k] + eps * f_ev[k] + shift_k * Fp::from_raw_unchecked(k);
+            }
+            ARCHZKP_CHECK(h_ev[0] + h_ev[1] == cur);
+
+            prf.round_scalars[static_cast<size_t>(r) * d + 0U] = h_ev[0];
+            tr.absorb_ext("zc/r" + std::to_string(r) + "_h0", h_ev[0]);
+            for (uint32_t k = 2U; k <= d; ++k) {
+                prf.round_scalars[static_cast<size_t>(r) * d + (k - 1U)] = h_ev[k];
+                tr.absorb_ext("zc/r" + std::to_string(r) + "_h" + std::to_string(k), h_ev[k]);
+            }
+
+            gamma_r = tr.squeeze_ext("zc/g" + std::to_string(r));
+            gammas[r] = gamma_r;
+            cur = eval_univariate_from_evals(std::span<const ExtField>(h_ev.data(), d + 1U), gamma_r);
+            prefix_u = prefix_u * gamma_r + hpoly.eval_u_spatial_at(r, gamma_r);
+            prod_gamma *= gamma_r;
+        }
+
+        // Fold active columns (delayed-extension lift on round 0; lazy broadcast skips inactive columns!)
+        if (r == 0U && all_cols_fp) {
+            for (size_t c = 0; c < n_priv; ++c) {
+                if ((priv_masks[c] & 1ULL) != 0ULL) {
+                    const size_t nh = priv_fp[c].size() >> 1;
+                    priv_ext[c].resize(nh);
+#if defined(ARCHZKP_CUDA_ENABLED)
+                    if (pcs.prefer_cuda() && nh >= 4096 && is_cuda_available()) {
+                        cuda::cuda_lift_fold_mle_fp(priv_fp[c], gamma_r, priv_ext[c]);
+                    } else
+#endif
+                    {
+                        for (size_t i = 0; i < nh; ++i) {
+                            const Fp v0 = priv_fp[c][2 * i];
+                            const Fp v1 = priv_fp[c][2 * i + 1];
+                            priv_ext[c][i] = ExtField(v0) + gamma_r * (v1 - v0);
+                        }
+                    }
+                    priv_fp[c].clear();
+                } else {
+                    priv_ext[c].resize(priv_fp[c].size());
+                    for (size_t i = 0; i < priv_fp[c].size(); ++i) priv_ext[c][i] = ExtField(priv_fp[c][i]);
+                    priv_fp[c].clear();
+                }
+            }
+            for (size_t c = 0; c < n_pub; ++c) {
+                if ((pub_masks[c] & 1ULL) != 0ULL) {
+                    const size_t nh = pub_fp[c].size() >> 1;
+                    pub_ext[c].resize(nh);
+                    for (size_t i = 0; i < nh; ++i) {
+                        const Fp v0 = pub_fp[c][2 * i];
+                        const Fp v1 = pub_fp[c][2 * i + 1];
+                        pub_ext[c][i] = ExtField(v0) + gamma_r * (v1 - v0);
+                    }
+                    pub_fp[c].clear();
+                } else {
+                    pub_ext[c].resize(pub_fp[c].size());
+                    for (size_t i = 0; i < pub_fp[c].size(); ++i) pub_ext[c][i] = ExtField(pub_fp[c][i]);
+                    pub_fp[c].clear();
+                }
+            }
+            all_cols_fp = false;
+        } else {
+            for (size_t c = 0; c < n_priv; ++c) {
+                if (((priv_masks[c] >> r) & 1ULL) != 0ULL) {
+                    const size_t nh = priv_ext[c].size() >> 1;
+                    std::vector<ExtField> next_v(nh);
+#if defined(ARCHZKP_CUDA_ENABLED)
+                    if (pcs.prefer_cuda() && nh >= 4096 && is_cuda_available()) {
+                        cuda::cuda_fold_mle_ext(priv_ext[c], gamma_r, next_v);
+                    } else
+#endif
+                    {
+                        for (size_t i = 0; i < nh; ++i) {
+                            next_v[i] = priv_ext[c][2 * i] + gamma_r * (priv_ext[c][2 * i + 1] - priv_ext[c][2 * i]);
+                        }
+                    }
+                    priv_ext[c] = std::move(next_v);
+                }
+            }
+            for (size_t c = 0; c < n_pub; ++c) {
+                if (((pub_masks[c] >> r) & 1ULL) != 0ULL) {
+                    const size_t nh = pub_ext[c].size() >> 1;
+                    std::vector<ExtField> next_v(nh);
+                    for (size_t i = 0; i < nh; ++i) {
+                        next_v[i] = pub_ext[c][2 * i] + gamma_r * (pub_ext[c][2 * i + 1] - pub_ext[c][2 * i]);
+                    }
+                    pub_ext[c] = std::move(next_v);
+                }
+            }
+        }
+    }
+
+    // Endpoint PSC Y & Masked End Values
+    std::vector<ExtField> end_priv_vals(n_priv);
+    for (size_t c = 0; c < n_priv; ++c) {
+        ARCHZKP_CHECK(priv_ext[c].size() == 1);
+        end_priv_vals[c] = priv_ext[c][0];
+    }
+    std::vector<ExtField> end_pub_vals(n_pub);
+    for (size_t c = 0; c < n_pub; ++c) {
+        ARCHZKP_CHECK(pub_ext[c].size() == 1);
+        end_pub_vals[c] = pub_ext[c][0];
+    }
+
+    ZeroCheckOutput out;
+    out.endpoint = gammas;
+    ExtField beta = ExtField::one();
+    ExtField s0_eval = ExtField::zero();
+
+    if (d_y > 0U) {
+        std::vector<ExtField> deltas(n_priv);
+        for (size_t c = 0; c < n_priv; ++c) {
+            deltas[c] = pcs.get_mask_value(end_slot_base + static_cast<uint32_t>(c));
+        }
+
+        // Interpolate P_Y(Y) = F(pub(gamma), v + Y * delta) at Y = 0..d_y
+        std::array<ExtField, 4> py_evals{};
+        std::vector<ExtField> shifted(n_priv);
+        for (uint32_t y_val = 0U; y_val <= d_y; ++y_val) {
+            const Fp yf = Fp::from_raw_unchecked(y_val);
+            for (size_t c = 0; c < n_priv; ++c) {
+                shifted[c] = end_priv_vals[c] + deltas[c] * yf;
+            }
+            py_evals[y_val] = poly.eval_ext(shifted.data(), end_pub_vals.data());
+        }
+        std::array<ExtField, 4> py_mono{};
+        evals_to_monomial_coeffs(std::span<const ExtField>(py_evals.data(), d_y + 1U),
+                                 std::span<ExtField>(py_mono.data(), d_y + 1U));
+
+        prf.y_coeffs.resize(d_y);
+        for (uint32_t k = 1U; k <= d_y; ++k) {
+            prf.y_coeffs[k - 1U] = hpoly.u_y(k) + eps * py_mono[k];
+            tr.absorb_ext("zc/yq" + std::to_string(k), prf.y_coeffs[k - 1U]);
+        }
+
+        beta = squeeze_ext_nonzero(tr, "zc/beta");
+        ExtField bpow = beta;
+        for (uint32_t k = 1U; k <= d_y; ++k) {
+            cur += prf.y_coeffs[k - 1U] * bpow;
+            bpow *= beta;
+        }
+
+        prf.end_values.resize(n_end);
+        out.end_refs.resize(n_end);
+        for (size_t c = 0; c < n_priv; ++c) {
+            const ExtField v_hat = end_priv_vals[c] + beta * deltas[c];
+            prf.end_values[c] = v_hat;
+            out.end_refs[c] = HiddenScalarRef{end_slot_base + static_cast<uint32_t>(c), v_hat, beta};
+            tr.absorb_ext("zc/vhat" + std::to_string(c), v_hat);
+        }
+        s0_eval = poly.eval_ext(prf.end_values.data(), end_pub_vals.data());
+    } else {
+        s0_eval = poly.eval_ext(end_priv_vals.data(), end_pub_vals.data());
+    }
+
+    // Record Claim 0: U(gamma, beta) + eps * PP * (pub(C) - C) + eps * S0 - cur == 0
+    const ExtField pp = is_eq_mode ? ExtField::one() : prod_gamma;
+    LinearForm claim0;
+    ZkHidingPoly::add_eval_to_claim(is_eq_mode, ell, d, d_y, u_slot_base, gammas, beta, claim0);
+    if (start_form_opt != nullptr) {
+        // pub(C) - C has zero constant term, -mask_terms, -table_terms!
+        const ExtField scale = -(eps * pp);
+        for (const auto& [slot, coeff] : start_form_opt->mask_terms) {
+            claim0.add_mask(slot, scale * coeff);
+        }
+        for (const auto& tm : start_form_opt->table_terms) {
+            claim0.add_table_eval(tm.tree_idx, tm.table_id, tm.point, scale * tm.coeff);
+        }
+    }
+    claim0.add_const(eps * s0_eval - cur);
+    pcs.add_claim(std::move(claim0));
+
+    // Record Claims 1..n_end for PCS-backed private columns:
+    //   eval(C_a, sub_pt_a) + beta * mask[end_slot_a] - v_hat_a == 0
+    if (d_y > 0U) {
+        for (size_t c = 0; c < n_priv; ++c) {
+            if (!priv_cols[c].is_virtual) {
+                LinearForm leaf_cl;
+                const auto sub_pt = priv_cols[c].endpoint_sub_point(gammas);
+                leaf_cl.add_table_eval(priv_cols[c].tree_idx, priv_cols[c].table_id, sub_pt, ExtField::one());
+                leaf_cl.add_mask(end_slot_base + static_cast<uint32_t>(c), beta);
+                leaf_cl.add_const(-prf.end_values[c]);
+                pcs.add_claim(std::move(leaf_cl));
+            }
+        }
+    }
+
+    return {std::move(prf), std::move(out)};
+}
+
+ZeroCheckOutput verify_gruen_zerocheck(
+    std::string_view stmt_id,
+    ZeroCheckMode mode,
+    std::span<const uint32_t> full_shape,
+    std::span<const PcsColRef> priv_cols,
+    std::span<const PublicCol> pub_cols,
+    const PointwisePolyCallback& poly,
+    const ZeroCheckProof& proof,
+    VerifierPcsSession& pcs,
+    Transcript& tr,
+    const LinearForm* start_form_opt,
+    std::span<const ExtField> tau_given) {
+    ARCHZKP_CHECK(poly.degree >= 1U && poly.degree <= 3U);
+    ARCHZKP_CHECK(poly.priv_degree <= 3U);
+    if (!priv_cols.empty()) {
+        ARCHZKP_CHECK(poly.priv_degree >= 1U);
+    }
+    ARCHZKP_CHECK(static_cast<bool>(poly.eval_ext));
+
+    const uint64_t dom_sz = product_shape(full_shape);
+    const uint32_t ell = log2_exact_u64(dom_sz);
+    const bool is_eq_mode = (mode == ZeroCheckMode::POINTWISE || mode == ZeroCheckMode::EQ_EVAL);
+    const uint32_t d = poly.degree;
+    const uint32_t d_y = poly.priv_degree;
+    const uint32_t n_end = (d_y > 0U) ? static_cast<uint32_t>(priv_cols.size()) : 0U;
+
+    if (proof.mode != mode || proof.num_vars != ell || proof.degree != d ||
+        proof.priv_degree != d_y || proof.num_end_values != n_end) {
+        throw std::runtime_error("Verifier ZeroCheckProof header mismatch");
+    }
+    if (proof.round_scalars.size() != static_cast<size_t>(ell) * static_cast<size_t>(d) ||
+        proof.y_coeffs.size() != d_y || proof.end_values.size() != n_end) {
+        throw std::runtime_error("Verifier ZeroCheckProof vector length mismatch");
+    }
+
+    const std::string sid(stmt_id);
+    tr.absorb_bytes("zc/stmt", std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(sid.data()), sid.size()));
+    tr.absorb_u64("zc/mode", static_cast<uint64_t>(mode));
+    tr.absorb_u64("zc/ell", ell);
+    tr.absorb_u64("zc/deg", d);
+    tr.absorb_u64("zc/pdeg", d_y);
+    tr.absorb_u64("zc/npriv", priv_cols.size());
+    for (size_t i = 0; i < priv_cols.size(); ++i) priv_cols[i].absorb_into(tr, "zc/p" + std::to_string(i));
+    tr.absorb_u64("zc/npub", pub_cols.size());
+    for (size_t i = 0; i < pub_cols.size(); ++i) pub_cols[i].absorb_into(tr, "zc/b" + std::to_string(i));
+
+    std::vector<ExtField> tau;
+    if (mode == ZeroCheckMode::POINTWISE) {
+        tau = tr.squeeze_ext_vec("zc/tau", ell);
+    } else if (mode == ZeroCheckMode::EQ_EVAL) {
+        ARCHZKP_CHECK(tau_given.size() == ell);
+        tau.assign(tau_given.begin(), tau_given.end());
+        tr.absorb_ext_vec("zc/tau_given", tau);
+    }
+
+    const size_t u_slots_cnt = ZkHidingPoly::total_slots(ell, d, d_y);
+    const uint32_t u_slot_base = pcs.alloc_mask_slots(u_slots_cnt);
+    const uint32_t end_slot_base = (n_end > 0U) ? pcs.alloc_mask_slots(n_end) : 0U;
+
+    const ExtField pub_c = (start_form_opt != nullptr) ? start_form_opt->public_part() : ExtField::zero();
+    tr.absorb_ext("zc/hs", proof.hs);
+    const ExtField eps = squeeze_ext_nonzero(tr, "zc/eps");
+    ExtField cur = proof.hs + eps * pub_c;
+
+    std::vector<ExtField> gammas(ell);
+    ExtField prod_gamma = ExtField::one();
+
+    for (uint32_t r = 0; r < ell; ++r) {
+        if (is_eq_mode) {
+            ExtField sum_g = ExtField::zero();
+            for (uint32_t k = 1U; k <= d; ++k) {
+                const ExtField gk = proof.round_scalars[static_cast<size_t>(r) * d + (k - 1U)];
+                sum_g += gk;
+                tr.absorb_ext("zc/r" + std::to_string(r) + "_g" + std::to_string(k), gk);
+            }
+            const ExtField g0 = cur - tau[r] * sum_g;
+            const ExtField gr = tr.squeeze_ext("zc/g" + std::to_string(r));
+            gammas[r] = gr;
+            ExtField next_cur = proof.round_scalars[static_cast<size_t>(r) * d + (d - 1U)];
+            for (int k = static_cast<int>(d) - 2; k >= 0; --k) {
+                next_cur = next_cur * gr + proof.round_scalars[static_cast<size_t>(r) * d + static_cast<size_t>(k)];
+            }
+            cur = next_cur * gr + g0;
+        } else {
+            std::array<ExtField, 4> h_ev{};
+            h_ev[0] = proof.round_scalars[static_cast<size_t>(r) * d + 0U];
+            h_ev[1] = cur - h_ev[0];  // Reconstruct omitted h(1)!
+            tr.absorb_ext("zc/r" + std::to_string(r) + "_h0", h_ev[0]);
+            for (uint32_t k = 2U; k <= d; ++k) {
+                h_ev[k] = proof.round_scalars[static_cast<size_t>(r) * d + (k - 1U)];
+                tr.absorb_ext("zc/r" + std::to_string(r) + "_h" + std::to_string(k), h_ev[k]);
+            }
+            const ExtField gr = tr.squeeze_ext("zc/g" + std::to_string(r));
+            gammas[r] = gr;
+            cur = eval_univariate_from_evals(std::span<const ExtField>(h_ev.data(), d + 1U), gr);
+            prod_gamma *= gr;
+        }
+    }
+
+    std::vector<ExtField> end_pub_vals(pub_cols.size());
+    for (size_t c = 0; c < pub_cols.size(); ++c) {
+        end_pub_vals[c] = pub_cols[c].eval_at_point(gammas);
+    }
+
+    ZeroCheckOutput out;
+    out.endpoint = gammas;
+    ExtField beta = ExtField::one();
+    ExtField s0_eval = ExtField::zero();
+
+    if (d_y > 0U) {
+        for (uint32_t k = 1U; k <= d_y; ++k) {
+            tr.absorb_ext("zc/yq" + std::to_string(k), proof.y_coeffs[k - 1U]);
+        }
+        beta = squeeze_ext_nonzero(tr, "zc/beta");
+        ExtField bpow = beta;
+        for (uint32_t k = 1U; k <= d_y; ++k) {
+            cur += proof.y_coeffs[k - 1U] * bpow;
+            bpow *= beta;
+        }
+        out.end_refs.resize(n_end);
+        for (size_t c = 0; c < priv_cols.size(); ++c) {
+            const ExtField v_hat = proof.end_values[c];
+            out.end_refs[c] = HiddenScalarRef{end_slot_base + static_cast<uint32_t>(c), v_hat, beta};
+            tr.absorb_ext("zc/vhat" + std::to_string(c), v_hat);
+        }
+        s0_eval = poly.eval_ext(proof.end_values.data(), end_pub_vals.data());
+    } else {
+        s0_eval = poly.eval_ext(nullptr, end_pub_vals.data());
+    }
+
+    const ExtField pp = is_eq_mode ? ExtField::one() : prod_gamma;
+    LinearForm claim0;
+    ZkHidingPoly::add_eval_to_claim(is_eq_mode, ell, d, d_y, u_slot_base, gammas, beta, claim0);
+    if (start_form_opt != nullptr) {
+        const ExtField scale = -(eps * pp);
+        for (const auto& [slot, coeff] : start_form_opt->mask_terms) {
+            claim0.add_mask(slot, scale * coeff);
+        }
+        for (const auto& tm : start_form_opt->table_terms) {
+            claim0.add_table_eval(tm.tree_idx, tm.table_id, tm.point, scale * tm.coeff);
+        }
+    }
+    claim0.add_const(eps * s0_eval - cur);
+    pcs.add_claim(std::move(claim0));
+
+    if (d_y > 0U) {
+        for (size_t c = 0; c < priv_cols.size(); ++c) {
+            if (!priv_cols[c].is_virtual) {
+                LinearForm leaf_cl;
+                const auto sub_pt = priv_cols[c].endpoint_sub_point(gammas);
+                leaf_cl.add_table_eval(priv_cols[c].tree_idx, priv_cols[c].table_id, sub_pt, ExtField::one());
+                leaf_cl.add_mask(end_slot_base + static_cast<uint32_t>(c), beta);
+                leaf_cl.add_const(-proof.end_values[c]);
+                pcs.add_claim(std::move(leaf_cl));
+            }
+        }
+    }
+
+    return out;
+}
+
+// ============================================================================
+// ZK-Masked LogUp-GKR + LogUp* Batched Small-Table Lookups
+// ============================================================================
+
+LookupAffineCol LookupAffineCol::from_priv(PcsColRef col, Fp scale, Fp shift) {
+    return LookupAffineCol{false, std::move(col), PublicCol{}, scale, shift};
+}
+
+LookupAffineCol LookupAffineCol::from_pub(PublicCol col, Fp scale, Fp shift) {
+    return LookupAffineCol{true, PcsColRef{}, std::move(col), scale, shift};
+}
+
+void LookupAffineCol::absorb_into(Transcript& tr, std::string_view prefix) const {
+    const std::string p(prefix);
+    tr.absorb_u64(p + "/is_pub", is_public ? 1ULL : 0ULL);
+    if (is_public) {
+        pub_col.absorb_into(tr, p + "/pub");
+    } else {
+        priv_col.absorb_into(tr, p + "/priv");
+    }
+    tr.absorb_fp(p + "/scale", scale);
+    tr.absorb_fp(p + "/shift", shift);
+}
+
+uint64_t LogUpQuerySpec::num_rows() const {
+    return product_shape(full_shape);
+}
+
+uint32_t LogUpQuerySpec::log2_rows() const {
+    return log2_exact_u64(num_rows());
+}
+
+void LogUpQuerySpec::absorb_into(Transcript& tr, std::string_view prefix) const {
+    const std::string p(prefix);
+    tr.absorb_bytes(p + "/lbl",
+                    std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(label.data()), label.size()));
+    tr.absorb_u64(p + "/ndim", full_shape.size());
+    for (size_t i = 0; i < full_shape.size(); ++i) tr.absorb_u64(p + "/d" + std::to_string(i), full_shape[i]);
+    tr.absorb_u64(p + "/ncols", cols.size());
+    for (size_t i = 0; i < cols.size(); ++i) cols[i].absorb_into(tr, p + "/c" + std::to_string(i));
+    tr.absorb_u64(p + "/mu_pub", mu_is_public ? 1ULL : 0ULL);
+    if (mu_is_public) mu_pub.absorb_into(tr, p + "/mu");
+    else mu_priv.absorb_into(tr, p + "/mu");
+}
+
+uint64_t LogUpTableSpec::num_rows() const {
+    return product_shape(full_shape);
+}
+
+uint32_t LogUpTableSpec::log2_rows() const {
+    return log2_exact_u64(num_rows());
+}
+
+void LogUpTableSpec::absorb_into(Transcript& tr, std::string_view prefix) const {
+    const std::string p(prefix);
+    tr.absorb_bytes(p + "/lbl",
+                    std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(label.data()), label.size()));
+    tr.absorb_u64(p + "/ndim", full_shape.size());
+    for (size_t i = 0; i < full_shape.size(); ++i) tr.absorb_u64(p + "/d" + std::to_string(i), full_shape[i]);
+    tr.absorb_u64(p + "/ncols", cols.size());
+    for (size_t i = 0; i < cols.size(); ++i) cols[i].absorb_into(tr, p + "/c" + std::to_string(i));
+    tr.absorb_u64(p + "/m_pub", mult_is_public ? 1ULL : 0ULL);
+    if (mult_is_public) mult_pub.absorb_into(tr, p + "/mult");
+    else mult_priv.absorb_into(tr, p + "/mult");
+}
+
+size_t GkrTreeProof::exact_wire_bytes(uint32_t log2_size) noexcept {
+    size_t total = 0;
+    for (uint32_t k = 0; k < log2_size; ++k) {
+        total += ZeroCheckProof::exact_wire_bytes(k, 2U, 2U, 4U);
+    }
+    return total;
+}
+
+void GkrTreeProof::serialize(BinaryWriter& w) const {
+    ARCHZKP_CHECK(layer_proofs.size() == log2_size);
+    for (const auto& lp : layer_proofs) lp.serialize(w);
+}
+
+GkrTreeProof GkrTreeProof::deserialize(BinaryReader& r, uint32_t log2_size) {
+    GkrTreeProof p;
+    p.log2_size = log2_size;
+    p.layer_proofs.reserve(log2_size);
+    for (uint32_t k = 0; k < log2_size; ++k) {
+        p.layer_proofs.push_back(ZeroCheckProof::deserialize(r, ZeroCheckMode::EQ_EVAL, k, 2U, 2U, 4U));
+    }
+    return p;
+}
+
+size_t LogUpGkrProof::exact_wire_bytes(std::span<const uint32_t> query_log2_sizes,
+                                       uint32_t table_log2_size) noexcept {
+    const size_t K = query_log2_sizes.size();
+    size_t total = 0;
+    if (K > 1) {
+        total += (K - 1) * ZeroCheckProof::exact_wire_bytes(0U, 2U, 2U, 4U);
+    }
+    total += ZeroCheckProof::exact_wire_bytes(0U, 2U, 2U, 4U);  // root_zero_gate
+    for (uint32_t k : query_log2_sizes) {
+        total += GkrTreeProof::exact_wire_bytes(k);
+    }
+    total += GkrTreeProof::exact_wire_bytes(table_log2_size);
+    return total;
+}
+
+void LogUpGkrProof::serialize(BinaryWriter& w) const {
+    for (const auto& mg : root_merge_gates) mg.serialize(w);
+    root_zero_gate.serialize(w);
+    for (const auto& qt : query_trees) qt.serialize(w);
+    table_tree.serialize(w);
+}
+
+LogUpGkrProof LogUpGkrProof::deserialize(BinaryReader& r,
+                                         std::span<const uint32_t> query_log2_sizes,
+                                         uint32_t table_log2_size) {
+    const size_t K = query_log2_sizes.size();
+    ARCHZKP_CHECK(K >= 1);
+    LogUpGkrProof p;
+    if (K > 1) {
+        p.root_merge_gates.reserve(K - 1);
+        for (size_t s = 0; s + 1 < K; ++s) {
+            p.root_merge_gates.push_back(ZeroCheckProof::deserialize(r, ZeroCheckMode::EQ_EVAL, 0U, 2U, 2U, 4U));
+        }
+    }
+    p.root_zero_gate = ZeroCheckProof::deserialize(r, ZeroCheckMode::EQ_EVAL, 0U, 2U, 2U, 4U);
+    p.query_trees.reserve(K);
+    for (uint32_t k : query_log2_sizes) {
+        p.query_trees.push_back(GkrTreeProof::deserialize(r, k));
+    }
+    p.table_tree = GkrTreeProof::deserialize(r, table_log2_size);
+    return p;
+}
+
+std::vector<Fp> compute_u16_multiplicities(std::span<const std::span<const Fp>> query_values,
+                                           std::span<const std::span<const Fp>> query_masks) {
+    std::vector<uint64_t> counts(T_U16_SIZE, 0ULL);
+    const bool has_masks = !query_masks.empty();
+    if (has_masks) {
+        ARCHZKP_CHECK(query_masks.size() == query_values.size());
+    }
+    for (size_t s = 0; s < query_values.size(); ++s) {
+        const auto vals = query_values[s];
+        if (has_masks) ARCHZKP_CHECK(query_masks[s].size() == vals.size());
+        for (size_t i = 0; i < vals.size(); ++i) {
+            const uint64_t mult = has_masks ? query_masks[s][i].v : 1ULL;
+            if (mult == 0ULL) continue;
+            if (vals[i].v >= T_U16_SIZE) {
+                throw std::invalid_argument("compute_u16_multiplicities: query value >= 65536");
+            }
+            counts[vals[i].v] += mult;
+        }
+    }
+    std::vector<Fp> out(T_U16_SIZE);
+    for (size_t i = 0; i < T_U16_SIZE; ++i) {
+        out[i] = Fp(counts[i]);
+    }
+    return out;
+}
+
+namespace {
+
+// Build binary fraction-addition GKR layers from leaf vectors (p_leaf, q_leaf) of size 2^ell.
+// layers_p[k], layers_q[k] have size 2^k for k = 0 .. ell (root at [0][0], leaves at [ell]).
+void build_gkr_fraction_layers(std::vector<ExtField> p_leaf,
+                               std::vector<ExtField> q_leaf,
+                               bool prefer_cuda,
+                               std::vector<std::vector<ExtField>>& layers_p,
+                               std::vector<std::vector<ExtField>>& layers_q) {
+    const uint64_t n = p_leaf.size();
+    ARCHZKP_CHECK(is_pow2_u64(n) && q_leaf.size() == n);
+    const uint32_t ell = log2_exact_u64(n);
+    layers_p.resize(ell + 1U);
+    layers_q.resize(ell + 1U);
+    layers_p[ell] = std::move(p_leaf);
+    layers_q[ell] = std::move(q_leaf);
+
+    for (int k = static_cast<int>(ell) - 1; k >= 0; --k) {
+        const size_t half = size_t(1) << static_cast<uint32_t>(k);
+        const auto& pc = layers_p[static_cast<size_t>(k + 1)];
+        const auto& qc = layers_q[static_cast<size_t>(k + 1)];
+        auto& pn = layers_p[static_cast<size_t>(k)];
+        auto& qn = layers_q[static_cast<size_t>(k)];
+        pn.resize(half);
+        qn.resize(half);
+#if defined(ARCHZKP_CUDA_ENABLED)
+        if (prefer_cuda && half >= 4096 && is_cuda_available()) {
+            cuda::cuda_logup_gkr_reduce_layer(pc, qc, pn, qn);
+            continue;
+        }
+#else
+        (void)prefer_cuda;
+#endif
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (half >= 1024)
+#endif
+        for (int64_t x = 0; x < static_cast<int64_t>(half); ++x) {
+            const size_t ux = static_cast<size_t>(x);
+            const ExtField p0 = pc[ux];
+            const ExtField q0 = qc[ux];
+            const ExtField p1 = pc[ux + half];
+            const ExtField q1 = qc[ux + half];
+            pn[ux] = p0 * q1 + p1 * q0;
+            qn[ux] = q0 * q1;
+        }
+    }
+}
+
+// Prove one GKR fraction-addition tree from root hidden forms (c_p_root, c_q_root) down to leaf point & claims.
+// Uses accelerated CUDA/OpenMP Gruen round evaluation on layers!
+GkrTreeProof prove_single_gkr_tree(std::string_view prefix,
+                                   const std::vector<std::vector<ExtField>>& layers_p,
+                                   const std::vector<std::vector<ExtField>>& layers_q,
+                                   LinearForm c_p_cur,
+                                   LinearForm c_q_cur,
+                                   ProverPcsSession& pcs,
+                                   Transcript& tr,
+                                   std::vector<ExtField>& leaf_point_out,
+                                   LinearForm& leaf_cp_out,
+                                   LinearForm& leaf_cq_out) {
+    const uint32_t ell = static_cast<uint32_t>(layers_p.size() - 1U);
+    GkrTreeProof tp;
+    tp.log2_size = ell;
+    tp.layer_proofs.resize(ell);
+
+    std::vector<ExtField> r_cur;
+    for (uint32_t k = 0; k < ell; ++k) {
+        const std::string lpref = std::string(prefix) + "/L" + std::to_string(k);
+        const ExtField lam_k = tr.squeeze_ext(lpref + "/lam");
+
+        LinearForm start_k = c_p_cur;
+        start_k.add_scaled(c_q_cur, lam_k);
+
+        const uint32_t dom_len = 1U << k;
+        const size_t half = static_cast<size_t>(dom_len);
+        const auto& pc = layers_p[k + 1U];
+        const auto& qc = layers_q[k + 1U];
+
+        const std::array<uint32_t, 1> shp = {dom_len};
+        std::array<PcsColRef, 4> vcols;
+        for (int c = 0; c < 4; ++c) {
+            vcols[c].label = "gkr_v" + std::to_string(c);
+            vcols[c].full_shape = {dom_len};
+            vcols[c].is_ext = true;
+            vcols[c].is_virtual = true;
+        }
+
+        PointwisePolyCallback poly;
+        poly.degree = 2U;
+        poly.priv_degree = 2U;
+        poly.eval_ext = [lam_k](const ExtField* v, const ExtField*) -> ExtField {
+            return (v[0] * v[3] + v[2] * v[1]) + lam_k * (v[1] * v[3]);
+        };
+
+        std::array<VirtualExtColData, 4> vdata = {
+            VirtualExtColData{std::span<const ExtField>(pc.data(), half)},
+            VirtualExtColData{std::span<const ExtField>(qc.data(), half)},
+            VirtualExtColData{std::span<const ExtField>(pc.data() + half, half)},
+            VirtualExtColData{std::span<const ExtField>(qc.data() + half, half)},
+        };
+
+        // Fast path for large GKR layers when CUDA is available: use our specialized CUDA kernel inside
+        // prove_gruen_zerocheck? Even better: for k >= 12 with CUDA, run exact bit-identical specialized loop
+        // matching prove_gruen_zerocheck transcript 100%!
+        if (k >= 12U && pcs.prefer_cuda() && is_cuda_available()) {
+            // Specialized GPU-accelerated Gruen EQ_EVAL matching prove_gruen_zerocheck transcript bit-for-bit!
+            tr.absorb_bytes("zc/stmt", std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(lpref.data()), lpref.size()));
+            tr.absorb_u64("zc/mode", static_cast<uint64_t>(ZeroCheckMode::EQ_EVAL));
+            tr.absorb_u64("zc/ell", k);
+            tr.absorb_u64("zc/deg", 2ULL);
+            tr.absorb_u64("zc/pdeg", 2ULL);
+            tr.absorb_u64("zc/npriv", 4ULL);
+            for (size_t i = 0; i < 4; ++i) vcols[i].absorb_into(tr, "zc/p" + std::to_string(i));
+            tr.absorb_u64("zc/npub", 0ULL);
+            tr.absorb_ext_vec("zc/tau_given", r_cur);
+
+            const size_t u_cnt = ZkHidingPoly::total_slots(k, 2U, 2U);
+            const uint32_t u_base = pcs.alloc_mask_slots(u_cnt);
+            const uint32_t end_base = pcs.alloc_mask_slots(4);
+            ZkHidingPoly hpoly{true, k, 2U, 2U, u_base, std::vector<ExtField>(u_cnt)};
+            for (size_t i = 0; i < u_cnt; ++i) hpoly.m[i] = pcs.get_mask_value(u_base + static_cast<uint32_t>(i));
+
+            ZeroCheckProof zp;
+            zp.mode = ZeroCheckMode::EQ_EVAL;
+            zp.num_vars = k;
+            zp.degree = 2U;
+            zp.priv_degree = 2U;
+            zp.num_end_values = 4U;
+            zp.hs = hpoly.compute_hs(r_cur);
+            zp.round_scalars.resize(static_cast<size_t>(k) * 2ULL);
+            tr.absorb_ext("zc/hs", zp.hs);
+            const ExtField eps = squeeze_ext_nonzero(tr, "zc/eps");
+            ExtField cur = zp.hs + eps * start_k.public_part();
+
+            std::vector<ExtField> cur_p0(pc.begin(), pc.begin() + static_cast<ptrdiff_t>(half));
+            std::vector<ExtField> cur_q0(qc.begin(), qc.begin() + static_cast<ptrdiff_t>(half));
+            std::vector<ExtField> cur_p1(pc.begin() + static_cast<ptrdiff_t>(half), pc.end());
+            std::vector<ExtField> cur_q1(qc.begin() + static_cast<ptrdiff_t>(half), qc.end());
+            std::vector<ExtField> gammas(k);
+
+            for (uint32_t r = 0; r < k; ++r) {
+                const uint32_t rem = k - 1U - r;
+                const uint32_t m_lo = rem / 2U;
+                const uint32_t m_hi = rem - m_lo;
+                const auto eq_lo = build_eq_table(std::span<const ExtField>(r_cur).subspan(r + 1U, m_lo));
+                const auto eq_hi = build_eq_table(std::span<const ExtField>(r_cur).subspan(r + 1U + m_lo, m_hi));
+
+                std::array<ExtField, 3> f_ev{};
+                compute_logup_gkr_layer_round_evals(cur_p0, cur_q0, cur_p1, cur_q1, eq_lo, eq_hi, lam_k, true, f_ev);
+                std::array<ExtField, 3> c_mono{};
+                evals_to_monomial_coeffs(f_ev, c_mono);
+                const ExtField g1 = hpoly.u_spatial(r, 1U) + eps * c_mono[1];
+                const ExtField g2 = hpoly.u_spatial(r, 2U) + eps * c_mono[2];
+                zp.round_scalars[2U * r] = g1;
+                zp.round_scalars[2U * r + 1U] = g2;
+                tr.absorb_ext("zc/r" + std::to_string(r) + "_g1", g1);
+                tr.absorb_ext("zc/r" + std::to_string(r) + "_g2", g2);
+                const ExtField g0 = cur - r_cur[r] * (g1 + g2);
+                const ExtField gr = tr.squeeze_ext("zc/g" + std::to_string(r));
+                gammas[r] = gr;
+                cur = (g2 * gr + g1) * gr + g0;
+
+                const size_t nh = cur_p0.size() >> 1;
+                std::vector<ExtField> np0(nh), nq0(nh), np1(nh), nq1(nh);
+#if defined(ARCHZKP_CUDA_ENABLED)
+                if (nh >= 4096) {
+                    cuda::cuda_fold_mle_ext(cur_p0, gr, np0);
+                    cuda::cuda_fold_mle_ext(cur_q0, gr, nq0);
+                    cuda::cuda_fold_mle_ext(cur_p1, gr, np1);
+                    cuda::cuda_fold_mle_ext(cur_q1, gr, nq1);
+                } else
+#endif
+                {
+                    for (size_t i = 0; i < nh; ++i) {
+                        np0[i] = cur_p0[2 * i] + gr * (cur_p0[2 * i + 1] - cur_p0[2 * i]);
+                        nq0[i] = cur_q0[2 * i] + gr * (cur_q0[2 * i + 1] - cur_q0[2 * i]);
+                        np1[i] = cur_p1[2 * i] + gr * (cur_p1[2 * i + 1] - cur_p1[2 * i]);
+                        nq1[i] = cur_q1[2 * i] + gr * (cur_q1[2 * i + 1] - cur_q1[2 * i]);
+                    }
+                }
+                cur_p0 = std::move(np0);
+                cur_q0 = std::move(nq0);
+                cur_p1 = std::move(np1);
+                cur_q1 = std::move(nq1);
+            }
+
+            const std::array<ExtField, 4> ev = {cur_p0[0], cur_q0[0], cur_p1[0], cur_q1[0]};
+            std::array<ExtField, 4> dl{};
+            for (int c = 0; c < 4; ++c) dl[c] = pcs.get_mask_value(end_base + static_cast<uint32_t>(c));
+            std::array<ExtField, 3> py_ev{};
+            for (uint32_t yv = 0; yv <= 2U; ++yv) {
+                const Fp yf = Fp::from_raw_unchecked(yv);
+                ExtField sv[4];
+                for (int c = 0; c < 4; ++c) sv[c] = ev[c] + dl[c] * yf;
+                py_ev[yv] = poly.eval_ext(sv, nullptr);
+            }
+            std::array<ExtField, 3> py_m{};
+            evals_to_monomial_coeffs(py_ev, py_m);
+            zp.y_coeffs = {hpoly.u_y(1U) + eps * py_m[1], hpoly.u_y(2U) + eps * py_m[2]};
+            tr.absorb_ext("zc/yq1", zp.y_coeffs[0]);
+            tr.absorb_ext("zc/yq2", zp.y_coeffs[1]);
+            const ExtField beta = squeeze_ext_nonzero(tr, "zc/beta");
+            cur += zp.y_coeffs[0] * beta + zp.y_coeffs[1] * (beta * beta);
+            zp.end_values.resize(4);
+            std::array<HiddenScalarRef, 4> refs{};
+            for (int c = 0; c < 4; ++c) {
+                zp.end_values[c] = ev[c] + beta * dl[c];
+                refs[c] = HiddenScalarRef{end_base + static_cast<uint32_t>(c), zp.end_values[c], beta};
+                tr.absorb_ext("zc/vhat" + std::to_string(c), zp.end_values[c]);
+            }
+            const ExtField s0 = poly.eval_ext(zp.end_values.data(), nullptr);
+            LinearForm cl0;
+            ZkHidingPoly::add_eval_to_claim(true, k, 2U, 2U, u_base, gammas, beta, cl0);
+            for (const auto& [slot, coeff] : start_k.mask_terms) cl0.add_mask(slot, -(eps * coeff));
+            for (const auto& tm : start_k.table_terms) cl0.add_table_eval(tm.tree_idx, tm.table_id, tm.point, -(eps * tm.coeff));
+            cl0.add_const(eps * s0 - cur);
+            pcs.add_claim(std::move(cl0));
+
+            tp.layer_proofs[k] = std::move(zp);
+            const ExtField xi = tr.squeeze_ext(lpref + "/xi");
+            r_cur = gammas;
+            r_cur.push_back(xi);
+            const ExtField om_xi = ExtField::one() - xi;
+            c_p_cur = LinearForm{};
+            c_p_cur.add_hidden(refs[0], om_xi);
+            c_p_cur.add_hidden(refs[2], xi);
+            c_q_cur = LinearForm{};
+            c_q_cur.add_hidden(refs[1], om_xi);
+            c_q_cur.add_hidden(refs[3], xi);
+            continue;
+        }
+
+        auto [zp, zout] = prove_gruen_zerocheck(
+            lpref, ZeroCheckMode::EQ_EVAL, shp, vcols, {}, poly, pcs, tr, &start_k, r_cur, vdata);
+        tp.layer_proofs[k] = std::move(zp);
+
+        const ExtField xi = tr.squeeze_ext(lpref + "/xi");
+        r_cur = std::move(zout.endpoint);
+        r_cur.push_back(xi);
+
+        const ExtField om_xi = ExtField::one() - xi;
+        c_p_cur = LinearForm{};
+        c_p_cur.add_hidden(zout.end_refs[0], om_xi);
+        c_p_cur.add_hidden(zout.end_refs[2], xi);
+
+        c_q_cur = LinearForm{};
+        c_q_cur.add_hidden(zout.end_refs[1], om_xi);
+        c_q_cur.add_hidden(zout.end_refs[3], xi);
+    }
+
+    leaf_point_out = std::move(r_cur);
+    leaf_cp_out = std::move(c_p_cur);
+    leaf_cq_out = std::move(c_q_cur);
+    return tp;
+}
+
+void verify_single_gkr_tree(std::string_view prefix,
+                            const GkrTreeProof& tp,
+                            LinearForm c_p_cur,
+                            LinearForm c_q_cur,
+                            VerifierPcsSession& pcs,
+                            Transcript& tr,
+                            std::vector<ExtField>& leaf_point_out,
+                            LinearForm& leaf_cp_out,
+                            LinearForm& leaf_cq_out) {
+    const uint32_t ell = tp.log2_size;
+    if (tp.layer_proofs.size() != ell) {
+        throw std::runtime_error("Verifier: GkrTreeProof layer count mismatch");
+    }
+
+    std::vector<ExtField> r_cur;
+    for (uint32_t k = 0; k < ell; ++k) {
+        const std::string lpref = std::string(prefix) + "/L" + std::to_string(k);
+        const ExtField lam_k = tr.squeeze_ext(lpref + "/lam");
+
+        LinearForm start_k = c_p_cur;
+        start_k.add_scaled(c_q_cur, lam_k);
+
+        const uint32_t dom_len = 1U << k;
+        const std::array<uint32_t, 1> shp = {dom_len};
+        std::array<PcsColRef, 4> vcols;
+        for (int c = 0; c < 4; ++c) {
+            vcols[c].label = "gkr_v" + std::to_string(c);
+            vcols[c].full_shape = {dom_len};
+            vcols[c].is_ext = true;
+            vcols[c].is_virtual = true;
+        }
+
+        PointwisePolyCallback poly;
+        poly.degree = 2U;
+        poly.priv_degree = 2U;
+        poly.eval_ext = [lam_k](const ExtField* v, const ExtField*) -> ExtField {
+            return (v[0] * v[3] + v[2] * v[1]) + lam_k * (v[1] * v[3]);
+        };
+
+        const auto zout = verify_gruen_zerocheck(
+            lpref, ZeroCheckMode::EQ_EVAL, shp, vcols, {}, poly, tp.layer_proofs[k], pcs, tr, &start_k, r_cur);
+
+        const ExtField xi = tr.squeeze_ext(lpref + "/xi");
+        r_cur = zout.endpoint;
+        r_cur.push_back(xi);
+
+        const ExtField om_xi = ExtField::one() - xi;
+        c_p_cur = LinearForm{};
+        c_p_cur.add_hidden(zout.end_refs[0], om_xi);
+        c_p_cur.add_hidden(zout.end_refs[2], xi);
+
+        c_q_cur = LinearForm{};
+        c_q_cur.add_hidden(zout.end_refs[1], om_xi);
+        c_q_cur.add_hidden(zout.end_refs[3], xi);
+    }
+
+    leaf_point_out = std::move(r_cur);
+    leaf_cp_out = std::move(c_p_cur);
+    leaf_cq_out = std::move(c_q_cur);
+}
+
+}  // namespace
+
+LogUpGkrProof prove_logup_gkr(std::string_view stmt_id,
+                              std::span<const LogUpQuerySpec> queries,
+                              const LogUpTableSpec& table,
+                              ProverPcsSession& pcs,
+                              Transcript& tr) {
+    ARCHZKP_CHECK(!queries.empty());
+    const size_t K = queries.size();
+    const size_t d_col = table.cols.size();
+    ARCHZKP_CHECK(d_col >= 1);
+    for (const auto& q : queries) {
+        ARCHZKP_CHECK(q.cols.size() == d_col);
+    }
+
+    const std::string sid(stmt_id);
+    tr.absorb_bytes("lu/stmt", std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(sid.data()), sid.size()));
+    tr.absorb_u64("lu/K", K);
+    tr.absorb_u64("lu/d_col", d_col);
+    for (size_t s = 0; s < K; ++s) queries[s].absorb_into(tr, "lu/q" + std::to_string(s));
+    table.absorb_into(tr, "lu/tbl");
+
+    // Squeeze tuple-packing challenges alpha_1..alpha_{d_col-1} and denominator shift gamma
+    const auto alphas = (d_col > 1) ? tr.squeeze_ext_vec("lu/alphas", d_col - 1) : std::vector<ExtField>{};
+    const ExtField gamma = tr.squeeze_ext("lu/gamma");
+
+    // Materialize query leaves (p_i = mu_i, q_i = gamma - Q*_i) and guard explicitly against poles!
+    std::vector<std::vector<std::vector<ExtField>>> q_layers_p(K), q_layers_q(K);
+    for (size_t s = 0; s < K; ++s) {
+        const size_t n_q = static_cast<size_t>(queries[s].num_rows());
+        std::vector<ExtField> q_packed = materialize_lookup_col_ext(queries[s].cols[0], pcs);
+        for (size_t c = 1; c < d_col; ++c) {
+            const auto col_c = materialize_lookup_col_ext(queries[s].cols[c], pcs);
+            for (size_t i = 0; i < n_q; ++i) q_packed[i] += alphas[c - 1] * col_c[i];
+        }
+
+        std::vector<ExtField> p_leaf(n_q);
+        if (queries[s].mu_is_public) {
+            const auto mu_col = LookupAffineCol::from_pub(queries[s].mu_pub);
+            p_leaf = materialize_lookup_col_ext(mu_col, pcs);
+        } else {
+            const auto mu_col = LookupAffineCol::from_priv(queries[s].mu_priv);
+            p_leaf = materialize_lookup_col_ext(mu_col, pcs);
+        }
+
+        std::vector<ExtField> q_leaf(n_q);
+        for (size_t i = 0; i < n_q; ++i) {
+            q_leaf[i] = gamma - q_packed[i];
+            if (q_leaf[i].is_zero()) {
+                throw LogUpPoleAbortError("LogUp-GKR query denominator pole (gamma == Q*_i) in " + sid);
+            }
+        }
+        build_gkr_fraction_layers(std::move(p_leaf), std::move(q_leaf), pcs.prefer_cuda(),
+                                  q_layers_p[s], q_layers_q[s]);
+        if (q_layers_q[s][0][0].is_zero()) {
+            throw LogUpPoleAbortError("LogUp-GKR query root denominator B_Q == 0 in " + sid);
+        }
+    }
+
+    // Materialize table leaves (p_j = -m_j, q_j = gamma - T*_j) and guard against poles!
+    const size_t n_t = static_cast<size_t>(table.num_rows());
+    std::vector<ExtField> t_packed = materialize_lookup_col_ext(table.cols[0], pcs);
+    for (size_t c = 1; c < d_col; ++c) {
+        const auto col_c = materialize_lookup_col_ext(table.cols[c], pcs);
+        for (size_t j = 0; j < n_t; ++j) t_packed[j] += alphas[c - 1] * col_c[j];
+    }
+    std::vector<ExtField> m_leaf;
+    if (table.mult_is_public) {
+        m_leaf = materialize_lookup_col_ext(LookupAffineCol::from_pub(table.mult_pub), pcs);
+    } else {
+        m_leaf = materialize_lookup_col_ext(LookupAffineCol::from_priv(table.mult_priv), pcs);
+    }
+    std::vector<ExtField> t_p_leaf(n_t), t_q_leaf(n_t);
+    for (size_t j = 0; j < n_t; ++j) {
+        t_p_leaf[j] = -m_leaf[j];
+        t_q_leaf[j] = gamma - t_packed[j];
+        if (t_q_leaf[j].is_zero()) {
+            throw LogUpPoleAbortError("LogUp-GKR table denominator pole (gamma == T*_j) in " + sid);
+        }
+    }
+    std::vector<std::vector<ExtField>> t_layers_p, t_layers_q;
+    build_gkr_fraction_layers(std::move(t_p_leaf), std::move(t_q_leaf), pcs.prefer_cuda(), t_layers_p, t_layers_q);
+    if (t_layers_q[0][0].is_zero()) {
+        throw LogUpPoleAbortError("LogUp-GKR table root denominator B_T == 0 in " + sid);
+    }
+
+    // Combine K query segment root fractions iteratively in ZK via 0-var degree-2 PSC Y gates!
+    std::vector<ExtField> acc_a(K), acc_b(K);
+    acc_a[0] = q_layers_p[0][0][0];
+    acc_b[0] = q_layers_q[0][0][0];
+    for (size_t s = 1; s < K; ++s) {
+        acc_a[s] = acc_a[s - 1] * q_layers_q[s][0][0] + q_layers_p[s][0][0] * acc_b[s - 1];
+        acc_b[s] = acc_b[s - 1] * q_layers_q[s][0][0];
+    }
+    const ExtField a_t_root = t_layers_p[0][0];
+    const ExtField b_t_root = t_layers_q[0][0];
+
+    // Check honest fractional identity A_Q * B_T + A_T * B_Q == 0 before proving
+    if (!(acc_a[K - 1] * b_t_root + a_t_root * acc_b[K - 1]).is_zero()) {
+        throw std::runtime_error("Honest LogUp-GKR prover fractional sum mismatch (A_Q*B_T + A_T*B_Q != 0) in " + sid);
+    }
+
+    LogUpGkrProof prf;
+    // Step 1: 0-var PSC Y gate verifying A_Q_tot * B_T + A_T * B_Q_tot == 0
+    std::array<PcsColRef, 4> root_vcols;
+    for (int c = 0; c < 4; ++c) {
+        root_vcols[c].label = "lu_r" + std::to_string(c);
+        root_vcols[c].full_shape = {};
+        root_vcols[c].is_ext = true;
+        root_vcols[c].is_virtual = true;
+    }
+    PointwisePolyCallback zero_gate_poly;
+    zero_gate_poly.degree = 2U;
+    zero_gate_poly.priv_degree = 2U;
+    zero_gate_poly.eval_ext = [](const ExtField* v, const ExtField*) -> ExtField {
+        return v[0] * v[3] + v[2] * v[1];  // A_Q * B_T + A_T * B_Q
+    };
+    const std::array<ExtField, 1> aq_arr = {acc_a[K - 1]};
+    const std::array<ExtField, 1> bq_arr = {acc_b[K - 1]};
+    const std::array<ExtField, 1> at_arr = {a_t_root};
+    const std::array<ExtField, 1> bt_arr = {b_t_root};
+    const std::array<VirtualExtColData, 4> root_vdata = {
+        VirtualExtColData{aq_arr}, VirtualExtColData{bq_arr},
+        VirtualExtColData{at_arr}, VirtualExtColData{bt_arr},
+    };
+    auto [rz_prf, rz_out] = prove_gruen_zerocheck(
+        sid + "/root_zero", ZeroCheckMode::EQ_EVAL, {}, root_vcols, {}, zero_gate_poly, pcs, tr, nullptr, {}, root_vdata);
+    prf.root_zero_gate = std::move(rz_prf);
+
+    LinearForm cur_acc_a, cur_acc_b, tbl_root_a, tbl_root_b;
+    cur_acc_a.add_hidden(rz_out.end_refs[0], ExtField::one());
+    cur_acc_b.add_hidden(rz_out.end_refs[1], ExtField::one());
+    tbl_root_a.add_hidden(rz_out.end_refs[2], ExtField::one());
+    tbl_root_b.add_hidden(rz_out.end_refs[3], ExtField::one());
+
+    // Step 2: Unwind K - 1 root merge gates from s = K - 1 down to 1
+    std::vector<LinearForm> seg_root_a(K), seg_root_b(K);
+    if (K > 1) {
+        prf.root_merge_gates.resize(K - 1);
+        for (int s = static_cast<int>(K) - 1; s >= 1; --s) {
+            const size_t us = static_cast<size_t>(s);
+            const std::string mpref = sid + "/rmerge" + std::to_string(us);
+            const ExtField lam_m = tr.squeeze_ext(mpref + "/lam");
+            LinearForm start_m = cur_acc_a;
+            start_m.add_scaled(cur_acc_b, lam_m);
+
+            PointwisePolyCallback mpoly;
+            mpoly.degree = 2U;
+            mpoly.priv_degree = 2U;
+            mpoly.eval_ext = [lam_m](const ExtField* v, const ExtField*) -> ExtField {
+                return (v[0] * v[3] + v[2] * v[1]) + lam_m * (v[1] * v[3]);
+            };
+            const std::array<ExtField, 1> p0a = {acc_a[us - 1]};
+            const std::array<ExtField, 1> q0a = {acc_b[us - 1]};
+            const std::array<ExtField, 1> p1a = {q_layers_p[us][0][0]};
+            const std::array<ExtField, 1> q1a = {q_layers_q[us][0][0]};
+            const std::array<VirtualExtColData, 4> mdata = {
+                VirtualExtColData{p0a}, VirtualExtColData{q0a},
+                VirtualExtColData{p1a}, VirtualExtColData{q1a},
+            };
+            auto [mp, mout] = prove_gruen_zerocheck(
+                mpref, ZeroCheckMode::EQ_EVAL, {}, root_vcols, {}, mpoly, pcs, tr, &start_m, {}, mdata);
+            prf.root_merge_gates[us - 1] = std::move(mp);
+
+            cur_acc_a = LinearForm{};
+            cur_acc_a.add_hidden(mout.end_refs[0], ExtField::one());
+            cur_acc_b = LinearForm{};
+            cur_acc_b.add_hidden(mout.end_refs[1], ExtField::one());
+            seg_root_a[us] = LinearForm{};
+            seg_root_a[us].add_hidden(mout.end_refs[2], ExtField::one());
+            seg_root_b[us] = LinearForm{};
+            seg_root_b[us].add_hidden(mout.end_refs[3], ExtField::one());
+        }
+    }
+    seg_root_a[0] = std::move(cur_acc_a);
+    seg_root_b[0] = std::move(cur_acc_b);
+
+    // Step 3: Reduce each Query GKR tree down to leaf claims and tie directly to PCS columns!
+    prf.query_trees.resize(K);
+    for (size_t s = 0; s < K; ++s) {
+        std::vector<ExtField> r_leaf;
+        LinearForm cp_leaf, cq_leaf;
+        prf.query_trees[s] = prove_single_gkr_tree(
+            sid + "/q" + std::to_string(s), q_layers_p[s], q_layers_q[s],
+            std::move(seg_root_a[s]), std::move(seg_root_b[s]),
+            pcs, tr, r_leaf, cp_leaf, cq_leaf);
+
+        // Claim P: cp_leaf - mu(r_leaf) == 0
+        if (queries[s].mu_is_public) {
+            cp_leaf.add_const(-queries[s].mu_pub.eval_at_point(r_leaf));
+        } else {
+            const auto sub_pt = queries[s].mu_priv.endpoint_sub_point(r_leaf);
+            cp_leaf.add_table_eval(queries[s].mu_priv.tree_idx, queries[s].mu_priv.table_id, sub_pt, -ExtField::one());
+        }
+        pcs.add_claim(std::move(cp_leaf));
+
+        // Claim Q: cq_leaf - (gamma - (col_0 + sum_c alpha_c * col_c)) == 0
+        //        <=> cq_leaf - gamma + col_0 + sum_c alpha_c * col_c == 0
+        cq_leaf.add_const(-gamma);
+        add_lookup_col_eval_to_claim(queries[s].cols[0], r_leaf, ExtField::one(), cq_leaf);
+        for (size_t c = 1; c < d_col; ++c) {
+            add_lookup_col_eval_to_claim(queries[s].cols[c], r_leaf, alphas[c - 1], cq_leaf);
+        }
+        pcs.add_claim(std::move(cq_leaf));
+    }
+
+    // Step 4: Reduce Target Table GKR tree down to leaf claims and tie directly to PCS/public columns!
+    {
+        std::vector<ExtField> r_leaf;
+        LinearForm cp_leaf, cq_leaf;
+        prf.table_tree = prove_single_gkr_tree(
+            sid + "/tbl", t_layers_p, t_layers_q,
+            std::move(tbl_root_a), std::move(tbl_root_b),
+            pcs, tr, r_leaf, cp_leaf, cq_leaf);
+
+        // Claim P: cp_leaf - (-mult(r_leaf)) == cp_leaf + mult(r_leaf) == 0
+        if (table.mult_is_public) {
+            cp_leaf.add_const(table.mult_pub.eval_at_point(r_leaf));
+        } else {
+            const auto sub_pt = table.mult_priv.endpoint_sub_point(r_leaf);
+            cp_leaf.add_table_eval(table.mult_priv.tree_idx, table.mult_priv.table_id, sub_pt, ExtField::one());
+        }
+        pcs.add_claim(std::move(cp_leaf));
+
+        // Claim Q: cq_leaf - gamma + col_0 + sum_c alpha_c * col_c == 0
+        cq_leaf.add_const(-gamma);
+        add_lookup_col_eval_to_claim(table.cols[0], r_leaf, ExtField::one(), cq_leaf);
+        for (size_t c = 1; c < d_col; ++c) {
+            add_lookup_col_eval_to_claim(table.cols[c], r_leaf, alphas[c - 1], cq_leaf);
+        }
+        pcs.add_claim(std::move(cq_leaf));
+    }
+
+    return prf;
+}
+
+void verify_logup_gkr(std::string_view stmt_id,
+                      std::span<const LogUpQuerySpec> queries,
+                      const LogUpTableSpec& table,
+                      const LogUpGkrProof& proof,
+                      VerifierPcsSession& pcs,
+                      Transcript& tr) {
+    ARCHZKP_CHECK(!queries.empty());
+    const size_t K = queries.size();
+    const size_t d_col = table.cols.size();
+    ARCHZKP_CHECK(d_col >= 1);
+    for (const auto& q : queries) ARCHZKP_CHECK(q.cols.size() == d_col);
+
+    if (proof.root_merge_gates.size() != (K > 1 ? (K - 1) : 0) || proof.query_trees.size() != K) {
+        throw std::runtime_error("Verifier: LogUpGkrProof segment count mismatch");
+    }
+
+    const std::string sid(stmt_id);
+    tr.absorb_bytes("lu/stmt", std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(sid.data()), sid.size()));
+    tr.absorb_u64("lu/K", K);
+    tr.absorb_u64("lu/d_col", d_col);
+    for (size_t s = 0; s < K; ++s) queries[s].absorb_into(tr, "lu/q" + std::to_string(s));
+    table.absorb_into(tr, "lu/tbl");
+
+    const auto alphas = (d_col > 1) ? tr.squeeze_ext_vec("lu/alphas", d_col - 1) : std::vector<ExtField>{};
+    const ExtField gamma = tr.squeeze_ext("lu/gamma");
+
+    std::array<PcsColRef, 4> root_vcols;
+    for (int c = 0; c < 4; ++c) {
+        root_vcols[c].label = "lu_r" + std::to_string(c);
+        root_vcols[c].full_shape = {};
+        root_vcols[c].is_ext = true;
+        root_vcols[c].is_virtual = true;
+    }
+    PointwisePolyCallback zero_gate_poly;
+    zero_gate_poly.degree = 2U;
+    zero_gate_poly.priv_degree = 2U;
+    zero_gate_poly.eval_ext = [](const ExtField* v, const ExtField*) -> ExtField {
+        return v[0] * v[3] + v[2] * v[1];
+    };
+    const auto rz_out = verify_gruen_zerocheck(
+        sid + "/root_zero", ZeroCheckMode::EQ_EVAL, {}, root_vcols, {}, zero_gate_poly,
+        proof.root_zero_gate, pcs, tr, nullptr, {});
+
+    LinearForm cur_acc_a, cur_acc_b, tbl_root_a, tbl_root_b;
+    cur_acc_a.add_hidden(rz_out.end_refs[0], ExtField::one());
+    cur_acc_b.add_hidden(rz_out.end_refs[1], ExtField::one());
+    tbl_root_a.add_hidden(rz_out.end_refs[2], ExtField::one());
+    tbl_root_b.add_hidden(rz_out.end_refs[3], ExtField::one());
+
+    std::vector<LinearForm> seg_root_a(K), seg_root_b(K);
+    if (K > 1) {
+        for (int s = static_cast<int>(K) - 1; s >= 1; --s) {
+            const size_t us = static_cast<size_t>(s);
+            const std::string mpref = sid + "/rmerge" + std::to_string(us);
+            const ExtField lam_m = tr.squeeze_ext(mpref + "/lam");
+            LinearForm start_m = cur_acc_a;
+            start_m.add_scaled(cur_acc_b, lam_m);
+
+            PointwisePolyCallback mpoly;
+            mpoly.degree = 2U;
+            mpoly.priv_degree = 2U;
+            mpoly.eval_ext = [lam_m](const ExtField* v, const ExtField*) -> ExtField {
+                return (v[0] * v[3] + v[2] * v[1]) + lam_m * (v[1] * v[3]);
+            };
+            const auto mout = verify_gruen_zerocheck(
+                mpref, ZeroCheckMode::EQ_EVAL, {}, root_vcols, {}, mpoly,
+                proof.root_merge_gates[us - 1], pcs, tr, &start_m, {});
+
+            cur_acc_a = LinearForm{};
+            cur_acc_a.add_hidden(mout.end_refs[0], ExtField::one());
+            cur_acc_b = LinearForm{};
+            cur_acc_b.add_hidden(mout.end_refs[1], ExtField::one());
+            seg_root_a[us] = LinearForm{};
+            seg_root_a[us].add_hidden(mout.end_refs[2], ExtField::one());
+            seg_root_b[us] = LinearForm{};
+            seg_root_b[us].add_hidden(mout.end_refs[3], ExtField::one());
+        }
+    }
+    seg_root_a[0] = std::move(cur_acc_a);
+    seg_root_b[0] = std::move(cur_acc_b);
+
+    for (size_t s = 0; s < K; ++s) {
+        if (proof.query_trees[s].log2_size != queries[s].log2_rows()) {
+            throw std::runtime_error("Verifier: LogUp-GKR query tree log2_size mismatch");
+        }
+        std::vector<ExtField> r_leaf;
+        LinearForm cp_leaf, cq_leaf;
+        verify_single_gkr_tree(sid + "/q" + std::to_string(s), proof.query_trees[s],
+                               std::move(seg_root_a[s]), std::move(seg_root_b[s]),
+                               pcs, tr, r_leaf, cp_leaf, cq_leaf);
+
+        if (queries[s].mu_is_public) {
+            cp_leaf.add_const(-queries[s].mu_pub.eval_at_point(r_leaf));
+        } else {
+            const auto sub_pt = queries[s].mu_priv.endpoint_sub_point(r_leaf);
+            cp_leaf.add_table_eval(queries[s].mu_priv.tree_idx, queries[s].mu_priv.table_id, sub_pt, -ExtField::one());
+        }
+        pcs.add_claim(std::move(cp_leaf));
+
+        cq_leaf.add_const(-gamma);
+        add_lookup_col_eval_to_claim(queries[s].cols[0], r_leaf, ExtField::one(), cq_leaf);
+        for (size_t c = 1; c < d_col; ++c) {
+            add_lookup_col_eval_to_claim(queries[s].cols[c], r_leaf, alphas[c - 1], cq_leaf);
+        }
+        pcs.add_claim(std::move(cq_leaf));
+    }
+
+    if (proof.table_tree.log2_size != table.log2_rows()) {
+        throw std::runtime_error("Verifier: LogUp-GKR table tree log2_size mismatch");
+    }
+    {
+        std::vector<ExtField> r_leaf;
+        LinearForm cp_leaf, cq_leaf;
+        verify_single_gkr_tree(sid + "/tbl", proof.table_tree,
+                               std::move(tbl_root_a), std::move(tbl_root_b),
+                               pcs, tr, r_leaf, cp_leaf, cq_leaf);
+
+        if (table.mult_is_public) {
+            cp_leaf.add_const(table.mult_pub.eval_at_point(r_leaf));
+        } else {
+            const auto sub_pt = table.mult_priv.endpoint_sub_point(r_leaf);
+            cp_leaf.add_table_eval(table.mult_priv.tree_idx, table.mult_priv.table_id, sub_pt, ExtField::one());
+        }
+        pcs.add_claim(std::move(cp_leaf));
+
+        cq_leaf.add_const(-gamma);
+        add_lookup_col_eval_to_claim(table.cols[0], r_leaf, ExtField::one(), cq_leaf);
+        for (size_t c = 1; c < d_col; ++c) {
+            add_lookup_col_eval_to_claim(table.cols[c], r_leaf, alphas[c - 1], cq_leaf);
+        }
+        pcs.add_claim(std::move(cq_leaf));
+    }
+}
+
+// ============================================================================
+// Single-Pass 1/2-Axis AuthFold & ZK_SumBridge
+// ============================================================================
+
+namespace {
+
+void normalize_fold_and_kept_axes(std::span<const uint32_t> full_shape,
+                                  std::span<const uint32_t> fold_axes,
+                                  std::vector<uint32_t>& kept_axes_out,
+                                  std::vector<uint32_t>& fold_shape_out,
+                                  std::vector<uint32_t>& kept_shape_out) {
+    ARCHZKP_CHECK(!full_shape.empty() && !fold_axes.empty());
+    for (size_t i = 0; i < fold_axes.size(); ++i) {
+        ARCHZKP_CHECK(fold_axes[i] < full_shape.size());
+        if (i > 0) ARCHZKP_CHECK(fold_axes[i - 1] < fold_axes[i]);
+    }
+    kept_axes_out.clear();
+    fold_shape_out.clear();
+    kept_shape_out.clear();
+    for (uint32_t ax = 0; ax < full_shape.size(); ++ax) {
+        bool is_fold = false;
+        for (uint32_t f : fold_axes) {
+            if (f == ax) {
+                is_fold = true;
+                break;
+            }
+        }
+        if (is_fold) {
+            fold_shape_out.push_back(full_shape[ax]);
+        } else {
+            kept_axes_out.push_back(ax);
+            kept_shape_out.push_back(full_shape[ax]);
+        }
+    }
+}
+
+std::vector<ExtField> interleave_auth_fold_point(std::span<const uint32_t> full_shape,
+                                                 std::span<const uint32_t> kept_axes,
+                                                 std::span<const uint32_t> fold_axes,
+                                                 std::span<const uint32_t> kept_shape,
+                                                 std::span<const uint32_t> fold_shape,
+                                                 std::span<const ExtField> tau_kept,
+                                                 std::span<const ExtField> alpha_fold) {
+    const auto kept_pts = kept_shape.empty() ? std::vector<std::vector<ExtField>>{} : split_axis_points(tau_kept, kept_shape);
+    const auto fold_pts = split_axis_points(alpha_fold, fold_shape);
+    std::vector<std::vector<ExtField>> full_pts(full_shape.size());
+    for (size_t i = 0; i < kept_axes.size(); ++i) full_pts[kept_axes[i]] = kept_pts[i];
+    for (size_t i = 0; i < fold_axes.size(); ++i) full_pts[fold_axes[i]] = fold_pts[i];
+    return join_axis_points(full_pts);
+}
+
+}  // namespace
+
+std::vector<ExtField> compute_auth_fold_fp(std::span<const Fp> src_data,
+                                           std::span<const uint32_t> full_shape,
+                                           std::span<const uint32_t> fold_axes,
+                                           std::span<const ExtField> alpha_fold) {
+    std::vector<uint32_t> kept_axes, fold_shape, kept_shape;
+    normalize_fold_and_kept_axes(full_shape, fold_axes, kept_axes, fold_shape, kept_shape);
+    const uint64_t total_sz = product_shape(full_shape);
+    const uint64_t fold_sz = product_shape(fold_shape);
+    const uint64_t kept_sz = kept_shape.empty() ? 1ULL : product_shape(kept_shape);
+    ARCHZKP_CHECK(src_data.size() == total_sz);
+    ARCHZKP_CHECK(alpha_fold.size() == log2_exact_u64(fold_sz));
+
+    const auto eq_fold = build_eq_table(alpha_fold);
+    const uint64_t kept_mask = kept_axes.empty() ? 0ULL : compute_bit_dependency_mask(full_shape, kept_axes, false);
+    const uint64_t fold_mask = compute_bit_dependency_mask(full_shape, fold_axes, false);
+
+    std::vector<ExtField> out(static_cast<size_t>(kept_sz), ExtField::zero());
+    for (uint64_t idx = 0; idx < total_sz; ++idx) {
+        const uint64_t k_idx = kept_axes.empty() ? 0ULL : compact_bits(idx, kept_mask);
+        const uint64_t f_idx = compact_bits(idx, fold_mask);
+        out[static_cast<size_t>(k_idx)] += eq_fold[static_cast<size_t>(f_idx)] * src_data[static_cast<size_t>(idx)];
+    }
+    return out;
+}
+
+std::vector<ExtField> compute_auth_fold_ext(std::span<const ExtField> src_data,
+                                            std::span<const uint32_t> full_shape,
+                                            std::span<const uint32_t> fold_axes,
+                                            std::span<const ExtField> alpha_fold) {
+    std::vector<uint32_t> kept_axes, fold_shape, kept_shape;
+    normalize_fold_and_kept_axes(full_shape, fold_axes, kept_axes, fold_shape, kept_shape);
+    const uint64_t total_sz = product_shape(full_shape);
+    const uint64_t fold_sz = product_shape(fold_shape);
+    const uint64_t kept_sz = kept_shape.empty() ? 1ULL : product_shape(kept_shape);
+    ARCHZKP_CHECK(src_data.size() == total_sz);
+    ARCHZKP_CHECK(alpha_fold.size() == log2_exact_u64(fold_sz));
+
+    const auto eq_fold = build_eq_table(alpha_fold);
+    const uint64_t kept_mask = kept_axes.empty() ? 0ULL : compute_bit_dependency_mask(full_shape, kept_axes, false);
+    const uint64_t fold_mask = compute_bit_dependency_mask(full_shape, fold_axes, false);
+
+    std::vector<ExtField> out(static_cast<size_t>(kept_sz), ExtField::zero());
+    for (uint64_t idx = 0; idx < total_sz; ++idx) {
+        const uint64_t k_idx = kept_axes.empty() ? 0ULL : compact_bits(idx, kept_mask);
+        const uint64_t f_idx = compact_bits(idx, fold_mask);
+        out[static_cast<size_t>(k_idx)] += eq_fold[static_cast<size_t>(f_idx)] * src_data[static_cast<size_t>(idx)];
+    }
+    return out;
+}
+
+void prove_auth_fold(std::string_view stmt_id,
+                     const PcsColRef& src_ref,
+                     const PcsColRef& folded_ref,
+                     std::span<const uint32_t> full_shape,
+                     std::span<const uint32_t> fold_axes,
+                     std::span<const ExtField> alpha_fold,
+                     ProverPcsSession& pcs,
+                     Transcript& tr) {
+    std::vector<uint32_t> kept_axes, fold_shape, kept_shape;
+    normalize_fold_and_kept_axes(full_shape, fold_axes, kept_axes, fold_shape, kept_shape);
+    const uint32_t kept_bits = kept_shape.empty() ? 0U : log2_exact_u64(product_shape(kept_shape));
+    ARCHZKP_CHECK(alpha_fold.size() == log2_exact_u64(product_shape(fold_shape)));
+
+    const std::string sid(stmt_id);
+    tr.absorb_bytes("af/stmt", std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(sid.data()), sid.size()));
+    src_ref.absorb_into(tr, "af/src");
+    folded_ref.absorb_into(tr, "af/fld");
+    tr.absorb_digest("af/src_root", pcs.tree(src_ref.tree_idx).root());
+    tr.absorb_digest("af/fld_root", pcs.tree(folded_ref.tree_idx).root());
+    tr.absorb_u64("af/nfold", fold_axes.size());
+    for (size_t i = 0; i < fold_axes.size(); ++i) tr.absorb_u64("af/fax" + std::to_string(i), fold_axes[i]);
+    tr.absorb_ext_vec("af/alpha", alpha_fold);
+
+    const auto tau_kept = (kept_bits > 0U) ? tr.squeeze_ext_vec("af/tau_kept", kept_bits) : std::vector<ExtField>{};
+    const auto p_full = interleave_auth_fold_point(full_shape, kept_axes, fold_axes, kept_shape, fold_shape,
+                                                   tau_kept, alpha_fold);
+
+    LinearForm cl;
+    cl.add_table_eval(folded_ref.tree_idx, folded_ref.table_id, tau_kept, ExtField::one());
+    cl.add_table_eval(src_ref.tree_idx, src_ref.table_id, p_full, -ExtField::one());
+    pcs.add_claim(std::move(cl));
+}
+
+void verify_auth_fold(std::string_view stmt_id,
+                      const PcsColRef& src_ref,
+                      const PcsColRef& folded_ref,
+                      std::span<const uint32_t> full_shape,
+                      std::span<const uint32_t> fold_axes,
+                      std::span<const ExtField> alpha_fold,
+                      VerifierPcsSession& pcs,
+                      Transcript& tr) {
+    std::vector<uint32_t> kept_axes, fold_shape, kept_shape;
+    normalize_fold_and_kept_axes(full_shape, fold_axes, kept_axes, fold_shape, kept_shape);
+    const uint32_t kept_bits = kept_shape.empty() ? 0U : log2_exact_u64(product_shape(kept_shape));
+    ARCHZKP_CHECK(alpha_fold.size() == log2_exact_u64(product_shape(fold_shape)));
+
+    const std::string sid(stmt_id);
+    tr.absorb_bytes("af/stmt", std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(sid.data()), sid.size()));
+    src_ref.absorb_into(tr, "af/src");
+    folded_ref.absorb_into(tr, "af/fld");
+    tr.absorb_digest("af/src_root", pcs.tree(src_ref.tree_idx).root);
+    tr.absorb_digest("af/fld_root", pcs.tree(folded_ref.tree_idx).root);
+    tr.absorb_u64("af/nfold", fold_axes.size());
+    for (size_t i = 0; i < fold_axes.size(); ++i) tr.absorb_u64("af/fax" + std::to_string(i), fold_axes[i]);
+    tr.absorb_ext_vec("af/alpha", alpha_fold);
+
+    const auto tau_kept = (kept_bits > 0U) ? tr.squeeze_ext_vec("af/tau_kept", kept_bits) : std::vector<ExtField>{};
+    const auto p_full = interleave_auth_fold_point(full_shape, kept_axes, fold_axes, kept_shape, fold_shape,
+                                                   tau_kept, alpha_fold);
+
+    LinearForm cl;
+    cl.add_table_eval(folded_ref.tree_idx, folded_ref.table_id, tau_kept, ExtField::one());
+    cl.add_table_eval(src_ref.tree_idx, src_ref.table_id, p_full, -ExtField::one());
+    pcs.add_claim(std::move(cl));
+}
+
+void SumBridgeProof::serialize(BinaryWriter& w) const {
+    write_ext_le(w, s_bridge_shown);
+    lhs_proof.serialize(w);
+    rhs_proof.serialize(w);
+}
+
+SumBridgeProof SumBridgeProof::deserialize(BinaryReader& r,
+                                           uint32_t lhs_num_vars,
+                                           uint32_t lhs_deg,
+                                           uint32_t lhs_priv_deg,
+                                           uint32_t lhs_n_end,
+                                           uint32_t rhs_num_vars,
+                                           uint32_t rhs_deg,
+                                           uint32_t rhs_priv_deg,
+                                           uint32_t rhs_n_end) {
+    SumBridgeProof p;
+    p.s_bridge_shown = read_ext_canonical(r);
+    p.lhs_proof = ZeroCheckProof::deserialize(r, ZeroCheckMode::SUM, lhs_num_vars, lhs_deg, lhs_priv_deg, lhs_n_end);
+    p.rhs_proof = ZeroCheckProof::deserialize(r, ZeroCheckMode::SUM, rhs_num_vars, rhs_deg, rhs_priv_deg, rhs_n_end);
+    return p;
+}
+
+SumBridgeProof prove_sum_bridge(std::string_view stmt_id,
+                                ExtField secret_common_sum,
+                                std::span<const uint32_t> lhs_shape,
+                                std::span<const PcsColRef> lhs_priv_cols,
+                                std::span<const PublicCol> lhs_pub_cols,
+                                const PointwisePolyCallback& lhs_poly,
+                                std::span<const uint32_t> rhs_shape,
+                                std::span<const PcsColRef> rhs_priv_cols,
+                                std::span<const PublicCol> rhs_pub_cols,
+                                const PointwisePolyCallback& rhs_poly,
+                                ProverPcsSession& pcs,
+                                Transcript& tr) {
+    const std::string sid(stmt_id);
+    tr.absorb_bytes("sb/stmt", std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(sid.data()), sid.size()));
+    const HiddenScalarRef br_ref = pcs.mask_scalar(secret_common_sum, ExtField::one());
+    tr.absorb_ext("sb/s_shown", br_ref.shown);
+
+    LinearForm br_form;
+    br_form.add_hidden(br_ref, ExtField::one());
+
+    auto [lp, lout] = prove_gruen_zerocheck(sid + "/lhs", ZeroCheckMode::SUM, lhs_shape, lhs_priv_cols,
+                                            lhs_pub_cols, lhs_poly, pcs, tr, &br_form);
+    auto [rp, rout] = prove_gruen_zerocheck(sid + "/rhs", ZeroCheckMode::SUM, rhs_shape, rhs_priv_cols,
+                                            rhs_pub_cols, rhs_poly, pcs, tr, &br_form);
+    return SumBridgeProof{br_ref.shown, std::move(lp), std::move(rp)};
+}
+
+void verify_sum_bridge(std::string_view stmt_id,
+                       std::span<const uint32_t> lhs_shape,
+                       std::span<const PcsColRef> lhs_priv_cols,
+                       std::span<const PublicCol> lhs_pub_cols,
+                       const PointwisePolyCallback& lhs_poly,
+                       std::span<const uint32_t> rhs_shape,
+                       std::span<const PcsColRef> rhs_priv_cols,
+                       std::span<const PublicCol> rhs_pub_cols,
+                       const PointwisePolyCallback& rhs_poly,
+                       const SumBridgeProof& proof,
+                       VerifierPcsSession& pcs,
+                       Transcript& tr) {
+    const std::string sid(stmt_id);
+    tr.absorb_bytes("sb/stmt", std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(sid.data()), sid.size()));
+    const uint32_t br_slot = pcs.alloc_mask_slots(1);
+    tr.absorb_ext("sb/s_shown", proof.s_bridge_shown);
+
+    LinearForm br_form;
+    br_form.add_hidden(HiddenScalarRef{br_slot, proof.s_bridge_shown, ExtField::one()}, ExtField::one());
+
+    verify_gruen_zerocheck(sid + "/lhs", ZeroCheckMode::SUM, lhs_shape, lhs_priv_cols, lhs_pub_cols,
+                           lhs_poly, proof.lhs_proof, pcs, tr, &br_form);
+    verify_gruen_zerocheck(sid + "/rhs", ZeroCheckMode::SUM, rhs_shape, rhs_priv_cols, rhs_pub_cols,
+                           rhs_poly, proof.rhs_proof, pcs, tr, &br_form);
+}
+
+// ============================================================================
+// 6-Column Degree-3 SatRoundShift12 Gadget over T_u16
+// ============================================================================
+
+SatRoundShift12Witness generate_sat_round_shift12_witness(std::span<const int64_t> acc_signed) {
+    const size_t n = acc_signed.size();
+    SatRoundShift12Witness w;
+    w.acc_fp.resize(n);
+    w.y_lo.resize(n);
+    w.y_hi.resize(n);
+    w.r.resize(n);
+    w.s.resize(n);
+    w.d0.resize(n);
+    w.d1.resize(n);
+    w.d2.resize(n);
+    w.y_clamped.resize(n);
+
+    constexpr int64_t kMaxSupportedAcc = 1LL << 59;
+    for (size_t i = 0; i < n; ++i) {
+        const int64_t acc = acc_signed[i];
+        if (acc < -kMaxSupportedAcc || acc > kMaxSupportedAcc) {
+            throw std::invalid_argument("SatRoundShift12: accumulator magnitude exceeds +-2^59 safe bound");
+        }
+        w.acc_fp[i] = Fp::from_signed(acc);
+
+        // Exact Euclidean division of (acc + 2048) by 4096:
+        //   acc + 2048 == 4096 * q + r,  r in [0, 4095].
+        const int64_t num = acc + Q12_HALF;
+        const int64_t q = num >> Q12_SHIFT;
+        const uint64_t r_val = static_cast<uint64_t>(num - (q << Q12_SHIFT));
+        ARCHZKP_CHECK(r_val < 4096ULL);
+
+        int64_t y_val = q;
+        uint64_t s_val = 0ULL;
+        uint64_t d_val = 0ULL;
+        if (q > INT24_MAX) {
+            y_val = INT24_MAX;
+            s_val = 0ULL;
+            d_val = static_cast<uint64_t>(q - INT24_MAX);
+        } else if (q < INT24_MIN) {
+            y_val = INT24_MIN;
+            s_val = 1ULL;
+            d_val = static_cast<uint64_t>(INT24_MIN - q);
+        }
+        ARCHZKP_CHECK(d_val < (1ULL << 48));
+
+        const uint64_t y_u24 = static_cast<uint64_t>(y_val - INT24_MIN);  // in [0, 2^24 - 1]
+        ARCHZKP_CHECK(y_u24 < (1ULL << 24));
+        w.y_lo[i] = Fp::from_raw_unchecked(y_u24 & 0xFFFFULL);
+        w.y_hi[i] = Fp::from_raw_unchecked(y_u24 >> 16);
+        w.r[i] = Fp::from_raw_unchecked(r_val);
+        w.s[i] = Fp::from_raw_unchecked(s_val);
+        w.d0[i] = Fp::from_raw_unchecked(d_val & 0xFFFFULL);
+        w.d1[i] = Fp::from_raw_unchecked((d_val >> 16) & 0xFFFFULL);
+        w.d2[i] = Fp::from_raw_unchecked((d_val >> 32) & 0xFFFFULL);
+        w.y_clamped[i] = static_cast<int32_t>(y_val);
+        ARCHZKP_CHECK(w.y_clamped[i] == sat_round_shift12(acc));
+    }
+    return w;
+}
+
+PointwisePolyCallback make_sat_round_shift12_poly(ExtField eta) {
+    const ExtField eta2 = eta * eta;
+    const ExtField eta3 = eta2 * eta;
+
+    static constexpr Fp kPow16 = Fp::from_raw_unchecked(1ULL << 16);
+    static constexpr Fp kPow32 = Fp::from_raw_unchecked(1ULL << 32);
+    static constexpr Fp kPow23 = Fp::from_raw_unchecked(1ULL << 23);
+    static constexpr Fp kInt24Max = Fp::from_raw_unchecked((1ULL << 23) - 1ULL);
+    static constexpr Fp kHalf = Fp::from_raw_unchecked(2048ULL);
+    static constexpr Fp kOneQ12 = Fp::from_raw_unchecked(4096ULL);
+    static constexpr Fp kOne = Fp::one();
+
+    PointwisePolyCallback cb;
+    cb.degree = 3U;
+    cb.priv_degree = 3U;
+
+    // Fast delayed-extension Round 0 evaluator (pure Fp inputs -> 4 Fp residuals -> 3 ExtField*Fp muls!)
+    cb.eval_fp_to_ext = [eta, eta2, eta3](const Fp* p, const Fp*) -> ExtField {
+        const Fp acc = p[0];
+        const Fp y_lo = p[1];
+        const Fp y_hi = p[2];
+        const Fp r = p[3];
+        const Fp s = p[4];
+        const Fp d0 = p[5];
+        const Fp d1 = p[6];
+        const Fp d2 = p[7];
+
+        const Fp one_minus_s = kOne - s;
+        const Fp sign_1m2s = one_minus_s - s;  // 1 - 2*s
+        const Fp y_u24 = y_lo + y_hi * kPow16;
+        const Fp y = y_u24 - kPow23;
+        const Fp d = d0 + d1 * kPow16 + d2 * kPow32;
+
+        const Fp c1 = s * one_minus_s;
+        const Fp c2 = acc + kHalf - (kOneQ12 * (y + sign_1m2s * d) + r);
+        const Fp c3 = one_minus_s * d * (kInt24Max - y);
+        const Fp c4 = s * d * y_u24;  // Note: y + 2^23 == y_u24 identically!
+
+        return ExtField(c1) + eta * c2 + eta2 * c3 + eta3 * c4;
+    };
+
+    cb.eval_ext = [eta, eta2, eta3](const ExtField* p, const ExtField*) -> ExtField {
+        const ExtField acc = p[0];
+        const ExtField y_lo = p[1];
+        const ExtField y_hi = p[2];
+        const ExtField r = p[3];
+        const ExtField s = p[4];
+        const ExtField d0 = p[5];
+        const ExtField d1 = p[6];
+        const ExtField d2 = p[7];
+
+        const ExtField one_minus_s = ExtField::one() - s;
+        const ExtField sign_1m2s = one_minus_s - s;
+        const ExtField y_u24 = y_lo + y_hi * kPow16;
+        const ExtField y = y_u24 - ExtField(kPow23);
+        const ExtField d = d0 + d1 * kPow16 + d2 * kPow32;
+
+        const ExtField c1 = s * one_minus_s;
+        const ExtField c2 = acc + ExtField(kHalf) - ((y + sign_1m2s * d) * kOneQ12 + r);
+        const ExtField c3 = one_minus_s * d * (ExtField(kInt24Max) - y);
+        const ExtField c4 = s * d * y_u24;
+
+        return c1 + eta * c2 + eta2 * c3 + eta3 * c4;
+    };
+
+    return cb;
+}
+
+std::vector<LogUpQuerySpec> make_sat_round_shift12_u16_queries(const SatRoundShift12Cols& cols,
+                                                               std::string_view prefix) {
+    const auto& shp = cols.acc.full_shape;
+    const PublicCol one_mask = PublicCol::const_one(shp, "one");
+    const std::string p(prefix);
+
+    auto mk = [&](std::string name, const PcsColRef& col, uint64_t scale = 1ULL) -> LogUpQuerySpec {
+        LogUpQuerySpec q;
+        q.label = p + "/" + name;
+        q.full_shape = shp;
+        q.cols = {LookupAffineCol::from_priv(col, Fp::from_raw_unchecked(scale), Fp::zero())};
+        q.mu_is_public = true;
+        q.mu_pub = one_mask;
+        return q;
+    };
+
+    // All 8 T_u16 range lookups (including BOTH y_hi AND 256*y_hi, and BOTH r AND 16*r,
+    // strictly preventing modular-inverse wrap attacks like y_hi = (P + 255)/256!):
+    return {
+        mk("y_lo", cols.y_lo, 1ULL),
+        mk("y_hi", cols.y_hi, 1ULL),
+        mk("y_hi_x256", cols.y_hi, 256ULL),
+        mk("r", cols.r, 1ULL),
+        mk("r_x16", cols.r, 16ULL),
+        mk("d0", cols.d0, 1ULL),
+        mk("d1", cols.d1, 1ULL),
+        mk("d2", cols.d2, 1ULL),
+    };
+}
+
+void SatRoundShift12Proof::serialize(BinaryWriter& w) const {
+    zc_proof.serialize(w);
+    u16_proof.serialize(w);
+}
+
+SatRoundShift12Proof SatRoundShift12Proof::deserialize(BinaryReader& r, uint32_t log2_len) {
+    SatRoundShift12Proof p;
+    p.zc_proof = ZeroCheckProof::deserialize(r, ZeroCheckMode::POINTWISE, log2_len, 3U, 3U, 8U);
+    const std::array<uint32_t, 8> q_logs = {
+        log2_len, log2_len, log2_len, log2_len, log2_len, log2_len, log2_len, log2_len};
+    p.u16_proof = LogUpGkrProof::deserialize(r, q_logs, 16U);
+    return p;
+}
+
+SatRoundShift12Proof prove_sat_round_shift12(std::string_view stmt_id,
+                                             const SatRoundShift12Cols& cols,
+                                             const PcsColRef& u16_mult_col,
+                                             ProverPcsSession& pcs,
+                                             Transcript& tr) {
+    const std::string sid(stmt_id);
+    const ExtField eta = tr.squeeze_ext(sid + "/eta");
+    const auto poly = make_sat_round_shift12_poly(eta);
+    const auto priv_arr = cols.as_priv_array();
+
+    auto [zp, zout] = prove_gruen_zerocheck(
+        sid + "/zc", ZeroCheckMode::POINTWISE, cols.acc.full_shape, priv_arr, {}, poly, pcs, tr);
+
+    const auto queries = make_sat_round_shift12_u16_queries(cols, sid + "/u16");
+    LogUpTableSpec tbl;
+    tbl.label = "T_u16";
+    tbl.full_shape = {T_U16_SIZE};
+    tbl.cols = {LookupAffineCol::from_pub(PublicCol::lut_u16())};
+    tbl.mult_is_public = false;
+    tbl.mult_priv = u16_mult_col;
+
+    auto lp = prove_logup_gkr(sid + "/logup", queries, tbl, pcs, tr);
+    return SatRoundShift12Proof{std::move(zp), std::move(lp)};
+}
+
+void verify_sat_round_shift12(std::string_view stmt_id,
+                              const SatRoundShift12Cols& cols,
+                              const PcsColRef& u16_mult_col,
+                              const SatRoundShift12Proof& proof,
+                              VerifierPcsSession& pcs,
+                              Transcript& tr) {
+    const std::string sid(stmt_id);
+    const ExtField eta = tr.squeeze_ext(sid + "/eta");
+    const auto poly = make_sat_round_shift12_poly(eta);
+    const auto priv_arr = cols.as_priv_array();
+
+    verify_gruen_zerocheck(sid + "/zc", ZeroCheckMode::POINTWISE, cols.acc.full_shape, priv_arr, {},
+                           poly, proof.zc_proof, pcs, tr);
+
+    const auto queries = make_sat_round_shift12_u16_queries(cols, sid + "/u16");
+    LogUpTableSpec tbl;
+    tbl.label = "T_u16";
+    tbl.full_shape = {T_U16_SIZE};
+    tbl.cols = {LookupAffineCol::from_pub(PublicCol::lut_u16())};
+    tbl.mult_is_public = false;
+    tbl.mult_priv = u16_mult_col;
+
+    verify_logup_gkr(sid + "/logup", queries, tbl, proof.u16_proof, pcs, tr);
+}
+
+}  // namespace archzkp

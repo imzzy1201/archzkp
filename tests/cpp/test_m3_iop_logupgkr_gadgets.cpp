@@ -1,0 +1,650 @@
+#include "archzkp/common/binary_io.hpp"
+#include "archzkp/common/luts.hpp"
+#include "archzkp/common/tier_config.hpp"
+#include "archzkp/common/types.hpp"
+#include "archzkp/crypto/crypto.hpp"
+#include "archzkp/field/field.hpp"
+#include "archzkp/iop/iop.hpp"
+#include "archzkp/pcs/pcs.hpp"
+
+#include <array>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace archzkp;
+
+Seed256 make_seed(uint8_t tag) {
+    Seed256 s{};
+    for (size_t i = 0; i < 32; ++i) {
+        s[i] = static_cast<uint8_t>((tag * 41U + i * 19U + 3U) & 0xFFU);
+    }
+    return s;
+}
+
+template <typename Fn>
+bool expect_throws(Fn&& fn) {
+    try {
+        fn();
+        return false;
+    } catch (const std::exception&) {
+        return true;
+    }
+}
+
+void test_gruen_zerocheck_all_modes_and_lazy_broadcast() {
+    const auto reg = RegimeParams::make_fast_test(SecurityRegime::CA_D2);
+    // Domain (8, 16) = 128 elements:
+    //   A[8, 16] full-domain, B[8] broadcast on kept_axes={0}, C[16] broadcast on kept_axes={1},
+    //   D[8, 16] = A * B * C + physical_index(axis 1) -> degree 3 pointwise relation!
+    const std::vector<uint32_t> full_shape = {8, 16};
+    const size_t L = 128;
+    std::vector<Fp> A(L), B(8), C(16), D(L);
+    for (size_t i = 0; i < 8; ++i) B[i] = Fp::from_raw_unchecked(11ULL + i * 3ULL);
+    for (size_t j = 0; j < 16; ++j) C[j] = Fp::from_raw_unchecked(7ULL + j * 5ULL);
+    for (size_t i = 0; i < 8; ++i) {
+        for (size_t j = 0; j < 16; ++j) {
+            const size_t idx = i * 16 + j;
+            A[idx] = Fp::from_raw_unchecked(100ULL + idx * 17ULL);
+            D[idx] = A[idx] * B[i] * C[j] + Fp::from_raw_unchecked(j);
+        }
+    }
+
+    const std::vector<TableRegistration> regs = {
+        TableRegistration::make("A", {8, 16}),
+        TableRegistration::make("B", {8}),
+        TableRegistration::make("C", {16}),
+        TableRegistration::make("D", {8, 16}),
+    };
+    const auto lay = JointMatrixLayout::build(0, false, regs, 256, 64, reg, true, 256);
+    const std::array<std::span<const Fp>, 4> spans = {A, B, C, D};
+    const auto tree = JointMasterTree::commit_fp(lay, make_seed(1), spans, false);
+
+    PcsColRef refA{"A", 0, 0, full_shape, {}, false, false, false};
+    PcsColRef refB{"B", 0, 1, full_shape, {0}, false, false, false};
+    PcsColRef refC{"C", 0, 2, full_shape, {1}, false, false, false};
+    PcsColRef refD{"D", 0, 3, full_shape, {}, false, false, false};
+    const std::array<PcsColRef, 4> pcols = {refA, refB, refC, refD};
+    const std::array<PublicCol, 1> pubcols = {PublicCol::physical_index(full_shape, {1}, "j_idx")};
+
+    // Verify lazy broadcast bit_dep_mask: axis 1 (16 -> bits 0..3), axis 0 (8 -> bits 4..6)
+    ARCHZKP_CHECK(refA.bit_dep_mask() == 0b1111111ULL);
+    ARCHZKP_CHECK(refB.bit_dep_mask() == 0b1110000ULL);
+    ARCHZKP_CHECK(refC.bit_dep_mask() == 0b0001111ULL);
+    ARCHZKP_CHECK(pubcols[0].bit_dep_mask() == 0b0001111ULL);
+
+    PointwisePolyCallback cb_deg3;
+    cb_deg3.degree = 3U;
+    cb_deg3.priv_degree = 3U;
+    cb_deg3.eval_fp = [](const Fp* p, const Fp* b) -> Fp {
+        return p[0] * p[1] * p[2] + b[0] - p[3];
+    };
+    cb_deg3.eval_ext = [](const ExtField* p, const ExtField* b) -> ExtField {
+        return p[0] * p[1] * p[2] + b[0] - p[3];
+    };
+
+    // Also test SUM mode with h(1) omitted: sum_x (A[x] * B[i] * C[j]) == target_sum
+    Fp sum_abc = Fp::zero();
+    for (size_t i = 0; i < 8; ++i) {
+        for (size_t j = 0; j < 16; ++j) {
+            sum_abc += A[i * 16 + j] * B[i] * C[j];
+        }
+    }
+    PointwisePolyCallback cb_sum;
+    cb_sum.degree = 3U;
+    cb_sum.priv_degree = 3U;
+    cb_sum.eval_fp = [](const Fp* p, const Fp*) -> Fp { return p[0] * p[1] * p[2]; };
+    cb_sum.eval_ext = [](const ExtField* p, const ExtField*) -> ExtField { return p[0] * p[1] * p[2]; };
+    LinearForm sum_target;
+    sum_target.add_const(ExtField(sum_abc));
+
+    Transcript tr_p("M3_GRUEN_TEST");
+    ProverPcsSession pcs_p(reg, make_seed(2), false);
+    pcs_p.register_tree(&tree, &tr_p);
+
+    auto [zp_pw, out_pw] = prove_gruen_zerocheck(
+        "pw_deg3", ZeroCheckMode::POINTWISE, full_shape, pcols, pubcols, cb_deg3, pcs_p, tr_p);
+    auto [zp_sum, out_sum] = prove_gruen_zerocheck(
+        "sum_deg3", ZeroCheckMode::SUM, full_shape, std::span<const PcsColRef>(pcols.data(), 3),
+        {}, cb_sum, pcs_p, tr_p, &sum_target);
+
+    // Check exact h(1)-omitted wire sizes!
+    BinaryWriter bw_pw, bw_sum;
+    zp_pw.serialize(bw_pw);
+    zp_sum.serialize(bw_sum);
+    ARCHZKP_CHECK(bw_pw.size() == ZeroCheckProof::exact_wire_bytes(7U, 3U, 3U, 4U));
+    ARCHZKP_CHECK(bw_sum.size() == ZeroCheckProof::exact_wire_bytes(7U, 3U, 3U, 3U));
+
+    const auto pcs_prf = pcs_p.finalize_and_prove(tr_p);
+
+    auto verify_run = [&](const ZeroCheckProof& cand_pw, const ZeroCheckProof& cand_sum,
+                          const BatSigmaPcsProof& cand_pcs) {
+        Transcript tr_v("M3_GRUEN_TEST");
+        VerifierPcsSession pcs_v(reg);
+        pcs_v.register_tree(tree.commitment(), &tr_v);
+        verify_gruen_zerocheck("pw_deg3", ZeroCheckMode::POINTWISE, full_shape, pcols, pubcols,
+                               cb_deg3, cand_pw, pcs_v, tr_v);
+        verify_gruen_zerocheck("sum_deg3", ZeroCheckMode::SUM, full_shape,
+                               std::span<const PcsColRef>(pcols.data(), 3), {},
+                               cb_sum, cand_sum, pcs_v, tr_v, &sum_target);
+        pcs_v.finalize_and_verify(cand_pcs, tr_v);
+        return tr_v.state();
+    };
+
+    BinaryReader br_pw(bw_pw.data()), br_sum(bw_sum.data());
+    const auto parsed_pw = ZeroCheckProof::deserialize(br_pw, ZeroCheckMode::POINTWISE, 7U, 3U, 3U, 4U);
+    const auto parsed_sum = ZeroCheckProof::deserialize(br_sum, ZeroCheckMode::SUM, 7U, 3U, 3U, 3U);
+    ARCHZKP_CHECK(br_pw.eof() && br_sum.eof());
+
+    ARCHZKP_CHECK(verify_run(parsed_pw, parsed_sum, pcs_prf) == tr_p.state());
+
+    // Tamper checks (hs, round_scalars, y_coeffs, end_values)
+    {
+        auto bad = parsed_pw;
+        bad.hs += ExtField::one();
+        ARCHZKP_CHECK(expect_throws([&]() { verify_run(bad, parsed_sum, pcs_prf); }));
+    }
+    {
+        auto bad = parsed_pw;
+        bad.round_scalars[0] += ExtField::one();
+        ARCHZKP_CHECK(expect_throws([&]() { verify_run(bad, parsed_sum, pcs_prf); }));
+    }
+    {
+        auto bad = parsed_pw;
+        bad.y_coeffs[0] += ExtField::one();
+        ARCHZKP_CHECK(expect_throws([&]() { verify_run(bad, parsed_sum, pcs_prf); }));
+    }
+    {
+        auto bad = parsed_sum;
+        bad.end_values[0] += ExtField::one();
+        ARCHZKP_CHECK(expect_throws([&]() { verify_run(parsed_pw, bad, pcs_prf); }));
+    }
+    std::cout << "  [OK] Delayed-Extension Gruen ZeroCheck (POINTWISE + SUM, degree 3, lazy broadcast, h(1) omitted)\n";
+}
+
+void test_logup_gkr_batched_multi_column_and_poles() {
+    const auto reg = RegimeParams::make_fast_test(SecurityRegime::CA_D2);
+    // Target table of size 32 with 2 columns: (k, k^2 + 5)
+    std::vector<Fp> t_c0(32), t_c1(32), mult(32, Fp::zero());
+    for (size_t j = 0; j < 32; ++j) {
+        t_c0[j] = Fp::from_raw_unchecked(j);
+        t_c1[j] = Fp::from_raw_unchecked(j * j + 5ULL);
+    }
+
+    // Two heterogeneous query segments:
+    //   Segment 0: size 64 with private 0/1 mask mu0
+    //   Segment 1: size 128 with public mask const 1
+    std::vector<Fp> q0_c0(64), q0_c1(64), q0_mu(64);
+    for (size_t i = 0; i < 64; ++i) {
+        const size_t idx = (i * 7 + 3) % 32;
+        q0_mu[i] = Fp::from_raw_unchecked(i % 3 == 0 ? 0ULL : 1ULL);
+        q0_c0[i] = t_c0[idx];
+        q0_c1[i] = t_c1[idx];
+        if (!q0_mu[i].is_zero()) mult[idx] += Fp::one();
+    }
+    std::vector<Fp> q1_c0(128), q1_c1(128);
+    for (size_t i = 0; i < 128; ++i) {
+        const size_t idx = (i * 11 + 5) % 32;
+        q1_c0[i] = t_c0[idx];
+        q1_c1[i] = t_c1[idx];
+        mult[idx] += Fp::one();
+    }
+
+    const std::vector<TableRegistration> regs = {
+        TableRegistration::make("q0_c0", {64}),
+        TableRegistration::make("q0_c1", {64}),
+        TableRegistration::make("q0_mu", {64}),
+        TableRegistration::make("q1_c0", {128}),
+        TableRegistration::make("q1_c1", {128}),
+        TableRegistration::make("mult", {32}),
+    };
+    const auto lay = JointMatrixLayout::build(0, false, regs, 256, 64, reg, true, 2048);
+    const std::array<std::span<const Fp>, 6> spans = {q0_c0, q0_c1, q0_mu, q1_c0, q1_c1, mult};
+    const auto tree = JointMasterTree::commit_fp(lay, make_seed(11), spans, false);
+
+    LogUpQuerySpec qs0;
+    qs0.label = "seg0";
+    qs0.full_shape = {64};
+    qs0.cols = {
+        LookupAffineCol::from_priv(PcsColRef{"q0_c0", 0, 0, {64}, {}, false, false, false}),
+        LookupAffineCol::from_priv(PcsColRef{"q0_c1", 0, 1, {64}, {}, false, false, false}),
+    };
+    qs0.mu_is_public = false;
+    qs0.mu_priv = PcsColRef{"q0_mu", 0, 2, {64}, {}, false, false, false};
+
+    LogUpQuerySpec qs1;
+    qs1.label = "seg1";
+    qs1.full_shape = {128};
+    qs1.cols = {
+        LookupAffineCol::from_priv(PcsColRef{"q1_c0", 0, 3, {128}, {}, false, false, false}),
+        LookupAffineCol::from_priv(PcsColRef{"q1_c1", 0, 4, {128}, {}, false, false, false}),
+    };
+    qs1.mu_is_public = true;
+    qs1.mu_pub = PublicCol::const_one({128});
+
+    LogUpTableSpec tbl;
+    tbl.label = "T_sq";
+    tbl.full_shape = {32};
+    tbl.cols = {
+        LookupAffineCol::from_pub(PublicCol::explicit_fp("t0", {32}, t_c0)),
+        LookupAffineCol::from_pub(PublicCol::explicit_fp("t1", {32}, t_c1)),
+    };
+    tbl.mult_is_public = false;
+    tbl.mult_priv = PcsColRef{"mult", 0, 5, {32}, {}, false, false, false};
+
+    const std::array<LogUpQuerySpec, 2> qspecs = {qs0, qs1};
+
+    Transcript tr_p("M3_LOGUP_GKR");
+    ProverPcsSession pcs_p(reg, make_seed(12), false);
+    pcs_p.register_tree(&tree, &tr_p);
+    const auto lu_prf = prove_logup_gkr("batched_2col", qspecs, tbl, pcs_p, tr_p);
+    const auto pcs_prf = pcs_p.finalize_and_prove(tr_p);
+
+    BinaryWriter bw;
+    lu_prf.serialize(bw);
+    const std::array<uint32_t, 2> qlogs = {6U, 7U};
+    ARCHZKP_CHECK(bw.size() == LogUpGkrProof::exact_wire_bytes(qlogs, 5U));
+    BinaryReader br(bw.data());
+    const auto parsed = LogUpGkrProof::deserialize(br, qlogs, 5U);
+    ARCHZKP_CHECK(br.eof());
+
+    auto run_v = [&](const LogUpGkrProof& cand) {
+        Transcript tr_v("M3_LOGUP_GKR");
+        VerifierPcsSession pcs_v(reg);
+        pcs_v.register_tree(tree.commitment(), &tr_v);
+        verify_logup_gkr("batched_2col", qspecs, tbl, cand, pcs_v, tr_v);
+        pcs_v.finalize_and_verify(pcs_prf, tr_v);
+        return tr_v.state();
+    };
+    ARCHZKP_CHECK(run_v(parsed) == tr_p.state());
+
+    // Tamper root_zero_gate, root_merge_gates, query_trees, table_tree -> ALL rejected!
+    {
+        auto bad = parsed;
+        bad.root_zero_gate.end_values[0] += ExtField::one();
+        ARCHZKP_CHECK(expect_throws([&]() { run_v(bad); }));
+    }
+    {
+        auto bad = parsed;
+        bad.root_merge_gates[0].y_coeffs[0] += ExtField::one();
+        ARCHZKP_CHECK(expect_throws([&]() { run_v(bad); }));
+    }
+    {
+        auto bad = parsed;
+        bad.query_trees[1].layer_proofs[3].round_scalars[0] += ExtField::one();
+        ARCHZKP_CHECK(expect_throws([&]() { run_v(bad); }));
+    }
+    {
+        auto bad = parsed;
+        bad.table_tree.layer_proofs[2].hs += ExtField::one();
+        ARCHZKP_CHECK(expect_throws([&]() { run_v(bad); }));
+    }
+
+    // Wrong multiplicity -> honest prover throws fractional sum mismatch!
+    {
+        auto bad_mult = mult;
+        bad_mult[0] += Fp::one();
+        const std::array<std::span<const Fp>, 6> bad_spans = {q0_c0, q0_c1, q0_mu, q1_c0, q1_c1, bad_mult};
+        const auto bad_tree = JointMasterTree::commit_fp(lay, make_seed(11), bad_spans, false);
+        Transcript tr_bad("M3_LOGUP_GKR");
+        ProverPcsSession pcs_bad(reg, make_seed(12), false);
+        pcs_bad.register_tree(&bad_tree, &tr_bad);
+        ARCHZKP_CHECK(expect_throws([&]() { (void)prove_logup_gkr("batched_2col", qspecs, tbl, pcs_bad, tr_bad); }));
+    }
+
+    // Explicit Pole Abort Guard (gamma == T*_0 -> must throw LogUpPoleAbortError!)
+    {
+        // Pre-compute exact gamma for a small ExtField table, then place gamma directly in query column!
+        const std::vector<TableRegistration> p_regs = {
+            TableRegistration::make("q_ext", {4}),
+            TableRegistration::make("t_ext", {4}),
+            TableRegistration::make("m_ext", {4}),
+        };
+        const auto p_lay = JointMatrixLayout::build(0, true, p_regs, 64, 64, reg, true, 512);
+        std::vector<ExtField> dummy(4, ExtField::one());
+        const std::array<std::span<const ExtField>, 3> d_sp = {dummy, dummy, dummy};
+        const auto d_tree = JointMasterTree::commit_ext(p_lay, make_seed(31), d_sp, false);
+
+        LogUpQuerySpec pq;
+        pq.label = "pole_q";
+        pq.full_shape = {4};
+        pq.cols = {LookupAffineCol::from_priv(PcsColRef{"q_ext", 0, 0, {4}, {}, false, true, false})};
+        pq.mu_is_public = true;
+        pq.mu_pub = PublicCol::const_one({4});
+
+        LogUpTableSpec pt;
+        pt.label = "pole_t";
+        pt.full_shape = {4};
+        pt.cols = {LookupAffineCol::from_priv(PcsColRef{"t_ext", 0, 1, {4}, {}, false, true, false})};
+        pt.mult_is_public = false;
+        pt.mult_priv = PcsColRef{"m_ext", 0, 2, {4}, {}, false, true, false};
+
+        // Predict exact gamma without absorbing tree root (note: prove_logup_gkr squeezes gamma from tr!)
+        Transcript tr_pred("POLE_TEST");
+        tr_pred.absorb_bytes("lu/stmt", std::span<const uint8_t>(reinterpret_cast<const uint8_t*>("pole"), 4));
+        tr_pred.absorb_u64("lu/K", 1);
+        tr_pred.absorb_u64("lu/d_col", 1);
+        pq.absorb_into(tr_pred, "lu/q0");
+        pt.absorb_into(tr_pred, "lu/tbl");
+        const ExtField predicted_gamma = tr_pred.squeeze_ext("lu/gamma");
+
+        std::vector<ExtField> pole_q = {predicted_gamma, ExtField::one(), ExtField::one(), ExtField::one()};
+        const std::array<std::span<const ExtField>, 3> p_sp = {pole_q, pole_q, dummy};
+        const auto p_tree = JointMasterTree::commit_ext(p_lay, make_seed(31), p_sp, false);
+
+        Transcript tr_run("POLE_TEST");
+        ProverPcsSession pcs_pole(reg, make_seed(32), false);
+        pcs_pole.register_tree(&p_tree, nullptr);  // Intentionally same tr state as prediction!
+        const std::array<LogUpQuerySpec, 1> pq_arr = {pq};
+        bool got_pole = false;
+        try {
+            (void)prove_logup_gkr("pole", pq_arr, pt, pcs_pole, tr_run);
+        } catch (const LogUpPoleAbortError&) {
+            got_pole = true;
+        }
+        ARCHZKP_CHECK(got_pole);
+    }
+
+    std::cout << "  [OK] ZK-Masked LogUp-GKR (batched 2-col, private mu, tamper rejection, explicit pole abort)\n";
+}
+
+void test_authfold_2axis_and_sumbridge() {
+    const auto reg = RegimeParams::make_fast_test(SecurityRegime::CA_D2);
+    // Static weight tensor W[8, 4, 4] (128 Fp) in Static Tree 0;
+    // Fold along BOTH tile axes (1, 2) in one single pass -> wb_tilde[8] (ExtField) in Online Tree 1!
+    const std::vector<uint32_t> w_shape = {8, 4, 4};
+    std::vector<Fp> W(128);
+    for (size_t i = 0; i < 128; ++i) W[i] = Fp::from_raw_unchecked(3ULL + i * 29ULL);
+
+    const std::vector<TableRegistration> stat_regs = {TableRegistration::make("W", w_shape)};
+    const auto stat_lay = JointMatrixLayout::build(0, false, stat_regs, 128, 64, reg, false);
+    const std::array<std::span<const Fp>, 1> stat_sp = {W};
+    const auto stat_tree = JointMasterTree::commit_fp(stat_lay, make_seed(40), stat_sp, false);
+
+    Transcript tr_alpha("AF_SB_ALPHA");
+    const auto alpha_2axis = tr_alpha.squeeze_ext_vec("alpha_jk", 4);  // 2 bits for axis 1 + 2 bits for axis 2
+    const auto wb_tilde = compute_auth_fold_fp(W, w_shape, std::array<uint32_t, 2>{1U, 2U}, alpha_2axis);
+    ARCHZKP_CHECK(wb_tilde.size() == 8);
+
+    // Also prepare two unequal-domain arrays for ZK_SumBridge: L1=16 vs L2=64 with identical sum!
+    std::vector<ExtField> lhs_arr(16), rhs_arr(64);
+    ExtField common_sum = ExtField::zero();
+    for (size_t i = 0; i < 16; ++i) {
+        lhs_arr[i] = ExtField(Fp::from_raw_unchecked(50 + i), Fp::from_raw_unchecked(i * 3 + 1), Fp::from_raw_unchecked(7));
+        common_sum += lhs_arr[i];
+    }
+    ExtField partial = ExtField::zero();
+    for (size_t i = 0; i < 63; ++i) {
+        rhs_arr[i] = ExtField(Fp::from_raw_unchecked(10 + i), Fp::from_raw_unchecked(2 * i), Fp::from_raw_unchecked(1));
+        partial += rhs_arr[i];
+    }
+    rhs_arr[63] = common_sum - partial;
+
+    const std::vector<TableRegistration> onl_regs = {
+        TableRegistration::make("wb_tilde", {8}),
+        TableRegistration::make("sb_lhs", {16}),
+        TableRegistration::make("sb_rhs", {64}),
+    };
+    const auto onl_lay = JointMatrixLayout::build(1, true, onl_regs, 128, 64, reg, true, 512);
+    const std::array<std::span<const ExtField>, 3> onl_sp = {wb_tilde, lhs_arr, rhs_arr};
+    const auto onl_tree = JointMasterTree::commit_ext(onl_lay, make_seed(41), onl_sp, false);
+
+    PcsColRef w_ref{"W", 0, 0, w_shape, {}, false, false, false};
+    PcsColRef wb_ref{"wb_tilde", 1, 0, {8}, {}, false, true, false};
+    PcsColRef lhs_ref{"sb_lhs", 1, 1, {16}, {}, false, true, false};
+    PcsColRef rhs_ref{"sb_rhs", 1, 2, {64}, {}, false, true, false};
+
+    PointwisePolyCallback id_poly;
+    id_poly.degree = 1U;
+    id_poly.priv_degree = 1U;
+    id_poly.eval_ext = [](const ExtField* p, const ExtField*) -> ExtField { return p[0]; };
+
+    Transcript tr_p("M3_AF_SB");
+    ProverPcsSession pcs_p(reg, make_seed(42), false);
+    pcs_p.register_tree(&stat_tree, &tr_p);
+    pcs_p.register_tree(&onl_tree, &tr_p);
+
+    prove_auth_fold("W_2axis_fold", w_ref, wb_ref, w_shape, std::array<uint32_t, 2>{1U, 2U}, alpha_2axis, pcs_p, tr_p);
+    const auto sb_prf = prove_sum_bridge("unequal_bridge", common_sum,
+                                         std::array<uint32_t, 1>{16}, std::array<PcsColRef, 1>{lhs_ref}, {}, id_poly,
+                                         std::array<uint32_t, 1>{64}, std::array<PcsColRef, 1>{rhs_ref}, {}, id_poly,
+                                         pcs_p, tr_p);
+    const auto pcs_prf = pcs_p.finalize_and_prove(tr_p);
+
+    // Serialize & Verify SumBridge + 2-axis AuthFold
+    BinaryWriter bw;
+    sb_prf.serialize(bw);
+    BinaryReader br(bw.data());
+    const auto sb_parsed = SumBridgeProof::deserialize(br, 4U, 1U, 1U, 1U, 6U, 1U, 1U, 1U);
+    ARCHZKP_CHECK(br.eof());
+
+    auto run_v = [&](const SumBridgeProof& cand_sb) {
+        Transcript tr_v("M3_AF_SB");
+        VerifierPcsSession pcs_v(reg);
+        pcs_v.register_tree(stat_tree.commitment(), &tr_v);
+        pcs_v.register_tree(onl_tree.commitment(), &tr_v);
+        verify_auth_fold("W_2axis_fold", w_ref, wb_ref, w_shape, std::array<uint32_t, 2>{1U, 2U}, alpha_2axis, pcs_v, tr_v);
+        verify_sum_bridge("unequal_bridge",
+                          std::array<uint32_t, 1>{16}, std::array<PcsColRef, 1>{lhs_ref}, {}, id_poly,
+                          std::array<uint32_t, 1>{64}, std::array<PcsColRef, 1>{rhs_ref}, {}, id_poly,
+                          cand_sb, pcs_v, tr_v);
+        pcs_v.finalize_and_verify(pcs_prf, tr_v);
+        return tr_v.state();
+    };
+    ARCHZKP_CHECK(run_v(sb_parsed) == tr_p.state());
+
+    // Tamper s_bridge_shown -> rejected!
+    {
+        auto bad = sb_parsed;
+        bad.s_bridge_shown += ExtField::one();
+        ARCHZKP_CHECK(expect_throws([&]() { run_v(bad); }));
+    }
+
+    // Tamper 1 entry of wb_tilde -> cross-tree AuthFold MUST fail PCS verification!
+    {
+        auto bad_wb = wb_tilde;
+        bad_wb[3] += ExtField::one();
+        const std::array<std::span<const ExtField>, 3> bad_sp = {bad_wb, lhs_arr, rhs_arr};
+        const auto bad_onl = JointMasterTree::commit_ext(onl_lay, make_seed(41), bad_sp, false);
+        Transcript tr_bad("M3_AF_SB_BAD");
+        ProverPcsSession pcs_bad(reg, make_seed(42), false);
+        pcs_bad.register_tree(&stat_tree, &tr_bad);
+        pcs_bad.register_tree(&bad_onl, &tr_bad);
+        prove_auth_fold("W_2axis_fold", w_ref, wb_ref, w_shape, std::array<uint32_t, 2>{1U, 2U}, alpha_2axis, pcs_bad, tr_bad);
+        // Prover's Row-Merge / base check catches the inconsistent cross-tree claim immediately!
+        ARCHZKP_CHECK(expect_throws([&]() { (void)pcs_bad.finalize_and_prove(tr_bad); }));
+    }
+
+    std::cout << "  [OK] Single-Pass 2-Axis AuthFold (cross-tree, 0 wire bytes) & ZK_SumBridge\n";
+}
+
+void test_sat_round_shift12_boundaries_attacks_and_cuda_parity() {
+    const auto reg = RegimeParams::make_fast_test(SecurityRegime::CA_D2);
+    // Exhaustive boundary test vector of length 64:
+    std::vector<int64_t> accs = {
+        0LL, 1LL, -1LL, 2047LL, 2048LL, 2049LL, -2048LL, -2049LL, -2050LL,
+        INT24_MAX * 4096LL - 2048LL,
+        INT24_MAX * 4096LL + 2047LL,   // exact INT24_MAX, d = 0, r = 4095
+        INT24_MAX * 4096LL + 2048LL,   // INT24_MAX + 1 -> s = 0, d = 1, r = 0
+        INT24_MAX * 4096LL + 4095LL,   // INT24_MAX + 1 -> s = 0, d = 1, r = 2047
+        INT24_MIN * 4096LL - 2048LL,   // exact INT24_MIN, d = 0, r = 0
+        INT24_MIN * 4096LL - 2049LL,   // INT24_MIN - 1 -> s = 1, d = 1, r = 4095
+        INT24_MIN * 4096LL + 2047LL,   // exact INT24_MIN, d = 0, r = 4095
+        (1LL << 58),                   // extreme positive saturation +2^58
+        -(1LL << 58),                  // extreme negative saturation -2^58
+        (1LL << 58) - 1LL,
+        -(1LL << 58) + 1LL,
+        (1LL << 58) - 2049LL,
+        -(1LL << 58) + 2049LL,
+    };
+    while (accs.size() < 8192) {
+        const int64_t k = static_cast<int64_t>(accs.size());
+        accs.push_back(((k % 2 == 0) ? 1LL : -1LL) * (k * 123456789LL));
+    }
+
+    const auto wit = generate_sat_round_shift12_witness(accs);
+
+    // Compute batched T_u16 multiplicities over all 8 range queries!
+    std::vector<Fp> y_hi_x256(8192), r_x16(8192);
+    for (size_t i = 0; i < 8192; ++i) {
+        y_hi_x256[i] = wit.y_hi[i] * Fp::from_raw_unchecked(256ULL);
+        r_x16[i] = wit.r[i] * Fp::from_raw_unchecked(16ULL);
+    }
+    const std::array<std::span<const Fp>, 8> u16_qvals = {
+        wit.y_lo, wit.y_hi, y_hi_x256, wit.r, r_x16, wit.d0, wit.d1, wit.d2};
+    const auto u16_mult = compute_u16_multiplicities(u16_qvals);
+
+    const std::vector<TableRegistration> regs = {
+        TableRegistration::make("acc", {8192}),
+        TableRegistration::make("y_lo", {8192}),
+        TableRegistration::make("y_hi", {8192}),
+        TableRegistration::make("r", {8192}),
+        TableRegistration::make("s", {8192}),
+        TableRegistration::make("d0", {8192}),
+        TableRegistration::make("d1", {8192}),
+        TableRegistration::make("d2", {8192}),
+        TableRegistration::make("m_u16", {T_U16_SIZE}),
+    };
+    const auto lay = JointMatrixLayout::build(0, false, regs, 8192, 64, reg, true, 4096);
+    const std::array<std::span<const Fp>, 9> spans = {
+        wit.acc_fp, wit.y_lo, wit.y_hi, wit.r, wit.s, wit.d0, wit.d1, wit.d2, u16_mult};
+
+    SatRoundShift12Cols cols;
+    cols.acc  = PcsColRef{"acc",  0, 0, {8192}, {}, false, false, false};
+    cols.y_lo = PcsColRef{"y_lo", 0, 1, {8192}, {}, false, false, false};
+    cols.y_hi = PcsColRef{"y_hi", 0, 2, {8192}, {}, false, false, false};
+    cols.r    = PcsColRef{"r",    0, 3, {8192}, {}, false, false, false};
+    cols.s    = PcsColRef{"s",    0, 4, {8192}, {}, false, false, false};
+    cols.d0   = PcsColRef{"d0",   0, 5, {8192}, {}, false, false, false};
+    cols.d1   = PcsColRef{"d1",   0, 6, {8192}, {}, false, false, false};
+    cols.d2   = PcsColRef{"d2",   0, 7, {8192}, {}, false, false, false};
+    const PcsColRef mult_col{"m_u16", 0, 8, {T_U16_SIZE}, {}, false, false, false};
+
+    auto run_sat = [&](bool prefer_cuda) {
+        const auto tree = JointMasterTree::commit_fp(lay, make_seed(60), spans, prefer_cuda);
+        Transcript tr("M3_SAT_SHIFT12");
+        ProverPcsSession pcs(reg, make_seed(61), prefer_cuda);
+        pcs.register_tree(&tree, &tr);
+        const auto sat_prf = prove_sat_round_shift12("sat0", cols, mult_col, pcs, tr);
+        const auto pcs_prf = pcs.finalize_and_prove(tr);
+        BinaryWriter bw_sat, bw_pcs;
+        sat_prf.serialize(bw_sat);
+        pcs_prf.serialize(bw_pcs);
+        return std::make_tuple(tree.commitment(), bw_sat.data(), bw_pcs.data(), tr.state());
+    };
+
+    const auto [comm_cpu, sat_bytes_cpu, pcs_bytes_cpu, state_cpu] = run_sat(false);
+
+    // Verify CPU proof cleanly
+    {
+        BinaryReader br_sat(sat_bytes_cpu), br_pcs(pcs_bytes_cpu);
+        const auto sat_p = SatRoundShift12Proof::deserialize(br_sat, 13U);
+        const std::array<JointMatrixLayout, 1> lays = {lay};
+        const auto pcs_p = BatSigmaPcsProof::deserialize(br_pcs, lays, reg);
+        ARCHZKP_CHECK(br_sat.eof() && br_pcs.eof());
+
+        Transcript tr_v("M3_SAT_SHIFT12");
+        VerifierPcsSession pcs_v(reg);
+        pcs_v.register_tree(comm_cpu, &tr_v);
+        verify_sat_round_shift12("sat0", cols, mult_col, sat_p, pcs_v, tr_v);
+        pcs_v.finalize_and_verify(pcs_p, tr_v);
+        ARCHZKP_CHECK(tr_v.state() == state_cpu);
+
+        // Tamper 1 scalar in SatRoundShift12Proof -> Verifier rejects!
+        auto bad_sat = sat_p;
+        bad_sat.zc_proof.round_scalars[0] += ExtField::one();
+        ARCHZKP_CHECK(expect_throws([&]() {
+            Transcript tr_b("M3_SAT_SHIFT12");
+            VerifierPcsSession pcs_b(reg);
+            pcs_b.register_tree(comm_cpu, &tr_b);
+            verify_sat_round_shift12("sat0", cols, mult_col, bad_sat, pcs_b, tr_b);
+            pcs_b.finalize_and_verify(pcs_p, tr_b);
+        }));
+    }
+
+    // CPU == CUDA 100% Bit-Exact Parity on full SatRoundShift12 + T_u16 LogUp-GKR (65,536 rows -> hits CUDA GKR kernels!)
+    if (is_cuda_available()) {
+        const auto [comm_gpu, sat_bytes_gpu, pcs_bytes_gpu, state_gpu] = run_sat(true);
+        ARCHZKP_CHECK(comm_cpu.root == comm_gpu.root);
+        ARCHZKP_CHECK(sat_bytes_cpu == sat_bytes_gpu);
+        ARCHZKP_CHECK(pcs_bytes_cpu == pcs_bytes_gpu);
+        ARCHZKP_CHECK(state_cpu == state_gpu);
+        std::cout << "  [OK] 6-Col Degree-3 SatRoundShift12 over T_u16 (all +-2^58/INT24 boundaries + 100% CPU == CUDA parity)\n";
+    } else {
+        std::cout << "  [OK] 6-Col Degree-3 SatRoundShift12 over T_u16 (all +-2^58/INT24 boundaries verified on CPU)\n";
+    }
+
+    // ADVERSARIAL ATTACK 1: Modular-Inverse Wrap Attack on y_hi = (P + 255) / 256!
+    // Note: 256 * y_hi_evil == P + 255 == 255 (mod P) IS in T_u16, so without `y_hi in T_u16` this would forge!
+    {
+        const Fp y_hi_evil = Fp::from_raw_unchecked((GOLDILOCKS_P + 255ULL) / 256ULL);
+        ARCHZKP_CHECK((y_hi_evil * Fp::from_raw_unchecked(256ULL)).v == 255ULL);  // Confirm attack premise!
+
+        auto evil_y_hi = wit.y_hi;
+        auto evil_acc = wit.acc_fp;
+        evil_y_hi[0] = y_hi_evil;
+        // Adjust acc[0] so C2 still holds identically mod P!
+        const Fp y_evil = wit.y_lo[0] + y_hi_evil * Fp::from_raw_unchecked(1ULL << 16) -
+                          Fp::from_raw_unchecked(1ULL << 23);
+        evil_acc[0] = Fp::from_raw_unchecked(4096ULL) * y_evil + wit.r[0] - Fp::from_raw_unchecked(2048ULL);
+
+        // Even if prover tries to satisfy C1..C4, LogUp-GKR against T_u16 MUST reject y_hi_evil!
+        const std::array<std::span<const Fp>, 9> evil_spans = {
+            evil_acc, wit.y_lo, evil_y_hi, wit.r, wit.s, wit.d0, wit.d1, wit.d2, u16_mult};
+        const auto evil_tree = JointMasterTree::commit_fp(lay, make_seed(62), evil_spans, false);
+        Transcript tr_e("M3_SAT_EVIL_WRAP");
+        ProverPcsSession pcs_e(reg, make_seed(63), false);
+        pcs_e.register_tree(&evil_tree, &tr_e);
+        ARCHZKP_CHECK(expect_throws([&]() { (void)prove_sat_round_shift12("sat_evil", cols, mult_col, pcs_e, tr_e); }));
+    }
+
+    // ADVERSARIAL ATTACK 2: Fake saturation (d = 1 when y != INT24_MAX, violating C3!)
+    {
+        auto bad_d0 = wit.d0;
+        auto bad_acc = wit.acc_fp;
+        bad_d0[0] = Fp::one();
+        // Keep C2 satisfied while y[0] == 0 != INT24_MAX -> C3 = (1-0)*1*(INT24_MAX - 0) != 0!
+        bad_acc[0] += Fp::from_raw_unchecked(4096ULL);
+        const std::array<std::span<const Fp>, 9> bad_spans = {
+            bad_acc, wit.y_lo, wit.y_hi, wit.r, wit.s, bad_d0, wit.d1, wit.d2, u16_mult};
+        const auto bad_tree = JointMasterTree::commit_fp(lay, make_seed(64), bad_spans, false);
+        Transcript tr_e("M3_SAT_EVIL_C3");
+        ProverPcsSession pcs_e(reg, make_seed(65), false);
+        pcs_e.register_tree(&bad_tree, &tr_e);
+        ARCHZKP_CHECK(expect_throws([&]() { (void)prove_sat_round_shift12("sat_c3", cols, mult_col, pcs_e, tr_e); }));
+    }
+
+    // ADVERSARIAL ATTACK 3: Out-of-range remainder r = 4096 (in T_u16, but 16*r = 65536 NOT in T_u16!)
+    {
+        auto bad_r = wit.r;
+        auto bad_acc = wit.acc_fp;
+        bad_r[0] = Fp::from_raw_unchecked(4096ULL);
+        bad_acc[0] += Fp::from_raw_unchecked(4096ULL);
+        const std::array<std::span<const Fp>, 9> bad_spans = {
+            bad_acc, wit.y_lo, wit.y_hi, bad_r, wit.s, wit.d0, wit.d1, wit.d2, u16_mult};
+        const auto bad_tree = JointMasterTree::commit_fp(lay, make_seed(66), bad_spans, false);
+        Transcript tr_e("M3_SAT_EVIL_R");
+        ProverPcsSession pcs_e(reg, make_seed(67), false);
+        pcs_e.register_tree(&bad_tree, &tr_e);
+        ARCHZKP_CHECK(expect_throws([&]() { (void)prove_sat_round_shift12("sat_r", cols, mult_col, pcs_e, tr_e); }));
+    }
+
+    std::cout << "  [OK] SatRoundShift12 adversarial attacks rejected (mod-P wrap y_hi=(P+255)/256, fake d, r=4096)\n";
+}
+
+}  // namespace
+
+int main() {
+    std::cout << "[RUN] test_m3_iop_logupgkr_gadgets (CUDA available=" << (is_cuda_available() ? "yes" : "no") << ")\n";
+
+    test_gruen_zerocheck_all_modes_and_lazy_broadcast();
+    test_logup_gkr_batched_multi_column_and_poles();
+    test_authfold_2axis_and_sumbridge();
+    test_sat_round_shift12_boundaries_attacks_and_cuda_parity();
+
+    std::cout << "[PASS] test_m3_iop_logupgkr_gadgets\n";
+    return 0;
+}

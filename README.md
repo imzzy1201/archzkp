@@ -33,8 +33,8 @@ Under a shared public tokenizer, container tier (`1B` or `8B`), realized padded 
 
 - [x] **`M0`**: CMake (C++20 + CUDA `sm_90a` + OpenMP), Goldilocks $\mathbb{F}_P[v]/(v^3-2)$ (`dot3` 130-bit delayed reduction), SIMD/CUDA BLAKE2b + PoW grinder (`7.8 ms` median 28b on H100), and 8-coset shift-twiddle Four-Step NTT (`97.3 ms` for $2^{26}$ points on H100).
 - [x] **`M1`**: Offline HF `.safetensors` compiler (`Qwen3-0.6B/1.7B`, `Llama`, `Qwen2.5`, `SmolLM2`), CPU/CUDA `Q12.12` Tile-Bus VM, `3×3` `u8/s8` PTX `IMMA` frontend (`105.4 tok/s` decode / `4,573 tok/s` prefill on `Qwen3-0.6B` `1B`; `65.8 tok/s` on `Qwen3-1.7B` `8B`), and 100% bit-exact parity gate against `archzkp-toy`.
-- [ ] **`M2`**: Ultra-flat Joint Master Trees, 32B PRF seed vault, `Cap-Layer` Merkle paths, periodic `mask row` (`x mod n_zk`), `BAT-sigma` batcher, and 3-round $16\times$ Recursive `Fold + Code-Switch` PCS (`ca` & `d3`).
-- [ ] **`M3`**: Delayed-extension Gruen `ZeroCheck` ($h(1)$ omission, lazy broadcast), ZK-masked `LogUp-GKR` + `LogUp*`, 2-axis `AuthFold`, and 6-column degree-3 `SatRoundShift12` over `T_u16`.
+- [x] **`M2`**: Ultra-flat Joint Master Trees, 32B PRF seed vault, `Cap-Layer` Merkle paths, periodic `mask row` (`x mod n_zk`), `BAT-sigma` batcher, and 3-round $16\times$ Recursive `Fold + Code-Switch` PCS (`ca` `513.5 KB` / `12.3 ms` 1-core verify & `d3` `640.5 KB` / `13.1 ms` 1-core verify).
+- [x] **`M3`**: Delayed-extension Gruen `ZeroCheck` ($h(1)$ omission, lazy broadcast), ZK-masked `LogUp-GKR` + `LogUp*` (`0` extension inverse tables), 2-axis `AuthFold`, and 6-column degree-3 `SatRoundShift12` over `T_u16`.
 - [ ] **`M4`**: Sealed master `archzkp_setup` ($C_{M,0}, \pi_{\text{setup}}$) + re-blinded replica `archzkp_link` ($C_{M,j}, \pi_{\text{link}}$) + atomic quota persistence.
 - [ ] **`M5`**: Single-H100 HBM3 pool-chunked streaming `archzkp_prove` & `archzkp_verify` end-to-end across all pools on `TINY` and `1B` checkpoints.
 - [ ] **`M6`**: `8B`-tier single-H100 scaling ($T \le 2,048$), cross-family (`Llama` / `Qwen2.5` / `Qwen3`) byte-identical wire audit, and full benchmark suite.

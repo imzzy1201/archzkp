@@ -26,6 +26,7 @@ SKIP_DIRS = {
     ".venv",
     "venv",
     "node_modules",
+    "references",
 }
 
 BINARY_EXTS = {

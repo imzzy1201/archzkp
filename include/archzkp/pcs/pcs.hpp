@@ -1,0 +1,656 @@
+#pragma once
+
+#include "archzkp/common/binary_io.hpp"
+#include "archzkp/common/tier_config.hpp"
+#include "archzkp/common/types.hpp"
+#include "archzkp/crypto/crypto.hpp"
+#include "archzkp/field/field.hpp"
+#include "archzkp/ntt/ntt.hpp"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace archzkp {
+
+// ============================================================================
+// Canonical Field & Digest Binary Serialization Helpers
+// ============================================================================
+
+inline void write_fp_le(BinaryWriter& w, Fp x) {
+    w.write_u64_le(x.v);
+}
+
+inline Fp read_fp_canonical(BinaryReader& r) {
+    const uint64_t raw = r.read_u64_le();
+    if (raw >= GOLDILOCKS_P) {
+        throw std::runtime_error("Non-canonical Fp element >= GOLDILOCKS_P in wire stream");
+    }
+    return Fp::from_raw_unchecked(raw);
+}
+
+inline void write_ext_le(BinaryWriter& w, const ExtField& x) {
+    w.write_u64_le(x.c0.v);
+    w.write_u64_le(x.c1.v);
+    w.write_u64_le(x.c2.v);
+}
+
+inline ExtField read_ext_canonical(BinaryReader& r) {
+    const Fp c0 = read_fp_canonical(r);
+    const Fp c1 = read_fp_canonical(r);
+    const Fp c2 = read_fp_canonical(r);
+    return ExtField(c0, c1, c2);
+}
+
+inline void write_digest(BinaryWriter& w, const Digest256& d) {
+    w.write_bytes(d);
+}
+
+inline Digest256 read_digest(BinaryReader& r) {
+    const auto sp = r.read_bytes(32);
+    Digest256 d{};
+    for (size_t i = 0; i < 32; ++i) {
+        d[i] = sp[i];
+    }
+    return d;
+}
+
+inline void write_salt(BinaryWriter& w, const Salt128& s) {
+    w.write_bytes(s);
+}
+
+inline Salt128 read_salt(BinaryReader& r) {
+    const auto sp = r.read_bytes(16);
+    Salt128 s{};
+    for (size_t i = 0; i < 16; ++i) {
+        s[i] = sp[i];
+    }
+    return s;
+}
+
+// ============================================================================
+// Joint Flat-Wide Master Matrix Layout (Jagged / Aligned Flat-Slice Packing)
+// ============================================================================
+
+struct TableRegistration {
+    std::string name;
+    std::vector<uint32_t> shape;  // Each dim must be a power of 2; empty means 1-element scalar
+    uint64_t num_elems = 1;       // Product of shape dimensions
+
+    static TableRegistration make(std::string name, std::vector<uint32_t> shape);
+};
+
+struct PackedTableEntry {
+    uint32_t table_id = 0;
+    std::string name;
+    std::vector<uint32_t> shape;
+    uint64_t num_elems = 0;
+    uint32_t log2_elems = 0;
+    uint64_t row_start = 0;
+    uint64_t num_rows = 0;
+    uint64_t col_start = 0;  // Aligned multiple of min(num_elems, k_data)
+};
+
+// Public-parameter-determined matrix geometry for a Joint Master Tree.
+// Every table t with size L_t = 2^l_t maps cleanly to rows [row_start .. row_start + num_rows)
+// and aligned columns [col_start .. col_start + min(L_t, k_data)), so any LSB-first MLE evaluation
+// eval(table_t, point) reduces identically to q_row^T * A_data * q_col where q_col is a pure
+// tensor product eq(full_col_point) over all log2(k_msg) column bits!
+struct JointMatrixLayout {
+    uint32_t tree_id = 0;
+    bool is_ext = false;
+    bool has_periodic_mask = false;
+
+    uint64_t m_rows = 0;       // Actual stacked data rows (>= 1)
+    uint64_t m_rows_pow2 = 0;  // next_pow2(m_rows)
+    uint32_t log2_m_rows = 0;  // log2(m_rows_pow2)
+
+    uint64_t k_data = 0;       // Power-of-2 data columns per row
+    uint32_t log2_k_data = 0;
+    uint64_t b_tail = 0;       // Deterministic per-row PRF blinding tail length
+    uint64_t k_msg = 0;        // Power-of-2 polynomial degree bound >= k_data + b_tail (and >= k_zk)
+    uint32_t log2_k_msg = 0;
+
+    uint32_t rate_inv = 8;     // Reed-Solomon inverse rate (8 -> rho = 1/8)
+    uint64_t n_code = 0;       // rate_inv * k_msg
+    uint32_t tree_depth = 0;   // log2(n_code)
+
+    uint64_t k_zk = 0;         // Periodic mask message length (0 if !has_periodic_mask)
+    uint64_t n_zk_code = 0;    // rate_inv * k_zk (divides n_code)
+
+    std::vector<PackedTableEntry> tables;
+
+    static JointMatrixLayout build(uint32_t tree_id,
+                                   bool is_ext,
+                                   std::span<const TableRegistration> regs,
+                                   uint64_t target_k_data,
+                                   uint64_t b_tail,
+                                   const RegimeParams& regime,
+                                   bool attach_periodic_mask = false,
+                                   uint64_t min_mask_slots = 0);
+
+    void validate(const RegimeParams& regime) const;
+    void absorb_into(Transcript& tr, std::string_view prefix) const;
+
+    // Convert an LSB-first MLE point on table_id into:
+    //   - row_weights_out: (row_start, eq_row) of length entry.num_rows
+    //   - full_col_point_out: length log2_k_msg tensor point so eq(full_col_point_out)
+    //     equals the exact column weight vector on [0 .. k_msg) (0 on blinding tail)!
+    void table_point_to_tensor_weights(uint32_t table_id,
+                                       std::span<const ExtField> point,
+                                       uint64_t& row_start_out,
+                                       std::vector<ExtField>& eq_row_out,
+                                       std::vector<ExtField>& full_col_point_out) const;
+
+    // Usable scalar mask slots in periodic mask row (reserves >= q_pcs tail slots for perfect ZK).
+    uint64_t max_usable_mask_slots(uint32_t q_pcs) const noexcept {
+        if (!has_periodic_mask || k_zk <= q_pcs) return 0ULL;
+        return k_zk - static_cast<uint64_t>(q_pcs);
+    }
+};
+
+// ============================================================================
+// Fixed-Depth Cap-Layer Merkle Proofs & Domain-Separated Leaf Hashing
+// ============================================================================
+
+// Domain-separated leaf hashing (0x00 leaf prefix strictly disjoint from 0x01 internal nodes).
+Digest256 hash_master_leaf_fp(const JointMatrixLayout& layout,
+                              uint64_t col_idx,
+                              const Salt128& salt,
+                              const ExtField* periodic_mask_cell,
+                              std::span<const Fp> col_vals);
+
+Digest256 hash_master_leaf_ext(const JointMatrixLayout& layout,
+                               uint64_t col_idx,
+                               const Salt128& salt,
+                               const ExtField* periodic_mask_cell,
+                               std::span<const ExtField> col_vals);
+
+// Generic 1-indexed fold-tree / blinding-tree leaf hash (0x00 prefix + "AZKPF1").
+Digest256 hash_aux_tree_leaf_ext(uint32_t tree_tag,
+                                 uint32_t num_rows,
+                                 uint64_t n_code,
+                                 uint64_t col_idx,
+                                 const Salt128& salt,
+                                 std::span<const ExtField> col_vals);
+
+struct CapMerkleOpening {
+    uint32_t tree_depth = 0;
+    uint32_t cap_depth = 0;
+    std::vector<Digest256> cap_nodes;       // Exactly 2^cap_depth digests at depth cap_depth
+    std::vector<Salt128> col_salts;         // q_pcs 16-byte column salts
+    std::vector<Digest256> sibling_hashes;  // Flat q_pcs * (tree_depth - cap_depth) sibling digests
+
+    static uint32_t effective_cap_depth(uint32_t tree_depth, uint32_t requested_cap_depth) noexcept {
+        return (requested_cap_depth <= tree_depth) ? requested_cap_depth : tree_depth;
+    }
+
+    static size_t exact_wire_bytes(uint32_t tree_depth, uint32_t cap_depth, uint32_t q_pcs) noexcept {
+        const uint32_t h = effective_cap_depth(tree_depth, cap_depth);
+        const size_t cap_bytes = (size_t(1) << h) * 32ULL;
+        const size_t salt_bytes = static_cast<size_t>(q_pcs) * 16ULL;
+        const size_t path_bytes = static_cast<size_t>(q_pcs) * static_cast<size_t>(tree_depth - h) * 32ULL;
+        return cap_bytes + salt_bytes + path_bytes;
+    }
+
+    void serialize(BinaryWriter& w) const;
+    static CapMerkleOpening deserialize(BinaryReader& r,
+                                        uint32_t tree_depth,
+                                        uint32_t cap_depth,
+                                        uint32_t q_pcs);
+};
+
+// Extract a fixed-depth cap-layer opening from a 1-indexed Merkle heap of size 2 * n_code.
+CapMerkleOpening extract_cap_merkle_opening(std::span<const Digest256> tree_nodes,
+                                            uint64_t n_code,
+                                            uint32_t requested_cap_depth,
+                                            std::span<const uint64_t> col_indices,
+                                            std::span<const Salt128> col_salts);
+
+// Verify that cap_nodes hash upward to expected_root.
+bool verify_cap_root(const Digest256& expected_root, std::span<const Digest256> cap_nodes);
+
+// Verify cap_nodes -> expected_root AND all q_pcs leaf paths -> cap_nodes.
+bool verify_cap_merkle_opening(const Digest256& expected_root,
+                               const CapMerkleOpening& opening,
+                               std::span<const uint64_t> col_indices,
+                               std::span<const Digest256> leaf_hashes);
+
+// ============================================================================
+// Committed Joint Master Tree (Prover Secret State + Verifier Handle)
+// ============================================================================
+
+struct MasterTreeCommitment {
+    JointMatrixLayout layout;
+    Digest256 root{};
+};
+
+class JointMasterTree {
+public:
+    JointMasterTree() = default;
+
+    // Commit heterogeneous base-field (Fp) tables packed into one Joint Master Matrix.
+    // Automatically fills per-row PRF blinding tails [k_data .. k_data + b_tail),
+    // optional short periodic extension mask row [0 .. k_zk), RS-encodes at rate_inv=8,
+    // hashes all salted columns (CPU OpenMP or H100 CUDA), and builds the binary Merkle tree.
+    static JointMasterTree commit_fp(const JointMatrixLayout& layout,
+                                     const Seed256& prf_seed,
+                                     std::span<const std::span<const Fp>> table_datas,
+                                     bool prefer_cuda = true);
+
+    // Commit heterogeneous extension-field (ExtField) tables packed into one Joint Master Matrix.
+    static JointMasterTree commit_ext(const JointMatrixLayout& layout,
+                                      const Seed256& prf_seed,
+                                      std::span<const std::span<const ExtField>> table_datas,
+                                      bool prefer_cuda = true);
+
+    const JointMatrixLayout& layout() const noexcept { return layout_; }
+    const Digest256& root() const noexcept { return root_; }
+    const Seed256& prf_seed() const noexcept { return prf_seed_; }
+    MasterTreeCommitment commitment() const { return MasterTreeCommitment{layout_, root_}; }
+
+    std::vector<Digest256> cap_layer(uint32_t requested_cap_depth) const;
+
+    // Access packed polynomial coefficients (row-major: m_rows x k_msg).
+    std::span<const Fp> coeffs_fp() const noexcept { return coeffs_fp_; }
+    std::span<const ExtField> coeffs_ext() const noexcept { return coeffs_ext_; }
+    std::span<const ExtField> periodic_mask_coeffs() const noexcept { return periodic_mask_coeffs_; }
+    std::span<const Digest256> tree_nodes() const noexcept { return tree_nodes_; }
+
+    // Extract raw data slice for a logical table_id (length = tables[table_id].num_elems).
+    std::vector<Fp> extract_table_fp(uint32_t table_id) const;
+    std::vector<ExtField> extract_table_ext(uint32_t table_id) const;
+
+    // Evaluate MLE of logical table_id at LSB-first point.
+    ExtField eval_table_mle(uint32_t table_id, std::span<const ExtField> point) const;
+
+    // Compute codeword column values at arbitrary col_indices (uses cached codeword if retained,
+    // otherwise evaluates each row polynomial via Horner at ntt_domain_point(n_code, col_idx)).
+    void open_columns(std::span<const uint64_t> col_indices,
+                      uint32_t requested_cap_depth,
+                      CapMerkleOpening& merkle_out,
+                      std::vector<Fp>& fp_cols_out,
+                      std::vector<ExtField>& ext_cols_out,
+                      std::vector<ExtField>& periodic_mask_out) const;
+
+    // Compute row-weighted combination u = w_row^T * A (length k_msg).
+    std::vector<ExtField> combine_rows(std::span<const ExtField> w_row, bool prefer_cuda = true) const;
+
+private:
+    JointMatrixLayout layout_{};
+    Seed256 prf_seed_{};
+    Digest256 root_{};
+
+    std::vector<Fp> coeffs_fp_;               // m_rows * k_msg if !is_ext
+    std::vector<ExtField> coeffs_ext_;        // m_rows * k_msg if is_ext
+    std::vector<ExtField> periodic_mask_coeffs_;  // k_zk if has_periodic_mask
+
+    // Cached codewords (optional; kept in memory for small/medium trees, evictable for huge trees)
+    std::vector<Fp> codeword_fp_;             // m_rows * n_code (or empty if evicted)
+    std::vector<ExtField> codeword_ext_;      // m_rows * n_code (or empty if evicted)
+    std::vector<ExtField> periodic_mask_cw_;  // n_zk_code if has_periodic_mask
+
+    std::vector<Digest256> tree_nodes_;       // 2 * n_code 1-indexed binary Merkle heap
+};
+
+// ============================================================================
+// Scalar Mask Bank, Hidden Scalar References & BAT-sigma Linear Claim Ledger
+// ============================================================================
+
+// Represents a hidden scalar value masked by periodic_mask[slot]:
+//   hidden = shown - factor * mask[slot]
+struct HiddenScalarRef {
+    uint32_t slot = 0;
+    ExtField shown = ExtField::zero();
+    ExtField factor = ExtField::one();
+};
+
+struct TableEvalClaimTerm {
+    uint32_t tree_idx = 0;
+    uint32_t table_id = 0;
+    std::vector<ExtField> point;  // LSB-first MLE point of length layout.tables[table_id].log2_elems
+    ExtField coeff = ExtField::one();
+};
+
+struct BilinearClaimTerm {
+    uint32_t tree_idx = 0;
+    std::vector<ExtField> q_row;  // length m_rows
+    std::vector<ExtField> q_col;  // length k_data (must be zero on blinding tail)
+    ExtField coeff = ExtField::one();
+};
+
+// Affine linear form over committed master trees and the shared periodic mask bank:
+//   value = const_term
+//         + sum_{(slot, c)} c * mask[slot]
+//         + sum_{t} t.coeff * eval(Tree[t.tree_idx].Table[t.table_id], t.point)
+//         + sum_{b} b.coeff * (b.q_row^T * A_data[b.tree_idx] * b.q_col)
+// A recorded claim asserts `value == 0`.
+struct LinearForm {
+    ExtField const_term = ExtField::zero();
+    std::vector<std::pair<uint32_t, ExtField>> mask_terms;
+    std::vector<TableEvalClaimTerm> table_terms;
+    std::vector<BilinearClaimTerm> bilinear_terms;
+
+    void add_const(ExtField c) noexcept { const_term += c; }
+    void add_mask(uint32_t slot, ExtField coeff);
+    void add_hidden(const HiddenScalarRef& h, ExtField coeff);
+    void add_table_eval(uint32_t tree_idx,
+                        uint32_t table_id,
+                        std::span<const ExtField> point,
+                        ExtField coeff);
+    void add_bilinear(uint32_t tree_idx,
+                      std::span<const ExtField> q_row,
+                      std::span<const ExtField> q_col,
+                      ExtField coeff);
+    void add_scaled(const LinearForm& other, ExtField scale);
+
+    // Public part pub(f) = const_term; notice pub(f) - f has zero constant term!
+    ExtField public_part() const noexcept { return const_term; }
+};
+
+// ============================================================================
+// Recursive 16x Fold + Code-Switch PCS Proof Messages & Sessions
+// ============================================================================
+
+struct RowMergeSumCheckProof {
+    bool is_masked = false;
+    bool has_row_sum_shown = false;
+    ExtField row_sum_shown = ExtField::zero();  // Masked partial tree sum S_t + mask[slot_S_t] (if t < T - 1)
+    ExtField hs = ExtField::zero();
+    // log2_m_rows plain degree-2 rounds: (h(0), h(2)) with h(1) = cur - h(0) omitted!
+    std::vector<std::array<ExtField, 2>> round_evals;
+
+    static size_t exact_wire_bytes(uint32_t log2_m_rows,
+                                   bool is_masked,
+                                   bool has_row_sum_shown) noexcept {
+        size_t bytes = has_row_sum_shown ? 24ULL : 0ULL;
+        if (log2_m_rows > 0U) {
+            bytes += (is_masked ? 24ULL : 0ULL) + static_cast<size_t>(log2_m_rows) * 48ULL;
+        }
+        return bytes;
+    }
+
+    void serialize(BinaryWriter& w) const;
+    static RowMergeSumCheckProof deserialize(BinaryReader& r,
+                                             uint32_t log2_m_rows,
+                                             bool is_masked,
+                                             bool has_row_sum_shown);
+};
+
+// One recursive F-way (default F=16) Fold + Code-Switch round from K_cur -> K_next = K_cur / F.
+struct CodeSwitchRoundProof {
+    uint32_t fold_factor = 16;   // Power of 2 (16 in production)
+    uint32_t log2_fold = 4;      // log2(fold_factor)
+    uint64_t k_next = 0;         // K_cur / fold_factor
+    uint64_t n_next = 0;         // rate_inv * k_next
+
+    Digest256 root{};            // Merkle root of (fold_factor + 1)-row tree [U_0..U_{F-1}, B^(r)]
+    // log2_fold plain degree-2 rounds reducing sum_s <U_s, Q_s> -> <w^T U, w^T Q>
+    // Each round sends (h(0), h(2)); h(1) = cur - h(0) omitted!
+    std::vector<std::array<ExtField, 2>> fold_sc_evals;
+    ExtField tau_r = ExtField::zero();  // <B^(r), q^(r+1)>
+
+    CapMerkleOpening merkle;            // Fixed-depth Cap-Layer opening at q_pcs columns
+    std::vector<ExtField> opened_cols;  // Flat q_pcs * (fold_factor + 1) ExtField cells
+
+    static size_t exact_wire_bytes(uint32_t fold_factor,
+                                   uint64_t n_next,
+                                   uint32_t cap_depth,
+                                   uint32_t q_pcs) noexcept;
+    void serialize(BinaryWriter& w) const;
+    static CodeSwitchRoundProof deserialize(BinaryReader& r,
+                                            uint32_t fold_factor,
+                                            uint64_t k_next,
+                                            uint64_t n_next,
+                                            uint32_t cap_depth,
+                                            uint32_t q_pcs);
+};
+
+struct TreeOpeningProof {
+    RowMergeSumCheckProof row_merge_sc;
+    Digest256 b0_root{};                    // Merkle root of 1-row blinding tree B_0 (+ periodic B_1)
+    ExtField v0_claim = ExtField::zero();   // Serialized iff has_explicit_v0 (tree_idx < num_trees - 1)
+    bool has_explicit_v0 = false;
+
+    std::vector<CodeSwitchRoundProof> rounds;  // Recursive 16x Fold + Code-Switch rounds
+    std::vector<ExtField> base_poly;           // Blinded base polynomial coefficients (len K_base)
+
+    CapMerkleOpening master_merkle;
+    std::vector<Fp> master_opened_fp;             // q_pcs * m_rows if !is_ext
+    std::vector<ExtField> master_opened_ext;      // q_pcs * m_rows if is_ext
+    std::vector<ExtField> master_opened_periodic; // q_pcs if has_periodic_mask
+
+    CapMerkleOpening b0_merkle;
+    std::vector<ExtField> b0_opened;              // q_pcs cells of B_0
+    std::vector<ExtField> b1_opened;              // q_pcs cells of B_1 (if has_periodic_mask)
+
+    static size_t exact_wire_bytes(const JointMatrixLayout& layout,
+                                   const RegimeParams& regime,
+                                   bool has_mask_tree_in_session,
+                                   bool has_explicit_v0) noexcept;
+
+    void serialize(BinaryWriter& w) const;
+    static TreeOpeningProof deserialize(BinaryReader& r,
+                                        const JointMatrixLayout& layout,
+                                        const RegimeParams& regime,
+                                        bool has_mask_tree_in_session,
+                                        bool has_explicit_v0);
+};
+
+struct BatSigmaPcsProof {
+    ExtField tau_init = ExtField::zero();      // sum_t <B_{0,t}, q_t> + <B_1, MC_all>
+    std::vector<ExtField> m_blind;             // K_zk coefficients of B_1 + lambda_init * M_short
+    uint64_t pow_nonce = 0;                    // Fiat-Shamir PoW nonce (regime.pow_bits zero bits)
+    std::vector<TreeOpeningProof> tree_proofs; // One per registered Master Tree
+
+    static size_t exact_wire_bytes(std::span<const JointMatrixLayout> layouts,
+                                   const RegimeParams& regime) noexcept;
+
+    void serialize(BinaryWriter& w) const;
+    static BatSigmaPcsProof deserialize(BinaryReader& r,
+                                        std::span<const JointMatrixLayout> layouts,
+                                        const RegimeParams& regime);
+};
+
+// Determine exact recursive Code-Switch schedule [(fold_factor, k_next, n_next), ...]
+// deterministically from ONLY public (k_msg, regime).
+struct CodeSwitchStepShape {
+    uint32_t fold_factor = 16;
+    uint64_t k_cur = 0;
+    uint64_t k_next = 0;
+    uint64_t n_cur = 0;
+    uint64_t n_next = 0;
+};
+
+std::vector<CodeSwitchStepShape> compute_code_switch_schedule(uint64_t k_msg,
+                                                              const RegimeParams& regime);
+
+// ============================================================================
+// Prover & Verifier Joint PCS Sessions (BAT-sigma + Periodic Mask Bank)
+// ============================================================================
+
+class ProverPcsSession {
+public:
+    ProverPcsSession(const RegimeParams& regime, const Seed256& session_seed, bool prefer_cuda = true);
+
+    const RegimeParams& regime() const noexcept { return regime_; }
+    bool prefer_cuda() const noexcept { return prefer_cuda_; }
+
+    // Register a committed JointMasterTree (must outlive finalize_and_prove).
+    // Absorbs layout & root into transcript if tr != nullptr.
+    uint32_t register_tree(const JointMasterTree* tree, Transcript* tr = nullptr);
+
+    size_t num_trees() const noexcept { return trees_.size(); }
+    const JointMasterTree& tree(uint32_t tree_idx) const;
+    bool has_mask_tree() const noexcept { return mask_tree_idx_ != UINT32_MAX; }
+    uint32_t mask_tree_idx() const noexcept { return mask_tree_idx_; }
+
+    // Shared periodic scalar mask bank operations:
+    uint32_t alloc_mask_slots(size_t count);
+    ExtField get_mask_value(uint32_t slot) const;
+    uint32_t used_mask_slots() const noexcept { return next_mask_slot_; }
+    uint64_t max_mask_slots() const noexcept;
+
+    // Mask a private scalar `value` with fresh slot: shown = value + factor * mask[slot].
+    HiddenScalarRef mask_scalar(ExtField value, ExtField factor = ExtField::one());
+
+    // Record a BAT-sigma linear claim asserting `claim == 0`.
+    void add_claim(LinearForm claim);
+    size_t num_claims() const noexcept { return claims_.size(); }
+
+    // Convenience: OpenPublic claim proving eval(tree_idx, table_id, point) == v_pub.
+    void add_open_public_claim(uint32_t tree_idx,
+                               uint32_t table_id,
+                               std::span<const ExtField> point,
+                               ExtField v_pub);
+
+    // Run BAT-sigma batching + Row-Merge ZK Sum-Check + 3-Round 16x Recursive Fold + Code-Switch
+    // + Fiat-Shamir PoW + Fixed-Depth Cap-Layer Openings.
+    BatSigmaPcsProof finalize_and_prove(Transcript& tr);
+
+private:
+    RegimeParams regime_;
+    Seed256 session_seed_;
+    bool prefer_cuda_ = true;
+    bool finalized_ = false;
+
+    std::vector<const JointMasterTree*> trees_;
+    uint32_t mask_tree_idx_ = UINT32_MAX;
+    uint32_t next_mask_slot_ = 0;
+    std::vector<LinearForm> claims_;
+};
+
+class VerifierPcsSession {
+public:
+    explicit VerifierPcsSession(const RegimeParams& regime);
+
+    const RegimeParams& regime() const noexcept { return regime_; }
+
+    uint32_t register_tree(const MasterTreeCommitment& comm, Transcript* tr = nullptr);
+
+    size_t num_trees() const noexcept { return trees_.size(); }
+    const MasterTreeCommitment& tree(uint32_t tree_idx) const;
+    bool has_mask_tree() const noexcept { return mask_tree_idx_ != UINT32_MAX; }
+    uint32_t mask_tree_idx() const noexcept { return mask_tree_idx_; }
+
+    uint32_t alloc_mask_slots(size_t count);
+    uint32_t used_mask_slots() const noexcept { return next_mask_slot_; }
+    uint64_t max_mask_slots() const noexcept;
+
+    void add_claim(LinearForm claim);
+    size_t num_claims() const noexcept { return claims_.size(); }
+
+    void add_open_public_claim(uint32_t tree_idx,
+                               uint32_t table_id,
+                               std::span<const ExtField> point,
+                               ExtField v_pub);
+
+    // Verify complete BAT-sigma + Recursive Fold + Code-Switch + PoW + Cap-Layer PCS proof.
+    // Throws std::runtime_error on any algebraic, Merkle, PoW, or canonicality violation.
+    void finalize_and_verify(const BatSigmaPcsProof& proof, Transcript& tr);
+
+private:
+    RegimeParams regime_;
+    bool finalized_ = false;
+
+    std::vector<MasterTreeCommitment> trees_;
+    uint32_t mask_tree_idx_ = UINT32_MAX;
+    uint32_t next_mask_slot_ = 0;
+    std::vector<LinearForm> claims_;
+};
+
+// ============================================================================
+// 32-Byte PRF Seed ModelVault with Atomic POSIX fsync + 0600 Quota Enforcement
+// ============================================================================
+
+class QuotaExhaustedError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+struct ModelVaultHeader {
+    Seed256 prf_seed{};
+    std::string tier_id;
+    SecurityRegime regime = SecurityRegime::CA_D2;
+    uint32_t pow_bits = 28;
+    uint64_t used_queries = 0;
+    uint64_t max_queries = 0;  // 0 => permanently sealed master commitment C_{M,0}
+    uint32_t cap_depth = 0;
+    Digest256 root{};
+    std::vector<Digest256> cap_nodes;  // 2^cap_depth digests verified against root
+};
+
+class ModelVault {
+public:
+    explicit ModelVault(std::string dir_path);
+
+    const std::string& dir_path() const noexcept { return dir_path_; }
+
+    // Create a brand-new vault directory with 0600 permissions + fsync + dir fsync.
+    // Throws if the vault already exists (prevents quota reset attacks!).
+    void create(const ModelVaultHeader& header) const;
+
+    // Load and integrity-check header + quota state + cap_nodes -> root.
+    ModelVaultHeader load() const;
+
+    // Atomically lock, verify (used_queries + 1 <= max_queries), increment & fsync BEFORE proving.
+    // Returns the 0-based query index consumed (old used_queries).
+    // Throws QuotaExhaustedError if sealed (max_queries == 0) or quota exhausted.
+    uint64_t consume_query_quota() const;
+
+    uint64_t used_queries() const;
+    uint64_t max_queries() const;
+    bool is_sealed() const { return max_queries() == 0ULL; }
+
+private:
+    std::string dir_path_;
+};
+
+// ============================================================================
+// CUDA Acceleration Entrypoints (implemented in src/cuda/pcs.cu)
+// ============================================================================
+
+#if defined(ARCHZKP_CUDA_ENABLED)
+namespace cuda {
+
+void cuda_hash_master_leaves_fp(const JointMatrixLayout& layout,
+                                std::span<const Fp> codeword_row_major,
+                                std::span<const ExtField> periodic_mask_cw,
+                                std::span<const Salt128> salts,
+                                std::span<Digest256> leaves_out);
+
+void cuda_hash_master_leaves_ext(const JointMatrixLayout& layout,
+                                 std::span<const ExtField> codeword_row_major,
+                                 std::span<const ExtField> periodic_mask_cw,
+                                 std::span<const Salt128> salts,
+                                 std::span<Digest256> leaves_out);
+
+void cuda_hash_aux_tree_leaves_ext(uint32_t tree_tag,
+                                   uint32_t num_rows,
+                                   uint64_t n_code,
+                                   std::span<const ExtField> codeword_row_major,
+                                   std::span<const Salt128> salts,
+                                   std::span<Digest256> leaves_out);
+
+void cuda_combine_rows_fp(std::span<const Fp> coeffs_row_major,
+                          size_t m_rows,
+                          size_t k_msg,
+                          std::span<const ExtField> w_row,
+                          std::span<ExtField> out_row);
+
+void cuda_combine_rows_ext(std::span<const ExtField> coeffs_row_major,
+                           size_t m_rows,
+                           size_t k_msg,
+                           std::span<const ExtField> w_row,
+                           std::span<ExtField> out_row);
+
+}  // namespace cuda
+#endif
+
+}  // namespace archzkp
