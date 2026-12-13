@@ -15,6 +15,14 @@ ARCHZKP_HOST_DEV ARCHZKP_FORCE_INLINE constexpr bool is_pow2_u64(uint64_t x) {
 
 ARCHZKP_HOST_DEV ARCHZKP_FORCE_INLINE constexpr uint64_t next_pow2_u64(uint64_t x) {
     if (x <= 1ULL) return 1ULL;
+    if (x > (1ULL << 63)) {
+#if defined(__CUDA_ARCH__)
+        __trap();
+        return 0ULL;
+#else
+        throw std::overflow_error("next_pow2_u64 overflow: x > 2^63");
+#endif
+    }
     uint64_t p = 1ULL;
     while (p < x) {
         p <<= 1U;
@@ -23,8 +31,16 @@ ARCHZKP_HOST_DEV ARCHZKP_FORCE_INLINE constexpr uint64_t next_pow2_u64(uint64_t 
 }
 
 ARCHZKP_HOST_DEV ARCHZKP_FORCE_INLINE constexpr uint32_t log2_exact_u64(uint64_t x) {
+    if (!is_pow2_u64(x)) {
+#if defined(__CUDA_ARCH__)
+        __trap();
+        return 0U;
+#else
+        throw std::invalid_argument("log2_exact_u64 requires an exact non-zero power of 2");
+#endif
+    }
     uint32_t k = 0;
-    while ((1ULL << k) < x) {
+    while (k < 63U && (1ULL << k) < x) {
         ++k;
     }
     return k;
@@ -194,9 +210,19 @@ struct TokenizerDims {
         if (v_tok == 0 || D == 0 || !is_pow2_u64(D)) {
             throw std::invalid_argument("Invalid V_tok or tile width D");
         }
-        const uint32_t b_tok = (v_tok + D - 1U) / D;
-        const uint32_t b_v = static_cast<uint32_t>(next_pow2_u64(b_tok));
-        return TokenizerDims{v_tok, D, b_tok, b_v, b_v * D};
+        const uint64_t b_tok_u64 = (static_cast<uint64_t>(v_tok) + static_cast<uint64_t>(D) - 1ULL) / static_cast<uint64_t>(D);
+        const uint64_t b_v_u64 = next_pow2_u64(b_tok_u64);
+        const uint64_t v_pad_u64 = b_v_u64 * static_cast<uint64_t>(D);
+        if (b_tok_u64 > 0xFFFFFFFFULL || b_v_u64 > 0xFFFFFFFFULL || v_pad_u64 > 0xFFFFFFFFULL) {
+            throw std::overflow_error("TokenizerDims overflowed uint32_t bounds");
+        }
+        return TokenizerDims{
+            v_tok,
+            D,
+            static_cast<uint32_t>(b_tok_u64),
+            static_cast<uint32_t>(b_v_u64),
+            static_cast<uint32_t>(v_pad_u64),
+        };
     }
 };
 
@@ -206,7 +232,7 @@ struct SessionDims {
     uint32_t L_seq;    // prompt_len + response_len - 1
     uint32_t T;        // next_pow2(max(L_seq, 2))
     uint32_t K_pad;    // next_pow2(max(response_len, 1)) for output-only Greedy & LM Head
-    uint32_t T_tri;    // next_pow2(T * (T + 1) / 2) for causal lower-triangular AttentionPool
+    uint64_t T_tri;    // next_pow2(T * (T + 1) / 2) for causal lower-triangular AttentionPool (64-bit for T >= 65536!)
 
     static SessionDims compute(uint32_t prompt_len, uint32_t response_len, uint32_t T_max) {
         if (prompt_len == 0 || response_len == 0) {
@@ -216,12 +242,22 @@ struct SessionDims {
         if (total_tokens > static_cast<uint64_t>(T_max)) {
             throw std::invalid_argument("prompt_len + response_len exceeds tier T_max");
         }
-        const uint32_t l_seq = prompt_len + response_len - 1U;
-        const uint32_t t_val = static_cast<uint32_t>(next_pow2_u64(l_seq < 2U ? 2U : l_seq));
-        const uint32_t k_pad = static_cast<uint32_t>(next_pow2_u64(response_len));
-        const uint64_t tri_raw = (static_cast<uint64_t>(t_val) * (static_cast<uint64_t>(t_val) + 1ULL)) / 2ULL;
-        const uint32_t t_tri = static_cast<uint32_t>(next_pow2_u64(tri_raw));
-        return SessionDims{prompt_len, response_len, l_seq, t_val, k_pad, t_tri};
+        const uint64_t l_seq_u64 = total_tokens - 1ULL;
+        const uint64_t t_u64 = next_pow2_u64(l_seq_u64 < 2ULL ? 2ULL : l_seq_u64);
+        const uint64_t k_pad_u64 = next_pow2_u64(static_cast<uint64_t>(response_len));
+        if (l_seq_u64 > 0xFFFFFFFFULL || t_u64 > 0xFFFFFFFFULL || k_pad_u64 > 0xFFFFFFFFULL) {
+            throw std::overflow_error("SessionDims T/K_pad overflowed uint32_t bounds");
+        }
+        const uint64_t tri_raw = (t_u64 * (t_u64 + 1ULL)) / 2ULL;
+        const uint64_t t_tri = next_pow2_u64(tri_raw);
+        return SessionDims{
+            prompt_len,
+            response_len,
+            static_cast<uint32_t>(l_seq_u64),
+            static_cast<uint32_t>(t_u64),
+            static_cast<uint32_t>(k_pad_u64),
+            t_tri,
+        };
     }
 };
 

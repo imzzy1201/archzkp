@@ -13,7 +13,7 @@ Record repository maintenance, architectural decisions, C++20/CUDA implementatio
 
 ## Date Index
 
-- [2026-12-13](2026-12-13.md): Completed M0 on H100 (`F_P[v]/(v^3-2)` `dot3`, RFC 7693 BLAKE2b/Merkle, 28b PoW `7.82 ms` median, 8-coset Four-Step CUDA NTT `97.3 ms` @ `2^26`, SHA-256-verified LUTs & 8-GPU Slurm CI); Wave 1 M1–M3 active.
+- [2026-12-13](2026-12-13.md): Completed M0 & M1 on H100 (`v^3-2` `dot3`, 7.8ms 28b PoW, 97.3ms `2^26` NTT, HF `.safetensors` compiler, `3x3` PTX `IMMA` Q12.12 frontend @ `105.4 tok/s` `Qwen3-0.6B` / `65.8 tok/s` `Qwen3-1.7B` bit-exact), remediating M0 audit.
 
 ## Template for a New Date
 

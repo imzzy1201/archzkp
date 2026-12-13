@@ -36,6 +36,13 @@ public:
     void write_i32_le(int32_t v) { write_u32_le(static_cast<uint32_t>(v)); }
     void write_i64_le(int64_t v) { write_u64_le(static_cast<uint64_t>(v)); }
 
+    void write_fp_raw(uint64_t canonical_fp) {
+        if (canonical_fp >= GOLDILOCKS_P) {
+            throw std::invalid_argument("BinaryWriter::write_fp_raw: non-canonical Goldilocks residue >= P");
+        }
+        write_u64_le(canonical_fp);
+    }
+
     void write_bytes(std::span<const uint8_t> b) {
         buf_.insert(buf_.end(), b.begin(), b.end());
     }
@@ -102,6 +109,15 @@ public:
 
     int32_t read_i32_le() { return static_cast<int32_t>(read_u32_le()); }
     int64_t read_i64_le() { return static_cast<int64_t>(read_u64_le()); }
+
+    // Canonical Goldilocks wire reader: rejects non-canonical u64 >= GOLDILOCKS_P
+    uint64_t read_fp_raw() {
+        const uint64_t v = read_u64_le();
+        if (v >= GOLDILOCKS_P) {
+            throw std::runtime_error("BinaryReader::read_fp_raw: non-canonical Goldilocks residue >= P");
+        }
+        return v;
+    }
 
     std::span<const uint8_t> read_bytes(size_t n) {
         require(n);
