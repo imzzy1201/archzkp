@@ -163,8 +163,8 @@ struct RegimeParams {
                                  ? ((1.0 - rho) / 2.0)   // 7/16 = 0.4375 -> 0.83007 bits/col
                                  : ((1.0 - rho) / 3.0);  // 7/24 = 0.29167 -> 0.49750 bits/col
         const double bits_per_col = -std::log2(1.0 - delta);
-        // 128-bit target + 3-bit multi-round union slack, minus PoW grinding bits
-        const uint32_t needed_col_bits = (131U > pow_bits) ? (131U - pow_bits) : 16U;
+        // 128-bit target + 4-bit multi-tree/round union slack (<= 16 RS domains across 4-tree online proofs), minus PoW bits
+        const uint32_t needed_col_bits = (132U > pow_bits) ? (132U - pow_bits) : 16U;
         const uint32_t q = static_cast<uint32_t>(std::ceil(static_cast<double>(needed_col_bits) / bits_per_col));
         uint32_t h = 0;
         while ((1U << (h + 1U)) <= q) {

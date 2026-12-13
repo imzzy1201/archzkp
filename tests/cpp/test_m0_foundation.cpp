@@ -32,11 +32,11 @@ int main() {
         ARCHZKP_CHECK(tier.G_norm >= tier.B_norm);
     }
 
-    // 3. Dual security regime checks (rho = 1/8, 28-bit PoW -> q=125 CA, q=208 d/3)
+    // 3. Dual security regime checks (rho = 1/8, 28-bit PoW, 4-bit union slack <= 16 domains -> q=126 CA, q=210 d/3)
     const auto ca = RegimeParams::make_production(SecurityRegime::CA_D2, 28);
     const auto d3 = RegimeParams::make_production(SecurityRegime::STRICT_D3, 28);
-    ARCHZKP_CHECK(ca.q_pcs == 125U && ca.cap_depth == 6U);
-    ARCHZKP_CHECK(d3.q_pcs == 208U && d3.cap_depth == 7U);
+    ARCHZKP_CHECK(ca.q_pcs == 126U && ca.cap_depth == 6U);
+    ARCHZKP_CHECK(d3.q_pcs == 210U && d3.cap_depth == 7U);
 
     // 4. SessionDims (including 64-bit T_tri for T >= 65536) & overflow guards
     const auto sdims = SessionDims::compute(/*prompt_len=*/500, /*response_len=*/20, /*T_max=*/262144);
@@ -76,6 +76,6 @@ int main() {
     try { (void)r_bad.read_fp_raw(); } catch (const std::runtime_error&) { threw_noncanon = true; }
     ARCHZKP_CHECK(threw_noncanon);
 
-    std::cout << "[PASS] test_m0_foundation (44-table schema, dual regimes q=125/208, binary IO)\n";
+    std::cout << "[PASS] test_m0_foundation (44-table schema, dual regimes q=126/210, binary IO)\n";
     return 0;
 }

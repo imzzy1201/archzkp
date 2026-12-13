@@ -14,6 +14,7 @@ Record repository maintenance, architectural decisions, C++20/CUDA implementatio
 ## Date Index
 
 - [2026-12-13](2026-12-13.md): Built & independently audited M0–M4 to `PASS` (`7.8ms` PoW, `97.3ms` `2^26` NTT, `111.1 tok/s` `IMMA`, `1.00x` G8, `0.52 GiB` PCS, `1.24 MiB` setup, `0.97 MiB` link); M5–M6 benchmarks & red-team audit active.
+- [2026-12-14](2026-12-14.md): Landed M5–M6 6-pool online prover & CLIs (`26/26` circuit attacks rejected), closed all 7 M5/M6 audit findings (`1B T<=1024` `4.01 MiB` @ `T=512`, `8B T<=2048`, `q=126/210` `>=128.39b`), running H200 acceptance.
 
 ## Template for a New Date
 

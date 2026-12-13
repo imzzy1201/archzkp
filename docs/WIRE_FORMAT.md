@@ -63,7 +63,7 @@ AuxLeaf(col_idx) = BLAKE2b-256(
 
 ## 3. Fixed-Depth `Cap-Layer` Merkle Opening (`CapMerkleOpening`)
 
-Let `D = log2(n_code)`, `h = min(regime.cap_depth, D)` (`h = 6` for `--regime=ca` with `q = 125`; `h = 7` for `--regime=d3` with `q = 208`), and `q = regime.q_pcs`.
+Let `D = log2(n_code)`, `h = min(regime.cap_depth, D)` (`h = 6` for `--regime=ca` with `q = 126`; `h = 7` for `--regime=d3` with `q = 210`), and `q = regime.q_pcs`.
 
 ```text
 CapMerkleOpening:
@@ -210,7 +210,7 @@ Note: Extension-field master tree row blinding tails derive each limb via reject
 
 ## 7. Production Proof-Size Budgets (`1B` & `8B`, `T = 512`, 28-bit PoW)
 
-| Component | `1B` `--regime=ca` (`q=125, h=6`) | `1B` `--regime=d3` (`q=208, h=7`) | `8B` `--regime=ca` (`q=125, h=6`) | `8B` `--regime=d3` (`q=208, h=7`) |
+| Component | `1B` `--regime=ca` (`q=126, h=6`) | `1B` `--regime=d3` (`q=210, h=7`) | `8B` `--regime=ca` (`q=126, h=6`) | `8B` `--regime=d3` (`q=210, h=7`) |
 | :--- | :---: | :---: | :---: | :---: |
 | Static Master Opening (`M=512 / 1024`, `n=2^26 / 2^27`) | `1.02 MiB` | `1.68 MiB` | `1.59 MiB` | `2.62 MiB` |
 | Online Master Opening (`M=1024 / 2048` + `mask row`) | `1.71 MiB` | `2.73 MiB` | `2.89 MiB` | `4.64 MiB` |

@@ -1,8 +1,8 @@
 # `archzkp` 128-Bit Soundness & Zero-Knowledge Accounting
 
 This document gives the exact non-interactive Random Oracle Model (ROM) soundness error ledger and information-theoretic zero-knowledge proof for both OOD-free unique-decoding presets in `archzkp`:
-- **`--regime=ca`** *(default)*: `[BCIKS20]` unique-decoding Correlated Agreement ($\delta = \frac{1-\rho}{2} = \frac{7}{16}$, $q = 125$, $w_{\text{pow}} = 28$).
-- **`--regime=d3`** *(zero-external-theorem)*: `[AHIV17]` / `Ligerito` elementary distance bound ($\delta = \frac{1-\rho}{3} = \frac{7}{24}$, $q = 208$, $w_{\text{pow}} = 28$).
+- **`--regime=ca`** *(default)*: `[BCIKS20]` unique-decoding Correlated Agreement ($\delta = \frac{1-\rho}{2} = \frac{7}{16}$, $q = 126$, $w_{\text{pow}} = 28$).
+- **`--regime=d3`** *(zero-external-theorem)*: `[AHIV17]` / `Ligerito` elementary distance bound ($\delta = \frac{1-\rho}{3} = \frac{7}{24}$, $q = 210$, $w_{\text{pow}} = 28$).
 
 ---
 
@@ -14,7 +14,7 @@ This document gives the exact non-interactive Random Oracle Model (ROM) soundnes
 | Challenge extension field $\mathbb{E}$ | $\mathbb{F}_P[v]/(v^3 - 2)$ | $|\mathbb{E}| = P^3 \approx 2^{192.00} - 3 \cdot 2^{160}$ |
 | Hash / Random Oracle $H$ | RFC 7693 BLAKE2b-256 / 512 | Collision resistance $128$ bits ($2^{-256}$ per pair), 512-bit mod $P$ squeezing bias $< 2^{-448}$ |
 | Reed–Solomon rate $\rho$ | $\rho = 1 / 8$ (`rate_inv = 8`) | Unique-decoding radius $\delta_{\text{UD}} = (1-\rho)/2 = 7/16 = 0.4375$ |
-| Max codeword length $n_{\text{code}}$ | $\le 2^{27}$ (`8B` tier) | Strictly within $2^{32}$ Goldilocks radix-2 subgroup |
+| Max codeword length $n_{\text{code}}$ | $\le 2^{30}$ (`8B` tier at $T = 2048$) | Strictly within $2^{32}$ Goldilocks radix-2 subgroup |
 | Fiat–Shamir PoW grinding | $w_{\text{pow}} = 28$ bits (or $24$) | 64-bit nonce bound to full transcript state before column sampling |
 
 ---
@@ -41,18 +41,15 @@ Let $n_{\min} := \min(n_R, n_{\text{zk}})$ (or $n_R$ when no periodic mask row i
   $$\Pr[\text{all } q \text{ queries miss } S_d] = \frac{1}{\binom{n_{\min}}{q}} \sum_{0 \le u_1 < \dots < u_q < n_{\min}} \prod_{t=1}^{q} (1 - p_{u_t}) \;\le\; \left(\frac{1}{n_{\min}} \sum_{u=0}^{n_{\min}-1} (1 - p_u)\right)^q \;\le\; (1 - \delta)^q$$
 - Union-bounding across all $R + 2 \le 5$ domains ($n_0, n_1, n_2, n_3, n_{\text{zk}}$) and combining with $w_{\text{pow}}$-bit Fiat–Shamir PoW grinding in the ROM (each adversary trial failing the $w_{\text{pow}}$-bit BLAKE2b prefix check is discarded before sampling columns):
 
-| Preset (`rate_inv = 8`, `pow_bits = 28`) | $\delta$ | $-\log_2(1-\delta)$ | $q_{\text{pcs}}$ | Single-Domain Query Bits | $+ w_{\text{pow}}$ | Union Bound ($\le 5$ domains, $-2.32$b) | Effective Soundness |
+| Preset (`rate_inv = 8`, 4-bit union slack) | $\delta$ | $-\log_2(1-\delta)$ | $q_{\text{pcs}}$ | Single-Domain Query Bits | $+ w_{\text{pow}}$ | 1-Tree ($\le 5$ domains, $-2.32$b) | 4-Tree Online ($\le 16$ domains, $-4.00$b) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`--regime=ca`** (`CA_D2`) | $7/16 = 0.43750$ | `0.830075` | **`125`** | `103.76` bits | `131.76` bits | `-2.32` bits | **`129.44 bits > 128`** |
-| **`--regime=d3`** (`STRICT_D3`) | $7/24 = 0.29167$ | `0.497504` | **`208`** | `103.48` bits | `131.48` bits | `-2.32` bits | **`129.16 bits > 128`** |
-| **`--regime=ca`** (`pow_bits = 24`) | $7/16$ | `0.830075` | **`129`** | `107.08` bits | `131.08` bits | `-2.32` bits | **`128.76 bits > 128`** |
-| **`--regime=d3`** (`pow_bits = 24`) | $7/24$ | `0.497504` | **`216`** | `107.46` bits | `131.46` bits | `-2.32` bits | **`129.14 bits > 128`** |
+| **`--regime=ca`** (`pow_bits = 28`) | $7/16 = 0.43750$ | `0.830075` | **`126`** | `104.59` bits | `132.59` bits | **`130.27 bits > 128`** | **`128.59 bits > 128`** |
+| **`--regime=d3`** (`pow_bits = 28`) | $7/24 = 0.29167$ | `0.497504` | **`210`** | `104.48` bits | `132.48` bits | **`130.15 bits > 128`** | **`128.48 bits > 128`** |
+| **`--regime=ca`** (`pow_bits = 24`) | $7/16$ | `0.830075` | **`131`** | `108.74` bits | `132.74` bits | **`130.42 bits > 128`** | **`128.74 bits > 128`** |
+| **`--regime=d3`** (`pow_bits = 24`) | $7/24$ | `0.497504` | **`218`** | `108.46` bits | `132.46` bits | **`130.13 bits > 128`** | **`128.46 bits > 128`** |
 
-For multi-tree proofs ($T = 2$: Static Master Tree without periodic mask + Online Master Tree with periodic mask, totaling $4 + 5 = 9$ domains, $-\log_2(9) = -3.17$ bits; or $T = 3$ Link proofs with $4 + 4 + 5 = 13$ domains, $-\log_2(13) = -3.70$ bits):
-- At production default **`pow_bits = 28`**:
-  - **`--regime=ca`** ($q = 125$, `131.76` raw bits): **`128.59 bits`** ($T = 2$, 9 domains) and **`128.06 bits`** ($T = 3$, 13 domains) — strictly **$> 128$ bits** across all multi-tree proofs!
-  - **`--regime=d3`** ($q = 208$, `131.48` raw bits): **`128.31 bits`** ($T = 2$, 9 domains) and **`127.78 bits`** ($T = 3$ if all 3 trees had 3 Code-Switch rounds; note the Link mask carrier tree has $R = 0$ rounds, giving $4 + 4 + 2 = 10$ domains $\implies -\log_2(10) = -3.32$ bits $\implies$ **`128.16 bits > 128`**!).
-- At reduced `pow_bits = 24`, `--regime=ca` ($q = 129$, `131.08` raw bits) clears `128.76` bits for 1 tree (`<= 5` domains) but drops to `127.91` bits across 9 domains ($T = 2$); therefore production multi-tree deployments MUST use **`pow_bits >= 25` (default `pow_bits = 28`)** for strict $> 128$-bit soundness across both `ca` and `d3`.
+For all multi-tree proofs in `archzkp` — 2-tree `SetupProof` ($\le 9$ RS domains, $-\log_2(9) = -3.17$ bits), 3-tree `ReplicaLinkProof` ($\le 10$ RS domains, $-\log_2(10) = -3.32$ bits), and 4-tree online `InferenceProof` (Tree 0 Static + Tree 1 Primary + Periodic Mask + Tree 2 Round-1 + Tree 3 Round-2 $\implies$ at most **16 RS domains** for $k_{\text{msg},1} \le 2^{24}$ [$-\log_2(16) = -4.00$ bits], or **17 RS domains** on long-context `8B` $T = 2048$ where Tree 1 widens to $k_{\text{msg},1} = 2^{27}$ with $R = 4$ Code-Switch rounds [$-\log_2(17) = -4.09$ bits]):
+- Because `RegimeParams::make_production` budgets `needed_col_bits = 132 - pow_bits` (`4`-bit union slack), **BOTH `--regime=ca` ($q = 126 \implies 128.59$ bits at 16 domains, $128.50$ bits at 17 domains) AND `--regime=d3` ($q = 210 \implies 128.48$ bits at 16 domains, $128.39$ bits at 17 domains)** achieve **strictly $> 128.00$-bit soundness** across every tier (`TINY`, `SMALL`, `1B`, `8B`) and every context length $T \le 2048$!
 
 ---
 
@@ -63,7 +60,7 @@ Every interactive IOP round draws challenges uniformly in $\mathbb{E}$ ($|\mathb
 | Subprotocol | Soundness Error Term | Worst-Case Value (`8B`, $T = 2048$) |
 | :--- | :--- | :---: |
 | `BAT-sigma` linear claim batching ($\chi$, $C \le 10^5$ claims; all `LinearForm`s fully absorbed before $\chi$) | $(C - 1) / |\mathbb{E}|$ | $< 2^{-175}$ |
-| Cross-tree Row-Merge combining ($\rho_{\text{merge}}$, $T \le 2$ trees) | $(T - 1) / |\mathbb{E}|$ | $< 2^{-191}$ |
+| Cross-tree Row-Merge combining ($\rho_{\text{merge}}$, $T \le 4$ trees) | $(T - 1) / |\mathbb{E}|$ | $< 2^{-190}$ |
 | Row-Merge ZK Sum-Check ($T$ trees, $\ell_R \le 12$, degree 2) | $T \cdot (2 \ell_R + 1) / |\mathbb{E}|$ | $< 2^{-186}$ |
 | Recursive Code-Switch 4-round Sum-Checks ($R \le 3$ rounds) | $R \cdot (2 \cdot 4) / |\mathbb{E}|$ | $< 2^{-187}$ |
 | Delayed-Extension Gruen `ZeroCheck` ($\ell \le 27$, $d \le 3$, `PSC Y` $d_Y \le 3$; roots & `start_form_opt` absorbed pre-$\tau/\varepsilon$) | $(d \cdot \ell + d_Y + 1 + \ell) / |\mathbb{E}|$ | $< 2^{-185}$ per call |
