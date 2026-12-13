@@ -1,0 +1,858 @@
+#include "archzkp/pools/setup_link.hpp"
+
+#include <chrono>
+#include <cstdint>
+#include <filesystem>
+#include <iomanip>
+#include <iostream>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace archzkp;
+namespace fs = std::filesystem;
+
+Seed256 make_det_seed(uint8_t tag) {
+    Seed256 s{};
+    for (size_t i = 0; i < 32; ++i) {
+        s[i] = static_cast<uint8_t>((tag * 53U + i * 29U + 11U) & 0xFFU);
+    }
+    return s;
+}
+
+template <typename Fn>
+bool expect_throws(Fn&& fn) {
+    try {
+        fn();
+        return false;
+    } catch (const std::exception&) {
+        return true;
+    }
+}
+
+template <typename Ex, typename Fn>
+bool expect_throws_type(Fn&& fn) {
+    try {
+        fn();
+        return false;
+    } catch (const Ex&) {
+        return true;
+    }
+}
+
+void pack_int20(int32_t w, uint8_t* dst) {
+    const uint32_t u = static_cast<uint32_t>(w);
+    dst[0] = static_cast<uint8_t>(u & 0xFFU);
+    dst[1] = static_cast<uint8_t>((u >> 8U) & 0xFFU);
+    dst[2] = static_cast<uint8_t>((u >> 16U) & 0xFFU);
+}
+
+void set_w_tile(StaticModelBundle& m, uint32_t block_id, std::mt19937_64& rng, int32_t amp = 512) {
+    const uint32_t D = m.tier.D;
+    const size_t base = static_cast<size_t>(block_id) * D * D * 3ULL;
+    std::uniform_int_distribution<int32_t> dist(-amp, amp);
+    for (uint32_t i = 0; i < D * D; ++i) {
+        pack_int20(dist(rng), m.W_packed.data() + base + static_cast<size_t>(i) * 3ULL);
+    }
+}
+
+TokenizerSpec make_tokenizer(uint32_t v_tok, uint32_t D) {
+    const auto dims = TokenizerDims::from_v_tok(v_tok, D);
+    TokenizerSpec tok;
+    tok.V_tok = dims.V_tok;
+    tok.D = dims.D;
+    tok.B_tok = dims.B_tok;
+    tok.B_V = dims.B_V;
+    tok.V_pad = dims.V_pad;
+    tok.valid_vocab.assign(tok.V_pad, 0U);
+    tok.is_eos.assign(tok.V_pad, 0U);
+    for (uint32_t i = 0; i < tok.V_tok; ++i) tok.valid_vocab[i] = 1U;
+    tok.is_eos[1] = 1U;
+    tok.tokenizer_digest = compute_tokenizer_digest(tok);
+    return tok;
+}
+
+// Self-contained builder for genuinely heterogeneous Transformer models on TINY or SMALL:
+//   arch_kind == 0: Mini-Llama (1 layer, no bias, standard RoPE, global attn)
+//   arch_kind == 1: Mini-Qwen2 (1 layer, QKV+MLP biases, SWA sliding window W_swa = 8)
+//   arch_kind == 2: Mini-Qwen3 (2 layers, QK-Norm RMSNorm groups, different drawer count & occupancy)
+StaticModelBundle build_heterogeneous_model(const std::string& tier_id,
+                                            const TokenizerSpec& tok,
+                                            int arch_kind,
+                                            uint64_t seed) {
+    const auto tier = TierConfig::get(tier_id);
+    const uint32_t D = tier.D;
+    const auto& luts = PublicLuts::instance();
+    std::mt19937_64 rng(seed);
+
+    StaticModelBundle m;
+    m.protocol_version = PROTOCOL_VERSION;
+    m.tier = tier;
+    m.tokenizer_digest = tok.tokenizer_digest;
+
+    m.active_drawer.assign(tier.S_cap, 0U);
+    m.W_packed.assign(static_cast<size_t>(tier.R_cap) * D * D * 3ULL, 0U);
+    m.is_real_emb.assign(tier.B_emb_max, 0U);
+    m.dst_emb.assign(tier.B_emb_max, 1U);
+    m.emb_base.assign(tier.B_emb_max, 0U);
+    m.is_real_mm.assign(tier.I_mm, 0U);
+    m.src_X.assign(tier.I_mm, 0U);
+    m.acc_slot.assign(tier.I_mm, 0U);
+    m.wid.assign(tier.I_mm, 0U);
+    m.is_real_lin.assign(tier.N_lin, 0U);
+    m.dst_lin.assign(tier.N_lin, 1U);
+    m.res_en.assign(tier.N_lin, 0U);
+    m.src_res.assign(tier.N_lin, 0U);
+    m.fanin_lin.assign(tier.N_lin, 0U);
+    m.beta.assign(static_cast<size_t>(tier.N_lin) * D, 0);
+    m.is_real_norm.assign(tier.B_norm, 0U);
+    m.src_norm.assign(tier.B_norm, 0U);
+    m.dst_norm.assign(tier.B_norm, 1U);
+    m.grp_id.assign(tier.B_norm, 0U);
+    m.valid_norm_col.assign(static_cast<size_t>(tier.B_norm) * D, 0U);
+    m.gamma.assign(static_cast<size_t>(tier.B_norm) * D, 0);
+    m.b_grp.assign(tier.G_norm, 0U);
+    m.pivot_norm.assign(tier.G_norm, 1U);
+    m.count_norm.assign(tier.G_norm, 0U);
+    m.eff_dim.assign(tier.G_norm, 1U);
+    m.m_dim.assign(tier.G_norm, 0U);
+    m.eps_scaled.assign(tier.G_norm, 1ULL);
+    m.num_scale.assign(tier.G_norm, luts.lookup_norm_scale(1U));
+    m.is_real_rope.assign(tier.B_rope, 0U);
+    m.src_rope.assign(tier.B_rope, 0U);
+    m.dst_rope.assign(tier.B_rope, 1U);
+    m.rope_amp.assign(tier.B_rope, 0U);
+    m.Omega.assign(static_cast<size_t>(tier.B_rope) * (D / 2U), 0U);
+    m.is_real_swiglu.assign(tier.B_swiglu, 0U);
+    m.src_gate.assign(tier.B_swiglu, 0U);
+    m.src_up.assign(tier.B_swiglu, 0U);
+    m.dst_swiglu.assign(tier.B_swiglu, 1U);
+    m.is_real_attn.assign(tier.B_attn, 0U);
+    m.src_Q.assign(tier.B_attn, 0U);
+    m.src_K.assign(tier.B_attn, 0U);
+    m.src_V.assign(tier.B_attn, 0U);
+    m.dst_O.assign(tier.B_attn, 1U);
+    m.q_scale.assign(tier.B_attn, 0U);
+    m.W_swa.assign(tier.B_attn, 1U);
+
+    // Reserve group 0 as idle group so all idle norm slots default safely to grp_id = 0!
+    uint32_t next_drawer = 1U;
+    uint32_t next_w = 1U;
+    uint32_t next_emb = 0U;
+    uint32_t next_mm = 0U;
+    uint32_t next_lin = 0U;
+    uint32_t next_norm = 0U;
+    uint32_t next_grp = 1U;  // Group 0 stays idle!
+    uint32_t next_rope = 0U;
+    uint32_t next_swi = 0U;
+    uint32_t next_attn = 0U;
+
+    m.active_drawer[0] = 1U;
+
+    auto alloc_drawer = [&]() -> uint32_t {
+        const uint32_t d = next_drawer++;
+        ARCHZKP_CHECK(d < tier.S_cap - tok.B_V);
+        m.active_drawer[d] = 1U;
+        return d;
+    };
+
+    auto add_emb = [&](uint32_t count) -> std::vector<uint32_t> {
+        std::vector<uint32_t> ds;
+        for (uint32_t k = 0; k < count; ++k) {
+            const uint32_t u = next_emb++;
+            const uint32_t d = alloc_drawer();
+            const uint32_t base_w = next_w;
+            next_w += tok.B_tok;
+            ARCHZKP_CHECK(next_w <= tier.R_cap);
+            for (uint32_t b = 0; b < tok.B_tok; ++b) set_w_tile(m, base_w + b, rng, 256);
+            m.is_real_emb[u] = 1U;
+            m.dst_emb[u] = d;
+            m.emb_base[u] = base_w;
+            ds.push_back(d);
+        }
+        return ds;
+    };
+
+    auto add_rmsnorm = [&](const std::vector<uint32_t>& srcs) -> std::vector<uint32_t> {
+        const uint32_t g = next_grp++;
+        std::vector<uint32_t> dsts;
+        for (size_t k = 0; k < srcs.size(); ++k) dsts.push_back(alloc_drawer());
+        const uint32_t pivot = dsts.front();
+        m.b_grp[g] = 1U;
+        m.pivot_norm[g] = pivot;
+        m.count_norm[g] = static_cast<uint32_t>(srcs.size());
+        m.eff_dim[g] = static_cast<uint32_t>(srcs.size()) * D;
+        m.m_dim[g] = m.eff_dim[g];
+        m.eps_scaled[g] = 168ULL;
+        m.num_scale[g] = luts.lookup_norm_scale(m.eff_dim[g]);
+        for (size_t k = 0; k < srcs.size(); ++k) {
+            const uint32_t u = next_norm++;
+            m.is_real_norm[u] = 1U;
+            m.src_norm[u] = srcs[k];
+            m.dst_norm[u] = dsts[k];
+            m.grp_id[u] = g;
+            for (uint32_t c = 0; c < D; ++c) {
+                m.valid_norm_col[static_cast<size_t>(u) * D + c] = 1U;
+                m.gamma[static_cast<size_t>(u) * D + c] = 4096 + static_cast<int32_t>((rng() % 257) - 128);
+            }
+        }
+        return dsts;
+    };
+
+    auto add_linear = [&](const std::vector<uint32_t>& srcs,
+                          uint32_t out_tiles,
+                          bool with_bias,
+                          const std::vector<uint32_t>& res_srcs,
+                          const std::vector<uint32_t>& dst_override) -> std::vector<uint32_t> {
+        std::vector<uint32_t> dsts;
+        for (uint32_t o = 0; o < out_tiles; ++o) {
+            const uint32_t u = next_lin++;
+            const uint32_t d = dst_override.empty() ? alloc_drawer() : dst_override[o];
+            m.active_drawer[d] = 1U;
+            m.is_real_lin[u] = 1U;
+            m.dst_lin[u] = d;
+            m.fanin_lin[u] = static_cast<uint32_t>(srcs.size());
+            if (!res_srcs.empty()) {
+                m.res_en[u] = 1U;
+                m.src_res[u] = res_srcs[o];
+            }
+            if (with_bias) {
+                for (uint32_t c = 0; c < D; ++c) {
+                    m.beta[static_cast<size_t>(u) * D + c] = static_cast<int32_t>((rng() % 1025) - 512);
+                }
+            }
+            for (uint32_t s : srcs) {
+                const uint32_t i = next_mm++;
+                const uint32_t w = next_w++;
+                ARCHZKP_CHECK(w < tier.R_cap);
+                set_w_tile(m, w, rng, 512);
+                m.is_real_mm[i] = 1U;
+                m.src_X[i] = s;
+                m.acc_slot[i] = u;
+                m.wid[i] = w;
+            }
+            dsts.push_back(d);
+        }
+        return dsts;
+    };
+
+    auto add_rope = [&](uint32_t src) -> uint32_t {
+        const uint32_t u = next_rope++;
+        const uint32_t d = alloc_drawer();
+        m.is_real_rope[u] = 1U;
+        m.src_rope[u] = src;
+        m.dst_rope[u] = d;
+        m.rope_amp[u] = 4096U;
+        for (uint32_t k = 0; k < D / 2U; ++k) {
+            m.Omega[static_cast<size_t>(u) * (D / 2U) + k] = 10000U + k * 7777U;
+        }
+        return d;
+    };
+
+    const uint32_t n_hidden = (arch_kind == 2) ? 2U : 2U;
+    const uint32_t n_layers = (arch_kind == 2) ? 2U : 1U;
+    const bool use_bias = (arch_kind == 1);
+    const bool use_qk_norm = (arch_kind == 2);
+    const uint32_t swa_win = (arch_kind == 1) ? 8U : tier.T_max;
+
+    auto cur = add_emb(n_hidden);
+
+    for (uint32_t layer = 0; layer < n_layers; ++layer) {
+        auto normed = add_rmsnorm(cur);
+        // GQA: 2 Q heads, 1 K head, 1 V head
+        auto q_raw = add_linear(normed, 2U, use_bias, {}, {});
+        auto k_raw = add_linear(normed, 1U, use_bias, {}, {});
+        auto v_raw = add_linear(normed, 1U, use_bias, {}, {});
+
+        std::vector<uint32_t> q_in = q_raw;
+        std::vector<uint32_t> k_in = k_raw;
+        if (use_qk_norm) {
+            q_in = {add_rmsnorm({q_raw[0]})[0], add_rmsnorm({q_raw[1]})[0]};
+            k_in = {add_rmsnorm({k_raw[0]})[0]};
+        }
+
+        const uint32_t q0 = add_rope(q_in[0]);
+        const uint32_t q1 = add_rope(q_in[1]);
+        const uint32_t k0 = add_rope(k_in[0]);
+
+        std::vector<uint32_t> attn_out;
+        for (uint32_t qh : {q0, q1}) {
+            const uint32_t h = next_attn++;
+            const uint32_t dst = alloc_drawer();
+            m.is_real_attn[h] = 1U;
+            m.src_Q[h] = qh;
+            m.src_K[h] = k0;
+            m.src_V[h] = v_raw[0];
+            m.dst_O[h] = dst;
+            m.q_scale[h] = 1024U;
+            m.W_swa[h] = swa_win;
+            attn_out.push_back(dst);
+        }
+
+        cur = add_linear(attn_out, n_hidden, use_bias, cur, {});
+        auto mlp_in = add_rmsnorm(cur);
+        const uint32_t n_ff = (arch_kind == 1) ? 3U : 2U;
+        auto gate = add_linear(mlp_in, n_ff, use_bias, {}, {});
+        auto up = add_linear(mlp_in, n_ff, use_bias, {}, {});
+        std::vector<uint32_t> swi_out;
+        for (uint32_t f = 0; f < n_ff; ++f) {
+            const uint32_t u = next_swi++;
+            const uint32_t dst = alloc_drawer();
+            m.is_real_swiglu[u] = 1U;
+            m.src_gate[u] = gate[f];
+            m.src_up[u] = up[f];
+            m.dst_swiglu[u] = dst;
+            swi_out.push_back(dst);
+        }
+        cur = add_linear(swi_out, n_hidden, use_bias, cur, {});
+    }
+
+    auto final_norm = add_rmsnorm(cur);
+    std::vector<uint32_t> logit_drawers;
+    for (uint32_t b = 0; b < tok.B_V; ++b) {
+        logit_drawers.push_back(tier.S_cap - tok.B_V + b);
+    }
+    (void)add_linear(final_norm, tok.B_V, false, {}, logit_drawers);
+
+    m.validate(tok);
+    return m;
+}
+
+class TempDirGuard {
+public:
+    explicit TempDirGuard(const std::string& tag) {
+        const auto base = fs::temp_directory_path() / ("archzkp_m4_" + tag + "_" + std::to_string(counter_++));
+        fs::remove_all(base);
+        fs::create_directories(base);
+        path_ = base;
+    }
+    ~TempDirGuard() {
+        std::error_code ec;
+        fs::remove_all(path_, ec);
+    }
+    std::string sub(const std::string& name) const {
+        return (path_ / name).string();
+    }
+
+private:
+    fs::path path_;
+    static inline uint64_t counter_ = 1;
+};
+
+void test_tokenizer_and_commitment_wire() {
+    const auto tok = make_tokenizer(32U, 16U);
+    const auto tier = TierConfig::get("TINY");
+    authenticate_tokenizer_spec(tok, tier);
+
+    // Tampered valid_vocab bit must fail digest check
+    {
+        auto bad = tok;
+        bad.valid_vocab[5] = 0U;
+        ARCHZKP_CHECK(expect_throws([&]() { authenticate_tokenizer_spec(bad, tier); }));
+    }
+    // Tampered digest must fail
+    {
+        auto bad = tok;
+        bad.tokenizer_digest[0] ^= 0x01U;
+        ARCHZKP_CHECK(expect_throws([&]() { authenticate_tokenizer_spec(bad, tier); }));
+    }
+
+    PublicStaticCommitment cm;
+    cm.protocol_version = PROTOCOL_VERSION;
+    cm.tier_id = "TINY";
+    cm.regime = SecurityRegime::CA_D2;
+    cm.pow_bits = 8U;
+    cm.is_replica = false;
+    cm.max_openings = 5ULL;
+    cm.tokenizer_digest = tok.tokenizer_digest;
+    cm.static_master_root = make_det_seed(7);
+    cm.linked_master_digest = Digest256{};
+
+    BinaryWriter w;
+    cm.serialize(w);
+    BinaryReader r(w.data());
+    const auto parsed = PublicStaticCommitment::deserialize(r);
+    ARCHZKP_CHECK(r.eof());
+    ARCHZKP_CHECK(parsed.commitment_digest() == cm.commitment_digest());
+
+    // Master commitment with non-zero linked_master_digest must be rejected
+    {
+        auto bad = cm;
+        bad.linked_master_digest[0] = 1U;
+        ARCHZKP_CHECK(expect_throws([&]() { bad.validate(); }));
+    }
+    // Replica commitment with all-zero linked_master_digest must be rejected
+    {
+        auto bad = cm;
+        bad.is_replica = true;
+        ARCHZKP_CHECK(expect_throws([&]() { bad.validate(); }));
+    }
+
+    std::cout << "[PASS] Test 1: Tokenizer digest authentication & PublicStaticCommitment wire validation\n";
+}
+
+void test_heterogeneous_tiny_hiding_and_link(const RegimeParams& regime,
+                                             const std::string& label,
+                                             const std::vector<std::pair<std::string, StaticModelBundle>>& models,
+                                             const TokenizerSpec& tok,
+                                             bool prefer_cuda) {
+    TempDirGuard tmp("hetero_" + label);
+    size_t ref_cm0_bytes = 0;
+    size_t ref_su_bytes = 0;
+    size_t ref_cmj_bytes = 0;
+    size_t ref_lk_bytes = 0;
+
+    const auto tier = TierConfig::get(models[0].second.tier.tier_id);
+    const uint64_t max_links = 4ULL;
+    const uint64_t rep_queries = 8ULL;
+
+    for (size_t idx = 0; idx < models.size(); ++idx) {
+        const auto& [mname, model] = models[idx];
+        const std::string mv_dir = tmp.sub("master_vault_" + std::to_string(idx));
+        const std::string rv_dir = tmp.sub("replica_vault_" + std::to_string(idx));
+
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto su_res = prove_setup(
+            model, tok, mv_dir, max_links, regime,
+            make_det_seed(static_cast<uint8_t>(10 + idx)),
+            make_det_seed(static_cast<uint8_t>(20 + idx)),
+            prefer_cuda);
+        const auto t1 = std::chrono::steady_clock::now();
+
+        BinaryWriter cm0_w, su_w;
+        su_res.master_cm.serialize(cm0_w);
+        su_res.proof.serialize(su_w);
+        ARCHZKP_CHECK(su_w.size() == SetupProof::exact_wire_bytes(tier, su_res.master_cm.max_openings, regime));
+
+        BinaryReader cm0_r(cm0_w.data()), su_r(su_w.data());
+        const auto parsed_cm0 = PublicStaticCommitment::deserialize(cm0_r);
+        const auto parsed_su = SetupProof::deserialize(su_r, tier, parsed_cm0.max_openings, regime);
+        ARCHZKP_CHECK(cm0_r.eof() && su_r.eof());
+
+        const auto v0 = std::chrono::steady_clock::now();
+        const auto verified_master_dig = verify_setup(parsed_cm0, tok, parsed_su, regime);
+        const auto v1 = std::chrono::steady_clock::now();
+        ARCHZKP_CHECK(verified_master_dig == su_res.master_digest);
+
+        const auto l0 = std::chrono::steady_clock::now();
+        const auto lk_res = prove_replica_link(
+            model, parsed_cm0, mv_dir, rv_dir, rep_queries, regime,
+            make_det_seed(static_cast<uint8_t>(30 + idx)),
+            make_det_seed(static_cast<uint8_t>(40 + idx)),
+            prefer_cuda);
+        const auto l1 = std::chrono::steady_clock::now();
+
+        ARCHZKP_CHECK(lk_res.master_link_index == 0ULL);
+        ARCHZKP_CHECK(lk_res.replica_cm.is_replica);
+        ARCHZKP_CHECK(lk_res.replica_cm.linked_master_digest == verified_master_dig);
+        ARCHZKP_CHECK(lk_res.replica_cm.static_master_root != parsed_cm0.static_master_root);
+
+        BinaryWriter cmj_w, lk_w;
+        lk_res.replica_cm.serialize(cmj_w);
+        lk_res.proof.serialize(lk_w);
+        ARCHZKP_CHECK(lk_w.size() == ReplicaLinkProof::exact_wire_bytes(
+                                         tier, parsed_cm0.max_openings, lk_res.replica_cm.max_openings, regime));
+
+        BinaryReader cmj_r(cmj_w.data()), lk_r(lk_w.data());
+        const auto parsed_cmj = PublicStaticCommitment::deserialize(cmj_r);
+        const auto parsed_lk = ReplicaLinkProof::deserialize(
+            lk_r, tier, parsed_cm0.max_openings, parsed_cmj.max_openings, regime);
+        ARCHZKP_CHECK(cmj_r.eof() && lk_r.eof());
+
+        const auto lv0 = std::chrono::steady_clock::now();
+        const auto verified_rep_dig = verify_replica_link(
+            verified_master_dig, parsed_cm0, parsed_cmj, parsed_lk, regime);
+        const auto lv1 = std::chrono::steady_clock::now();
+        ARCHZKP_CHECK(verified_rep_dig == lk_res.replica_digest);
+
+        if (idx == 0) {
+            ref_cm0_bytes = cm0_w.size();
+            ref_su_bytes = su_w.size();
+            ref_cmj_bytes = cmj_w.size();
+            ref_lk_bytes = lk_w.size();
+        } else {
+            // Non-negotiable architecture-hiding invariant: 100% byte-identical wire sizes!
+            ARCHZKP_CHECK(cm0_w.size() == ref_cm0_bytes);
+            ARCHZKP_CHECK(su_w.size() == ref_su_bytes);
+            ARCHZKP_CHECK(cmj_w.size() == ref_cmj_bytes);
+            ARCHZKP_CHECK(lk_w.size() == ref_lk_bytes);
+        }
+
+        const double su_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        const double suv_ms = std::chrono::duration<double, std::milli>(v1 - v0).count();
+        const double lk_ms = std::chrono::duration<double, std::milli>(l1 - l0).count();
+        const double lkv_ms = std::chrono::duration<double, std::milli>(lv1 - lv0).count();
+        std::cout << "  [" << label << " / " << mname << "] "
+                  << "|C_M0|=" << cm0_w.size() << "B |pi_setup|=" << su_w.size() << "B "
+                  << "|C_Mj|=" << cmj_w.size() << "B |pi_link|=" << lk_w.size() << "B "
+                  << "(setup=" << std::fixed << std::setprecision(1) << su_ms << "ms, v_su=" << suv_ms
+                  << "ms, link=" << lk_ms << "ms, v_lk=" << lkv_ms << "ms)\n";
+    }
+
+    std::cout << "[PASS] Positive setup -> verify_setup -> link -> verify_replica_link (" << label
+              << ", " << models.size() << " models, 100% byte-identical wire sizes)\n";
+}
+
+void test_negative_setup_and_tamper_rejection(const StaticModelBundle& good_model,
+                                              const TokenizerSpec& tok,
+                                              bool prefer_cuda) {
+    const auto reg = RegimeParams::make_fast_test(SecurityRegime::CA_D2);
+    TempDirGuard tmp("neg_setup");
+
+    // 1. Cyclic DAG (src >= dst): set an active micro-op src_X[i] = dst_lin[acc_slot[i]]
+    {
+        auto bad = good_model;
+        bool mutated = false;
+        for (uint32_t i = 0; i < bad.tier.I_mm; ++i) {
+            if (bad.is_real_mm[i] == 1U) {
+                bad.src_X[i] = bad.dst_lin[bad.acc_slot[i]];
+                mutated = true;
+                break;
+            }
+        }
+        ARCHZKP_CHECK(mutated);
+        ARCHZKP_CHECK(expect_throws([&]() {
+            (void)prove_setup(bad, tok, tmp.sub("cyc"), 2, reg, make_det_seed(51), make_det_seed(52), prefer_cuda);
+        }));
+    }
+
+    // 2. Duplicate SSA drawer writer: make two active linear slots write the exact same dst_lin
+    {
+        auto bad = good_model;
+        uint32_t first_lin = UINT32_MAX;
+        uint32_t second_lin = UINT32_MAX;
+        for (uint32_t u = 0; u < bad.tier.N_lin; ++u) {
+            if (bad.is_real_lin[u] == 1U) {
+                if (first_lin == UINT32_MAX) first_lin = u;
+                else { second_lin = u; break; }
+            }
+        }
+        ARCHZKP_CHECK(first_lin != UINT32_MAX && second_lin != UINT32_MAX);
+        bad.dst_lin[second_lin] = bad.dst_lin[first_lin];
+        ARCHZKP_CHECK(expect_throws([&]() {
+            (void)prove_setup(bad, tok, tmp.sub("ssa"), 2, reg, make_det_seed(53), make_det_seed(54), prefer_cuda);
+        }));
+    }
+
+    // 3. Out-of-range int20 weight: W[1, 0, 0] = INT20_MAX + 1 = 524,288 (fits 3B int24, violates int20!)
+    {
+        auto bad = good_model;
+        const size_t off = static_cast<size_t>(1U) * bad.tier.D * bad.tier.D * 3ULL;
+        pack_int20(static_cast<int32_t>(INT20_MAX + 1LL), bad.W_packed.data() + off);
+        ARCHZKP_CHECK(expect_throws([&]() {
+            (void)prove_setup(bad, tok, tmp.sub("i20"), 2, reg, make_det_seed(55), make_det_seed(56), prefer_cuda);
+        }));
+    }
+
+    // 4. Non-zero W[0] anchor tile
+    {
+        auto bad = good_model;
+        bad.W_packed[0] ^= 0x01U;
+        ARCHZKP_CHECK(expect_throws([&]() {
+            (void)prove_setup(bad, tok, tmp.sub("w0"), 2, reg, make_det_seed(57), make_det_seed(58), prefer_cuda);
+        }));
+    }
+
+    // 5. RMSNorm pivot-barrier violation: set pivot_norm[g] = src_norm[u] (violates src_norm < pivot_norm)
+    {
+        auto bad = good_model;
+        bool mutated = false;
+        for (uint32_t u = 0; u < bad.tier.B_norm; ++u) {
+            if (bad.is_real_norm[u] == 1U && bad.src_norm[u] >= 1U) {
+                bad.pivot_norm[bad.grp_id[u]] = bad.src_norm[u];
+                mutated = true;
+                break;
+            }
+        }
+        ARCHZKP_CHECK(mutated);
+        ARCHZKP_CHECK(expect_throws([&]() {
+            (void)prove_setup(bad, tok, tmp.sub("piv"), 2, reg, make_det_seed(59), make_det_seed(60), prefer_cuda);
+        }));
+    }
+
+    // 6. Direct verifier rejection against tampered SetupProof & PublicStaticCommitment
+    const std::string mv = tmp.sub("good_mv");
+    const auto su = prove_setup(good_model, tok, mv, 2, reg, make_det_seed(61), make_det_seed(62), prefer_cuda);
+    ARCHZKP_CHECK(verify_setup(su.master_cm, tok, su.proof, reg) == su.master_digest);
+
+    // 6a. Flip 1 bit in static_master_root
+    {
+        auto bad_cm = su.master_cm;
+        bad_cm.static_master_root[0] ^= 0x01U;
+        ARCHZKP_CHECK(expect_throws([&]() { (void)verify_setup(bad_cm, tok, su.proof, reg); }));
+    }
+    // 6b. Mark commitment as replica -> verify_setup must reject
+    {
+        auto bad_cm = su.master_cm;
+        bad_cm.is_replica = true;
+        bad_cm.linked_master_digest = su.master_digest;
+        ARCHZKP_CHECK(expect_throws([&]() { (void)verify_setup(bad_cm, tok, su.proof, reg); }));
+    }
+    // 6c. Tamper aux_tree_root
+    {
+        auto bad_p = su.proof;
+        bad_p.aux_tree_root[3] ^= 0x80U;
+        ARCHZKP_CHECK(expect_throws([&]() { (void)verify_setup(su.master_cm, tok, bad_p, reg); }));
+    }
+    // 6d. Tamper ZeroCheck proof
+    {
+        auto bad_p = su.proof;
+        bad_p.pw_proofs[0].hs += ExtField::one();
+        ARCHZKP_CHECK(expect_throws([&]() { (void)verify_setup(su.master_cm, tok, bad_p, reg); }));
+    }
+    // 6e. Tamper T_u16 LogUp-GKR proof
+    {
+        auto bad_p = su.proof;
+        bad_p.u16_logup_proof.root_zero_gate.hs += ExtField::one();
+        ARCHZKP_CHECK(expect_throws([&]() { (void)verify_setup(su.master_cm, tok, bad_p, reg); }));
+    }
+    // 6f. Tamper SSA structural LogUp-GKR proof
+    {
+        auto bad_p = su.proof;
+        bad_p.structural_logup_proofs[7].root_zero_gate.hs += ExtField::one();
+        ARCHZKP_CHECK(expect_throws([&]() { (void)verify_setup(su.master_cm, tok, bad_p, reg); }));
+    }
+    // 6g. Tamper BAT-sigma PCS proof
+    {
+        auto bad_p = su.proof;
+        bad_p.pcs_proof.tau_init += ExtField::one();
+        ARCHZKP_CHECK(expect_throws([&]() { (void)verify_setup(su.master_cm, tok, bad_p, reg); }));
+    }
+    // 6h. Tampered tokenizer digest/contents
+    {
+        auto bad_tok = tok;
+        bad_tok.valid_vocab[3] = 0U;
+        ARCHZKP_CHECK(expect_throws([&]() { (void)verify_setup(su.master_cm, bad_tok, su.proof, reg); }));
+    }
+
+    std::cout << "[PASS] Test 4: Negative Setup rejection (cyclic DAG, dup SSA, bad int20, W[0], pivot barrier, tampered proofs)\n";
+}
+
+void test_negative_link_mutation_and_quota(const StaticModelBundle& good_model,
+                                           const TokenizerSpec& tok,
+                                           bool prefer_cuda) {
+    const auto reg = RegimeParams::make_fast_test(SecurityRegime::CA_D2);
+    TempDirGuard tmp("neg_link");
+
+    // 1. Master vault with max_replica_links = 2
+    const std::string mv = tmp.sub("master_vault_q2");
+    const auto su = prove_setup(good_model, tok, mv, /*max_replica_links=*/2ULL, reg,
+                                make_det_seed(70), make_det_seed(71), prefer_cuda);
+    const Digest256 master_dig = verify_setup(su.master_cm, tok, su.proof, reg);
+
+    // Refuse overwriting an existing vault
+    ARCHZKP_CHECK(expect_throws([&]() {
+        (void)prove_setup(good_model, tok, mv, 2ULL, reg, make_det_seed(70), make_det_seed(71), prefer_cuda);
+    }));
+
+    const ModelVault mv_handle(mv);
+    ARCHZKP_CHECK(mv_handle.max_queries() == 2ULL && mv_handle.used_queries() == 0ULL);
+
+    // Link #1 (quota 0 -> 1)
+    const auto lk1 = prove_replica_link(
+        good_model, su.master_cm, mv, tmp.sub("rep1"), 4ULL, reg,
+        make_det_seed(72), make_det_seed(73), prefer_cuda);
+    ARCHZKP_CHECK(lk1.master_link_index == 0ULL && mv_handle.used_queries() == 1ULL);
+    ARCHZKP_CHECK(verify_replica_link(master_dig, su.master_cm, lk1.replica_cm, lk1.proof, reg) == lk1.replica_digest);
+
+    // 1-bit weight mutation between C_{M,0} and C_{M,j}
+    {
+        auto mutated = good_model;
+        const size_t off = static_cast<size_t>(1U) * mutated.tier.D * mutated.tier.D * 3ULL;
+        const int32_t old_w = unpack_i24_3bytes(mutated.W_packed.data() + off);
+        const int32_t new_w = (old_w == INT20_MAX) ? (old_w - 1) : (old_w + 1);
+        pack_int20(new_w, mutated.W_packed.data() + off);
+        mutated.validate(tok);  // Still a valid model, differs by 1 bit in W[1,0,0]!
+
+        // (a) Commit mutated model as a forged replica commitment -> verifier rejects honest pi_link
+        const auto fake_rep_tree = commit_static_master_tree(mutated, make_det_seed(74), 5ULL, reg, prefer_cuda);
+        auto fake_rep_cm = lk1.replica_cm;
+        fake_rep_cm.static_master_root = fake_rep_tree.root();
+        ARCHZKP_CHECK(expect_throws([&]() {
+            (void)verify_replica_link(master_dig, su.master_cm, fake_rep_cm, lk1.proof, reg);
+        }));
+
+        // (b) Even an adversarial prover directly invoking ProverPcsSession across
+        //     [master_tree(good), replica_tree(mutated), mask_tree] fails claim consistency!
+        const auto master_tree = commit_static_master_tree(
+            good_model, make_det_seed(70), su.master_cm.max_openings, reg, prefer_cuda);
+        const std::array<TableRegistration, 1> mregs = {TableRegistration::make("link/zero_anchor", {1U})};
+        const auto mlay = JointMatrixLayout::build(2U, false, mregs, 1ULL, reg.q_pcs, reg, true, 256ULL);
+        const std::array<Fp, 1> z0 = {Fp::zero()};
+        const std::array<std::span<const Fp>, 1> msp = {z0};
+        const auto mtree = JointMasterTree::commit_fp(mlay, make_det_seed(75), msp, prefer_cuda);
+
+        Transcript tr(DOMAIN_LINK_TRANSCRIPT);
+        su.master_cm.absorb_into(tr, "link/master_cm");
+        fake_rep_cm.absorb_into(tr, "link/replica_cm");
+        ProverPcsSession bad_pcs(reg, make_det_seed(76), prefer_cuda);
+        bad_pcs.register_tree(&master_tree, &tr);
+        bad_pcs.register_tree(&fake_rep_tree, &tr);
+        bad_pcs.register_tree(&mtree, &tr);
+        for (uint32_t tbl = 0; tbl < NUM_STATIC_TABLES; ++tbl) {
+            const auto rt = tr.squeeze_ext_vec("link/r_" + std::to_string(tbl), master_tree.layout().tables[tbl].log2_elems);
+            LinearForm cl;
+            cl.add_table_eval(0U, tbl, rt, ExtField::one());
+            cl.add_table_eval(1U, tbl, rt, -ExtField::one());
+            bad_pcs.add_claim(std::move(cl));
+        }
+        ARCHZKP_CHECK(expect_throws([&]() { (void)bad_pcs.finalize_and_prove(tr); }));
+    }
+
+    // Tampered verified_master_digest / linked_master_digest / is_replica / link_proof
+    {
+        auto bad_dig = master_dig;
+        bad_dig[0] ^= 0xFFU;
+        ARCHZKP_CHECK(expect_throws([&]() {
+            (void)verify_replica_link(bad_dig, su.master_cm, lk1.replica_cm, lk1.proof, reg);
+        }));
+    }
+    {
+        auto bad_rep = lk1.replica_cm;
+        bad_rep.linked_master_digest[0] ^= 0x01U;
+        ARCHZKP_CHECK(expect_throws([&]() {
+            (void)verify_replica_link(master_dig, su.master_cm, bad_rep, lk1.proof, reg);
+        }));
+    }
+    {
+        auto bad_lp = lk1.proof;
+        bad_lp.link_mask_root[0] ^= 0x01U;
+        ARCHZKP_CHECK(expect_throws([&]() {
+            (void)verify_replica_link(master_dig, su.master_cm, lk1.replica_cm, bad_lp, reg);
+        }));
+    }
+    {
+        auto bad_lp = lk1.proof;
+        bad_lp.pcs_proof.tau_init += ExtField::one();
+        ARCHZKP_CHECK(expect_throws([&]() {
+            (void)verify_replica_link(master_dig, su.master_cm, lk1.replica_cm, bad_lp, reg);
+        }));
+    }
+
+    // Link #2 (quota 1 -> 2, consumes final slot!)
+    const auto lk2 = prove_replica_link(
+        good_model, su.master_cm, mv, tmp.sub("rep2"), 4ULL, reg,
+        make_det_seed(77), make_det_seed(78), prefer_cuda);
+    ARCHZKP_CHECK(lk2.master_link_index == 1ULL && mv_handle.used_queries() == 2ULL);
+    ARCHZKP_CHECK(verify_replica_link(master_dig, su.master_cm, lk2.replica_cm, lk2.proof, reg) == lk2.replica_digest);
+
+    // Link #3 -> MUST throw QuotaExhaustedError!
+    ARCHZKP_CHECK(expect_throws_type<QuotaExhaustedError>([&]() {
+        (void)prove_replica_link(
+            good_model, su.master_cm, mv, tmp.sub("rep3"), 4ULL, reg,
+            make_det_seed(79), make_det_seed(80), prefer_cuda);
+    }));
+    ARCHZKP_CHECK(mv_handle.used_queries() == 2ULL);
+
+    // Permanently sealed master (max_replica_links = 0) -> immediate QuotaExhaustedError on first link!
+    {
+        const std::string mv0 = tmp.sub("master_vault_q0");
+        const auto su0 = prove_setup(good_model, tok, mv0, /*max_replica_links=*/0ULL, reg,
+                                     make_det_seed(81), make_det_seed(82), prefer_cuda);
+        ARCHZKP_CHECK(verify_setup(su0.master_cm, tok, su0.proof, reg) == su0.master_digest);
+        ARCHZKP_CHECK(ModelVault(mv0).is_sealed());
+        ARCHZKP_CHECK(expect_throws_type<QuotaExhaustedError>([&]() {
+            (void)prove_replica_link(
+                good_model, su0.master_cm, mv0, tmp.sub("rep0"), 4ULL, reg,
+                make_det_seed(83), make_det_seed(84), prefer_cuda);
+        }));
+    }
+
+    std::cout << "[PASS] Test 5 & 6: 1-bit weight mutation rejection, tampered link rejection & atomic quota exhaustion\n";
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    try {
+        bool prefer_cuda = true;
+        uint32_t prod_pow_bits = 12U;
+        std::string tiny_tok_path;
+        std::string tiny_llama_path;
+        std::string tiny_qwen2_path;
+        std::string tiny_qwen3_path;
+        std::string small_tok_path;
+        std::string small_model_path;
+
+        for (int i = 1; i < argc; ++i) {
+            const std::string a(argv[i]);
+            if (a == "--cpu-only") prefer_cuda = false;
+            else if (a == "--prod-pow" && i + 1 < argc) prod_pow_bits = static_cast<uint32_t>(std::stoul(argv[++i]));
+            else if (a == "--tiny-tok" && i + 1 < argc) tiny_tok_path = argv[++i];
+            else if (a == "--tiny-llama" && i + 1 < argc) tiny_llama_path = argv[++i];
+            else if (a == "--tiny-qwen2" && i + 1 < argc) tiny_qwen2_path = argv[++i];
+            else if (a == "--tiny-qwen3" && i + 1 < argc) tiny_qwen3_path = argv[++i];
+            else if (a == "--small-tok" && i + 1 < argc) small_tok_path = argv[++i];
+            else if (a == "--small-model" && i + 1 < argc) small_model_path = argv[++i];
+        }
+
+        std::cout << "=== Milestone M4 Setup & Link Proof Verification Suite ===\n";
+
+        test_tokenizer_and_commitment_wire();
+
+        // Build 3 genuinely heterogeneous built-in TINY models (Mini-Llama, Mini-Qwen2, Mini-Qwen3)
+        const auto tiny_tok = make_tokenizer(32U, 16U);
+        std::vector<std::pair<std::string, StaticModelBundle>> tiny_models;
+        tiny_models.emplace_back("Mini-Llama", build_heterogeneous_model("TINY", tiny_tok, 0, 1001ULL));
+        tiny_models.emplace_back("Mini-Qwen2", build_heterogeneous_model("TINY", tiny_tok, 1, 2002ULL));
+        tiny_models.emplace_back("Mini-Qwen3", build_heterogeneous_model("TINY", tiny_tok, 2, 3003ULL));
+
+        // Positive heterogeneous byte-identical hiding test under both CA_D2 and STRICT_D3
+        test_heterogeneous_tiny_hiding_and_link(
+            RegimeParams::make_fast_test(SecurityRegime::CA_D2), "TINY_CA_fast", tiny_models, tiny_tok, prefer_cuda);
+        test_heterogeneous_tiny_hiding_and_link(
+            RegimeParams::make_fast_test(SecurityRegime::STRICT_D3), "TINY_D3_fast", tiny_models, tiny_tok, prefer_cuda);
+
+        // Positive SMALL tier test (built-in SMALL model)
+        {
+            const auto small_tok = make_tokenizer(128U, 16U);
+            std::vector<std::pair<std::string, StaticModelBundle>> small_models;
+            small_models.emplace_back("SMALL-Builtin-Qwen3", build_heterogeneous_model("SMALL", small_tok, 2, 4004ULL));
+            test_heterogeneous_tiny_hiding_and_link(
+                RegimeParams::make_fast_test(SecurityRegime::CA_D2), "SMALL_CA_fast", small_models, small_tok, prefer_cuda);
+        }
+
+        // Negative setup + link + quota exhaustion tests
+        test_negative_setup_and_tamper_rejection(tiny_models[0].second, tiny_tok, prefer_cuda);
+        test_negative_link_mutation_and_quota(tiny_models[0].second, tiny_tok, prefer_cuda);
+
+        // Production 128-bit q_pcs regime test (CA_D2)
+        {
+            std::vector<std::pair<std::string, StaticModelBundle>> single_prod;
+            single_prod.emplace_back("Mini-Llama-128b", tiny_models[0].second);
+            test_heterogeneous_tiny_hiding_and_link(
+                RegimeParams::make_production(SecurityRegime::CA_D2, prod_pow_bits),
+                "TINY_CA_128b", single_prod, tiny_tok, prefer_cuda);
+        }
+
+        // Optional external compiled models (real compile_hf_model.py Mini-Llama/Qwen2/Qwen3 & stories260K!)
+        if (!tiny_tok_path.empty() && !tiny_llama_path.empty() && !tiny_qwen2_path.empty() && !tiny_qwen3_path.empty()) {
+            const auto ext_tok = TokenizerSpec::load_from_file(tiny_tok_path);
+            std::vector<std::pair<std::string, StaticModelBundle>> ext_tiny;
+            ext_tiny.emplace_back("Compiled-Mini-Llama", StaticModelBundle::load_from_file(tiny_llama_path));
+            ext_tiny.emplace_back("Compiled-Mini-Qwen2", StaticModelBundle::load_from_file(tiny_qwen2_path));
+            ext_tiny.emplace_back("Compiled-Mini-Qwen3", StaticModelBundle::load_from_file(tiny_qwen3_path));
+            test_heterogeneous_tiny_hiding_and_link(
+                RegimeParams::make_production(SecurityRegime::CA_D2, prod_pow_bits),
+                "Compiled_TINY_CA_128b", ext_tiny, ext_tok, prefer_cuda);
+        }
+
+        if (!small_tok_path.empty() && !small_model_path.empty()) {
+            const auto ext_stok = TokenizerSpec::load_from_file(small_tok_path);
+            std::vector<std::pair<std::string, StaticModelBundle>> ext_small;
+            ext_small.emplace_back("stories260K", StaticModelBundle::load_from_file(small_model_path));
+            test_heterogeneous_tiny_hiding_and_link(
+                RegimeParams::make_production(SecurityRegime::CA_D2, prod_pow_bits),
+                "stories260K_SMALL_CA_128b", ext_small, ext_stok, prefer_cuda);
+        }
+
+        std::cout << "[ALL PASS] test_m4_setup_link\n";
+        return 0;
+    } catch (const std::exception& ex) {
+        std::cerr << "[FAIL] test_m4_setup_link: " << ex.what() << "\n";
+        return 1;
+    }
+}
