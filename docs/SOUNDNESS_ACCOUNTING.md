@@ -48,7 +48,11 @@ Let $n_{\min} := \min(n_R, n_{\text{zk}})$ (or $n_R$ when no periodic mask row i
 | **`--regime=ca`** (`pow_bits = 24`) | $7/16$ | `0.830075` | **`129`** | `107.08` bits | `131.08` bits | `-2.32` bits | **`128.76 bits > 128`** |
 | **`--regime=d3`** (`pow_bits = 24`) | $7/24$ | `0.497504` | **`216`** | `107.46` bits | `131.46` bits | `-2.32` bits | **`129.14 bits > 128`** |
 
-For multi-tree proofs ($T = 2$: Static Master Tree + Online Master Tree), the union bound adds at most $\log_2(2) = 1.00$ bit (yielding **`128.44 bits`** for `ca` and **`128.16 bits`** for `d3` at 28-bit PoW — both strictly **$> 128$ bits**!).
+For multi-tree proofs ($T = 2$: Static Master Tree without periodic mask + Online Master Tree with periodic mask, totaling $4 + 5 = 9$ domains, $-\log_2(9) = -3.17$ bits; or $T = 3$ Link proofs with $4 + 4 + 5 = 13$ domains, $-\log_2(13) = -3.70$ bits):
+- At production default **`pow_bits = 28`**:
+  - **`--regime=ca`** ($q = 125$, `131.76` raw bits): **`128.59 bits`** ($T = 2$, 9 domains) and **`128.06 bits`** ($T = 3$, 13 domains) — strictly **$> 128$ bits** across all multi-tree proofs!
+  - **`--regime=d3`** ($q = 208$, `131.48` raw bits): **`128.31 bits`** ($T = 2$, 9 domains) and **`127.78 bits`** ($T = 3$ if all 3 trees had 3 Code-Switch rounds; note the Link mask carrier tree has $R = 0$ rounds, giving $4 + 4 + 2 = 10$ domains $\implies -\log_2(10) = -3.32$ bits $\implies$ **`128.16 bits > 128`**!).
+- At reduced `pow_bits = 24`, `--regime=ca` ($q = 129$, `131.08` raw bits) clears `128.76` bits for 1 tree (`<= 5` domains) but drops to `127.91` bits across 9 domains ($T = 2$); therefore production multi-tree deployments MUST use **`pow_bits >= 25` (default `pow_bits = 28`)** for strict $> 128$-bit soundness across both `ca` and `d3`.
 
 ---
 
@@ -58,12 +62,12 @@ Every interactive IOP round draws challenges uniformly in $\mathbb{E}$ ($|\mathb
 
 | Subprotocol | Soundness Error Term | Worst-Case Value (`8B`, $T = 2048$) |
 | :--- | :--- | :---: |
-| `BAT-sigma` linear claim batching ($\chi$, $C \le 10^5$ claims) | $(C - 1) / |\mathbb{E}|$ | $< 2^{-175}$ |
+| `BAT-sigma` linear claim batching ($\chi$, $C \le 10^5$ claims; all `LinearForm`s fully absorbed before $\chi$) | $(C - 1) / |\mathbb{E}|$ | $< 2^{-175}$ |
 | Cross-tree Row-Merge combining ($\rho_{\text{merge}}$, $T \le 2$ trees) | $(T - 1) / |\mathbb{E}|$ | $< 2^{-191}$ |
 | Row-Merge ZK Sum-Check ($T$ trees, $\ell_R \le 12$, degree 2) | $T \cdot (2 \ell_R + 1) / |\mathbb{E}|$ | $< 2^{-186}$ |
 | Recursive Code-Switch 4-round Sum-Checks ($R \le 3$ rounds) | $R \cdot (2 \cdot 4) / |\mathbb{E}|$ | $< 2^{-187}$ |
-| Delayed-Extension Gruen `ZeroCheck` ($\ell \le 27$, $d \le 3$, `PSC Y` $d_Y \le 3$) | $(d \cdot \ell + d_Y + 1 + \ell) / |\mathbb{E}|$ | $< 2^{-185}$ per call |
-| ZK-Masked `LogUp-GKR` (packing $\alpha$, pole check $\gamma$, $K$ segments, $\ell \le 24$) | $\bigl(d_{\text{col}} + L_Q + L_T + \sum_s (2\ell_s^2 + 6\ell_s) + 10K\bigr) / |\mathbb{E}|$ | $< 2^{-163}$ per lookup |
+| Delayed-Extension Gruen `ZeroCheck` ($\ell \le 27$, $d \le 3$, `PSC Y` $d_Y \le 3$; roots & `start_form_opt` absorbed pre-$\tau/\varepsilon$) | $(d \cdot \ell + d_Y + 1 + \ell) / |\mathbb{E}|$ | $< 2^{-185}$ per call |
+| ZK-Masked `LogUp-GKR` (roots absorbed pre-$\alpha/\gamma$; algebraic ZK inverse gates $B_Q \cdot B_Q^{-1} = 1, B_T \cdot B_T^{-1} = 1$ closing zero-denominator bypass) | $\bigl(d_{\text{col}} + L_Q + L_T + \sum_s (2\ell_s^2 + 6\ell_s) + 10K + 12\bigr) / |\mathbb{E}|$ | $< 2^{-163}$ per lookup |
 | Single-Pass 1/2-Axis `AuthFold` ($\boldsymbol{\tau}_{\text{kept}} \in \mathbb{E}^{\ell_{\text{kept}}}$) | $\ell_{\text{kept}} / |\mathbb{E}|$ | $< 2^{-187}$ per fold |
 | `ZK_SumBridge` (2 plain `SUM` Sum-Checks sharing hidden `S_br`) | $(d_1 \ell_1 + d_2 \ell_2 + d_{Y,1} + d_{Y,2} + 2) / |\mathbb{E}|$ | $< 2^{-184}$ per bridge |
 | `SatRoundShift12` batching challenge $\eta$ (4 constraints) | $3 / |\mathbb{E}|$ | $< 2^{-190}$ |

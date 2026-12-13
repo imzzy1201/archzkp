@@ -172,7 +172,7 @@ Digest256 hash_master_leaf_ext(const JointMatrixLayout& layout,
                                const ExtField* periodic_mask_cell,
                                std::span<const ExtField> col_vals);
 
-// Generic 1-indexed fold-tree / blinding-tree leaf hash (0x00 prefix + "AZKPF1").
+// Generic 1-indexed fold-tree / blinding-tree leaf hash (0x00 prefix + "AZKPAX1").
 Digest256 hash_aux_tree_leaf_ext(uint32_t tree_tag,
                                  uint32_t num_rows,
                                  uint64_t n_code,
@@ -257,11 +257,19 @@ public:
 
     std::vector<Digest256> cap_layer(uint32_t requested_cap_depth) const;
 
-    // Access packed polynomial coefficients (row-major: m_rows x k_msg).
+    // Access packed data slice (row-major: m_rows x k_data; always populated).
+    std::span<const Fp> data_fp() const noexcept { return data_fp_; }
+    std::span<const ExtField> data_ext() const noexcept { return data_ext_; }
+
+    // Access full polynomial coefficients (row-major: m_rows x k_msg; populated for small/medium trees <= 16M elems).
     std::span<const Fp> coeffs_fp() const noexcept { return coeffs_fp_; }
     std::span<const ExtField> coeffs_ext() const noexcept { return coeffs_ext_; }
     std::span<const ExtField> periodic_mask_coeffs() const noexcept { return periodic_mask_coeffs_; }
     std::span<const Digest256> tree_nodes() const noexcept { return tree_nodes_; }
+
+    // Materialize a single full row [0..k_msg) (data + deterministic PRF blinding tail + zero pad).
+    void materialize_row_fp(uint64_t row_idx, std::span<Fp> out_k_msg) const;
+    void materialize_row_ext(uint64_t row_idx, std::span<ExtField> out_k_msg) const;
 
     // Extract raw data slice for a logical table_id (length = tables[table_id].num_elems).
     std::vector<Fp> extract_table_fp(uint32_t table_id) const;
@@ -287,8 +295,10 @@ private:
     Seed256 prf_seed_{};
     Digest256 root_{};
 
-    std::vector<Fp> coeffs_fp_;               // m_rows * k_msg if !is_ext
-    std::vector<ExtField> coeffs_ext_;        // m_rows * k_msg if is_ext
+    std::vector<Fp> data_fp_;                 // m_rows * k_data if !is_ext (always populated)
+    std::vector<ExtField> data_ext_;          // m_rows * k_data if is_ext (always populated)
+    std::vector<Fp> coeffs_fp_;               // m_rows * k_msg (cached only for small/medium trees)
+    std::vector<ExtField> coeffs_ext_;        // m_rows * k_msg (cached only for small/medium trees)
     std::vector<ExtField> periodic_mask_coeffs_;  // k_zk if has_periodic_mask
 
     // Cached codewords (optional; kept in memory for small/medium trees, evictable for huge trees)
@@ -353,6 +363,9 @@ struct LinearForm {
     // Public part pub(f) = const_term; notice pub(f) - f has zero constant term!
     ExtField public_part() const noexcept { return const_term; }
 };
+
+// Canonical domain-separated Fiat-Shamir absorption of a complete LinearForm.
+void absorb_linear_form(Transcript& tr, std::string_view prefix, const LinearForm& cl);
 
 // ============================================================================
 // Recursive 16x Fold + Code-Switch PCS Proof Messages & Sessions
@@ -649,6 +662,61 @@ void cuda_combine_rows_ext(std::span<const ExtField> coeffs_row_major,
                            size_t k_msg,
                            std::span<const ExtField> w_row,
                            std::span<ExtField> out_row);
+
+// Row-chunked streaming Master Tree BLAKE2b-256 leaf hasher (only 64B/col state h[8] between chunks!).
+class CudaMasterLeafHasher {
+public:
+    CudaMasterLeafHasher() = default;
+    CudaMasterLeafHasher(const CudaMasterLeafHasher&) = delete;
+    CudaMasterLeafHasher& operator=(const CudaMasterLeafHasher&) = delete;
+    ~CudaMasterLeafHasher();
+
+    void hash_chunk_fp(const JointMatrixLayout& layout,
+                       uint64_t chunk_rows,
+                       bool is_first,
+                       bool is_last,
+                       std::span<const Fp> chunk_cw_row_major,
+                       std::span<const ExtField> periodic_mask_cw,
+                       std::span<const Salt128> salts,
+                       std::span<Digest256> leaves_out);
+
+    void hash_chunk_ext(const JointMatrixLayout& layout,
+                        uint64_t chunk_rows,
+                        bool is_first,
+                        bool is_last,
+                        std::span<const ExtField> chunk_cw_row_major,
+                        std::span<const ExtField> periodic_mask_cw,
+                        std::span<const Salt128> salts,
+                        std::span<Digest256> leaves_out);
+
+private:
+    uint64_t* d_state_h_ = nullptr;
+    uint64_t n_code_ = 0;
+    uint64_t bytes_hashed_ = 0;
+};
+
+// Row-chunked streaming row combiner (keeps <= 1 GiB VRAM even for 1B/8B matrices).
+class CudaRowCombiner {
+public:
+    explicit CudaRowCombiner(size_t k_msg);
+    CudaRowCombiner(const CudaRowCombiner&) = delete;
+    CudaRowCombiner& operator=(const CudaRowCombiner&) = delete;
+    ~CudaRowCombiner();
+
+    void add_chunk_fp(std::span<const Fp> chunk_coeffs_row_major,
+                      size_t chunk_rows,
+                      std::span<const ExtField> w_chunk);
+
+    void add_chunk_ext(std::span<const ExtField> chunk_coeffs_row_major,
+                       size_t chunk_rows,
+                       std::span<const ExtField> w_chunk);
+
+    void finalize(std::span<ExtField> out_row);
+
+private:
+    ExtField* d_accum_ = nullptr;
+    size_t k_msg_ = 0;
+};
 
 }  // namespace cuda
 #endif

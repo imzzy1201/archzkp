@@ -150,6 +150,8 @@ For `K >= 1` query segments of sizes `2^{k_0}, ..., 2^{k_{K-1}}` and target tabl
 LogUpGkrProof:
   root_merge_gates[0..K-2] : (K - 1) * ZeroCheckProof(ell=0, d=2, d_Y=2, n_end=4)  // 168B each
   root_zero_gate           : ZeroCheckProof(ell=0, d=2, d_Y=2, n_end=4)            // 168B
+  root_bq_nonzero_gate     : ZeroCheckProof(ell=0, d=2, d_Y=2, n_end=2)            // 120B (B_Q * inv_B_Q == 1)
+  root_bt_nonzero_gate     : ZeroCheckProof(ell=0, d=2, d_Y=2, n_end=2)            // 120B (B_T * inv_B_T == 1)
   query_trees[0 .. K - 1]  : GkrTreeProof(k_s)
   table_tree               : GkrTreeProof(m)
 
@@ -178,7 +180,7 @@ where GkrTreeProof(L) = concat_{k=0}^{L-1} ZeroCheckProof(ell=k, d=2, d_Y=2, n_e
 
 ## 6. 32-Byte PRF Seed `ModelVault` On-Disk Persistence Format
 
-Stored inside a `0700` directory as two `0600` POSIX-`fsync`ed, atomically renamed files (protected by `.vault.lock` `flock` lock):
+Stored inside a `0700` non-symlink directory as two `0600` POSIX-`fsync`ed, atomically renamed regular files (opened with `O_NOFOLLOW | O_CLOEXEC`, strict `fstat` `(st_mode & 0077) == 0 && S_ISREG`, and protected by `.vault.lock` `flock` lock):
 
 ### 6.1 `vault_header.bin`
 ```text
@@ -186,12 +188,12 @@ Stored inside a `0700` directory as two `0600` POSIX-`fsync`ed, atomically renam
   prf_seed    : 32B Seed256
   tier_id     : u32_le(len) || utf8_bytes
   regime      : u8 (0 = CA_D2, 1 = STRICT_D3)
-  pow_bits    : u32_le
+  pow_bits    : u32_le (<= 32)
   max_queries : u64_le (0 => permanently sealed master C_{M,0})
-  cap_depth   : u32_le (h)
+  cap_depth   : u32_le (h <= 20)
   root        : 32B Digest256
   cap_nodes   : 2^h * 32B Digest256 (verified to hash to root on load!)
-  mac         : 32B BLAKE2b-256 of all preceding bytes
+  mac         : 32B keyed BLAKE2b-256(key=prf_seed, "AZKP_VLT_HMAC1" || preceding_bytes)
 ```
 
 ### 6.2 `quota_state.bin` (88 bytes fixed, rewritten atomically pre-prove)
@@ -200,8 +202,9 @@ Stored inside a `0700` directory as two `0600` POSIX-`fsync`ed, atomically renam
   used_queries : u64_le
   max_queries  : u64_le
   root         : 32B Digest256 (bound to vault_header.bin)
-  mac          : 32B BLAKE2b-256 of preceding 56 bytes
+  mac          : 32B keyed BLAKE2b-256(key=prf_seed, "AZKP_VLT_QMAC1" || preceding_56_bytes)
 ```
+Note: Extension-field master tree row blinding tails derive each limb via rejection-free keyed BLAKE2b-512 with disjoint domain tag `"AZKP_PRF_ER1"` over the full `(uint32_t tree_id, uint64_t row_idx, uint64_t blinder_idx, uint8_t limb_idx)` tuple, eliminating any stream-ID collision with `"AZKP_PRF_F1"`, `"AZKP_PRF_E1"`, or `"AZKP_PRF_S1"`.
 
 ---
 

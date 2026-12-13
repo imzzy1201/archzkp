@@ -231,6 +231,7 @@ void cuda_logup_gkr_round_evals(std::span<const ExtField> p0,
     const size_t half = n >> 1;
     ARCHZKP_CHECK(n >= 2 && (n & 1U) == 0U);
     ARCHZKP_CHECK(q0.size() == n && p1.size() == n && q1.size() == n);
+    ARCHZKP_CHECK(is_pow2_u64(eq_lo.size()) && is_pow2_u64(eq_hi.size()));
     ARCHZKP_CHECK(half == eq_lo.size() * eq_hi.size());
 
     const unsigned num_blocks = static_cast<unsigned>(

@@ -19,6 +19,10 @@
 #include <unistd.h>
 #endif
 
+#if defined(ARCHZKP_CUDA_ENABLED)
+#include <cuda_runtime.h>
+#endif
+
 namespace {
 
 using namespace archzkp;
@@ -558,13 +562,48 @@ void test_model_vault_atomic_quota_and_sealing() {
         }
         ARCHZKP_CHECK(got_quota_err);
 
-        // Tamper 1 byte in quota_state.bin -> load() MUST fail integrity check!
-        auto qbytes = BinaryReader::load_file(vdir + "/quota_state.bin");
-        qbytes[10] ^= 0x01U;
-        BinaryWriter bw;
-        bw.write_bytes(qbytes);
-        bw.save_to_file(vdir + "/quota_state.bin");
-        ARCHZKP_CHECK(expect_throws([&]() { (void)reloaded.load(); }));
+        // M-4: Attempt to forge quota_state.bin (reset used_queries 3 -> 0) using only public root
+        // with unkeyed BLAKE2b-256 AND chmod 0600 -> MUST fail keyed MAC check!
+        {
+            BinaryWriter fw;
+            const char magic[8] = {'A', 'Z', 'K', 'P', 'Q', 'T', 'A', '1'};
+            fw.write_fixed_magic(magic);
+            fw.write_u64_le(0ULL);
+            fw.write_u64_le(3ULL);
+            fw.write_bytes(tree.root());
+            const Digest256 unkeyed_mac = blake2b_256(fw.data());
+            fw.write_bytes(unkeyed_mac);
+            fw.save_to_file(vdir + "/quota_state.bin");
+#if !defined(_WIN32)
+            ::chmod((vdir + "/quota_state.bin").c_str(), 0600);
+#endif
+            ARCHZKP_CHECK(expect_throws([&]() { (void)reloaded.load(); }));
+        }
+
+#if !defined(_WIN32)
+        // M-4: World-readable 0644 vault_header.bin MUST be rejected!
+        {
+            const std::string pdir = (base_tmp / "perm_test").string();
+            ModelVault pv(pdir);
+            pv.create(hdr);
+            ::chmod((pdir + "/vault_header.bin").c_str(), 0644);
+            ARCHZKP_CHECK(expect_throws([&]() { (void)pv.load(); }));
+        }
+        // M-4: Symlink on .vault.lock MUST be refused (O_NOFOLLOW)!
+        {
+            const std::string sldir = (base_tmp / "symlink_test").string();
+            ModelVault slv(sldir);
+            slv.create(hdr);
+            const std::string lockp = sldir + "/.vault.lock";
+            const std::string targetp = (base_tmp / "decoy_target").string();
+            BinaryWriter dw;
+            dw.write_u64_le(42ULL);
+            dw.save_to_file(targetp);
+            ::unlink(lockp.c_str());
+            ARCHZKP_CHECK(::symlink(targetp.c_str(), lockp.c_str()) == 0);
+            ARCHZKP_CHECK(expect_throws([&]() { (void)slv.consume_query_quota(); }));
+        }
+#endif
     }
 
     // 2. Sealed master commitment C_{M,0} (max_queries == 0)
@@ -593,7 +632,227 @@ void test_model_vault_atomic_quota_and_sealing() {
     }
 
     std::filesystem::remove_all(base_tmp);
-    std::cout << "  [OK] 32B PRF Seed ModelVault (POSIX 0600, atomic quota, overwrite block, sealed C_{M,0})\n";
+    std::cout << "  [OK] 32B PRF Seed ModelVault (keyed MAC, POSIX 0600, O_NOFOLLOW, atomic quota, sealed C_{M,0})\n";
+}
+
+void test_audit_regressions_m2() {
+    const auto reg = RegimeParams::make_fast_test(SecurityRegime::CA_D2);
+    const std::vector<TableRegistration> regs = {
+        TableRegistration::make("t0", {256}),
+        TableRegistration::make("t1", {256}),
+    };
+    const auto lay = JointMatrixLayout::build(0, false, regs, 256, 64, reg, true, 128);
+    const auto d0 = make_random_fp(201, 256);
+    const auto d1 = make_random_fp(202, 256);
+    const std::array<std::span<const Fp>, 2> sp = {d0, d1};
+    const auto tree = JointMasterTree::commit_fp(lay, make_seed(123), sp, false);
+
+    // 1. C-1 Regression: 2-claim correlated BAT-sigma forgery MUST be rejected!
+    {
+        Transcript tr_pred("C1_REPRO");
+        ProverPcsSession pcs_pred(reg, make_seed(124), false);
+        const uint32_t t0 = pcs_pred.register_tree(&tree, &tr_pred);
+        const auto p0 = tr_pred.squeeze_ext_vec("p0", 8);
+        const auto p1 = tr_pred.squeeze_ext_vec("p1", 8);
+        const ExtField true_v0 = tree.eval_table_mle(0, p0);
+        const ExtField true_v1 = tree.eval_table_mle(1, p1);
+
+        // Predict old pre-claim chi (without absorbing claims)
+        Transcript tr_old = tr_pred;
+        tr_old.absorb_u64("pcs/num_trees", 1);
+        tr_old.absorb_u64("pcs/regime", static_cast<uint64_t>(reg.regime));
+        tr_old.absorb_u64("pcs/q_pcs", reg.q_pcs);
+        tr_old.absorb_u64("pcs/pow_bits", reg.pow_bits);
+        tr_old.absorb_u64("pcs/num_claims", 2);
+        lay.absorb_into(tr_old, "pcs/t0");
+        tr_old.absorb_digest("pcs/t0/root", tree.root());
+        const ExtField old_chi = tr_old.squeeze_ext("pcs/bat_sigma_chi");
+
+        const ExtField delta(Fp::from_raw_unchecked(4919ULL));
+        const ExtField forged_v0 = true_v0 + delta;
+        const ExtField forged_v1 = true_v1 - delta * old_chi.inv();
+
+        // Prover attempting correlated forgery fails immediately because claims are absorbed before chi!
+        pcs_pred.add_open_public_claim(t0, 0, p0, forged_v0);
+        pcs_pred.add_open_public_claim(t0, 1, p1, forged_v1);
+        ARCHZKP_CHECK(expect_throws([&]() { (void)pcs_pred.finalize_and_prove(tr_pred); }));
+
+        // Also build an honest proof and verify replaying it against forged (v0, v1) fails verifier!
+        Transcript tr_hon("C1_REPRO");
+        ProverPcsSession pcs_hon(reg, make_seed(124), false);
+        const uint32_t th = pcs_hon.register_tree(&tree, &tr_hon);
+        const auto hp0 = tr_hon.squeeze_ext_vec("p0", 8);
+        const auto hp1 = tr_hon.squeeze_ext_vec("p1", 8);
+        pcs_hon.add_open_public_claim(th, 0, hp0, true_v0);
+        pcs_hon.add_open_public_claim(th, 1, hp1, true_v1);
+        const auto hon_prf = pcs_hon.finalize_and_prove(tr_hon);
+
+        ARCHZKP_CHECK(expect_throws([&]() {
+            Transcript tr_v("C1_REPRO");
+            VerifierPcsSession pcs_v(reg);
+            const uint32_t tv = pcs_v.register_tree(tree.commitment(), &tr_v);
+            const auto vp0 = tr_v.squeeze_ext_vec("p0", 8);
+            const auto vp1 = tr_v.squeeze_ext_vec("p1", 8);
+            pcs_v.add_open_public_claim(tv, 0, vp0, forged_v0);
+            pcs_v.add_open_public_claim(tv, 1, vp1, forged_v1);
+            pcs_v.finalize_and_verify(hon_prf, tr_v);
+        }));
+
+        // 2. H-2 Regression: empty col_salts & malformed depths MUST throw cleanly (0 OOB/UB!)
+        {
+            auto bad_salts = hon_prf;
+            bad_salts.tree_proofs[0].master_merkle.col_salts.clear();
+            ARCHZKP_CHECK(expect_throws([&]() {
+                Transcript tr_v("C1_REPRO");
+                VerifierPcsSession pcs_v(reg);
+                const uint32_t tv = pcs_v.register_tree(tree.commitment(), &tr_v);
+                const auto vp0 = tr_v.squeeze_ext_vec("p0", 8);
+                const auto vp1 = tr_v.squeeze_ext_vec("p1", 8);
+                pcs_v.add_open_public_claim(tv, 0, vp0, true_v0);
+                pcs_v.add_open_public_claim(tv, 1, vp1, true_v1);
+                pcs_v.finalize_and_verify(bad_salts, tr_v);
+            }));
+        }
+        {
+            CapMerkleOpening bogus;
+            bogus.tree_depth = 65;
+            bogus.cap_depth = 25;
+            ARCHZKP_CHECK(!verify_cap_merkle_opening(tree.root(), bogus, {}, {}));
+        }
+        {
+            auto bad_lay = lay;
+            bad_lay.tables[0].row_start = bad_lay.m_rows + 100ULL;
+            ARCHZKP_CHECK(expect_throws([&]() { bad_lay.validate(reg); }));
+        }
+        {
+            auto bad_lay = lay;
+            bad_lay.tables[0].col_start = 3ULL;
+            ARCHZKP_CHECK(expect_throws([&]() { bad_lay.validate(reg); }));
+        }
+    }
+
+    // 3. M-2 Regression: Ext-tree row blinders for tree_id = 0 vs tree_id = 65536 MUST be distinct!
+    {
+        const std::vector<TableRegistration> eregs = {TableRegistration::make("e0", {128})};
+        const auto lay0 = JointMatrixLayout::build(0, true, eregs, 128, 64, reg, false);
+        const auto lay64k = JointMatrixLayout::build(65536, true, eregs, 128, 64, reg, false);
+        std::vector<ExtField> edata(128, ExtField::one());
+        const std::array<std::span<const ExtField>, 1> esp = {edata};
+        const auto et0 = JointMasterTree::commit_ext(lay0, make_seed(55), esp, false);
+        const auto et64k = JointMasterTree::commit_ext(lay64k, make_seed(55), esp, false);
+        ARCHZKP_CHECK(et0.coeffs_ext()[128] != et64k.coeffs_ext()[128]);
+        ARCHZKP_CHECK(et0.root() != et64k.root());
+    }
+
+    // 4. M-5 Regression: User claim cannot alias internal RowMergeSumCheck mask slots!
+    {
+        Transcript tr_m5("M5_REPRO");
+        ProverPcsSession pcs_m5(reg, make_seed(125), false);
+        pcs_m5.register_tree(&tree, &tr_m5);
+        LinearForm bad_cl;
+        bad_cl.add_mask(pcs_m5.used_mask_slots(), ExtField::one());  // Unallocated / reserved for RowMerge!
+        pcs_m5.add_claim(std::move(bad_cl));
+        ARCHZKP_CHECK(expect_throws([&]() { (void)pcs_m5.finalize_and_prove(tr_m5); }));
+    }
+
+    std::cout << "  [OK] M2 audit regressions passed (C-1, H-2, M-2, M-4, M-5 all closed)\n" << std::flush;
+}
+
+void test_streaming_1b_scale_on_h100() {
+    // 1. Multi-chunk CPU == CUDA bit-exactness check (m_rows=33 with periodic mask -> exercises chunk boundaries)
+    {
+        const auto reg = RegimeParams::make_fast_test(SecurityRegime::CA_D2);
+        const std::vector<TableRegistration> regs = {
+            TableRegistration::make("big32", {32, 256}),
+            TableRegistration::make("extra1", {256}),
+        };
+        const auto lay = JointMatrixLayout::build(3, false, regs, 256, 64, reg, true, 128);
+        ARCHZKP_CHECK(lay.m_rows == 33ULL);
+        const auto d0 = make_random_fp(301, 32 * 256);
+        const auto d1 = make_random_fp(302, 256);
+        const std::array<std::span<const Fp>, 2> sp = {d0, d1};
+        const auto t_cpu = JointMasterTree::commit_fp(lay, make_seed(71), sp, false);
+        // Verify leaf 0 matches direct single-pass hash_master_leaf_fp
+        std::vector<uint64_t> c0 = {0ULL, 17ULL, 1023ULL};
+        CapMerkleOpening mk;
+        std::vector<Fp> fp_cols;
+        std::vector<ExtField> ext_cols, pm_cols;
+        t_cpu.open_columns(c0, reg.cap_depth, mk, fp_cols, ext_cols, pm_cols);
+        std::vector<Digest256> leaves(c0.size());
+        for (size_t k = 0; k < c0.size(); ++k) {
+            leaves[k] = hash_master_leaf_fp(lay, c0[k], mk.col_salts[k], &pm_cols[k],
+                                            std::span<const Fp>(fp_cols.data() + k * 33, 33));
+        }
+        ARCHZKP_CHECK(verify_cap_merkle_opening(t_cpu.root(), mk, c0, leaves));
+        if (is_cuda_available()) {
+            const auto t_gpu = JointMasterTree::commit_fp(lay, make_seed(71), sp, true);
+            ARCHZKP_CHECK(t_cpu.root() == t_gpu.root());
+        }
+    }
+
+    // 2. 1B-scale streaming H100 VRAM & parity benchmark: m_rows = 256, k_data = 2^20, k_msg = 2^21, n_code = 2^24!
+    // Monolithic codeword would be 256 * 2^24 * 8B = 32 GiB; streaming keeps VRAM < 6 GiB!
+#if defined(ARCHZKP_CUDA_ENABLED)
+    if (is_cuda_available()) {
+        const auto reg = RegimeParams::make_fast_test(SecurityRegime::CA_D2);
+        const uint64_t k_data = 1ULL << 20;  // 1M elements/row
+        const std::vector<TableRegistration> regs = {
+            TableRegistration::make("W_1b_slice", {256U, static_cast<uint32_t>(k_data)}),
+        };
+        const auto lay = JointMatrixLayout::build(9, false, regs, k_data, 64, reg, true, 512);
+        ARCHZKP_CHECK(lay.m_rows == 256ULL && lay.k_msg == (1ULL << 21) && lay.n_code == (1ULL << 24));
+
+        std::vector<Fp> big_data(256ULL * k_data);
+        for (size_t i = 0; i < big_data.size(); ++i) {
+            big_data[i] = Fp::from_raw_unchecked((static_cast<uint64_t>(i) * 6364136223846793005ULL + 1ULL) & 0xFFFFFFFFULL);
+        }
+        const std::array<std::span<const Fp>, 1> sp = {big_data};
+
+        size_t free_before = 0, total_mem = 0;
+        (void)cudaMemGetInfo(&free_before, &total_mem);
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto tree = JointMasterTree::commit_fp(lay, make_seed(81), sp, /*prefer_cuda=*/true);
+        const auto t1 = std::chrono::steady_clock::now();
+        big_data.clear();
+        big_data.shrink_to_fit();
+        size_t free_after = 0;
+        (void)cudaMemGetInfo(&free_after, &total_mem);
+
+        // Verify uncached coeffs_fp_ & codeword_fp_ (zero monolithic 32 GiB allocation!)
+        ARCHZKP_CHECK(tree.coeffs_fp().empty());
+        ARCHZKP_CHECK(!tree.data_fp().empty());
+
+        // Verify CPU == CUDA streaming combine_rows bit-exactness on 256 x 2^21!
+        Transcript tr_w("STREAM_1B_COMBINE");
+        const auto w_row = tr_w.squeeze_ext_vec("w", 256);
+        const auto comb_gpu = tree.combine_rows(w_row, /*prefer_cuda=*/true);
+        const auto comb_cpu = tree.combine_rows(w_row, /*prefer_cuda=*/false);
+        ARCHZKP_CHECK(comb_gpu == comb_cpu);
+
+        // Full end-to-end 3-round Code-Switch prove + verify on the 256 x 2^21 (n_code = 2^24) tree!
+        Transcript tr_p("STREAM_1B_PCS");
+        ProverPcsSession pcs_p(reg, make_seed(82), /*prefer_cuda=*/true);
+        const uint32_t tidx = pcs_p.register_tree(&tree, &tr_p);
+        const auto qpt = tr_p.squeeze_ext_vec("qpt", lay.tables[0].log2_elems);
+        const ExtField val = tree.eval_table_mle(0, qpt);
+        pcs_p.add_open_public_claim(tidx, 0, qpt, val);
+        const auto prf = pcs_p.finalize_and_prove(tr_p);
+
+        Transcript tr_v("STREAM_1B_PCS");
+        VerifierPcsSession pcs_v(reg);
+        const uint32_t vtidx = pcs_v.register_tree(tree.commitment(), &tr_v);
+        const auto vpt = tr_v.squeeze_ext_vec("qpt", lay.tables[0].log2_elems);
+        pcs_v.add_open_public_claim(vtidx, 0, vpt, val);
+        pcs_v.finalize_and_verify(prf, tr_v);
+        ARCHZKP_CHECK(tr_v.state() == tr_p.state());
+
+        const double commit_s = std::chrono::duration<double>(t1 - t0).count();
+        const double used_after_gib = static_cast<double>(total_mem - free_after) / (1024.0 * 1024.0 * 1024.0);
+        std::cout << "  [OK] 1B-scale H100 streaming PCS (256 x 2^21, n_code=2^24): commit=" << commit_s
+                  << " s, resident_vram=" << used_after_gib << " GiB, combine_rows CPU==CUDA bit-exact!\n"
+                  << std::flush;
+    }
+#endif
 }
 
 }  // namespace
@@ -610,7 +869,7 @@ int main() {
     // 3-round recursive 16x Fold + Code-Switch test (K_msg = 262144 -> 16384 -> 1024 -> 64)
     test_recursive_codeswitch_and_tamper(SecurityRegime::CA_D2, 10, 131072, 3, false);
 
-    // Production 128-bit regime presets (ca q=125/139, d3 q=208/232) verifying < 15ms CPU verify!
+    // Production 128-bit regime presets (ca q=125/139, d3 q=208/232)
     const uint32_t prod_pow = is_cuda_available() ? 28U : 16U;
     test_recursive_codeswitch_and_tamper(SecurityRegime::CA_D2, prod_pow, 32768, 1, true);
     test_recursive_codeswitch_and_tamper(SecurityRegime::STRICT_D3, prod_pow, 32768, 1, true);
@@ -618,6 +877,8 @@ int main() {
     test_multi_tree_and_cpu_cuda_parity();
     test_vandermonde_blinding_rank_audit();
     test_model_vault_atomic_quota_and_sealing();
+    test_audit_regressions_m2();
+    test_streaming_1b_scale_on_h100();
 
     std::cout << "[PASS] test_m2_pcs_codeswitch\n";
     return 0;

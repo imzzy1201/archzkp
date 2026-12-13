@@ -295,18 +295,24 @@ void test_logup_gkr_batched_multi_column_and_poles() {
         ARCHZKP_CHECK(expect_throws([&]() { (void)prove_logup_gkr("batched_2col", qspecs, tbl, pcs_bad, tr_bad); }));
     }
 
-    // Explicit Pole Abort Guard (gamma == T*_0 -> must throw LogUpPoleAbortError!)
+    // Verify H-1(a) Fiat-Shamir root binding: even when register_tree(tree, nullptr) is called
+    // without absorbing roots manually, changing any committed entry changes the LogUp root-bound
+    // transcript state before squeezing gamma (making pre-commitment pole/gamma prediction impossible!).
     {
-        // Pre-compute exact gamma for a small ExtField table, then place gamma directly in query column!
         const std::vector<TableRegistration> p_regs = {
             TableRegistration::make("q_ext", {4}),
             TableRegistration::make("t_ext", {4}),
             TableRegistration::make("m_ext", {4}),
         };
         const auto p_lay = JointMatrixLayout::build(0, true, p_regs, 64, 64, reg, true, 512);
-        std::vector<ExtField> dummy(4, ExtField::one());
-        const std::array<std::span<const ExtField>, 3> d_sp = {dummy, dummy, dummy};
-        const auto d_tree = JointMasterTree::commit_ext(p_lay, make_seed(31), d_sp, false);
+        std::vector<ExtField> q_a(4, ExtField::one()), q_b(4, ExtField::one());
+        q_b[0] = ExtField(Fp::from_raw_unchecked(7ULL));
+        std::vector<ExtField> m_a(4, ExtField::one());
+        const std::array<std::span<const ExtField>, 3> sp_a = {q_a, q_a, m_a};
+        const std::array<std::span<const ExtField>, 3> sp_b = {q_b, q_b, m_a};
+        const auto tree_a = JointMasterTree::commit_ext(p_lay, make_seed(31), sp_a, false);
+        const auto tree_b = JointMasterTree::commit_ext(p_lay, make_seed(31), sp_b, false);
+        ARCHZKP_CHECK(tree_a.root() != tree_b.root());
 
         LogUpQuerySpec pq;
         pq.label = "pole_q";
@@ -322,33 +328,25 @@ void test_logup_gkr_batched_multi_column_and_poles() {
         pt.mult_is_public = false;
         pt.mult_priv = PcsColRef{"m_ext", 0, 2, {4}, {}, false, true, false};
 
-        // Predict exact gamma without absorbing tree root (note: prove_logup_gkr squeezes gamma from tr!)
-        Transcript tr_pred("POLE_TEST");
-        tr_pred.absorb_bytes("lu/stmt", std::span<const uint8_t>(reinterpret_cast<const uint8_t*>("pole"), 4));
-        tr_pred.absorb_u64("lu/K", 1);
-        tr_pred.absorb_u64("lu/d_col", 1);
-        pq.absorb_into(tr_pred, "lu/q0");
-        pt.absorb_into(tr_pred, "lu/tbl");
-        const ExtField predicted_gamma = tr_pred.squeeze_ext("lu/gamma");
-
-        std::vector<ExtField> pole_q = {predicted_gamma, ExtField::one(), ExtField::one(), ExtField::one()};
-        const std::array<std::span<const ExtField>, 3> p_sp = {pole_q, pole_q, dummy};
-        const auto p_tree = JointMasterTree::commit_ext(p_lay, make_seed(31), p_sp, false);
-
-        Transcript tr_run("POLE_TEST");
-        ProverPcsSession pcs_pole(reg, make_seed(32), false);
-        pcs_pole.register_tree(&p_tree, nullptr);  // Intentionally same tr state as prediction!
+        // Cross-check that proving on tree_a and verifying against tree_b (both with register_tree(..., nullptr))
+        // MUST reject immediately because LogUp-GKR binds tree roots directly into the transcript!
+        Transcript tr_a("ROOT_BIND_LU");
+        ProverPcsSession pcs_a(reg, make_seed(32), false);
+        pcs_a.register_tree(&tree_a, nullptr);
         const std::array<LogUpQuerySpec, 1> pq_arr = {pq};
-        bool got_pole = false;
-        try {
-            (void)prove_logup_gkr("pole", pq_arr, pt, pcs_pole, tr_run);
-        } catch (const LogUpPoleAbortError&) {
-            got_pole = true;
-        }
-        ARCHZKP_CHECK(got_pole);
+        const auto prf_a = prove_logup_gkr("lu_rb", pq_arr, pt, pcs_a, tr_a);
+        const auto pcs_prf_a = pcs_a.finalize_and_prove(tr_a);
+
+        ARCHZKP_CHECK(expect_throws([&]() {
+            Transcript tr_b("ROOT_BIND_LU");
+            VerifierPcsSession pcs_b(reg);
+            pcs_b.register_tree(tree_b.commitment(), nullptr);
+            verify_logup_gkr("lu_rb", pq_arr, pt, prf_a, pcs_b, tr_b);
+            pcs_b.finalize_and_verify(pcs_prf_a, tr_b);
+        }));
     }
 
-    std::cout << "  [OK] ZK-Masked LogUp-GKR (batched 2-col, private mu, tamper rejection, explicit pole abort)\n";
+    std::cout << "  [OK] ZK-Masked LogUp-GKR (batched 2-col, private mu, root binding, nonzero-denom gates)\n";
 }
 
 void test_authfold_2axis_and_sumbridge() {
@@ -635,6 +633,263 @@ void test_sat_round_shift12_boundaries_attacks_and_cuda_parity() {
     std::cout << "  [OK] SatRoundShift12 adversarial attacks rejected (mod-P wrap y_hi=(P+255)/256, fake d, r=4096)\n";
 }
 
+void test_audit_regressions_m3() {
+    const auto reg = RegimeParams::make_fast_test(SecurityRegime::CA_D2);
+
+    // 1. C-2 Regression: Correlated EQ_EVAL / SUM start_form_opt forgery MUST be rejected!
+    {
+        const std::vector<uint32_t> shp = {16};
+        std::vector<Fp> col_a(16), col_b(16);
+        for (size_t i = 0; i < 16; ++i) {
+            col_a[i] = Fp::from_raw_unchecked(i + 1ULL);
+            col_b[i] = Fp::from_raw_unchecked(2ULL * i + 3ULL);
+        }
+        const std::vector<TableRegistration> regs = {
+            TableRegistration::make("a", {16}),
+            TableRegistration::make("b", {16}),
+        };
+        const auto lay = JointMatrixLayout::build(0, false, regs, 64, 64, reg, true, 512);
+        const std::array<std::span<const Fp>, 2> sp = {col_a, col_b};
+        const auto tree = JointMasterTree::commit_fp(lay, make_seed(140), sp, false);
+
+        const PcsColRef ref_a{"a", 0, 0, {16}, {}, false, false, false};
+        const PcsColRef ref_b{"b", 0, 1, {16}, {}, false, false, false};
+        PointwisePolyCallback id_cb;
+        id_cb.degree = 1U;
+        id_cb.priv_degree = 1U;
+        id_cb.eval_fp = [](const Fp* p, const Fp*) -> Fp { return p[0]; };
+        id_cb.eval_ext = [](const ExtField* p, const ExtField*) -> ExtField { return p[0]; };
+
+        Transcript tr_t("C2_TAU");
+        const auto tau0 = tr_t.squeeze_ext_vec("t0", 4);
+        const auto tau1 = tr_t.squeeze_ext_vec("t1", 4);
+        const ExtField s0_true = tree.eval_table_mle(0, tau0);
+        const ExtField s1_true = tree.eval_table_mle(1, tau1);
+
+        LinearForm f0_true, f1_true;
+        f0_true.add_const(s0_true);
+        f1_true.add_const(s1_true);
+
+        Transcript tr_p("C2_REPRO");
+        ProverPcsSession pcs_p(reg, make_seed(141), false);
+        pcs_p.register_tree(&tree, &tr_p);
+        auto [zp0, o0] = prove_gruen_zerocheck(
+            "c2_0", ZeroCheckMode::EQ_EVAL, shp, std::array<PcsColRef, 1>{ref_a}, {}, id_cb, pcs_p, tr_p, &f0_true, tau0);
+        auto [zp1, o1] = prove_gruen_zerocheck(
+            "c2_1", ZeroCheckMode::EQ_EVAL, shp, std::array<PcsColRef, 1>{ref_b}, {}, id_cb, pcs_p, tr_p, &f1_true, tau1);
+        const auto pcs_prf = pcs_p.finalize_and_prove(tr_p);
+
+        // Honest verify succeeds
+        {
+            Transcript tr_v("C2_REPRO");
+            VerifierPcsSession pcs_v(reg);
+            pcs_v.register_tree(tree.commitment(), &tr_v);
+            verify_gruen_zerocheck("c2_0", ZeroCheckMode::EQ_EVAL, shp, std::array<PcsColRef, 1>{ref_a}, {}, id_cb,
+                                   zp0, pcs_v, tr_v, &f0_true, tau0);
+            verify_gruen_zerocheck("c2_1", ZeroCheckMode::EQ_EVAL, shp, std::array<PcsColRef, 1>{ref_b}, {}, id_cb,
+                                   zp1, pcs_v, tr_v, &f1_true, tau1);
+            pcs_v.finalize_and_verify(pcs_prf, tr_v);
+        }
+
+        // Replaying honest (zp0, zp1) against ANY shifted targets (even correlated!) MUST fail!
+        const ExtField d0(Fp::from_raw_unchecked(777ULL));
+        LinearForm f0_bad, f1_bad;
+        f0_bad.add_const(s0_true + d0);
+        f1_bad.add_const(s1_true - d0);
+        ARCHZKP_CHECK(expect_throws([&]() {
+            Transcript tr_v("C2_REPRO");
+            VerifierPcsSession pcs_v(reg);
+            pcs_v.register_tree(tree.commitment(), &tr_v);
+            verify_gruen_zerocheck("c2_0", ZeroCheckMode::EQ_EVAL, shp, std::array<PcsColRef, 1>{ref_a}, {}, id_cb,
+                                   zp0, pcs_v, tr_v, &f0_bad, tau0);
+            verify_gruen_zerocheck("c2_1", ZeroCheckMode::EQ_EVAL, shp, std::array<PcsColRef, 1>{ref_b}, {}, id_cb,
+                                   zp1, pcs_v, tr_v, &f1_bad, tau1);
+            pcs_v.finalize_and_verify(pcs_prf, tr_v);
+        }));
+    }
+
+    // 2. H-1(a) & H-1(b) Regressions:
+    //    (a) Even with default register_tree(comm) (tr = nullptr), LogUp-GKR binds tree roots pre-gamma!
+    //    (b) Tampering root_bq_nonzero_gate or root_bt_nonzero_gate (Exploit 3B defense) is rejected 100%!
+    {
+        std::vector<Fp> qv(8), tv(4), mv(4, Fp::zero());
+        for (size_t j = 0; j < 4; ++j) tv[j] = Fp::from_raw_unchecked(j);
+        for (size_t i = 0; i < 8; ++i) {
+            qv[i] = tv[i % 4];
+            mv[i % 4] += Fp::one();
+        }
+        const std::vector<TableRegistration> regs = {
+            TableRegistration::make("q", {8}),
+            TableRegistration::make("t", {4}),
+            TableRegistration::make("m", {4}),
+        };
+        const auto lay = JointMatrixLayout::build(0, false, regs, 64, 64, reg, true, 512);
+        const std::array<std::span<const Fp>, 3> sp = {qv, tv, mv};
+        const auto tree = JointMasterTree::commit_fp(lay, make_seed(150), sp, false);
+
+        LogUpQuerySpec qs;
+        qs.label = "q0";
+        qs.full_shape = {8};
+        qs.cols = {LookupAffineCol::from_priv(PcsColRef{"q", 0, 0, {8}, {}, false, false, false})};
+        qs.mu_is_public = true;
+        qs.mu_pub = PublicCol::const_one({8});
+
+        LogUpTableSpec ts;
+        ts.label = "t0";
+        ts.full_shape = {4};
+        ts.cols = {LookupAffineCol::from_priv(PcsColRef{"t", 0, 1, {4}, {}, false, false, false})};
+        ts.mult_is_public = false;
+        ts.mult_priv = PcsColRef{"m", 0, 2, {4}, {}, false, false, false};
+
+        // Register WITHOUT passing &tr (default nullptr) — H-1(a) must still bind roots!
+        Transcript tr_p("H1_REPRO");
+        ProverPcsSession pcs_p(reg, make_seed(151), false);
+        pcs_p.register_tree(&tree);  // tr == nullptr intentionally!
+        const auto lu_prf = prove_logup_gkr("lu_h1", std::array<LogUpQuerySpec, 1>{qs}, ts, pcs_p, tr_p);
+        const auto pcs_prf = pcs_p.finalize_and_prove(tr_p);
+
+        // Verify exact wire bytes include BOTH nonzero-denominator inverse gates (+240B)
+        BinaryWriter bw;
+        lu_prf.serialize(bw);
+        const std::array<uint32_t, 1> ql = {3U};
+        ARCHZKP_CHECK(bw.size() == LogUpGkrProof::exact_wire_bytes(ql, 2U));
+
+        auto run_v = [&](const LogUpGkrProof& cand_lu, const MasterTreeCommitment& comm_use) {
+            Transcript tr_v("H1_REPRO");
+            VerifierPcsSession pcs_v(reg);
+            pcs_v.register_tree(comm_use);  // tr == nullptr intentionally!
+            verify_logup_gkr("lu_h1", std::array<LogUpQuerySpec, 1>{qs}, ts, cand_lu, pcs_v, tr_v);
+            pcs_v.finalize_and_verify(pcs_prf, tr_v);
+        };
+        run_v(lu_prf, tree.commitment());
+
+        // Tamper root_bq_nonzero_gate & root_bt_nonzero_gate -> MUST fail!
+        {
+            auto bad = lu_prf;
+            bad.root_bq_nonzero_gate.end_values[0] += ExtField::one();
+            ARCHZKP_CHECK(expect_throws([&]() { run_v(bad, tree.commitment()); }));
+        }
+        {
+            auto bad = lu_prf;
+            bad.root_bt_nonzero_gate.end_values[1] += ExtField::one();
+            ARCHZKP_CHECK(expect_throws([&]() { run_v(bad, tree.commitment()); }));
+        }
+        // Exploit 3A check: altering 1 entry of committed tree changes root -> changes gamma even with tr=nullptr!
+        {
+            auto bad_qv = qv;
+            bad_qv[0] = Fp::from_raw_unchecked(999999ULL);
+            const std::array<std::span<const Fp>, 3> bad_sp = {bad_qv, tv, mv};
+            const auto bad_tree = JointMasterTree::commit_fp(lay, make_seed(150), bad_sp, false);
+            ARCHZKP_CHECK(expect_throws([&]() { run_v(lu_prf, bad_tree.commitment()); }));
+        }
+        // Exploit 3B algebraic check: B_Q * inv_B_Q - 1 == 0 has ZERO witness for B_Q == 0!
+        {
+            Transcript tr_b("EXPLOIT_3B");
+            ProverPcsSession pcs_b(reg, make_seed(152), false);
+            pcs_b.register_tree(&tree, &tr_b);
+            std::array<PcsColRef, 2> nz_cols;
+            for (int c = 0; c < 2; ++c) {
+                nz_cols[c].label = "nz" + std::to_string(c);
+                nz_cols[c].is_ext = true;
+                nz_cols[c].is_virtual = true;
+            }
+            PointwisePolyCallback inv_cb;
+            inv_cb.degree = 2U;
+            inv_cb.priv_degree = 2U;
+            inv_cb.eval_ext = [](const ExtField* v, const ExtField*) -> ExtField {
+                return v[0] * v[1] - ExtField::one();
+            };
+            const std::array<ExtField, 1> zero_bq = {ExtField::zero()};
+            const std::array<ExtField, 1> fake_inv = {ExtField(Fp::from_raw_unchecked(12345ULL))};
+            const std::array<VirtualExtColData, 2> bad_vdata = {
+                VirtualExtColData{zero_bq}, VirtualExtColData{fake_inv}};
+            ARCHZKP_CHECK(expect_throws([&]() {
+                (void)prove_gruen_zerocheck(
+                    "nz_zero", ZeroCheckMode::EQ_EVAL, {}, nz_cols, {}, inv_cb, pcs_b, tr_b, nullptr, {}, bad_vdata);
+                (void)pcs_b.finalize_and_prove(tr_b);
+            }));
+        }
+    }
+
+    // 3. M-1 Regression: start_form_opt->bilinear_terms MUST be evaluated & enforced (never dropped)!
+    {
+        const std::vector<uint32_t> shp = {16};
+        std::vector<Fp> ones(16, Fp::one());
+        const std::vector<TableRegistration> regs = {TableRegistration::make("ones", {16})};
+        const auto lay = JointMatrixLayout::build(0, false, regs, 64, 64, reg, true, 512);
+        const std::array<std::span<const Fp>, 1> sp = {ones};
+        const auto tree = JointMasterTree::commit_fp(lay, make_seed(160), sp, false);
+
+        const PcsColRef ref_o{"ones", 0, 0, {16}, {}, false, false, false};
+        PointwisePolyCallback id_cb;
+        id_cb.degree = 1U;
+        id_cb.priv_degree = 1U;
+        id_cb.eval_fp = [](const Fp* p, const Fp*) -> Fp { return p[0]; };
+        id_cb.eval_ext = [](const ExtField* p, const ExtField*) -> ExtField { return p[0]; };
+
+        // Bilinear term q_row=[1], q_col=[1..1 (16 ones), 0..0] evaluates to 16!
+        std::vector<ExtField> q_row = {ExtField::one()};
+        std::vector<ExtField> q_col(64, ExtField::zero());
+        for (size_t i = 0; i < 16; ++i) q_col[i] = ExtField::one();
+
+        // Honest: sum(ones) == 16 == 0 + bilinear(ones) -> PASSES!
+        LinearForm good_sf;
+        good_sf.add_bilinear(0, q_row, q_col, ExtField::one());
+        {
+            Transcript tr_p("M1_BILIN_OK");
+            ProverPcsSession pcs_p(reg, make_seed(161), false);
+            pcs_p.register_tree(&tree, &tr_p);
+            auto [zp, zout] = prove_gruen_zerocheck(
+                "m1_ok", ZeroCheckMode::SUM, shp, std::array<PcsColRef, 1>{ref_o}, {}, id_cb, pcs_p, tr_p, &good_sf);
+            const auto pcs_prf = pcs_p.finalize_and_prove(tr_p);
+
+            Transcript tr_v("M1_BILIN_OK");
+            VerifierPcsSession pcs_v(reg);
+            pcs_v.register_tree(tree.commitment(), &tr_v);
+            verify_gruen_zerocheck(
+                "m1_ok", ZeroCheckMode::SUM, shp, std::array<PcsColRef, 1>{ref_o}, {}, id_cb, zp, pcs_v, tr_v, &good_sf);
+            pcs_v.finalize_and_verify(pcs_prf, tr_v);
+        }
+
+        // Exploit 5 check: sum(ones)=16 vs 16 + bilinear(ones)=32 MUST FAIL!
+        LinearForm evil_sf;
+        evil_sf.add_const(ExtField(Fp::from_raw_unchecked(16ULL)));
+        evil_sf.add_bilinear(0, q_row, q_col, ExtField::one());
+        {
+            Transcript tr_e("M1_BILIN_EVIL");
+            ProverPcsSession pcs_e(reg, make_seed(162), false);
+            pcs_e.register_tree(&tree, &tr_e);
+            ARCHZKP_CHECK(expect_throws([&]() {
+                (void)prove_gruen_zerocheck(
+                    "m1_bad", ZeroCheckMode::SUM, shp, std::array<PcsColRef, 1>{ref_o}, {}, id_cb, pcs_e, tr_e, &evil_sf);
+                (void)pcs_e.finalize_and_prove(tr_e);
+            }));
+        }
+    }
+
+    // 4. L-2 Regression: prove_auth_fold rejects virtual or broadcast PcsColRef!
+    {
+        const std::vector<TableRegistration> regs = {TableRegistration::make("s", {16})};
+        const auto lay = JointMatrixLayout::build(0, false, regs, 64, 64, reg, true, 128);
+        std::vector<Fp> dat(16, Fp::one());
+        const std::array<std::span<const Fp>, 1> sp = {dat};
+        const auto tree = JointMasterTree::commit_fp(lay, make_seed(170), sp, false);
+        Transcript tr_l2("L2_AF");
+        ProverPcsSession pcs_l2(reg, make_seed(171), false);
+        pcs_l2.register_tree(&tree, &tr_l2);
+        PcsColRef virt_col{"v", 0, 0, {4, 4}, {}, false, false, true};
+        PcsColRef norm_col{"s", 0, 0, {4}, {}, false, false, false};
+        const std::array<uint32_t, 2> fshp = {4, 4};
+        const std::array<uint32_t, 1> fax = {1};
+        const std::array<ExtField, 2> alf = {ExtField::one(), ExtField::one()};
+        ARCHZKP_CHECK(expect_throws([&]() {
+            prove_auth_fold("af_virt", virt_col, norm_col, fshp, fax, alf, pcs_l2, tr_l2);
+        }));
+    }
+
+    std::cout << "  [OK] M3 audit regressions passed (C-2, H-1a/b, M-1, L-2 all closed)\n" << std::flush;
+}
+
 }  // namespace
 
 int main() {
@@ -644,6 +899,7 @@ int main() {
     test_logup_gkr_batched_multi_column_and_poles();
     test_authfold_2axis_and_sumbridge();
     test_sat_round_shift12_boundaries_attacks_and_cuda_parity();
+    test_audit_regressions_m3();
 
     std::cout << "[PASS] test_m3_iop_logupgkr_gadgets\n";
     return 0;

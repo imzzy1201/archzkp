@@ -1,5 +1,6 @@
 #include "archzkp/pcs/pcs.hpp"
 
+#include <algorithm>
 #include <cuda_runtime.h>
 #include <cstring>
 #include <stdexcept>
@@ -164,6 +165,22 @@ struct DevBlake2b256 {
         update_bytes(b, 8U);
     }
 
+    __device__ __forceinline__ void init_from_state(const uint64_t in_h[8], uint64_t prev_bytes) {
+        for (int i = 0; i < 8; ++i) h[i] = in_h[i];
+        t0 = prev_bytes;
+        t1 = 0ULL;
+        buflen = 0U;
+    }
+
+    __device__ __forceinline__ void flush_nonfinal_block(uint64_t out_h[8]) {
+        if (buflen == 128U) {
+            add_t(128ULL);
+            compress(buf, false);
+            buflen = 0U;
+        }
+        for (int i = 0; i < 8; ++i) out_h[i] = h[i];
+    }
+
     __device__ void finalize_256(uint8_t out[32]) {
         add_t(buflen);
         for (uint32_t i = buflen; i < 128U; ++i) buf[i] = 0U;
@@ -182,83 +199,6 @@ struct DevBlake2b256 {
         }
     }
 };
-
-__global__ void hash_master_leaves_fp_kernel(uint32_t tree_id,
-                                             uint32_t flags,
-                                             uint64_t m_rows,
-                                             uint64_t k_msg,
-                                             uint64_t n_code,
-                                             uint64_t zk_mask,
-                                             bool has_pmask,
-                                             const Fp* cw,
-                                             const ExtField* pmask_cw,
-                                             const uint8_t* salts,
-                                             uint8_t* leaves_out) {
-    const uint64_t col = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (col >= n_code) return;
-
-    DevBlake2b256 st;
-    st.init();
-    const uint8_t hdr[8] = {0x00, 'A', 'Z', 'K', 'P', 'L', 'F', '1'};
-    st.update_bytes(hdr, 8U);
-    st.update_u32_le(tree_id);
-    st.update_u32_le(flags);
-    st.update_u64_le(m_rows);
-    st.update_u64_le(k_msg);
-    st.update_u64_le(n_code);
-    st.update_u64_le(col);
-    st.update_bytes(salts + col * 16ULL, 16U);
-    if (has_pmask) {
-        const ExtField pm = pmask_cw[col & zk_mask];
-        st.update_u64_le(pm.c0.v);
-        st.update_u64_le(pm.c1.v);
-        st.update_u64_le(pm.c2.v);
-    }
-    for (uint64_t r = 0; r < m_rows; ++r) {
-        st.update_u64_le(cw[r * n_code + col].v);
-    }
-    st.finalize_256(leaves_out + col * 32ULL);
-}
-
-__global__ void hash_master_leaves_ext_kernel(uint32_t tree_id,
-                                              uint32_t flags,
-                                              uint64_t m_rows,
-                                              uint64_t k_msg,
-                                              uint64_t n_code,
-                                              uint64_t zk_mask,
-                                              bool has_pmask,
-                                              const ExtField* cw,
-                                              const ExtField* pmask_cw,
-                                              const uint8_t* salts,
-                                              uint8_t* leaves_out) {
-    const uint64_t col = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (col >= n_code) return;
-
-    DevBlake2b256 st;
-    st.init();
-    const uint8_t hdr[8] = {0x00, 'A', 'Z', 'K', 'P', 'L', 'F', '1'};
-    st.update_bytes(hdr, 8U);
-    st.update_u32_le(tree_id);
-    st.update_u32_le(flags);
-    st.update_u64_le(m_rows);
-    st.update_u64_le(k_msg);
-    st.update_u64_le(n_code);
-    st.update_u64_le(col);
-    st.update_bytes(salts + col * 16ULL, 16U);
-    if (has_pmask) {
-        const ExtField pm = pmask_cw[col & zk_mask];
-        st.update_u64_le(pm.c0.v);
-        st.update_u64_le(pm.c1.v);
-        st.update_u64_le(pm.c2.v);
-    }
-    for (uint64_t r = 0; r < m_rows; ++r) {
-        const ExtField e = cw[r * n_code + col];
-        st.update_u64_le(e.c0.v);
-        st.update_u64_le(e.c1.v);
-        st.update_u64_le(e.c2.v);
-    }
-    st.finalize_256(leaves_out + col * 32ULL);
-}
 
 __global__ void hash_aux_tree_leaves_ext_kernel(uint32_t tree_tag,
                                                 uint32_t num_rows,
@@ -287,35 +227,370 @@ __global__ void hash_aux_tree_leaves_ext_kernel(uint32_t tree_tag,
     st.finalize_256(leaves_out + col * 32ULL);
 }
 
-__global__ void combine_rows_fp_kernel(const Fp* coeffs,
-                                       size_t m_rows,
-                                       size_t k_msg,
-                                       const ExtField* w_row,
-                                       ExtField* out_row) {
-    const size_t c = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (c >= k_msg) return;
-    ExtField acc = ExtField::zero();
-    for (size_t r = 0; r < m_rows; ++r) {
-        acc += w_row[r] * coeffs[r * k_msg + c];
+__global__ void hash_master_leaves_chunk_fp_kernel(uint32_t tree_id,
+                                                   uint32_t flags,
+                                                   uint64_t m_rows,
+                                                   uint64_t k_msg,
+                                                   uint64_t n_code,
+                                                   uint64_t zk_mask,
+                                                   bool has_pmask,
+                                                   uint64_t chunk_rows,
+                                                   bool is_first,
+                                                   bool is_last,
+                                                   uint64_t prev_bytes,
+                                                   const Fp* chunk_cw,
+                                                   const ExtField* pmask_cw,
+                                                   const uint8_t* salts,
+                                                   uint64_t* state_h,
+                                                   uint8_t* leaves_out) {
+    const uint64_t col = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (col >= n_code) return;
+
+    DevBlake2b256 st;
+    if (is_first) {
+        st.init();
+        const uint8_t hdr[8] = {0x00, 'A', 'Z', 'K', 'P', 'L', 'F', '1'};
+        st.update_bytes(hdr, 8U);
+        st.update_u32_le(tree_id);
+        st.update_u32_le(flags);
+        st.update_u64_le(m_rows);
+        st.update_u64_le(k_msg);
+        st.update_u64_le(n_code);
+        st.update_u64_le(col);
+        st.update_bytes(salts + col * 16ULL, 16U);
+        if (has_pmask) {
+            const ExtField pm = pmask_cw[col & zk_mask];
+            st.update_u64_le(pm.c0.v);
+            st.update_u64_le(pm.c1.v);
+            st.update_u64_le(pm.c2.v);
+        }
+    } else {
+        st.init_from_state(state_h + col * 8ULL, prev_bytes);
     }
-    out_row[c] = acc;
+
+    for (uint64_t r = 0; r < chunk_rows; ++r) {
+        st.update_u64_le(chunk_cw[r * n_code + col].v);
+    }
+
+    if (is_last) {
+        st.finalize_256(leaves_out + col * 32ULL);
+    } else {
+        st.flush_nonfinal_block(state_h + col * 8ULL);
+    }
 }
 
-__global__ void combine_rows_ext_kernel(const ExtField* coeffs,
-                                        size_t m_rows,
-                                        size_t k_msg,
-                                        const ExtField* w_row,
-                                        ExtField* out_row) {
+__global__ void hash_master_leaves_chunk_ext_kernel(uint32_t tree_id,
+                                                    uint32_t flags,
+                                                    uint64_t m_rows,
+                                                    uint64_t k_msg,
+                                                    uint64_t n_code,
+                                                    uint64_t zk_mask,
+                                                    bool has_pmask,
+                                                    uint64_t chunk_rows,
+                                                    bool is_first,
+                                                    bool is_last,
+                                                    uint64_t prev_bytes,
+                                                    const ExtField* chunk_cw,
+                                                    const ExtField* pmask_cw,
+                                                    const uint8_t* salts,
+                                                    uint64_t* state_h,
+                                                    uint8_t* leaves_out) {
+    const uint64_t col = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (col >= n_code) return;
+
+    DevBlake2b256 st;
+    if (is_first) {
+        st.init();
+        const uint8_t hdr[8] = {0x00, 'A', 'Z', 'K', 'P', 'L', 'F', '1'};
+        st.update_bytes(hdr, 8U);
+        st.update_u32_le(tree_id);
+        st.update_u32_le(flags);
+        st.update_u64_le(m_rows);
+        st.update_u64_le(k_msg);
+        st.update_u64_le(n_code);
+        st.update_u64_le(col);
+        st.update_bytes(salts + col * 16ULL, 16U);
+        if (has_pmask) {
+            const ExtField pm = pmask_cw[col & zk_mask];
+            st.update_u64_le(pm.c0.v);
+            st.update_u64_le(pm.c1.v);
+            st.update_u64_le(pm.c2.v);
+        }
+    } else {
+        st.init_from_state(state_h + col * 8ULL, prev_bytes);
+    }
+
+    for (uint64_t r = 0; r < chunk_rows; ++r) {
+        const ExtField e = chunk_cw[r * n_code + col];
+        st.update_u64_le(e.c0.v);
+        st.update_u64_le(e.c1.v);
+        st.update_u64_le(e.c2.v);
+    }
+
+    if (is_last) {
+        st.finalize_256(leaves_out + col * 32ULL);
+    } else {
+        st.flush_nonfinal_block(state_h + col * 8ULL);
+    }
+}
+
+__global__ void combine_rows_accum_fp_kernel(const Fp* coeffs,
+                                             size_t chunk_rows,
+                                             size_t k_msg,
+                                             const ExtField* w_chunk,
+                                             ExtField* accum_out) {
     const size_t c = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (c >= k_msg) return;
-    ExtField acc = ExtField::zero();
-    for (size_t r = 0; r < m_rows; ++r) {
-        acc += w_row[r] * coeffs[r * k_msg + c];
+    ExtField acc = accum_out[c];
+    for (size_t r = 0; r < chunk_rows; ++r) {
+        acc += w_chunk[r] * coeffs[r * k_msg + c];
     }
-    out_row[c] = acc;
+    accum_out[c] = acc;
+}
+
+__global__ void combine_rows_accum_ext_kernel(const ExtField* coeffs,
+                                              size_t chunk_rows,
+                                              size_t k_msg,
+                                              const ExtField* w_chunk,
+                                              ExtField* accum_out) {
+    const size_t c = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (c >= k_msg) return;
+    ExtField acc = accum_out[c];
+    for (size_t r = 0; r < chunk_rows; ++r) {
+        acc += w_chunk[r] * coeffs[r * k_msg + c];
+    }
+    accum_out[c] = acc;
 }
 
 }  // namespace
+
+CudaMasterLeafHasher::~CudaMasterLeafHasher() {
+    if (d_state_h_ != nullptr) {
+        (void)cudaFree(d_state_h_);
+        d_state_h_ = nullptr;
+    }
+}
+
+void CudaMasterLeafHasher::hash_chunk_fp(const JointMatrixLayout& layout,
+                                         uint64_t chunk_rows,
+                                         bool is_first,
+                                         bool is_last,
+                                         std::span<const Fp> chunk_cw_row_major,
+                                         std::span<const ExtField> periodic_mask_cw,
+                                         std::span<const Salt128> salts,
+                                         std::span<Digest256> leaves_out) {
+    const uint64_t n_code = layout.n_code;
+    if (n_code == 0ULL) return;
+    ARCHZKP_CHECK(chunk_rows > 0ULL && chunk_rows <= layout.m_rows);
+    ARCHZKP_CHECK(chunk_cw_row_major.size() == static_cast<size_t>(chunk_rows) * static_cast<size_t>(n_code));
+    if (is_first) {
+        ARCHZKP_CHECK(salts.size() == n_code);
+        if (layout.has_periodic_mask) {
+            ARCHZKP_CHECK(periodic_mask_cw.size() == layout.n_zk_code);
+        }
+        bytes_hashed_ = 0ULL;
+        n_code_ = n_code;
+        if (!is_last) {
+            if (d_state_h_ != nullptr) {
+                (void)cudaFree(d_state_h_);
+                d_state_h_ = nullptr;
+            }
+            check_cuda(cudaMalloc(&d_state_h_, static_cast<size_t>(n_code) * 8ULL * sizeof(uint64_t)),
+                       "malloc d_state_h");
+        }
+    } else {
+        ARCHZKP_CHECK(d_state_h_ != nullptr && n_code_ == n_code);
+    }
+    if (is_last) {
+        ARCHZKP_CHECK(leaves_out.size() == n_code);
+    }
+    const uint64_t chunk_bytes =
+        (is_first ? (layout.has_periodic_mask ? 88ULL : 64ULL) : 0ULL) + chunk_rows * 8ULL;
+    if (!is_last) {
+        ARCHZKP_CHECK(((bytes_hashed_ + chunk_bytes) % 128ULL) == 0ULL);
+    }
+
+    DeviceBuf<Fp> d_cw(chunk_cw_row_major.size(), "malloc chunk d_cw_fp");
+    check_cuda(cudaMemcpy(d_cw.get(), chunk_cw_row_major.data(),
+                          chunk_cw_row_major.size() * sizeof(Fp), cudaMemcpyHostToDevice),
+               "memcpy chunk d_cw_fp");
+    DeviceBuf<ExtField> d_pm((is_first && layout.has_periodic_mask) ? periodic_mask_cw.size() : 0, "malloc chunk d_pm");
+    if (is_first && layout.has_periodic_mask) {
+        check_cuda(cudaMemcpy(d_pm.get(), periodic_mask_cw.data(),
+                              periodic_mask_cw.size() * sizeof(ExtField), cudaMemcpyHostToDevice),
+                   "memcpy chunk d_pm");
+    }
+    DeviceBuf<uint8_t> d_salts(is_first ? static_cast<size_t>(n_code) * 16ULL : 0, "malloc chunk d_salts");
+    if (is_first) {
+        check_cuda(cudaMemcpy(d_salts.get(), salts.data(),
+                              static_cast<size_t>(n_code) * 16ULL, cudaMemcpyHostToDevice),
+                   "memcpy chunk d_salts");
+    }
+    DeviceBuf<uint8_t> d_leaves(is_last ? static_cast<size_t>(n_code) * 32ULL : 0, "malloc chunk d_leaves");
+
+    const uint32_t flags = (layout.is_ext ? 1U : 0U) | (layout.has_periodic_mask ? 2U : 0U);
+    const uint64_t zk_mask = layout.has_periodic_mask ? (layout.n_zk_code - 1ULL) : 0ULL;
+    const dim3 block(256);
+    const dim3 grid(static_cast<unsigned>((n_code + 255ULL) / 256ULL));
+    hash_master_leaves_chunk_fp_kernel<<<grid, block>>>(
+        layout.tree_id, flags, layout.m_rows, layout.k_msg, n_code, zk_mask, layout.has_periodic_mask,
+        chunk_rows, is_first, is_last, bytes_hashed_,
+        d_cw.get(), d_pm.get(), d_salts.get(), d_state_h_, d_leaves.get());
+    check_cuda(cudaGetLastError(), "hash_master_leaves_chunk_fp_kernel");
+    check_cuda(cudaDeviceSynchronize(), "sync hash_master_leaves_chunk_fp");
+
+    bytes_hashed_ += chunk_bytes;
+    if (is_last) {
+        check_cuda(cudaMemcpy(leaves_out.data(), d_leaves.get(),
+                              static_cast<size_t>(n_code) * 32ULL, cudaMemcpyDeviceToHost),
+                   "memcpy chunk leaves_out");
+        if (d_state_h_ != nullptr) {
+            (void)cudaFree(d_state_h_);
+            d_state_h_ = nullptr;
+        }
+    }
+}
+
+void CudaMasterLeafHasher::hash_chunk_ext(const JointMatrixLayout& layout,
+                                          uint64_t chunk_rows,
+                                          bool is_first,
+                                          bool is_last,
+                                          std::span<const ExtField> chunk_cw_row_major,
+                                          std::span<const ExtField> periodic_mask_cw,
+                                          std::span<const Salt128> salts,
+                                          std::span<Digest256> leaves_out) {
+    const uint64_t n_code = layout.n_code;
+    if (n_code == 0ULL) return;
+    ARCHZKP_CHECK(chunk_rows > 0ULL && chunk_rows <= layout.m_rows);
+    ARCHZKP_CHECK(chunk_cw_row_major.size() == static_cast<size_t>(chunk_rows) * static_cast<size_t>(n_code));
+    if (is_first) {
+        ARCHZKP_CHECK(salts.size() == n_code);
+        if (layout.has_periodic_mask) {
+            ARCHZKP_CHECK(periodic_mask_cw.size() == layout.n_zk_code);
+        }
+        bytes_hashed_ = 0ULL;
+        n_code_ = n_code;
+        if (!is_last) {
+            if (d_state_h_ != nullptr) {
+                (void)cudaFree(d_state_h_);
+                d_state_h_ = nullptr;
+            }
+            check_cuda(cudaMalloc(&d_state_h_, static_cast<size_t>(n_code) * 8ULL * sizeof(uint64_t)),
+                       "malloc d_state_h_ext");
+        }
+    } else {
+        ARCHZKP_CHECK(d_state_h_ != nullptr && n_code_ == n_code);
+    }
+    if (is_last) {
+        ARCHZKP_CHECK(leaves_out.size() == n_code);
+    }
+    const uint64_t chunk_bytes =
+        (is_first ? (layout.has_periodic_mask ? 88ULL : 64ULL) : 0ULL) + chunk_rows * 24ULL;
+    if (!is_last) {
+        ARCHZKP_CHECK(((bytes_hashed_ + chunk_bytes) % 128ULL) == 0ULL);
+    }
+
+    DeviceBuf<ExtField> d_cw(chunk_cw_row_major.size(), "malloc chunk d_cw_ext");
+    check_cuda(cudaMemcpy(d_cw.get(), chunk_cw_row_major.data(),
+                          chunk_cw_row_major.size() * sizeof(ExtField), cudaMemcpyHostToDevice),
+               "memcpy chunk d_cw_ext");
+    DeviceBuf<ExtField> d_pm((is_first && layout.has_periodic_mask) ? periodic_mask_cw.size() : 0, "malloc chunk d_pm");
+    if (is_first && layout.has_periodic_mask) {
+        check_cuda(cudaMemcpy(d_pm.get(), periodic_mask_cw.data(),
+                              periodic_mask_cw.size() * sizeof(ExtField), cudaMemcpyHostToDevice),
+                   "memcpy chunk d_pm");
+    }
+    DeviceBuf<uint8_t> d_salts(is_first ? static_cast<size_t>(n_code) * 16ULL : 0, "malloc chunk d_salts");
+    if (is_first) {
+        check_cuda(cudaMemcpy(d_salts.get(), salts.data(),
+                              static_cast<size_t>(n_code) * 16ULL, cudaMemcpyHostToDevice),
+                   "memcpy chunk d_salts");
+    }
+    DeviceBuf<uint8_t> d_leaves(is_last ? static_cast<size_t>(n_code) * 32ULL : 0, "malloc chunk d_leaves");
+
+    const uint32_t flags = (layout.is_ext ? 1U : 0U) | (layout.has_periodic_mask ? 2U : 0U);
+    const uint64_t zk_mask = layout.has_periodic_mask ? (layout.n_zk_code - 1ULL) : 0ULL;
+    const dim3 block(256);
+    const dim3 grid(static_cast<unsigned>((n_code + 255ULL) / 256ULL));
+    hash_master_leaves_chunk_ext_kernel<<<grid, block>>>(
+        layout.tree_id, flags, layout.m_rows, layout.k_msg, n_code, zk_mask, layout.has_periodic_mask,
+        chunk_rows, is_first, is_last, bytes_hashed_,
+        d_cw.get(), d_pm.get(), d_salts.get(), d_state_h_, d_leaves.get());
+    check_cuda(cudaGetLastError(), "hash_master_leaves_chunk_ext_kernel");
+    check_cuda(cudaDeviceSynchronize(), "sync hash_master_leaves_chunk_ext");
+
+    bytes_hashed_ += chunk_bytes;
+    if (is_last) {
+        check_cuda(cudaMemcpy(leaves_out.data(), d_leaves.get(),
+                              static_cast<size_t>(n_code) * 32ULL, cudaMemcpyDeviceToHost),
+                   "memcpy chunk leaves_out");
+        if (d_state_h_ != nullptr) {
+            (void)cudaFree(d_state_h_);
+            d_state_h_ = nullptr;
+        }
+    }
+}
+
+CudaRowCombiner::CudaRowCombiner(size_t k_msg) : k_msg_(k_msg) {
+    if (k_msg_ > 0) {
+        check_cuda(cudaMalloc(&d_accum_, k_msg_ * sizeof(ExtField)), "malloc CudaRowCombiner d_accum");
+        check_cuda(cudaMemset(d_accum_, 0, k_msg_ * sizeof(ExtField)), "memset CudaRowCombiner d_accum");
+    }
+}
+
+CudaRowCombiner::~CudaRowCombiner() {
+    if (d_accum_ != nullptr) {
+        (void)cudaFree(d_accum_);
+        d_accum_ = nullptr;
+    }
+}
+
+void CudaRowCombiner::add_chunk_fp(std::span<const Fp> chunk_coeffs_row_major,
+                                   size_t chunk_rows,
+                                   std::span<const ExtField> w_chunk) {
+    if (k_msg_ == 0 || chunk_rows == 0) return;
+    ARCHZKP_CHECK(chunk_coeffs_row_major.size() == chunk_rows * k_msg_ && w_chunk.size() == chunk_rows);
+    DeviceBuf<Fp> d_coeffs(chunk_coeffs_row_major.size(), "malloc combiner d_coeffs_fp");
+    DeviceBuf<ExtField> d_w(chunk_rows, "malloc combiner d_w");
+    check_cuda(cudaMemcpy(d_coeffs.get(), chunk_coeffs_row_major.data(),
+                          chunk_coeffs_row_major.size() * sizeof(Fp), cudaMemcpyHostToDevice),
+               "memcpy combiner d_coeffs_fp");
+    check_cuda(cudaMemcpy(d_w.get(), w_chunk.data(), chunk_rows * sizeof(ExtField), cudaMemcpyHostToDevice),
+               "memcpy combiner d_w");
+
+    const dim3 block(256);
+    const dim3 grid(static_cast<unsigned>((k_msg_ + 255ULL) / 256ULL));
+    combine_rows_accum_fp_kernel<<<grid, block>>>(d_coeffs.get(), chunk_rows, k_msg_, d_w.get(), d_accum_);
+    check_cuda(cudaGetLastError(), "combine_rows_accum_fp_kernel");
+    check_cuda(cudaDeviceSynchronize(), "sync combine_rows_accum_fp");
+}
+
+void CudaRowCombiner::add_chunk_ext(std::span<const ExtField> chunk_coeffs_row_major,
+                                    size_t chunk_rows,
+                                    std::span<const ExtField> w_chunk) {
+    if (k_msg_ == 0 || chunk_rows == 0) return;
+    ARCHZKP_CHECK(chunk_coeffs_row_major.size() == chunk_rows * k_msg_ && w_chunk.size() == chunk_rows);
+    DeviceBuf<ExtField> d_coeffs(chunk_coeffs_row_major.size(), "malloc combiner d_coeffs_ext");
+    DeviceBuf<ExtField> d_w(chunk_rows, "malloc combiner d_w");
+    check_cuda(cudaMemcpy(d_coeffs.get(), chunk_coeffs_row_major.data(),
+                          chunk_coeffs_row_major.size() * sizeof(ExtField), cudaMemcpyHostToDevice),
+               "memcpy combiner d_coeffs_ext");
+    check_cuda(cudaMemcpy(d_w.get(), w_chunk.data(), chunk_rows * sizeof(ExtField), cudaMemcpyHostToDevice),
+               "memcpy combiner d_w");
+
+    const dim3 block(256);
+    const dim3 grid(static_cast<unsigned>((k_msg_ + 255ULL) / 256ULL));
+    combine_rows_accum_ext_kernel<<<grid, block>>>(d_coeffs.get(), chunk_rows, k_msg_, d_w.get(), d_accum_);
+    check_cuda(cudaGetLastError(), "combine_rows_accum_ext_kernel");
+    check_cuda(cudaDeviceSynchronize(), "sync combine_rows_accum_ext");
+}
+
+void CudaRowCombiner::finalize(std::span<ExtField> out_row) {
+    ARCHZKP_CHECK(out_row.size() == k_msg_);
+    if (k_msg_ == 0) return;
+    check_cuda(cudaMemcpy(out_row.data(), d_accum_, k_msg_ * sizeof(ExtField), cudaMemcpyDeviceToHost),
+               "memcpy CudaRowCombiner out_row");
+}
 
 void cuda_hash_master_leaves_fp(const JointMatrixLayout& layout,
                                 std::span<const Fp> codeword_row_major,
@@ -323,34 +598,16 @@ void cuda_hash_master_leaves_fp(const JointMatrixLayout& layout,
                                 std::span<const Salt128> salts,
                                 std::span<Digest256> leaves_out) {
     const size_t n_code = static_cast<size_t>(layout.n_code);
+    if (n_code == 0) return;
+    ARCHZKP_CHECK(layout.m_rows > 0ULL);
     ARCHZKP_CHECK(codeword_row_major.size() == static_cast<size_t>(layout.m_rows) * n_code);
     ARCHZKP_CHECK(salts.size() == n_code && leaves_out.size() == n_code);
-
-    DeviceBuf<Fp> d_cw(codeword_row_major.size(), "malloc d_cw");
-    check_cuda(cudaMemcpy(d_cw.get(), codeword_row_major.data(), codeword_row_major.size() * sizeof(Fp),
-                          cudaMemcpyHostToDevice),
-               "memcpy d_cw");
-    DeviceBuf<ExtField> d_pm(layout.has_periodic_mask ? periodic_mask_cw.size() : 0, "malloc d_pm");
     if (layout.has_periodic_mask) {
-        check_cuda(cudaMemcpy(d_pm.get(), periodic_mask_cw.data(), periodic_mask_cw.size() * sizeof(ExtField),
-                              cudaMemcpyHostToDevice),
-                   "memcpy d_pm");
+        ARCHZKP_CHECK(periodic_mask_cw.size() == layout.n_zk_code);
     }
-    DeviceBuf<uint8_t> d_salts(n_code * 16ULL, "malloc d_salts");
-    check_cuda(cudaMemcpy(d_salts.get(), salts.data(), n_code * 16ULL, cudaMemcpyHostToDevice), "memcpy d_salts");
-    DeviceBuf<uint8_t> d_leaves(n_code * 32ULL, "malloc d_leaves");
 
-    const uint32_t flags = (layout.is_ext ? 1U : 0U) | (layout.has_periodic_mask ? 2U : 0U);
-    const uint64_t zk_mask = layout.has_periodic_mask ? (layout.n_zk_code - 1ULL) : 0ULL;
-    const dim3 block(256);
-    const dim3 grid(static_cast<unsigned>((n_code + 255ULL) / 256ULL));
-    hash_master_leaves_fp_kernel<<<grid, block>>>(layout.tree_id, flags, layout.m_rows, layout.k_msg,
-                                                  layout.n_code, zk_mask, layout.has_periodic_mask,
-                                                  d_cw.get(), d_pm.get(), d_salts.get(), d_leaves.get());
-    check_cuda(cudaGetLastError(), "hash_master_leaves_fp_kernel");
-    check_cuda(cudaDeviceSynchronize(), "sync hash_master_leaves_fp");
-    check_cuda(cudaMemcpy(leaves_out.data(), d_leaves.get(), n_code * 32ULL, cudaMemcpyDeviceToHost),
-               "memcpy leaves_out");
+    CudaMasterLeafHasher hasher;
+    hasher.hash_chunk_fp(layout, layout.m_rows, true, true, codeword_row_major, periodic_mask_cw, salts, leaves_out);
 }
 
 void cuda_hash_master_leaves_ext(const JointMatrixLayout& layout,
@@ -359,34 +616,16 @@ void cuda_hash_master_leaves_ext(const JointMatrixLayout& layout,
                                  std::span<const Salt128> salts,
                                  std::span<Digest256> leaves_out) {
     const size_t n_code = static_cast<size_t>(layout.n_code);
+    if (n_code == 0) return;
+    ARCHZKP_CHECK(layout.m_rows > 0ULL);
     ARCHZKP_CHECK(codeword_row_major.size() == static_cast<size_t>(layout.m_rows) * n_code);
     ARCHZKP_CHECK(salts.size() == n_code && leaves_out.size() == n_code);
-
-    DeviceBuf<ExtField> d_cw(codeword_row_major.size(), "malloc d_cw_ext");
-    check_cuda(cudaMemcpy(d_cw.get(), codeword_row_major.data(), codeword_row_major.size() * sizeof(ExtField),
-                          cudaMemcpyHostToDevice),
-               "memcpy d_cw_ext");
-    DeviceBuf<ExtField> d_pm(layout.has_periodic_mask ? periodic_mask_cw.size() : 0, "malloc d_pm");
     if (layout.has_periodic_mask) {
-        check_cuda(cudaMemcpy(d_pm.get(), periodic_mask_cw.data(), periodic_mask_cw.size() * sizeof(ExtField),
-                              cudaMemcpyHostToDevice),
-                   "memcpy d_pm");
+        ARCHZKP_CHECK(periodic_mask_cw.size() == layout.n_zk_code);
     }
-    DeviceBuf<uint8_t> d_salts(n_code * 16ULL, "malloc d_salts");
-    check_cuda(cudaMemcpy(d_salts.get(), salts.data(), n_code * 16ULL, cudaMemcpyHostToDevice), "memcpy d_salts");
-    DeviceBuf<uint8_t> d_leaves(n_code * 32ULL, "malloc d_leaves");
 
-    const uint32_t flags = (layout.is_ext ? 1U : 0U) | (layout.has_periodic_mask ? 2U : 0U);
-    const uint64_t zk_mask = layout.has_periodic_mask ? (layout.n_zk_code - 1ULL) : 0ULL;
-    const dim3 block(256);
-    const dim3 grid(static_cast<unsigned>((n_code + 255ULL) / 256ULL));
-    hash_master_leaves_ext_kernel<<<grid, block>>>(layout.tree_id, flags, layout.m_rows, layout.k_msg,
-                                                   layout.n_code, zk_mask, layout.has_periodic_mask,
-                                                   d_cw.get(), d_pm.get(), d_salts.get(), d_leaves.get());
-    check_cuda(cudaGetLastError(), "hash_master_leaves_ext_kernel");
-    check_cuda(cudaDeviceSynchronize(), "sync hash_master_leaves_ext");
-    check_cuda(cudaMemcpy(leaves_out.data(), d_leaves.get(), n_code * 32ULL, cudaMemcpyDeviceToHost),
-               "memcpy leaves_out");
+    CudaMasterLeafHasher hasher;
+    hasher.hash_chunk_ext(layout, layout.m_rows, true, true, codeword_row_major, periodic_mask_cw, salts, leaves_out);
 }
 
 void cuda_hash_aux_tree_leaves_ext(uint32_t tree_tag,
@@ -395,6 +634,7 @@ void cuda_hash_aux_tree_leaves_ext(uint32_t tree_tag,
                                    std::span<const ExtField> codeword_row_major,
                                    std::span<const Salt128> salts,
                                    std::span<Digest256> leaves_out) {
+    if (n_code == 0ULL) return;
     ARCHZKP_CHECK(codeword_row_major.size() == static_cast<size_t>(num_rows) * static_cast<size_t>(n_code));
     ARCHZKP_CHECK(salts.size() == n_code && leaves_out.size() == n_code);
 
@@ -421,22 +661,21 @@ void cuda_combine_rows_fp(std::span<const Fp> coeffs_row_major,
                           size_t k_msg,
                           std::span<const ExtField> w_row,
                           std::span<ExtField> out_row) {
+    if (k_msg == 0) return;
     ARCHZKP_CHECK(coeffs_row_major.size() == m_rows * k_msg && w_row.size() == m_rows && out_row.size() == k_msg);
-    DeviceBuf<Fp> d_coeffs(coeffs_row_major.size(), "malloc d_coeffs");
-    DeviceBuf<ExtField> d_w(m_rows, "malloc d_w");
-    DeviceBuf<ExtField> d_out(k_msg, "malloc d_out");
-    check_cuda(cudaMemcpy(d_coeffs.get(), coeffs_row_major.data(), coeffs_row_major.size() * sizeof(Fp),
-                          cudaMemcpyHostToDevice),
-               "memcpy d_coeffs");
-    check_cuda(cudaMemcpy(d_w.get(), w_row.data(), m_rows * sizeof(ExtField), cudaMemcpyHostToDevice), "memcpy d_w");
-
-    const dim3 block(256);
-    const dim3 grid(static_cast<unsigned>((k_msg + 255ULL) / 256ULL));
-    combine_rows_fp_kernel<<<grid, block>>>(d_coeffs.get(), m_rows, k_msg, d_w.get(), d_out.get());
-    check_cuda(cudaGetLastError(), "combine_rows_fp_kernel");
-    check_cuda(cudaDeviceSynchronize(), "sync combine_rows_fp");
-    check_cuda(cudaMemcpy(out_row.data(), d_out.get(), k_msg * sizeof(ExtField), cudaMemcpyDeviceToHost),
-               "memcpy out_row");
+    if (m_rows == 0) {
+        std::fill(out_row.begin(), out_row.end(), ExtField::zero());
+        return;
+    }
+    constexpr size_t kMaxChunkBytes = 512ULL * 1024ULL * 1024ULL;
+    const size_t row_bytes = k_msg * sizeof(Fp);
+    const size_t chunk_rows = std::max<size_t>(1, kMaxChunkBytes / std::max<size_t>(row_bytes, 1));
+    CudaRowCombiner comb(k_msg);
+    for (size_t r = 0; r < m_rows; r += chunk_rows) {
+        const size_t cnt = std::min<size_t>(chunk_rows, m_rows - r);
+        comb.add_chunk_fp(coeffs_row_major.subspan(r * k_msg, cnt * k_msg), cnt, w_row.subspan(r, cnt));
+    }
+    comb.finalize(out_row);
 }
 
 void cuda_combine_rows_ext(std::span<const ExtField> coeffs_row_major,
@@ -444,22 +683,21 @@ void cuda_combine_rows_ext(std::span<const ExtField> coeffs_row_major,
                            size_t k_msg,
                            std::span<const ExtField> w_row,
                            std::span<ExtField> out_row) {
+    if (k_msg == 0) return;
     ARCHZKP_CHECK(coeffs_row_major.size() == m_rows * k_msg && w_row.size() == m_rows && out_row.size() == k_msg);
-    DeviceBuf<ExtField> d_coeffs(coeffs_row_major.size(), "malloc d_coeffs_ext");
-    DeviceBuf<ExtField> d_w(m_rows, "malloc d_w");
-    DeviceBuf<ExtField> d_out(k_msg, "malloc d_out");
-    check_cuda(cudaMemcpy(d_coeffs.get(), coeffs_row_major.data(), coeffs_row_major.size() * sizeof(ExtField),
-                          cudaMemcpyHostToDevice),
-               "memcpy d_coeffs_ext");
-    check_cuda(cudaMemcpy(d_w.get(), w_row.data(), m_rows * sizeof(ExtField), cudaMemcpyHostToDevice), "memcpy d_w");
-
-    const dim3 block(256);
-    const dim3 grid(static_cast<unsigned>((k_msg + 255ULL) / 256ULL));
-    combine_rows_ext_kernel<<<grid, block>>>(d_coeffs.get(), m_rows, k_msg, d_w.get(), d_out.get());
-    check_cuda(cudaGetLastError(), "combine_rows_ext_kernel");
-    check_cuda(cudaDeviceSynchronize(), "sync combine_rows_ext");
-    check_cuda(cudaMemcpy(out_row.data(), d_out.get(), k_msg * sizeof(ExtField), cudaMemcpyDeviceToHost),
-               "memcpy out_row");
+    if (m_rows == 0) {
+        std::fill(out_row.begin(), out_row.end(), ExtField::zero());
+        return;
+    }
+    constexpr size_t kMaxChunkBytes = 512ULL * 1024ULL * 1024ULL;
+    const size_t row_bytes = k_msg * sizeof(ExtField);
+    const size_t chunk_rows = std::max<size_t>(1, kMaxChunkBytes / std::max<size_t>(row_bytes, 1));
+    CudaRowCombiner comb(k_msg);
+    for (size_t r = 0; r < m_rows; r += chunk_rows) {
+        const size_t cnt = std::min<size_t>(chunk_rows, m_rows - r);
+        comb.add_chunk_ext(coeffs_row_major.subspan(r * k_msg, cnt * k_msg), cnt, w_row.subspan(r, cnt));
+    }
+    comb.finalize(out_row);
 }
 
 }  // namespace archzkp::cuda
