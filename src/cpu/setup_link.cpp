@@ -2444,7 +2444,7 @@ Digest256 verify_setup(const PublicStaticCommitment& master_cm,
     const auto tier = TierConfig::get(master_cm.tier_id);
     check_tier_setup_bounds(tier);
     authenticate_tokenizer_spec(tok, tier);
-    if (tok.tokenizer_digest != master_cm.tokenizer_digest) {
+    if (!ct_eq_32_sl(tok.tokenizer_digest, master_cm.tokenizer_digest)) {
         throw std::runtime_error("verify_setup: TokenizerSpec digest does not match master_cm.tokenizer_digest");
     }
 
@@ -2602,7 +2602,7 @@ ReplicaLinkResult prove_replica_link(const StaticModelBundle& model,
     if (master_hdr.tier_id != master_cm.tier_id ||
         master_hdr.regime != master_cm.regime ||
         master_hdr.pow_bits != master_cm.pow_bits ||
-        master_hdr.root != master_cm.static_master_root ||
+        !ct_eq_32_sl(master_hdr.root, master_cm.static_master_root) ||
         master_cm.max_openings != master_hdr.max_queries + 1ULL) {
         throw std::runtime_error("prove_replica_link: master_vault does not match master_cm");
     }
@@ -2757,7 +2757,7 @@ Digest256 verify_replica_link(const Digest256& verified_master_digest,
     if (replica_cm.max_openings < 2ULL) {
         throw std::runtime_error("verify_replica_link: replica_cm.max_openings must be >= 2");
     }
-    if (replica_cm.static_master_root == master_cm.static_master_root) {
+    if (ct_eq_32_sl(replica_cm.static_master_root, master_cm.static_master_root)) {
         throw std::runtime_error(
             "verify_replica_link: self-link rejected (replica static_master_root equals master static_master_root)");
     }

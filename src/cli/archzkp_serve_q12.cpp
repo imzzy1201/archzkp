@@ -297,7 +297,7 @@ int main(int argc, char** argv) {
             }
             res = engine.generate_greedy(prompt, max_new_tokens, mode);
             if (!dump_witness_bin.empty()) {
-                const auto bus = engine.run_batch_witness(model.tier.S_cap ? prompt : prompt,
+                const auto bus = engine.run_batch_witness(prompt,
                                                           res.response_tokens, max_new_tokens, mode, true);
                 write_witness_dump(dump_witness_bin, model, tok, bus);
             }

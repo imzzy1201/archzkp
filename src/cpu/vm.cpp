@@ -317,7 +317,10 @@ Digest256 TokenizerSpec::compute_digest() const {
     auto pack_bits_le = [&](const std::vector<uint8_t>& bits) {
         std::fill(packed.begin(), packed.end(), 0U);
         for (size_t i = 0; i < V_pad; ++i) {
-            if (bits[i] != 0U) {
+            if (bits[i] > 1U) {
+                throw std::runtime_error("TokenizerSpec bitmap entry must be 0 or 1");
+            }
+            if (bits[i] == 1U) {
                 packed[i >> 3U] |= static_cast<uint8_t>(1U << (i & 7U));
             }
         }

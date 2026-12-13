@@ -1011,6 +1011,10 @@ std::vector<uint8_t> read_vault_file_strict_0600(const std::string& path) {
         ::close(fd);
         throw std::runtime_error("ModelVault: refusing insecure file permissions (expected 0600): " + path);
     }
+    if (st.st_uid != ::geteuid()) {
+        ::close(fd);
+        throw std::runtime_error("ModelVault: refusing file not owned by current user: " + path);
+    }
     if (st.st_size < 0 || static_cast<uint64_t>(st.st_size) > (64ULL * 1024ULL * 1024ULL)) {
         ::close(fd);
         throw std::runtime_error("ModelVault: file size out of safe bounds: " + path);

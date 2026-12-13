@@ -4223,9 +4223,8 @@ OnlinePoolsProof prove_online_pools(const StaticModelBundle& model,
     if (replica_cm.regime != regime.regime || replica_cm.pow_bits != regime.pow_bits) {
         throw std::invalid_argument("prove_online_pools: replica_cm regime/pow_bits mismatch");
     }
-    tok.validate_for_tier(model.tier);
-    if (!ct_digest_eq_local(tok.compute_digest(), tok.tokenizer_digest) ||
-        !ct_digest_eq_local(tok.tokenizer_digest, replica_cm.tokenizer_digest) ||
+    authenticate_tokenizer_spec(tok, model.tier);
+    if (!ct_digest_eq_local(tok.tokenizer_digest, replica_cm.tokenizer_digest) ||
         !ct_digest_eq_local(tok.tokenizer_digest, model.tokenizer_digest)) {
         throw std::invalid_argument("prove_online_pools: tokenizer_digest authentication/binding mismatch");
     }
@@ -4297,9 +4296,8 @@ void verify_online_pools(const PublicStaticCommitment& replica_cm,
         throw std::runtime_error("verify_online_pools: replica_cm regime/pow_bits mismatch");
     }
     const TierConfig tier = TierConfig::get(replica_cm.tier_id);
-    tok.validate_for_tier(tier);
-    if (!ct_digest_eq_local(tok.compute_digest(), tok.tokenizer_digest) ||
-        !ct_digest_eq_local(tok.tokenizer_digest, replica_cm.tokenizer_digest)) {
+    authenticate_tokenizer_spec(tok, tier);
+    if (!ct_digest_eq_local(tok.tokenizer_digest, replica_cm.tokenizer_digest)) {
         throw std::runtime_error("verify_online_pools: tokenizer_digest authentication/binding mismatch");
     }
     if (response.empty() || response.size() > tier.T_max) {

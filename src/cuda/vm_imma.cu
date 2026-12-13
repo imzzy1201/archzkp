@@ -1858,7 +1858,7 @@ GenerationResult CudaVmEngine::generate_greedy(
     const uint32_t D = tier.D;
     const uint32_t s_logit_base = tier.S_cap - imp.tok.B_V;
 
-    AZKP_CUDA_CHECK(cudaMemset(imp.d_X.ptr, 0, static_cast<size_t>(imp.max_seq_len) * D * sizeof(int32_t)));
+    imp.d_X.zero();
     AZKP_CUDA_CHECK(cudaMemcpy(imp.d_tok_ids.ptr, prompt.data(), p_len * sizeof(uint32_t), cudaMemcpyHostToDevice));
 
     GenerationResult res;

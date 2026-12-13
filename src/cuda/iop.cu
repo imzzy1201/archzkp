@@ -1,5 +1,6 @@
 #include "archzkp/iop/iop.hpp"
 
+#include <algorithm>
 #include <cuda_runtime.h>
 #include <stdexcept>
 #include <string>
@@ -38,22 +39,26 @@ __global__ void fold_mle_ext_kernel(const ExtField* in_vals,
                                     size_t half,
                                     ExtField challenge,
                                     ExtField* out_vals) {
-    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= half) return;
-    const ExtField v0 = in_vals[2 * i];
-    const ExtField v1 = in_vals[2 * i + 1];
-    out_vals[i] = v0 + challenge * (v1 - v0);
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (size_t i = idx; i < half; i += stride) {
+        const ExtField v0 = in_vals[2 * i];
+        const ExtField v1 = in_vals[2 * i + 1];
+        out_vals[i] = v0 + challenge * (v1 - v0);
+    }
 }
 
 __global__ void lift_fold_mle_fp_kernel(const Fp* in_vals,
                                         size_t half,
                                         ExtField challenge,
                                         ExtField* out_vals) {
-    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= half) return;
-    const Fp v0 = in_vals[2 * i];
-    const Fp v1 = in_vals[2 * i + 1];
-    out_vals[i] = ExtField(v0) + challenge * (v1 - v0);
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (size_t i = idx; i < half; i += stride) {
+        const Fp v0 = in_vals[2 * i];
+        const Fp v1 = in_vals[2 * i + 1];
+        out_vals[i] = ExtField(v0) + challenge * (v1 - v0);
+    }
 }
 
 __global__ void logup_gkr_reduce_layer_kernel(const ExtField* p_in,
@@ -61,14 +66,16 @@ __global__ void logup_gkr_reduce_layer_kernel(const ExtField* p_in,
                                               size_t half,
                                               ExtField* p_out,
                                               ExtField* q_out) {
-    const size_t x = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (x >= half) return;
-    const ExtField p0 = p_in[x];
-    const ExtField q0 = q_in[x];
-    const ExtField p1 = p_in[x + half];
-    const ExtField q1 = q_in[x + half];
-    p_out[x] = p0 * q1 + p1 * q0;
-    q_out[x] = q0 * q1;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (size_t x = idx; x < half; x += stride) {
+        const ExtField p0 = p_in[x];
+        const ExtField q0 = q_in[x];
+        const ExtField p1 = p_in[x + half];
+        const ExtField q1 = q_in[x + half];
+        p_out[x] = p0 * q1 + p1 * q0;
+        q_out[x] = q0 * q1;
+    }
 }
 
 __global__ void logup_gkr_round_evals_kernel(const ExtField* p0,
@@ -166,7 +173,8 @@ void cuda_fold_mle_ext(std::span<const ExtField> in_vals,
                "memcpy fold_ext in");
 
     const dim3 block(256);
-    const dim3 grid(static_cast<unsigned>((half + 255ULL) / 256ULL));
+    const unsigned blocks = static_cast<unsigned>(std::min<size_t>((half + 255ULL) / 256ULL, 65535ULL));
+    const dim3 grid(blocks);
     fold_mle_ext_kernel<<<grid, block>>>(d_in.get(), half, challenge, d_out.get());
     check_cuda(cudaGetLastError(), "fold_mle_ext_kernel");
     check_cuda(cudaDeviceSynchronize(), "sync fold_mle_ext");
@@ -186,7 +194,8 @@ void cuda_lift_fold_mle_fp(std::span<const Fp> in_vals,
                "memcpy lift_fold in");
 
     const dim3 block(256);
-    const dim3 grid(static_cast<unsigned>((half + 255ULL) / 256ULL));
+    const unsigned blocks = static_cast<unsigned>(std::min<size_t>((half + 255ULL) / 256ULL, 65535ULL));
+    const dim3 grid(blocks);
     lift_fold_mle_fp_kernel<<<grid, block>>>(d_in.get(), half, challenge, d_out.get());
     check_cuda(cudaGetLastError(), "lift_fold_mle_fp_kernel");
     check_cuda(cudaDeviceSynchronize(), "sync lift_fold_mle_fp");
@@ -210,7 +219,8 @@ void cuda_logup_gkr_reduce_layer(std::span<const ExtField> p_in,
     check_cuda(cudaMemcpy(d_qi.get(), q_in.data(), 2 * half * sizeof(ExtField), cudaMemcpyHostToDevice), "memcpy d_qi");
 
     const dim3 block(256);
-    const dim3 grid(static_cast<unsigned>((half + 255ULL) / 256ULL));
+    const unsigned blocks = static_cast<unsigned>(std::min<size_t>((half + 255ULL) / 256ULL, 65535ULL));
+    const dim3 grid(blocks);
     logup_gkr_reduce_layer_kernel<<<grid, block>>>(d_pi.get(), d_qi.get(), half, d_po.get(), d_qo.get());
     check_cuda(cudaGetLastError(), "logup_gkr_reduce_layer_kernel");
     check_cuda(cudaDeviceSynchronize(), "sync logup_gkr_reduce_layer");

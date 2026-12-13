@@ -28,8 +28,8 @@ inline constexpr char AZKP_INFER_MAGIC[8] = {'A', 'Z', 'K', 'P', 'I', 'N', '0', 
 inline constexpr size_t NUM_ONLINE_ZEROCHECKS = 24;
 inline constexpr size_t NUM_ONLINE_LOGUPS = 13;
 
-// Target packed range/LUT GKR chunk bin size (2^31; larger slices receive dedicated multi-axis chunks <= 2^46)
-inline constexpr uint64_t MAX_FLAT_GKR_CHUNK_ELEMS = 1ULL << 31;
+// Target packed range/LUT GKR chunk bin size (2^30 -> cuts 8B GKR peak temp RAM in half to ~72 GiB; larger slices use dedicated multi-axis chunks <= 2^46)
+inline constexpr uint64_t MAX_FLAT_GKR_CHUNK_ELEMS = 1ULL << 30;
 
 // ============================================================================
 // Deterministic Sorted Power-of-2 Flat Slice Bin-Packer

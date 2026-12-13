@@ -416,7 +416,7 @@ def compute_static_rope_omega_and_amp(
         if not rope_scaling or "factor" not in rope_scaling:
             raise ValueError("linear RoPE requires rope_scaling['factor']")
         factor = float(rope_scaling["factor"])
-        if factor <= 0.0:
+        if not (math.isfinite(factor) and factor > 0.0):
             raise ValueError(f"Invalid linear RoPE factor={factor}")
         inv_freq = base_inv_freq / factor
     elif rtype == "llama3":
@@ -866,6 +866,8 @@ def open_hf_checkpoint_source(
     def _check_partial_rotary(val: Any, ctx: str) -> None:
         if val is None:
             return
+        if isinstance(val, bool):
+            raise ValueError(f"Invalid boolean {ctx}={val!r}; expected numeric partial_rotary_factor == 1.0")
         try:
             prf = float(val)
         except (TypeError, ValueError) as exc:
