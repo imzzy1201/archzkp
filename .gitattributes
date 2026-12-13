@@ -1,0 +1,10 @@
+* text=auto eol=lf
+*.png binary
+*.pdf binary
+*.pptx binary
+*.bin binary
+*.safetensors binary
+*.azkp_model binary
+*.azkp_tok binary
+*.azkp_cm binary
+*.azkp_proof binary
