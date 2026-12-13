@@ -35,9 +35,20 @@ inline uint64_t product_shape(std::span<const uint32_t> shape) {
         if (d == 0U || !is_pow2_u64(d)) {
             throw std::invalid_argument("Shape dimension must be a power of 2");
         }
+        if (prod > (1ULL << 48) / static_cast<uint64_t>(d)) {
+            throw std::invalid_argument("Shape product exceeds 2^48 limit");
+        }
         prod *= static_cast<uint64_t>(d);
     }
     return prod;
+}
+
+inline std::vector<uint32_t> gkr_layer_shape(uint32_t k) {
+    ARCHZKP_CHECK(k <= 40U);
+    if (k <= 30U) {
+        return {1U << k};
+    }
+    return {1U << 16U, 1U << (k - 16U)};
 }
 
 // Compact bit extraction: given `x` and `mask`, pack the bits of `x` at positions where `mask` is 1.
@@ -1732,8 +1743,8 @@ size_t LogUpGkrProof::exact_wire_bytes(std::span<const uint32_t> query_log2_size
         total += (K - 1) * ZeroCheckProof::exact_wire_bytes(0U, 2U, 2U, 4U);
     }
     total += ZeroCheckProof::exact_wire_bytes(0U, 2U, 2U, 4U);  // root_zero_gate
-    total += ZeroCheckProof::exact_wire_bytes(0U, 2U, 2U, 2U);  // root_bq_nonzero_gate
-    total += ZeroCheckProof::exact_wire_bytes(0U, 2U, 2U, 2U);  // root_bt_nonzero_gate
+    total += 24ULL;                                             // z_nz (24B ExtField)
+    total += ZeroCheckProof::exact_wire_bytes(0U, 3U, 3U, 3U);  // root_nonzero_gate (168B)
     for (uint32_t k : query_log2_sizes) {
         total += GkrTreeProof::exact_wire_bytes(k);
     }
@@ -1744,8 +1755,8 @@ size_t LogUpGkrProof::exact_wire_bytes(std::span<const uint32_t> query_log2_size
 void LogUpGkrProof::serialize(BinaryWriter& w) const {
     for (const auto& mg : root_merge_gates) mg.serialize(w);
     root_zero_gate.serialize(w);
-    root_bq_nonzero_gate.serialize(w);
-    root_bt_nonzero_gate.serialize(w);
+    write_ext_le(w, z_nz);
+    root_nonzero_gate.serialize(w);
     for (const auto& qt : query_trees) qt.serialize(w);
     table_tree.serialize(w);
 }
@@ -1763,8 +1774,8 @@ LogUpGkrProof LogUpGkrProof::deserialize(BinaryReader& r,
         }
     }
     p.root_zero_gate = ZeroCheckProof::deserialize(r, ZeroCheckMode::EQ_EVAL, 0U, 2U, 2U, 4U);
-    p.root_bq_nonzero_gate = ZeroCheckProof::deserialize(r, ZeroCheckMode::EQ_EVAL, 0U, 2U, 2U, 2U);
-    p.root_bt_nonzero_gate = ZeroCheckProof::deserialize(r, ZeroCheckMode::EQ_EVAL, 0U, 2U, 2U, 2U);
+    p.z_nz = read_ext_canonical(r);
+    p.root_nonzero_gate = ZeroCheckProof::deserialize(r, ZeroCheckMode::EQ_EVAL, 0U, 3U, 3U, 3U);
     p.query_trees.reserve(K);
     for (uint32_t k : query_log2_sizes) {
         p.query_trees.push_back(GkrTreeProof::deserialize(r, k));
@@ -1997,16 +2008,16 @@ GkrTreeProof prove_single_gkr_tree(std::string_view prefix,
         LinearForm start_k = c_p_cur;
         start_k.add_scaled(c_q_cur, lam_k);
 
-        const uint32_t dom_len = 1U << k;
-        const size_t half = static_cast<size_t>(dom_len);
+        ARCHZKP_CHECK(k <= 40U);
+        const size_t half = size_t(1) << k;
         const auto& pc = layers_p[k + 1U];
         const auto& qc = layers_q[k + 1U];
 
-        const std::array<uint32_t, 1> shp = {dom_len};
+        const auto shp = gkr_layer_shape(k);
         std::array<PcsColRef, 4> vcols;
         for (int c = 0; c < 4; ++c) {
             vcols[c].label = "gkr_v" + std::to_string(c);
-            vcols[c].full_shape = {dom_len};
+            vcols[c].full_shape = shp;
             vcols[c].is_ext = true;
             vcols[c].is_virtual = true;
         }
@@ -2203,12 +2214,12 @@ void verify_single_gkr_tree(std::string_view prefix,
         LinearForm start_k = c_p_cur;
         start_k.add_scaled(c_q_cur, lam_k);
 
-        const uint32_t dom_len = 1U << k;
-        const std::array<uint32_t, 1> shp = {dom_len};
+        ARCHZKP_CHECK(k <= 40U);
+        const auto shp = gkr_layer_shape(k);
         std::array<PcsColRef, 4> vcols;
         for (int c = 0; c < 4; ++c) {
             vcols[c].label = "gkr_v" + std::to_string(c);
-            vcols[c].full_shape = {dom_len};
+            vcols[c].full_shape = shp;
             vcols[c].is_ext = true;
             vcols[c].is_virtual = true;
         }
@@ -2255,7 +2266,19 @@ LogUpGkrProof prove_logup_gkr(std::string_view stmt_id,
     ARCHZKP_CHECK(d_col >= 1);
     for (const auto& q : queries) {
         ARCHZKP_CHECK(q.cols.size() == d_col);
+        for (const auto& col : q.cols) {
+            if (!col.is_public) {
+                ARCHZKP_CHECK(!col.priv_col.is_virtual);
+            }
+        }
+        ARCHZKP_CHECK(q.mu_is_public || !q.mu_priv.is_virtual);
     }
+    for (const auto& col : table.cols) {
+        if (!col.is_public) {
+            ARCHZKP_CHECK(!col.priv_col.is_virtual);
+        }
+    }
+    ARCHZKP_CHECK(table.mult_is_public || !table.mult_priv.is_virtual);
 
     const std::string sid(stmt_id);
     tr.absorb_bytes("lu/stmt", std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(sid.data()), sid.size()));
@@ -2339,43 +2362,54 @@ LogUpGkrProof prove_logup_gkr(std::string_view stmt_id,
         sid + "/root_zero", ZeroCheckMode::EQ_EVAL, {}, root_vcols, {}, zero_gate_poly, pcs, tr, nullptr, {}, root_vdata);
     prf.root_zero_gate = std::move(rz_prf);
 
-    // Step 1b (H-1b): Algebraic ZK inverse gates proving B_Q != 0 and B_T != 0!
-    std::array<PcsColRef, 2> nz_vcols;
-    for (int c = 0; c < 2; ++c) {
-        nz_vcols[c].label = "lu_nz" + std::to_string(c);
-        nz_vcols[c].full_shape = {};
-        nz_vcols[c].is_ext = true;
-        nz_vcols[c].is_virtual = true;
-    }
-    PointwisePolyCallback inv_gate_poly;
-    inv_gate_poly.degree = 2U;
-    inv_gate_poly.priv_degree = 2U;
-    inv_gate_poly.eval_ext = [](const ExtField* v, const ExtField*) -> ExtField {
-        return v[0] * v[1] - ExtField::one();
-    };
+    // Step 1b (H-1b): Pre-beta-pinned degree-3 ZK nonzero gate proving B_Q != 0 AND B_T != 0!
+    // All 3 inputs (B_Q, B_T, r_m = mask[s_rm]) are pinned to pre-beta PCS/mask commitments so no
+    // post-beta adaptive choice of vhat can forge B_Q == 0 or B_T == 0.
     {
-        const std::array<ExtField, 1> inv_bq_arr = {acc_b[K - 1].inv()};
-        const std::array<VirtualExtColData, 2> nz_data = {
-            VirtualExtColData{bq_arr}, VirtualExtColData{inv_bq_arr}};
-        auto [bq_prf, bq_out] = prove_gruen_zerocheck(
-            sid + "/root_bq_nz", ZeroCheckMode::EQ_EVAL, {}, nz_vcols, {}, inv_gate_poly, pcs, tr, nullptr, {}, nz_data);
-        prf.root_bq_nonzero_gate = std::move(bq_prf);
+        const uint32_t s_rm = pcs.alloc_mask_slots(1);
+        const ExtField r_m = pcs.get_mask_value(s_rm);
+        if (r_m.is_zero()) {
+            throw LogUpPoleAbortError("LogUp-GKR nonzero gate mask r_m == 0 in " + sid);
+        }
+        const ExtField z_nz = acc_b[K - 1] * b_t_root * r_m;
+        ARCHZKP_CHECK(!z_nz.is_zero());
+        prf.z_nz = z_nz;
+        tr.absorb_ext(sid + "/root_nz/z", z_nz);
+
+        std::array<PcsColRef, 3> nz_vcols;
+        for (int c = 0; c < 3; ++c) {
+            nz_vcols[c].label = "lu_nz" + std::to_string(c);
+            nz_vcols[c].full_shape = {};
+            nz_vcols[c].is_ext = true;
+            nz_vcols[c].is_virtual = true;
+        }
+        PointwisePolyCallback nz_gate_poly;
+        nz_gate_poly.degree = 3U;
+        nz_gate_poly.priv_degree = 3U;
+        nz_gate_poly.eval_ext = [z_nz](const ExtField* v, const ExtField*) -> ExtField {
+            return v[0] * v[1] * v[2] - z_nz;
+        };
+        const std::array<ExtField, 1> rm_arr = {r_m};
+        const std::array<VirtualExtColData, 3> nz_data = {
+            VirtualExtColData{bq_arr}, VirtualExtColData{bt_arr}, VirtualExtColData{rm_arr}};
+        auto [nz_prf, nz_out] = prove_gruen_zerocheck(
+            sid + "/root_nz", ZeroCheckMode::EQ_EVAL, {}, nz_vcols, {}, nz_gate_poly, pcs, tr, nullptr, {}, nz_data);
+        prf.root_nonzero_gate = std::move(nz_prf);
+
         LinearForm link_bq;
-        link_bq.add_hidden(bq_out.end_refs[0], ExtField::one());
+        link_bq.add_hidden(nz_out.end_refs[0], ExtField::one());
         link_bq.add_hidden(rz_out.end_refs[1], -ExtField::one());
         pcs.add_claim(std::move(link_bq));
-    }
-    {
-        const std::array<ExtField, 1> inv_bt_arr = {b_t_root.inv()};
-        const std::array<VirtualExtColData, 2> nz_data = {
-            VirtualExtColData{bt_arr}, VirtualExtColData{inv_bt_arr}};
-        auto [bt_prf, bt_out] = prove_gruen_zerocheck(
-            sid + "/root_bt_nz", ZeroCheckMode::EQ_EVAL, {}, nz_vcols, {}, inv_gate_poly, pcs, tr, nullptr, {}, nz_data);
-        prf.root_bt_nonzero_gate = std::move(bt_prf);
+
         LinearForm link_bt;
-        link_bt.add_hidden(bt_out.end_refs[0], ExtField::one());
+        link_bt.add_hidden(nz_out.end_refs[1], ExtField::one());
         link_bt.add_hidden(rz_out.end_refs[3], -ExtField::one());
         pcs.add_claim(std::move(link_bt));
+
+        LinearForm link_rm;
+        link_rm.add_hidden(nz_out.end_refs[2], ExtField::one());
+        link_rm.add_mask(s_rm, -ExtField::one());
+        pcs.add_claim(std::move(link_rm));
     }
 
     LinearForm cur_acc_a, cur_acc_b, tbl_root_a, tbl_root_b;
@@ -2504,7 +2538,21 @@ void verify_logup_gkr(std::string_view stmt_id,
     const size_t K = queries.size();
     const size_t d_col = table.cols.size();
     ARCHZKP_CHECK(d_col >= 1);
-    for (const auto& q : queries) ARCHZKP_CHECK(q.cols.size() == d_col);
+    for (const auto& q : queries) {
+        ARCHZKP_CHECK(q.cols.size() == d_col);
+        for (const auto& col : q.cols) {
+            if (!col.is_public) {
+                ARCHZKP_CHECK(!col.priv_col.is_virtual);
+            }
+        }
+        ARCHZKP_CHECK(q.mu_is_public || !q.mu_priv.is_virtual);
+    }
+    for (const auto& col : table.cols) {
+        if (!col.is_public) {
+            ARCHZKP_CHECK(!col.priv_col.is_virtual);
+        }
+    }
+    ARCHZKP_CHECK(table.mult_is_public || !table.mult_priv.is_virtual);
 
     if (proof.root_merge_gates.size() != (K > 1 ? (K - 1) : 0) || proof.query_trees.size() != K) {
         throw std::runtime_error("Verifier: LogUpGkrProof segment count mismatch");
@@ -2538,37 +2586,46 @@ void verify_logup_gkr(std::string_view stmt_id,
         sid + "/root_zero", ZeroCheckMode::EQ_EVAL, {}, root_vcols, {}, zero_gate_poly,
         proof.root_zero_gate, pcs, tr, nullptr, {});
 
-    // Verify Step 1b (H-1b): Algebraic ZK inverse gates proving B_Q != 0 and B_T != 0!
-    std::array<PcsColRef, 2> nz_vcols;
-    for (int c = 0; c < 2; ++c) {
-        nz_vcols[c].label = "lu_nz" + std::to_string(c);
-        nz_vcols[c].full_shape = {};
-        nz_vcols[c].is_ext = true;
-        nz_vcols[c].is_virtual = true;
-    }
-    PointwisePolyCallback inv_gate_poly;
-    inv_gate_poly.degree = 2U;
-    inv_gate_poly.priv_degree = 2U;
-    inv_gate_poly.eval_ext = [](const ExtField* v, const ExtField*) -> ExtField {
-        return v[0] * v[1] - ExtField::one();
-    };
+    // Verify Step 1b (H-1b): Pre-beta-pinned degree-3 ZK nonzero gate proving B_Q != 0 AND B_T != 0!
     {
-        const auto bq_out = verify_gruen_zerocheck(
-            sid + "/root_bq_nz", ZeroCheckMode::EQ_EVAL, {}, nz_vcols, {}, inv_gate_poly,
-            proof.root_bq_nonzero_gate, pcs, tr, nullptr, {});
+        const uint32_t s_rm = pcs.alloc_mask_slots(1);
+        if (proof.z_nz.is_zero()) {
+            throw std::runtime_error("Verifier: LogUp-GKR nonzero gate scalar z_nz == 0 in " + sid);
+        }
+        const ExtField z_nz = proof.z_nz;
+        tr.absorb_ext(sid + "/root_nz/z", z_nz);
+
+        std::array<PcsColRef, 3> nz_vcols;
+        for (int c = 0; c < 3; ++c) {
+            nz_vcols[c].label = "lu_nz" + std::to_string(c);
+            nz_vcols[c].full_shape = {};
+            nz_vcols[c].is_ext = true;
+            nz_vcols[c].is_virtual = true;
+        }
+        PointwisePolyCallback nz_gate_poly;
+        nz_gate_poly.degree = 3U;
+        nz_gate_poly.priv_degree = 3U;
+        nz_gate_poly.eval_ext = [z_nz](const ExtField* v, const ExtField*) -> ExtField {
+            return v[0] * v[1] * v[2] - z_nz;
+        };
+        const auto nz_out = verify_gruen_zerocheck(
+            sid + "/root_nz", ZeroCheckMode::EQ_EVAL, {}, nz_vcols, {}, nz_gate_poly,
+            proof.root_nonzero_gate, pcs, tr, nullptr, {});
+
         LinearForm link_bq;
-        link_bq.add_hidden(bq_out.end_refs[0], ExtField::one());
+        link_bq.add_hidden(nz_out.end_refs[0], ExtField::one());
         link_bq.add_hidden(rz_out.end_refs[1], -ExtField::one());
         pcs.add_claim(std::move(link_bq));
-    }
-    {
-        const auto bt_out = verify_gruen_zerocheck(
-            sid + "/root_bt_nz", ZeroCheckMode::EQ_EVAL, {}, nz_vcols, {}, inv_gate_poly,
-            proof.root_bt_nonzero_gate, pcs, tr, nullptr, {});
+
         LinearForm link_bt;
-        link_bt.add_hidden(bt_out.end_refs[0], ExtField::one());
+        link_bt.add_hidden(nz_out.end_refs[1], ExtField::one());
         link_bt.add_hidden(rz_out.end_refs[3], -ExtField::one());
         pcs.add_claim(std::move(link_bt));
+
+        LinearForm link_rm;
+        link_rm.add_hidden(nz_out.end_refs[2], ExtField::one());
+        link_rm.add_mask(s_rm, -ExtField::one());
+        pcs.add_claim(std::move(link_rm));
     }
 
     LinearForm cur_acc_a, cur_acc_b, tbl_root_a, tbl_root_b;

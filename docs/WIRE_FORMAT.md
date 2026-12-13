@@ -150,8 +150,8 @@ For `K >= 1` query segments of sizes `2^{k_0}, ..., 2^{k_{K-1}}` and target tabl
 LogUpGkrProof:
   root_merge_gates[0..K-2] : (K - 1) * ZeroCheckProof(ell=0, d=2, d_Y=2, n_end=4)  // 168B each
   root_zero_gate           : ZeroCheckProof(ell=0, d=2, d_Y=2, n_end=4)            // 168B
-  root_bq_nonzero_gate     : ZeroCheckProof(ell=0, d=2, d_Y=2, n_end=2)            // 120B (B_Q * inv_B_Q == 1)
-  root_bt_nonzero_gate     : ZeroCheckProof(ell=0, d=2, d_Y=2, n_end=2)            // 120B (B_T * inv_B_T == 1)
+  z_nz                     : 24B ExtField                                          // B_Q * B_T * mask[s_rm] != 0
+  root_nonzero_gate        : ZeroCheckProof(ell=0, d=3, d_Y=3, n_end=3)            // 168B (B_Q * B_T * mask[s_rm] == z_nz)
   query_trees[0 .. K - 1]  : GkrTreeProof(k_s)
   table_tree               : GkrTreeProof(m)
 

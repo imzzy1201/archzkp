@@ -295,10 +295,12 @@ struct LogUpGkrProof {
     std::vector<ZeroCheckProof> root_merge_gates;
     // 1 zero-variable degree-2 PSC Y gate verifying A_Q * B_T + A_T * B_Q == 0
     ZeroCheckProof root_zero_gate;
-    // 2 zero-variable degree-2 PSC Y inverse gates proving B_Q != 0 and B_T != 0 in ZK:
-    //   B_Q * inv_B_Q - 1 == 0  and  B_T * inv_B_T - 1 == 0
-    ZeroCheckProof root_bq_nonzero_gate;
-    ZeroCheckProof root_bt_nonzero_gate;
+    // Pre-beta-pinned degree-3 ZK nonzero gate proving B_Q != 0 AND B_T != 0:
+    //   z_nz = B_Q * B_T * mask[s_rm] != 0 (24B blinded scalar, absorbed pre-gate)
+    //   root_nonzero_gate: v[0] * v[1] * v[2] - z_nz == 0 (ell=0, d=3, d_Y=3, n_end=3)
+    //   with ALL THREE inputs pinned pre-beta: v[0]=B_Q, v[1]=B_T, v[2]=mask[s_rm].
+    ExtField z_nz = ExtField::zero();
+    ZeroCheckProof root_nonzero_gate;
     // K query binary fraction-addition GKR trees + 1 target table GKR tree
     std::vector<GkrTreeProof> query_trees;
     GkrTreeProof table_tree;

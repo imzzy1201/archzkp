@@ -710,7 +710,8 @@ void test_audit_regressions_m3() {
 
     // 2. H-1(a) & H-1(b) Regressions:
     //    (a) Even with default register_tree(comm) (tr = nullptr), LogUp-GKR binds tree roots pre-gamma!
-    //    (b) Tampering root_bq_nonzero_gate or root_bt_nonzero_gate (Exploit 3B defense) is rejected 100%!
+    //    (b) Pre-beta-pinned degree-3 nonzero gate (z_nz = B_Q * B_T * mask[s_rm] != 0) rejects zero z_nz,
+    //        tampering, AND adaptive post-beta forgery attacks (Exploit 3B) 100%!
     {
         std::vector<Fp> qv(8), tv(4), mv(4, Fp::zero());
         for (size_t j = 0; j < 4; ++j) tv[j] = Fp::from_raw_unchecked(j);
@@ -748,11 +749,15 @@ void test_audit_regressions_m3() {
         const auto lu_prf = prove_logup_gkr("lu_h1", std::array<LogUpQuerySpec, 1>{qs}, ts, pcs_p, tr_p);
         const auto pcs_prf = pcs_p.finalize_and_prove(tr_p);
 
-        // Verify exact wire bytes include BOTH nonzero-denominator inverse gates (+240B)
+        // Verify exact wire bytes include z_nz (24B) + root_nonzero_gate (168B) = +192B
         BinaryWriter bw;
         lu_prf.serialize(bw);
         const std::array<uint32_t, 1> ql = {3U};
         ARCHZKP_CHECK(bw.size() == LogUpGkrProof::exact_wire_bytes(ql, 2U));
+        BinaryReader br(bw.data());
+        const auto lu_rt = LogUpGkrProof::deserialize(br, ql, 2U);
+        ARCHZKP_CHECK(br.remaining() == 0);
+        ARCHZKP_CHECK(lu_rt.z_nz == lu_prf.z_nz && !lu_rt.z_nz.is_zero());
 
         auto run_v = [&](const LogUpGkrProof& cand_lu, const MasterTreeCommitment& comm_use) {
             Transcript tr_v("H1_REPRO");
@@ -761,17 +766,22 @@ void test_audit_regressions_m3() {
             verify_logup_gkr("lu_h1", std::array<LogUpQuerySpec, 1>{qs}, ts, cand_lu, pcs_v, tr_v);
             pcs_v.finalize_and_verify(pcs_prf, tr_v);
         };
-        run_v(lu_prf, tree.commitment());
+        run_v(lu_rt, tree.commitment());
 
-        // Tamper root_bq_nonzero_gate & root_bt_nonzero_gate -> MUST fail!
+        // Tamper z_nz == 0, z_nz += 1, and root_nonzero_gate.end_values[0..2] -> MUST fail!
         {
             auto bad = lu_prf;
-            bad.root_bq_nonzero_gate.end_values[0] += ExtField::one();
+            bad.z_nz = ExtField::zero();
             ARCHZKP_CHECK(expect_throws([&]() { run_v(bad, tree.commitment()); }));
         }
         {
             auto bad = lu_prf;
-            bad.root_bt_nonzero_gate.end_values[1] += ExtField::one();
+            bad.z_nz += ExtField::one();
+            ARCHZKP_CHECK(expect_throws([&]() { run_v(bad, tree.commitment()); }));
+        }
+        for (size_t c = 0; c < 3; ++c) {
+            auto bad = lu_prf;
+            bad.root_nonzero_gate.end_values[c] += ExtField::one();
             ARCHZKP_CHECK(expect_throws([&]() { run_v(bad, tree.commitment()); }));
         }
         // Exploit 3A check: altering 1 entry of committed tree changes root -> changes gamma even with tr=nullptr!
@@ -782,32 +792,199 @@ void test_audit_regressions_m3() {
             const auto bad_tree = JointMasterTree::commit_fp(lay, make_seed(150), bad_sp, false);
             ARCHZKP_CHECK(expect_throws([&]() { run_v(lu_prf, bad_tree.commitment()); }));
         }
-        // Exploit 3B algebraic check: B_Q * inv_B_Q - 1 == 0 has ZERO witness for B_Q == 0!
+        // Exploit 3B adaptive post-beta forgery check:
+        // Commit B_Q == 0 and B_T == 7 in PCS, then run BOTH:
+        //   (A) Adaptive post-beta vhat[2] = z_nz / (vhat[0]*vhat[1]) (satisfies claim0, violates link_rm!)
+        //   (B) Honest vhat[0..2] with forged pre-beta y_coeffs (satisfies link_bq/bt/rm, violates claim0!)
+        // Both MUST be rejected by verify_gruen_zerocheck + link claims + VerifierPcsSession::finalize_and_verify!
         {
-            Transcript tr_b("EXPLOIT_3B");
-            ProverPcsSession pcs_b(reg, make_seed(152), false);
-            pcs_b.register_tree(&tree, &tr_b);
-            std::array<PcsColRef, 2> nz_cols;
-            for (int c = 0; c < 2; ++c) {
-                nz_cols[c].label = "nz" + std::to_string(c);
-                nz_cols[c].is_ext = true;
-                nz_cols[c].is_virtual = true;
-            }
-            PointwisePolyCallback inv_cb;
-            inv_cb.degree = 2U;
-            inv_cb.priv_degree = 2U;
-            inv_cb.eval_ext = [](const ExtField* v, const ExtField*) -> ExtField {
-                return v[0] * v[1] - ExtField::one();
+            const std::vector<Fp> bq_tbl = {Fp::zero()};
+            const std::vector<Fp> bt_tbl = {Fp::from_raw_unchecked(7ULL)};
+            const std::vector<TableRegistration> nz_regs = {
+                TableRegistration::make("bq0", {1}),
+                TableRegistration::make("bt7", {1}),
             };
-            const std::array<ExtField, 1> zero_bq = {ExtField::zero()};
-            const std::array<ExtField, 1> fake_inv = {ExtField(Fp::from_raw_unchecked(12345ULL))};
-            const std::array<VirtualExtColData, 2> bad_vdata = {
-                VirtualExtColData{zero_bq}, VirtualExtColData{fake_inv}};
-            ARCHZKP_CHECK(expect_throws([&]() {
-                (void)prove_gruen_zerocheck(
-                    "nz_zero", ZeroCheckMode::EQ_EVAL, {}, nz_cols, {}, inv_cb, pcs_b, tr_b, nullptr, {}, bad_vdata);
-                (void)pcs_b.finalize_and_prove(tr_b);
-            }));
+            const auto nz_lay = JointMatrixLayout::build(0, false, nz_regs, 64, 64, reg, true, 128);
+            const std::array<std::span<const Fp>, 2> nz_sp = {bq_tbl, bt_tbl};
+            const auto nz_tree = JointMasterTree::commit_fp(nz_lay, make_seed(152), nz_sp, false);
+
+            const ExtField z_fake(Fp::from_raw_unchecked(42ULL));
+            std::array<PcsColRef, 3> nz_vcols;
+            for (int c = 0; c < 3; ++c) {
+                nz_vcols[c].label = "lu_nz" + std::to_string(c);
+                nz_vcols[c].full_shape = {};
+                nz_vcols[c].is_ext = true;
+                nz_vcols[c].is_virtual = true;
+            }
+            PointwisePolyCallback nz_cb;
+            nz_cb.degree = 3U;
+            nz_cb.priv_degree = 3U;
+            nz_cb.eval_ext = [z_fake](const ExtField* v, const ExtField*) -> ExtField {
+                return v[0] * v[1] * v[2] - z_fake;
+            };
+
+            auto run_post_beta_attack = [&](bool adaptive_vhat2) {
+                // Step 1: Forge ZeroCheckProof adaptively using full knowledge of committed mask bank
+                Transcript tr_atk("EXPLOIT_3B_ADAPTIVE");
+                ProverPcsSession pcs_atk(reg, make_seed(153), false);
+                pcs_atk.register_tree(&nz_tree, &tr_atk);
+                const uint32_t s_rm = pcs_atk.alloc_mask_slots(1);
+                const ExtField r_m = pcs_atk.get_mask_value(s_rm);
+                tr_atk.absorb_ext("lu_3b/root_nz/z", z_fake);
+
+                // Mirror verify_gruen_zerocheck transcript up to beta
+                const std::string sid_nz = "lu_3b/root_nz";
+                tr_atk.absorb_bytes("zc/stmt",
+                                    std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(sid_nz.data()), sid_nz.size()));
+                tr_atk.absorb_u64("zc/mode", static_cast<uint64_t>(ZeroCheckMode::EQ_EVAL));
+                tr_atk.absorb_u64("zc/ell", 0ULL);
+                tr_atk.absorb_u64("zc/deg", 3ULL);
+                tr_atk.absorb_u64("zc/pdeg", 3ULL);
+                tr_atk.absorb_u64("zc/npriv", 3ULL);
+                for (size_t i = 0; i < 3; ++i) nz_vcols[i].absorb_into(tr_atk, "zc/p" + std::to_string(i));
+                tr_atk.absorb_u64("zc/npub", 0ULL);
+                tr_atk.absorb_u64("zc/comm/nroots", 1ULL);
+                tr_atk.absorb_u64("zc/comm/rt_id_0", 0ULL);
+                tr_atk.absorb_digest("zc/comm/rt_0", nz_tree.root());
+                tr_atk.absorb_u64("zc/has_start", 0ULL);
+                tr_atk.absorb_ext_vec("zc/tau_given", {});
+
+                const uint32_t u_base = pcs_atk.alloc_mask_slots(4);
+                const uint32_t end_base = pcs_atk.alloc_mask_slots(3);
+                const ExtField u0 = pcs_atk.get_mask_value(u_base);
+                const ExtField u1 = pcs_atk.get_mask_value(u_base + 1U);
+                const ExtField u2 = pcs_atk.get_mask_value(u_base + 2U);
+                const ExtField u3 = pcs_atk.get_mask_value(u_base + 3U);
+                const ExtField d0 = pcs_atk.get_mask_value(end_base);
+                const ExtField d1 = pcs_atk.get_mask_value(end_base + 1U);
+                const ExtField d2 = pcs_atk.get_mask_value(end_base + 2U);
+
+                ZeroCheckProof forged;
+                forged.mode = ZeroCheckMode::EQ_EVAL;
+                forged.num_vars = 0U;
+                forged.degree = 3U;
+                forged.priv_degree = 3U;
+                forged.num_end_values = 3U;
+                forged.hs = u0;
+                tr_atk.absorb_ext("zc/hs", forged.hs);
+                const ExtField eps = tr_atk.squeeze_ext("zc/eps");
+
+                if (adaptive_vhat2) {
+                    // Attempt A: set y_coeffs = (u1, u2, u3) so cur == U(beta), then pick vhat[2] AFTER beta!
+                    forged.y_coeffs = {u1, u2, u3};
+                } else {
+                    // Attempt B: cancel beta^1..beta^3 of (0+Y*d0)*(7+Y*d1)*(r_m+Y*d2)
+                    const ExtField bt7(Fp::from_raw_unchecked(7ULL));
+                    const ExtField c1 = d0 * bt7 * r_m;
+                    const ExtField c2 = d0 * (bt7 * d2 + d1 * r_m);
+                    const ExtField c3 = d0 * d1 * d2;
+                    forged.y_coeffs = {u1 + eps * c1, u2 + eps * c2, u3 + eps * c3};
+                }
+                for (uint32_t k = 1U; k <= 3U; ++k) {
+                    tr_atk.absorb_ext("zc/yq" + std::to_string(k), forged.y_coeffs[k - 1U]);
+                }
+                const ExtField beta = tr_atk.squeeze_ext("zc/beta");
+                const ExtField vhat0 = beta * d0;  // B_Q = 0
+                const ExtField vhat1 = ExtField(Fp::from_raw_unchecked(7ULL)) + beta * d1;  // B_T = 7
+                const ExtField vhat2 = adaptive_vhat2
+                    ? (z_fake * (vhat0 * vhat1).inv())  // Adaptive post-beta forgery!
+                    : (r_m + beta * d2);                // Honest mask link, nonzero constant residual!
+                forged.end_values = {vhat0, vhat1, vhat2};
+                for (size_t c = 0; c < 3; ++c) tr_atk.absorb_ext("zc/vhat" + std::to_string(c), forged.end_values[c]);
+
+                // Record the exact same 4 claims (claim0 + 3 pre-beta links) on ProverPcsSession
+                ExtField cur = forged.hs + forged.y_coeffs[0] * beta +
+                               forged.y_coeffs[1] * (beta * beta) +
+                               forged.y_coeffs[2] * (beta * beta * beta);
+                const ExtField s0 = nz_cb.eval_ext(forged.end_values.data(), nullptr);
+                LinearForm cl0;
+                cl0.add_mask(u_base, ExtField::one());
+                cl0.add_mask(u_base + 1U, beta);
+                cl0.add_mask(u_base + 2U, beta * beta);
+                cl0.add_mask(u_base + 3U, beta * beta * beta);
+                cl0.add_const(eps * s0 - cur);
+                pcs_atk.add_claim(std::move(cl0));
+
+                LinearForm lk_bq;
+                lk_bq.add_hidden(HiddenScalarRef{end_base, vhat0, beta}, ExtField::one());
+                lk_bq.add_table_eval(0, 0, {}, -ExtField::one());
+                pcs_atk.add_claim(std::move(lk_bq));
+
+                LinearForm lk_bt;
+                lk_bt.add_hidden(HiddenScalarRef{end_base + 1U, vhat1, beta}, ExtField::one());
+                lk_bt.add_table_eval(0, 1, {}, -ExtField::one());
+                pcs_atk.add_claim(std::move(lk_bt));
+
+                LinearForm lk_rm;
+                lk_rm.add_hidden(HiddenScalarRef{end_base + 2U, vhat2, beta}, ExtField::one());
+                lk_rm.add_mask(s_rm, -ExtField::one());
+                pcs_atk.add_claim(std::move(lk_rm));
+
+                const auto forged_pcs = pcs_atk.finalize_and_prove(tr_atk);
+
+                // Step 2: Run unmodified Verifier — MUST throw!
+                Transcript tr_v("EXPLOIT_3B_ADAPTIVE");
+                VerifierPcsSession pcs_v(reg);
+                pcs_v.register_tree(nz_tree.commitment(), &tr_v);
+                const uint32_t s_rm_v = pcs_v.alloc_mask_slots(1);
+                tr_v.absorb_ext("lu_3b/root_nz/z", z_fake);
+                const auto nz_out = verify_gruen_zerocheck(
+                    "lu_3b/root_nz", ZeroCheckMode::EQ_EVAL, {}, nz_vcols, {}, nz_cb, forged, pcs_v, tr_v, nullptr, {});
+                LinearForm v_bq;
+                v_bq.add_hidden(nz_out.end_refs[0], ExtField::one());
+                v_bq.add_table_eval(0, 0, {}, -ExtField::one());
+                pcs_v.add_claim(std::move(v_bq));
+                LinearForm v_bt;
+                v_bt.add_hidden(nz_out.end_refs[1], ExtField::one());
+                v_bt.add_table_eval(0, 1, {}, -ExtField::one());
+                pcs_v.add_claim(std::move(v_bt));
+                LinearForm v_rm;
+                v_rm.add_hidden(nz_out.end_refs[2], ExtField::one());
+                v_rm.add_mask(s_rm_v, -ExtField::one());
+                pcs_v.add_claim(std::move(v_rm));
+                pcs_v.finalize_and_verify(forged_pcs, tr_v);
+            };
+            ARCHZKP_CHECK(expect_throws([&]() { run_post_beta_attack(true); }));
+            ARCHZKP_CHECK(expect_throws([&]() { run_post_beta_attack(false); }));
+        }
+
+        // L-4 Regression: prove_logup_gkr & verify_logup_gkr MUST reject is_virtual=true private refs!
+        {
+            auto check_virt_rejected = [&](const LogUpQuerySpec& bad_qs, const LogUpTableSpec& bad_ts) {
+                ARCHZKP_CHECK(expect_throws([&]() {
+                    Transcript t1("L4_P");
+                    ProverPcsSession p1(reg, make_seed(154), false);
+                    p1.register_tree(&tree, &t1);
+                    (void)prove_logup_gkr("l4_p", std::array<LogUpQuerySpec, 1>{bad_qs}, bad_ts, p1, t1);
+                }));
+                ARCHZKP_CHECK(expect_throws([&]() {
+                    Transcript t2("L4_V");
+                    VerifierPcsSession v1(reg);
+                    v1.register_tree(tree.commitment(), &t2);
+                    verify_logup_gkr("l4_v", std::array<LogUpQuerySpec, 1>{bad_qs}, bad_ts, lu_prf, v1, t2);
+                }));
+            };
+            {
+                auto bq = qs;
+                bq.cols[0].priv_col.is_virtual = true;
+                check_virt_rejected(bq, ts);
+            }
+            {
+                auto bq = qs;
+                bq.mu_is_public = false;
+                bq.mu_priv = PcsColRef{"q", 0, 0, {8}, {}, false, false, true};
+                check_virt_rejected(bq, ts);
+            }
+            {
+                auto bt = ts;
+                bt.cols[0].priv_col.is_virtual = true;
+                check_virt_rejected(qs, bt);
+            }
+            {
+                auto bt = ts;
+                bt.mult_priv.is_virtual = true;
+                check_virt_rejected(qs, bt);
+            }
         }
     }
 
@@ -887,7 +1064,50 @@ void test_audit_regressions_m3() {
         }));
     }
 
-    std::cout << "  [OK] M3 audit regressions passed (C-2, H-1a/b, M-1, L-2 all closed)\n" << std::flush;
+    // 5. 8B-Tier GKR Layer k = 32 (2^33 domain, M4-H3) Regression:
+    //    Verify LogUp-GKR verifier executes layer k = 32 cleanly (0 UBSan 1U<<32 shift UB, 0 header mismatch)!
+    {
+        const std::vector<uint32_t> ql_8b = {33U};
+        const uint32_t tl_8b = 16U;
+        const size_t nbytes = LogUpGkrProof::exact_wire_bytes(ql_8b, tl_8b);
+        std::vector<uint8_t> raw(nbytes, 0);
+        // Set z_nz = 1 (offset = 168B after root_zero_gate) so verifier passes z_nz != 0 and runs all 33 GKR layers!
+        raw[168] = 1U;
+        BinaryReader br(raw);
+        const auto lu_8b = LogUpGkrProof::deserialize(br, ql_8b, tl_8b);
+        ARCHZKP_CHECK(br.remaining() == 0);
+        ARCHZKP_CHECK(lu_8b.query_trees[0].layer_proofs.back().num_vars == 32U);
+
+        // Minimal mock commitment with enough mask slots for 33-var + 16-var GKR trees (~1800 slots)
+        const std::vector<TableRegistration> regs_8b = {TableRegistration::make("dummy", {16})};
+        const auto lay_8b = JointMatrixLayout::build(0, false, regs_8b, 64, 64, reg, true, 4096);
+        MasterTreeCommitment comm_8b;
+        comm_8b.layout = lay_8b;
+
+        LogUpQuerySpec qs_8b;
+        qs_8b.label = "w_8b";
+        qs_8b.full_shape = {524288U, 128U, 128U};  // 2^33 elements (exact 8B ST_W shape!)
+        qs_8b.cols = {LookupAffineCol::from_pub(PublicCol::const_one({524288U, 128U, 128U}))};
+        qs_8b.mu_is_public = true;
+        qs_8b.mu_pub = PublicCol::const_one({524288U, 128U, 128U});
+
+        LogUpTableSpec ts_8b;
+        ts_8b.label = "t_u16";
+        ts_8b.full_shape = {65536U};
+        ts_8b.cols = {LookupAffineCol::from_pub(PublicCol::lut_u16())};
+        ts_8b.mult_is_public = true;
+        ts_8b.mult_pub = PublicCol::const_one({65536U});
+
+        Transcript tr_8b("GKR_8B_K32");
+        VerifierPcsSession pcs_8b(reg);
+        pcs_8b.register_tree(comm_8b, &tr_8b);
+        // Must traverse ALL layers k = 0..32 without throwing or triggering UBSan!
+        verify_logup_gkr("lu_8b_k32", std::array<LogUpQuerySpec, 1>{qs_8b}, ts_8b, lu_8b, pcs_8b, tr_8b);
+        ARCHZKP_CHECK(pcs_8b.num_claims() > 33);
+    }
+
+    std::cout << "  [OK] M3 audit regressions passed (C-2, H-1a/b post-beta, M-1, L-2, L-4, 8B k=32 all closed)\n"
+              << std::flush;
 }
 
 }  // namespace
