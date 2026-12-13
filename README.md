@@ -13,8 +13,8 @@ Under a shared public tokenizer, container tier (`1B` or `8B`), realized padded 
 | Tier | $S_{\text{cap}}$ | $D$ | $R_{\text{cap}} = I_{\text{mm}}$ | $B_{\text{attn}}$ | Target Checkpoints | Target $\|\pi_{\text{infer}}\|$ ($T=512$, `ca` / `d3`) | Single-H100 Resident HBM ($T=1024$) |
 | :--- | :---: | :---: | :---: | :---: | :--- | :---: | :---: |
 | **`TINY`** | $128$ | $16$ | $2,048$ | $8$ | Regression & bit-exact parity vs. `archzkp-toy` | Sub-MiB | `< 0.1 GiB` |
-| **`1B`** | $8,192$ | $128$ | $131,072$ | $512$ | `SmolLM2-135M/360M`, `Qwen2.5-0.5B`, `Qwen3-0.6B`, `Llama-3.2-1B` | **`1.8–3.0 MiB`** / `2.9–4.9 MiB` | **`10.0 GiB`** / `80 GiB` |
-| **`8B`** | $32,768$ | $128$ | $524,288$ | $2,048$ | `Qwen2.5-1.5B/3B/7B`, `Qwen3-1.7B/4B/8B`, `Llama-3.2-3B / 3.1-8B` | **`3.1–5.5 MiB`** / `5.0–9.0 MiB` | **`40.0 GiB`** / `80 GiB` |
+| **`1B`** | $8,192$ | $128$ | $131,072$ | $512$ | `SmolLM2-135M/360M`, `Qwen2.5-0.5B`, `Qwen3-0.6B`, `Llama-3.2-1B` | **`3.24–4.13 MiB`** / `4.67–5.80 MiB` ($T=16..512$) | **`4.5 GiB`** / `80 GiB` |
+| **`8B`** | $32,768$ | $128$ | $524,288$ | $2,048$ | `Qwen2.5-1.5B/3B/7B`, `Qwen3-1.7B/4B/8B`, `Llama-3.2-3B / 3.1-8B` | **`4.12–6.46 MiB`** / `6.00–8.68 MiB` ($T=16..512$) | **`26.8 GiB`** / `80 GiB` |
 
 ---
 
@@ -37,4 +37,4 @@ Under a shared public tokenizer, container tier (`1B` or `8B`), realized padded 
 - [x] **`M3`**: Delayed-extension Gruen `ZeroCheck` ($h(1)$ omission, lazy broadcast), 2-pass streaming ZK-masked `LogUp-GKR` + `LogUp*` (`0` extension inverse tables, nonzero-denominator `PSC Y` gates), 2-axis `AuthFold`, and 6-column degree-3 `SatRoundShift12` over `T_u16`.
 - [x] **`M4`**: Sealed master `archzkp_setup` ($C_{M,0}, \pi_{\text{setup}}$, `1.25 MiB` / `63.7 ms` verify on `stories260K` `ca`) + re-blinded replica `archzkp_link` ($C_{M,j}, \pi_{\text{link}}$, `0.96 MiB` / `26.5 ms` verify) + atomic quota persistence & byte-identical cross-family hiding.
 - [x] **`M5`**: Single-H100/H200 HBM3 pool-chunked streaming `archzkp_prove` & `archzkp_verify` end-to-end across all 6 operator pools & 14-port `BusWiring` (`q_ca = 127`, `q_d3 = 212` at 28-bit PoW, strict `>= 128.00`-bit discrete & continuous multi-domain soundness across all `pow_bits in [0..32]` and up to 32 RS domains).
-- [x] **`M6`**: `1B` ($T \le 1,024$) & `8B` ($T \le 2,048$) single-GPU scaling (`4.01 MiB` `1B ca` @ $T=512$; `5.12–6.63 MiB` `8B ca` @ $T=256..512$), cross-family (`Llama` / `Qwen2.5` / `Qwen3`) byte-identical wire audit, and full benchmark suite.
+- [x] **`M6`**: `1B` & `8B` single-GPU scaling up to $T_{\max} = 262,144$ (`3.22–4.13 MiB` `1B ca` @ $T=16..512$, `193 ms` 1-core verify; `4.12–6.46 MiB` `8B ca` @ $T=16..512$, `26.8 GiB` peak GPU VRAM, `51/51` `0 B`-spill `sm_90a` kernels), cross-family (`Llama` / `Qwen2.5` / `Qwen3`) byte-identical wire audit, and 4 rounds of whole-repository zero-history independent red-team audits (`0 CRITICAL, 0 HIGH, 0 MEDIUM, 0 LOW — VERDICT: PASS`).
