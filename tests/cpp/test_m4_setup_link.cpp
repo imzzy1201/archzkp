@@ -390,6 +390,14 @@ void test_tokenizer_and_commitment_wire() {
         bad.is_replica = true;
         ARCHZKP_CHECK(expect_throws([&]() { bad.validate(); }));
     }
+    // L-2: Replica commitment with max_openings < 2 must be rejected in validate()
+    {
+        auto bad = cm;
+        bad.is_replica = true;
+        bad.max_openings = 1ULL;
+        bad.linked_master_digest = cm.commitment_digest();
+        ARCHZKP_CHECK(expect_throws([&]() { bad.validate(); }));
+    }
 
     std::cout << "[PASS] Test 1: Tokenizer digest authentication & PublicStaticCommitment wire validation\n";
 }
@@ -764,6 +772,334 @@ void test_negative_link_mutation_and_quota(const StaticModelBundle& good_model,
     std::cout << "[PASS] Test 5 & 6: 1-bit weight mutation rejection, tampered link rejection & atomic quota exhaustion\n";
 }
 
+// Helper: forge a raw LinkProof bypassing ModelVault to directly test verify_replica_link gates
+ReplicaLinkProof forge_raw_link_proof(const JointMasterTree& master_tree,
+                                      const PublicStaticCommitment& master_cm,
+                                      const JointMasterTree& replica_tree,
+                                      const PublicStaticCommitment& replica_cm,
+                                      const RegimeParams& reg,
+                                      const Seed256& seed,
+                                      bool prefer_cuda) {
+    const std::array<TableRegistration, 1> mregs = {TableRegistration::make("link/zero_anchor", {1U})};
+    const auto mlay = JointMatrixLayout::build(2U, false, mregs, 1ULL, reg.q_pcs, reg, true, 256ULL);
+    const std::array<Fp, 1> z0 = {Fp::zero()};
+    const std::array<std::span<const Fp>, 1> msp = {z0};
+    const auto mtree = JointMasterTree::commit_fp(mlay, seed, msp, prefer_cuda);
+
+    Transcript tr(DOMAIN_LINK_TRANSCRIPT);
+    master_cm.absorb_into(tr, "link/master_cm");
+    replica_cm.absorb_into(tr, "link/replica_cm");
+    ProverPcsSession pcs(reg, make_det_seed(199), prefer_cuda);
+    pcs.register_tree(&master_tree, &tr);
+    pcs.register_tree(&replica_tree, &tr);
+    pcs.register_tree(&mtree, &tr);
+    for (uint32_t tbl = 0; tbl < NUM_STATIC_TABLES; ++tbl) {
+        const auto rt = tr.squeeze_ext_vec("link/r_" + std::to_string(tbl),
+                                           master_tree.layout().tables[tbl].log2_elems);
+        LinearForm cl;
+        cl.add_table_eval(0U, tbl, rt, ExtField::one());
+        cl.add_table_eval(1U, tbl, rt, -ExtField::one());
+        pcs.add_claim(std::move(cl));
+    }
+    ReplicaLinkProof lp;
+    lp.link_mask_root = mtree.root();
+    lp.pcs_proof = pcs.finalize_and_prove(tr);
+    return lp;
+}
+
+void test_audit_m4_regressions(const StaticModelBundle& good_model,
+                               const TokenizerSpec& tok,
+                               bool prefer_cuda) {
+    const auto reg = RegimeParams::make_fast_test(SecurityRegime::CA_D2);
+    TempDirGuard tmp("audit_m4_reg");
+
+    // ------------------------------------------------------------------------
+    // (a) H-1: Permanently-sealed master (max_replica_links = 0, max_openings = 1)
+    //          MUST be rejected by verify_replica_link even if ModelVault is bypassed!
+    // ------------------------------------------------------------------------
+    {
+        const Seed256 seed_m0 = make_det_seed(110);
+        const std::string mv0 = tmp.sub("h1_sealed_mv");
+        const auto su0 = prove_setup(good_model, tok, mv0, /*max_replica_links=*/0ULL, reg,
+                                     seed_m0, make_det_seed(111), prefer_cuda);
+        const Digest256 m0_dig = verify_setup(su0.master_cm, tok, su0.proof, reg);
+        ARCHZKP_CHECK(su0.master_cm.max_openings == 1ULL);
+
+        const auto master_tree = commit_static_master_tree(good_model, seed_m0, 1ULL, reg, prefer_cuda);
+        const auto rep_tree = commit_static_master_tree(good_model, make_det_seed(112), 5ULL, reg, prefer_cuda);
+        PublicStaticCommitment rep_cm = su0.master_cm;
+        rep_cm.is_replica = true;
+        rep_cm.max_openings = 5ULL;
+        rep_cm.static_master_root = rep_tree.root();
+        rep_cm.linked_master_digest = m0_dig;
+
+        const auto forged_lp = forge_raw_link_proof(
+            master_tree, su0.master_cm, rep_tree, rep_cm, reg, make_det_seed(113), prefer_cuda);
+        ARCHZKP_CHECK(expect_throws([&]() {
+            (void)verify_replica_link(m0_dig, su0.master_cm, rep_cm, forged_lp, reg);
+        }));
+    }
+
+    // ------------------------------------------------------------------------
+    // (b) H-2: Self-link (replica_root == master_root) & PRF-seed reuse rejected!
+    // ------------------------------------------------------------------------
+    {
+        const Seed256 seed_m = make_det_seed(120);
+        const std::string mv = tmp.sub("h2_mv");
+        const auto su = prove_setup(good_model, tok, mv, /*max_replica_links=*/2ULL, reg,
+                                    seed_m, make_det_seed(121), prefer_cuda);
+        const Digest256 m_dig = verify_setup(su.master_cm, tok, su.proof, reg);
+        const ModelVault mv_h(mv);
+
+        // Reusing master PRF seed in prove_replica_link throws AND burns 0 master quota!
+        ARCHZKP_CHECK(expect_throws([&]() {
+            (void)prove_replica_link(good_model, su.master_cm, mv, tmp.sub("h2_rep_same_seed"),
+                                     2ULL, reg, seed_m, make_det_seed(122), prefer_cuda);
+        }));
+        ARCHZKP_CHECK(mv_h.used_queries() == 0ULL);
+
+        // Bypassing prover to forge a self-link proof (replica_root == master_root) -> verify_replica_link REJECTS!
+        const auto m_tree = commit_static_master_tree(good_model, seed_m, 3ULL, reg, prefer_cuda);
+        PublicStaticCommitment self_rep = su.master_cm;
+        self_rep.is_replica = true;
+        self_rep.max_openings = 3ULL;
+        self_rep.static_master_root = su.master_cm.static_master_root;
+        self_rep.linked_master_digest = m_dig;
+
+        const auto self_lp = forge_raw_link_proof(
+            m_tree, su.master_cm, m_tree, self_rep, reg, make_det_seed(123), prefer_cuda);
+        ARCHZKP_CHECK(expect_throws([&]() {
+            (void)verify_replica_link(m_dig, su.master_cm, self_rep, self_lp, reg);
+        }));
+    }
+
+    // ------------------------------------------------------------------------
+    // (c) M-1: Failed pre-flight checks in prove_replica_link burn 0 master quota!
+    // ------------------------------------------------------------------------
+    {
+        const Seed256 seed_m = make_det_seed(130);
+        const std::string mv = tmp.sub("m1_mv");
+        const auto su = prove_setup(good_model, tok, mv, /*max_replica_links=*/1ULL, reg,
+                                    seed_m, make_det_seed(131), prefer_cuda);
+        const Digest256 m_dig = verify_setup(su.master_cm, tok, su.proof, reg);
+        const ModelVault mv_h(mv);
+        ARCHZKP_CHECK(mv_h.used_queries() == 0ULL);
+
+        // Pre-flight failure 1: replica_vault_dir == master_vault_dir
+        ARCHZKP_CHECK(expect_throws([&]() {
+            (void)prove_replica_link(good_model, su.master_cm, mv, mv, 4ULL, reg,
+                                     make_det_seed(132), make_det_seed(133), prefer_cuda);
+        }));
+        ARCHZKP_CHECK(mv_h.used_queries() == 0ULL);
+
+        // Pre-flight failure 2: replica_vault_dir already has vault_header.bin
+        const std::string existing_rv = tmp.sub("m1_existing_rv");
+        fs::create_directories(existing_rv);
+        {
+            std::ofstream ofs(existing_rv + "/vault_header.bin", std::ios::binary);
+            ofs.put('x');
+        }
+        ARCHZKP_CHECK(expect_throws([&]() {
+            (void)prove_replica_link(good_model, su.master_cm, mv, existing_rv, 4ULL, reg,
+                                     make_det_seed(134), make_det_seed(135), prefer_cuda);
+        }));
+        ARCHZKP_CHECK(mv_h.used_queries() == 0ULL);
+
+        // Pre-flight failure 3: mismatched q_pcs regime (make_production(CA_D2, 8) vs make_fast_test(CA_D2))
+        const auto wrong_q_reg = RegimeParams::make_production(SecurityRegime::CA_D2, reg.pow_bits);
+        ARCHZKP_CHECK(wrong_q_reg.q_pcs != reg.q_pcs);
+        ARCHZKP_CHECK(expect_throws([&]() {
+            (void)prove_replica_link(good_model, su.master_cm, mv, tmp.sub("m1_wrong_q"), 4ULL,
+                                     wrong_q_reg, make_det_seed(136), make_det_seed(137), prefer_cuda);
+        }));
+        ARCHZKP_CHECK(mv_h.used_queries() == 0ULL);
+
+        // Pre-flight failure 4: mutated model (1-bit weight flip)
+        {
+            auto mut = good_model;
+            const size_t off = static_cast<size_t>(1U) * mut.tier.D * mut.tier.D * 3ULL;
+            const int32_t old_w = unpack_i24_3bytes(mut.W_packed.data() + off);
+            pack_int20((old_w == INT20_MAX) ? (old_w - 1) : (old_w + 1), mut.W_packed.data() + off);
+            ARCHZKP_CHECK(expect_throws([&]() {
+                (void)prove_replica_link(mut, su.master_cm, mv, tmp.sub("m1_mut"), 4ULL, reg,
+                                         make_det_seed(138), make_det_seed(139), prefer_cuda);
+            }));
+            ARCHZKP_CHECK(mv_h.used_queries() == 0ULL);
+        }
+
+        // Subsequent valid link MUST succeed on the single quota slot!
+        const auto ok_lk = prove_replica_link(
+            good_model, su.master_cm, mv, tmp.sub("m1_ok_rep"), 4ULL, reg,
+            make_det_seed(140), make_det_seed(141), prefer_cuda);
+        ARCHZKP_CHECK(ok_lk.master_link_index == 0ULL && mv_h.used_queries() == 1ULL);
+        ARCHZKP_CHECK(verify_replica_link(m_dig, su.master_cm, ok_lk.replica_cm, ok_lk.proof, reg) ==
+                      ok_lk.replica_digest);
+    }
+
+    // ------------------------------------------------------------------------
+    // (d) Bypassed-StaticModelBundle::validate() raw-table circuit soundness checks:
+    //     directly verify that tampered committed Fp tables / modular-inverse limbs
+    //     cannot satisfy the Setup IOP relations & verify_setup!
+    // ------------------------------------------------------------------------
+    {
+        // 1. Modular-inverse wraparound attack on W_hi = inv(4096) mod P & beta_hi = inv(256) mod P:
+        //    Confirm 4096 * inv(4096) == 1 (in T_u16!), YET inv(4096) itself is NOT in T_u16!
+        const Fp inv4096 = Fp::from_raw_unchecked(4096ULL).inv();
+        const Fp inv256 = Fp::from_raw_unchecked(256ULL).inv();
+        ARCHZKP_CHECK((inv4096 * Fp::from_raw_unchecked(4096ULL)) == Fp::one());
+        ARCHZKP_CHECK(inv4096.v >= T_U16_SIZE);
+        ARCHZKP_CHECK((inv256 * Fp::from_raw_unchecked(256ULL)) == Fp::one());
+        ARCHZKP_CHECK(inv256.v >= T_U16_SIZE);
+
+        // Build a raw bypassed-validate tree for a mutated model (W[0,D-1,D-1]=1) and verify
+        // that OpenPublic W[0] claim in ProverPcsSession fails!
+        {
+            auto bad_w0 = good_model;
+            const size_t last_w0 = (static_cast<size_t>(bad_w0.tier.D) * bad_w0.tier.D - 1ULL) * 3ULL;
+            pack_int20(1, bad_w0.W_packed.data() + last_w0);
+            const auto bad_tree = commit_static_master_tree(bad_w0, make_det_seed(150), 2ULL, reg, prefer_cuda);
+
+            const std::array<TableRegistration, 1> mregs = {TableRegistration::make("m", {1U})};
+            const auto mlay = JointMatrixLayout::build(1U, false, mregs, 1ULL, reg.q_pcs, reg, true, 128ULL);
+            const std::array<Fp, 1> z0 = {Fp::zero()};
+            const std::array<std::span<const Fp>, 1> msp = {z0};
+            const auto mtree = JointMasterTree::commit_fp(mlay, make_det_seed(151), msp, prefer_cuda);
+
+            Transcript tr(DOMAIN_SETUP_TRANSCRIPT);
+            ProverPcsSession pcs(reg, make_det_seed(152), prefer_cuda);
+            pcs.register_tree(&bad_tree, &tr);
+            pcs.register_tree(&mtree, &tr);
+            const uint32_t l_d = log2_exact_u64(bad_w0.tier.D);
+            const uint32_t l_r = log2_exact_u64(bad_w0.tier.R_cap);
+            const auto aw_k = tr.squeeze_ext_vec("su/alpha_wk", l_d);
+            const auto aw_c = tr.squeeze_ext_vec("su/alpha_wc", l_d);
+            const std::array<std::vector<ExtField>, 3> axes = {std::vector<ExtField>(l_r, ExtField::zero()), aw_k, aw_c};
+            pcs.add_open_public_claim(0U, ST_W, join_axis_points(axes), ExtField::zero());
+            ARCHZKP_CHECK(expect_throws([&]() { (void)pcs.finalize_and_prove(tr); }));
+        }
+
+        // Bypassed-validate SSA double-write + dropped-writer (same total active count!) fails LogUp-GKR!
+        {
+            auto bad_ssa = good_model;
+            uint32_t first_lin = UINT32_MAX, second_lin = UINT32_MAX;
+            for (uint32_t u = 0; u < bad_ssa.tier.N_lin; ++u) {
+                if (bad_ssa.is_real_lin[u] == 1U) {
+                    if (first_lin == UINT32_MAX) first_lin = u;
+                    else { second_lin = u; break; }
+                }
+            }
+            ARCHZKP_CHECK(first_lin != UINT32_MAX && second_lin != UINT32_MAX);
+            bad_ssa.dst_lin[second_lin] = bad_ssa.dst_lin[first_lin];  // Double-write + orphan active drawer!
+            const auto bad_tree = commit_static_master_tree(bad_ssa, make_det_seed(153), 2ULL, reg, prefer_cuda);
+            const std::array<TableRegistration, 1> mregs = {TableRegistration::make("m", {1U})};
+            const auto mlay = JointMatrixLayout::build(1U, false, mregs, 1ULL, reg.q_pcs, reg, true, 1024ULL);
+            const std::array<Fp, 1> z0 = {Fp::zero()};
+            const std::array<std::span<const Fp>, 1> msp = {z0};
+            const auto mtree = JointMasterTree::commit_fp(mlay, make_det_seed(154), msp, prefer_cuda);
+
+            Transcript tr(DOMAIN_SETUP_TRANSCRIPT);
+            ProverPcsSession pcs(reg, make_det_seed(155), prefer_cuda);
+            pcs.register_tree(&bad_tree, &tr);
+            pcs.register_tree(&mtree, &tr);
+
+            const auto& t = bad_ssa.tier;
+            auto mk_ref = [](const char* lbl, StaticTableIdx tid, uint32_t len) {
+                return PcsColRef{lbl, 0U, static_cast<uint32_t>(tid), {len}, {}, false, false, false};
+            };
+            auto mk_q = [&](const char* lbl, StaticTableIdx col_id, StaticTableIdx mu_id, uint32_t len) {
+                LogUpQuerySpec s;
+                s.label = lbl;
+                s.full_shape = {len};
+                s.cols = {LookupAffineCol::from_priv(mk_ref(lbl, col_id, len))};
+                s.mu_is_public = false;
+                s.mu_priv = mk_ref("mu", mu_id, len);
+                return s;
+            };
+            LogUpQuerySpec q0;
+            q0.label = "wr_zero";
+            q0.full_shape = {1U};
+            q0.cols = {LookupAffineCol::from_pub(PublicCol::const_fp({1U}, Fp::zero(), "zero_drawer"))};
+            q0.mu_is_public = true;
+            q0.mu_pub = PublicCol::const_one({1U});
+            const std::vector<LogUpQuerySpec> qlist = {
+                q0,
+                mk_q("wr_emb", ST_DST_EMB, ST_IS_REAL_EMB, t.B_emb_max),
+                mk_q("wr_lin", ST_DST_LIN, ST_IS_REAL_LIN, t.N_lin),
+                mk_q("wr_norm", ST_DST_NORM, ST_IS_REAL_NORM, t.B_norm),
+                mk_q("wr_rope", ST_DST_ROPE, ST_IS_REAL_ROPE, t.B_rope),
+                mk_q("wr_swi", ST_DST_SWIGLU, ST_IS_REAL_SWIGLU, t.B_swiglu),
+                mk_q("wr_attn", ST_DST_O, ST_IS_REAL_ATTN, t.B_attn),
+            };
+            LogUpTableSpec tbl;
+            tbl.label = "active_drawers_wr";
+            tbl.full_shape = {t.S_cap};
+            tbl.cols = {LookupAffineCol::from_pub(PublicCol::physical_index({t.S_cap}, {}, "s_id"))};
+            tbl.mult_is_public = false;
+            tbl.mult_priv = mk_ref("active_drawer", ST_ACTIVE_DRAWER, t.S_cap);
+            ARCHZKP_CHECK(expect_throws([&]() { (void)prove_logup_gkr("su/lu_ssa_writes", qlist, tbl, pcs, tr); }));
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // (e) L-1 & H-3: All 4 tiers (TINY/SMALL/1B/8B) layout/mask-slot bounds &
+    //                8B SetupProof deserialize + verify_setup layer k=32 UBSan test!
+    // ------------------------------------------------------------------------
+    {
+        const auto reg_d3 = RegimeParams::make_production(SecurityRegime::STRICT_D3, 28U);
+        for (const char* tid : {"TINY", "SMALL", "1B", "8B"}) {
+            const auto tier = TierConfig::get(tid);
+            const size_t su_bytes = SetupProof::exact_wire_bytes(tier, 2ULL, reg_d3);
+            const size_t lk_bytes = ReplicaLinkProof::exact_wire_bytes(tier, 2ULL, tier.Q_rep_default + 1ULL, reg_d3);
+            ARCHZKP_CHECK(su_bytes > 0 && lk_bytes > 0);
+        }
+
+        // 8B tier H-3 regression: deserialize full 8B SetupProof (l_w = 33 -> layer k = 32!)
+        // and run verify_setup under UBSan (must reach PCS without 1U << 32 UB or header mismatch!)
+        const auto tier_8b = TierConfig::get("8B");
+        const auto tok_8b = make_tokenizer(256U, tier_8b.D);
+        const size_t sz_8b = SetupProof::exact_wire_bytes(tier_8b, 2ULL, reg);
+        std::vector<uint8_t> raw_8b(sz_8b, 0U);
+        std::memcpy(raw_8b.data(), AZKP_SU_MAGIC, 8);
+        BinaryReader br_8b(raw_8b);
+        SetupProof p8b = SetupProof::deserialize(br_8b, tier_8b, 2ULL, reg);
+        ARCHZKP_CHECK(br_8b.eof());
+        ARCHZKP_CHECK(p8b.u16_logup_proof.query_trees[0].log2_size == 33U);
+        ARCHZKP_CHECK(p8b.u16_logup_proof.query_trees[0].layer_proofs.back().num_vars == 32U);
+
+        // Set non-zero z_nz so verify_logup_gkr executes ALL GKR layers including k = 32!
+        p8b.u16_logup_proof.z_nz = ExtField::one();
+        for (auto& lp : p8b.structural_logup_proofs) {
+            lp.z_nz = ExtField::one();
+        }
+        PublicStaticCommitment cm_8b;
+        cm_8b.protocol_version = PROTOCOL_VERSION;
+        cm_8b.tier_id = "8B";
+        cm_8b.regime = reg.regime;
+        cm_8b.pow_bits = reg.pow_bits;
+        cm_8b.is_replica = false;
+        cm_8b.max_openings = 2ULL;
+        cm_8b.tokenizer_digest = tok_8b.tokenizer_digest;
+        cm_8b.static_master_root = make_det_seed(160);
+        cm_8b.linked_master_digest = Digest256{};
+
+        bool threw = false;
+        std::string err_msg;
+        try {
+            (void)verify_setup(cm_8b, tok_8b, p8b, reg);
+        } catch (const std::exception& ex) {
+            threw = true;
+            err_msg = ex.what();
+        }
+        ARCHZKP_CHECK(threw);
+        // Must NOT fail with k=32 ZeroCheck header mismatch or z_nz==0; must reach PCS verification!
+        ARCHZKP_CHECK(err_msg.find("ZeroCheckProof header mismatch") == std::string::npos);
+        ARCHZKP_CHECK(err_msg.find("z_nz") == std::string::npos);
+    }
+
+    std::cout << "[PASS] Test 7: Audit-M4 regressions (H-1 sealed master, H-2 self-link/seed reuse, "
+                 "M-1 0-quota pre-flight, bypassed-validate soundness, L-1/L-2, 8B k=32 UBSan)\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -818,6 +1154,7 @@ int main(int argc, char** argv) {
         // Negative setup + link + quota exhaustion tests
         test_negative_setup_and_tamper_rejection(tiny_models[0].second, tiny_tok, prefer_cuda);
         test_negative_link_mutation_and_quota(tiny_models[0].second, tiny_tok, prefer_cuda);
+        test_audit_m4_regressions(tiny_models[0].second, tiny_tok, prefer_cuda);
 
         // Production 128-bit q_pcs regime test (CA_D2)
         {

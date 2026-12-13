@@ -21,8 +21,13 @@ void print_usage(const char* prog) {
 }
 
 uint64_t parse_u64_strict(const std::string& s, const char* flag) {
-    if (s.empty() || s[0] == '-') {
-        throw std::invalid_argument(std::string("Invalid unsigned integer for ") + flag + ": " + s);
+    if (s.empty()) {
+        throw std::invalid_argument(std::string("Empty unsigned integer for ") + flag);
+    }
+    for (char c : s) {
+        if (c < '0' || c > '9') {
+            throw std::invalid_argument(std::string("Invalid unsigned integer for ") + flag + ": " + s);
+        }
     }
     size_t pos = 0;
     const unsigned long long val = std::stoull(s, &pos, 10);

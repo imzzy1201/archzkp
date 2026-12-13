@@ -431,8 +431,10 @@ uint64_t compute_setup_required_mask_slots(const TierConfig& t) {
         total += static_cast<uint64_t>(pm.num_vars) * pm.degree + pm.priv_degree + 1ULL + pm.num_end_values;
     }
     auto add_logup = [&](const std::vector<uint32_t>& qlogs, uint32_t tlog) {
-        // Root zero gate + (K - 1) root merge gates: 7 slots each
+        // Root zero gate + (K - 1) root merge gates: 7 slots each (ell=0, deg=2, pdeg=2, n_end=4)
         total += static_cast<uint64_t>(qlogs.size()) * 7ULL;
+        // H-1(b) pre-beta-pinned degree-3 nonzero gate: 1 s_rm slot + (0*3 + 3 + 1 + 3 = 7) = 8 slots
+        total += 8ULL;
         for (uint32_t L : qlogs) {
             total += static_cast<uint64_t>(L) * L + 6ULL * L;
         }
@@ -442,8 +444,9 @@ uint64_t compute_setup_required_mask_slots(const TierConfig& t) {
     for (const auto& sm : get_setup_structural_meta(t)) {
         add_logup(sm.query_log2s, sm.table_log2);
     }
-    // Headroom for PCS Row-Merge Sum-Check across Trees 0 & 1
-    total += 256ULL;
+    // Exact upper bound for PCS Row-Merge Sum-Check across Trees 0 & 1:
+    //   1 (tree_sum_slots[0]) + (2 * log2_m_rows_0 + 1) + (2 * log2_m_rows_1 + 1) <= 1 + 25 + 27 = 53
+    total += 64ULL;
     return total;
 }
 
@@ -467,7 +470,7 @@ JointMatrixLayout build_setup_aux_layout(const TierConfig& tier, const RegimePar
 
     const uint64_t min_mask_slots = compute_setup_required_mask_slots(tier);
     const uint64_t b_tail = static_cast<uint64_t>(regime.q_pcs);
-    return JointMatrixLayout::build(
+    auto lay = JointMatrixLayout::build(
         /*tree_id=*/1U,
         /*is_ext=*/false,
         regs,
@@ -476,6 +479,8 @@ JointMatrixLayout build_setup_aux_layout(const TierConfig& tier, const RegimePar
         regime,
         /*attach_periodic_mask=*/true,
         min_mask_slots);
+    ARCHZKP_CHECK(min_mask_slots <= lay.max_usable_mask_slots(regime.q_pcs));
+    return lay;
 }
 
 JointMatrixLayout build_link_mask_layout(const RegimeParams& regime) {
@@ -2067,6 +2072,9 @@ void PublicStaticCommitment::validate() const {
             throw std::runtime_error("PublicStaticCommitment: master C_{M,0} must have all-zero linked_master_digest");
         }
     } else {
+        if (max_openings < 2ULL) {
+            throw std::runtime_error("PublicStaticCommitment: replica C_{M,j} must have max_openings >= 2");
+        }
         if (is_zero_digest(linked_master_digest)) {
             throw std::runtime_error("PublicStaticCommitment: replica C_{M,j} must have non-zero linked_master_digest");
         }
@@ -2559,6 +2567,9 @@ ReplicaLinkResult prove_replica_link(const StaticModelBundle& model,
     if (master_cm.is_replica) {
         throw std::invalid_argument("prove_replica_link: source commitment must be sealed master C_{M,0}");
     }
+    if (master_cm.max_openings < 2ULL) {
+        throw QuotaExhaustedError("prove_replica_link: master_cm is permanently sealed (max_openings < 2)");
+    }
     if (master_cm.tier_id != model.tier.tier_id) {
         throw std::invalid_argument("prove_replica_link: model tier_id does not match master_cm");
     }
@@ -2577,6 +2588,9 @@ ReplicaLinkResult prove_replica_link(const StaticModelBundle& model,
 
     const ModelVault master_vault(master_vault_dir);
     const ModelVaultHeader master_hdr = master_vault.load();
+    if (master_hdr.max_queries == std::numeric_limits<uint64_t>::max()) {
+        throw std::runtime_error("prove_replica_link: master_vault max_queries overflow");
+    }
     if (master_hdr.tier_id != master_cm.tier_id ||
         master_hdr.regime != master_cm.regime ||
         master_hdr.pow_bits != master_cm.pow_bits ||
@@ -2584,24 +2598,38 @@ ReplicaLinkResult prove_replica_link(const StaticModelBundle& model,
         master_cm.max_openings != master_hdr.max_queries + 1ULL) {
         throw std::runtime_error("prove_replica_link: master_vault does not match master_cm");
     }
+    // Pre-flight quota check (fast-fail before heavy work; authoritative atomic consume happens right before proving)
+    if (master_hdr.max_queries == 0ULL || master_hdr.used_queries >= master_hdr.max_queries) {
+        throw QuotaExhaustedError("prove_replica_link: master_vault link quota exhausted (" +
+                                  std::to_string(master_hdr.used_queries) + " / " +
+                                  std::to_string(master_hdr.max_queries) + ")");
+    }
+    // H-2: Enforce fresh independent replica PRF seed BEFORE burning any master quota
+    if (replica_prf_seed == master_hdr.prf_seed) {
+        throw std::invalid_argument(
+            "prove_replica_link: replica_prf_seed must differ from master prf_seed for independent re-blinding");
+    }
 
-    // Atomically consume 1 link quota BEFORE proving (rollback-safe: throws QuotaExhaustedError if exhausted/sealed)
-    const uint64_t master_link_index = master_vault.consume_query_quota();
-
-    // Prevent overwriting an already-initialized replica vault
+    // M-1: Check replica_vault_dir distinctness & non-existence BEFORE burning any master quota
     {
-        const std::filesystem::path rdir(replica_vault_dir);
+        const std::filesystem::path mdir = std::filesystem::weakly_canonical(std::filesystem::path(master_vault_dir));
+        const std::filesystem::path rdir = std::filesystem::weakly_canonical(std::filesystem::path(replica_vault_dir));
+        if (rdir == mdir) {
+            throw std::invalid_argument("prove_replica_link: replica_vault_dir must differ from master_vault_dir");
+        }
         if (std::filesystem::exists(rdir / "vault_header.bin") ||
             std::filesystem::exists(rdir / "quota_state.bin")) {
             throw std::runtime_error("prove_replica_link: replica vault already exists at " + replica_vault_dir);
         }
     }
 
-    // Reconstruct sealed master tree from its 32B PRF seed & verify exact Merkle root match
+    // M-1: Reconstruct sealed master tree & verify exact Merkle root match BEFORE burning any master quota
     const JointMasterTree master_tree = commit_static_master_tree(
         model, master_hdr.prf_seed, master_cm.max_openings, regime, prefer_cuda);
     if (master_tree.root() != master_cm.static_master_root) {
-        throw std::runtime_error("prove_replica_link: model bundle does not match sealed master C_{M,0} root");
+        throw std::runtime_error(
+            "prove_replica_link: reconstructed master tree root does not match sealed master C_{M,0} root "
+            "(model bundle mismatch or regime/q_pcs mismatch, e.g. missing or extra --fast-test)");
     }
 
     // Commit fresh re-blinded replica C_{M,j} with max_openings = replica_max_queries + 1
@@ -2609,6 +2637,14 @@ ReplicaLinkResult prove_replica_link(const StaticModelBundle& model,
     const uint64_t replica_max_openings = replica_max_queries + 1ULL;
     const JointMasterTree replica_tree = commit_static_master_tree(
         model, replica_prf_seed, replica_max_openings, regime, prefer_cuda);
+    // H-2: Reject self-link / identical commitment root BEFORE burning any master quota
+    if (replica_tree.root() == master_cm.static_master_root) {
+        throw std::runtime_error(
+            "prove_replica_link: replica static_master_root must differ from sealed master C_{M,0} root");
+    }
+
+    // Atomically consume 1 link quota IMMEDIATELY BEFORE opening master_tree in the link proof
+    const uint64_t master_link_index = master_vault.consume_query_quota();
 
     const Digest256 master_digest = master_cm.commitment_digest();
     PublicStaticCommitment replica_cm;
@@ -2707,8 +2743,15 @@ Digest256 verify_replica_link(const Digest256& verified_master_digest,
         master_cm.pow_bits != regime.pow_bits || replica_cm.pow_bits != regime.pow_bits) {
         throw std::runtime_error("verify_replica_link: regime/pow_bits mismatch with RegimeParams");
     }
+    if (master_cm.max_openings < 2ULL) {
+        throw std::runtime_error("verify_replica_link: master_cm is permanently sealed (max_openings < 2)");
+    }
     if (replica_cm.max_openings < 2ULL) {
         throw std::runtime_error("verify_replica_link: replica_cm.max_openings must be >= 2");
+    }
+    if (replica_cm.static_master_root == master_cm.static_master_root) {
+        throw std::runtime_error(
+            "verify_replica_link: self-link rejected (replica static_master_root equals master static_master_root)");
     }
 
     const auto tier = TierConfig::get(master_cm.tier_id);
