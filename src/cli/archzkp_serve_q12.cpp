@@ -24,21 +24,51 @@ void print_usage(const char* prog) {
         << "       [--no-validate]\n";
 }
 
+uint32_t parse_u32_strict(const std::string& raw, const char* context) {
+    if (raw.empty()) {
+        throw std::invalid_argument(std::string("Empty unsigned integer for ") + context);
+    }
+    uint64_t val = 0ULL;
+    for (char ch : raw) {
+        if (ch < '0' || ch > '9') {
+            throw std::invalid_argument(std::string("Invalid unsigned integer '") + raw + "' for " + context);
+        }
+        val = val * 10ULL + static_cast<uint64_t>(ch - '0');
+        if (val > 0xFFFFFFFFULL) {
+            throw std::invalid_argument(std::string("Unsigned 32-bit overflow '") + raw + "' for " + context);
+        }
+    }
+    return static_cast<uint32_t>(val);
+}
+
 std::vector<uint32_t> parse_id_list(const std::string& raw) {
+    // Strip optional outer whitespace and optional JSON array brackets [...]
+    size_t b = 0;
+    size_t e = raw.size();
+    while (b < e && std::isspace(static_cast<unsigned char>(raw[b]))) ++b;
+    while (e > b && std::isspace(static_cast<unsigned char>(raw[e - 1]))) --e;
+    if (b < e && raw[b] == '[' && raw[e - 1] == ']') {
+        ++b;
+        --e;
+    }
+
     std::vector<uint32_t> ids;
     std::string token;
     auto flush = [&]() {
         if (!token.empty()) {
-            unsigned long v = std::stoul(token);
-            ids.push_back(static_cast<uint32_t>(v));
+            ids.push_back(parse_u32_strict(token, "--prompt-ids"));
             token.clear();
         }
     };
-    for (char ch : raw) {
-        if (std::isdigit(static_cast<unsigned char>(ch))) {
+    for (size_t i = b; i < e; ++i) {
+        const char ch = raw[i];
+        if (ch == ',' || std::isspace(static_cast<unsigned char>(ch))) {
+            flush();
+        } else if (ch >= '0' && ch <= '9') {
             token.push_back(ch);
         } else {
-            flush();
+            throw std::invalid_argument(
+                std::string("Invalid character '") + ch + "' in token ID list (expected non-negative u32 IDs)");
         }
     }
     flush();
@@ -162,21 +192,21 @@ int main(int argc, char** argv) {
             } else if (split_eq("--prompt-file", val)) {
                 prompt_file = val;
             } else if (arg == "--max-new-tokens") {
-                max_new_tokens = static_cast<uint32_t>(std::stoul(next_arg(i, "--max-new-tokens")));
+                max_new_tokens = parse_u32_strict(next_arg(i, "--max-new-tokens"), "--max-new-tokens");
             } else if (split_eq("--max-new-tokens", val)) {
-                max_new_tokens = static_cast<uint32_t>(std::stoul(val));
+                max_new_tokens = parse_u32_strict(val, "--max-new-tokens");
             } else if (arg == "--backend") {
                 backend = next_arg(i, "--backend");
             } else if (split_eq("--backend", val)) {
                 backend = val;
             } else if (arg == "--max-seq-len") {
-                max_seq_len = static_cast<uint32_t>(std::stoul(next_arg(i, "--max-seq-len")));
+                max_seq_len = parse_u32_strict(next_arg(i, "--max-seq-len"), "--max-seq-len");
             } else if (split_eq("--max-seq-len", val)) {
-                max_seq_len = static_cast<uint32_t>(std::stoul(val));
+                max_seq_len = parse_u32_strict(val, "--max-seq-len");
             } else if (arg == "--warmup") {
-                warmup = static_cast<uint32_t>(std::stoul(next_arg(i, "--warmup")));
+                warmup = parse_u32_strict(next_arg(i, "--warmup"), "--warmup");
             } else if (split_eq("--warmup", val)) {
-                warmup = static_cast<uint32_t>(std::stoul(val));
+                warmup = parse_u32_strict(val, "--warmup");
             } else if (arg == "--async-job-json") {
                 async_job_json = next_arg(i, "--async-job-json");
             } else if (split_eq("--async-job-json", val)) {
@@ -220,6 +250,9 @@ int main(int argc, char** argv) {
         const auto model = archzkp::StaticModelBundle::load_from_file(model_path);
         if (do_validate) {
             model.validate(tok);
+        } else {
+            // Always validate structural/routing metadata (fast) even when skipping 24 GiB W int20 scan
+            model.validate_metadata(tok);
         }
         const auto t_load1 = std::chrono::steady_clock::now();
         const double load_ms = std::chrono::duration<double, std::milli>(t_load1 - t_load0).count();
@@ -235,12 +268,15 @@ int main(int argc, char** argv) {
                 write_witness_dump(dump_witness_bin, model, tok, bus);
             }
         } else {
-            const uint32_t needed_seq = static_cast<uint32_t>(prompt.size()) + max_new_tokens;
+            const uint64_t needed_seq64 = std::min<uint64_t>(
+                static_cast<uint64_t>(prompt.size()) + static_cast<uint64_t>(max_new_tokens),
+                static_cast<uint64_t>(model.tier.T_max));
+            const uint64_t padded_t64 = archzkp::next_pow2_u64(needed_seq64 < 2ULL ? 2ULL : needed_seq64);
             const uint32_t padded_t = static_cast<uint32_t>(
-                archzkp::next_pow2_u64(needed_seq < 2U ? 2U : needed_seq));
+                std::min<uint64_t>(padded_t64, static_cast<uint64_t>(model.tier.T_max)));
             const uint32_t engine_seq = (max_seq_len > 0U)
-                                            ? std::max(max_seq_len, padded_t)
-                                            : std::min(model.tier.T_max, std::max<uint32_t>(padded_t, 64U));
+                                            ? std::min<uint32_t>(model.tier.T_max, std::max<uint32_t>(max_seq_len, padded_t))
+                                            : std::min<uint32_t>(model.tier.T_max, std::max<uint32_t>(padded_t, 64U));
             const auto mode = (backend == "imma")
                                   ? archzkp::CudaLinearKernelMode::PTX_IMMA_3X3
                                   : archzkp::CudaLinearKernelMode::DENSE_SCALAR;

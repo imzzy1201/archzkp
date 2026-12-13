@@ -13,7 +13,7 @@ Record repository maintenance, architectural decisions, C++20/CUDA implementatio
 
 ## Date Index
 
-- [2026-12-13](2026-12-13.md): Completed M0–M3 on H100 (`v^3-2` `dot3`, 7.8ms PoW, 97.3ms `2^26` NTT, `3x3` PTX `IMMA` @ `105.4 tok/s`, 3-round Code-Switch PCS `ca`/`d3` @ `12.3ms` verify, Gruen ZeroCheck & `LogUp-GKR`), closed M0 audit, launched Wave 2 M4–M6.
+- [2026-12-13](2026-12-13.md): Completed M0–M3 on H100 (`7.8ms` PoW, `97.3ms` `2^26` NTT, `111.1 tok/s` PTX `IMMA`, `1.00x` G8 constant-work witness, `12.3ms` Code-Switch PCS & `LogUp-GKR`), passed M0 re-audit (`PASS`), closed M1 audit, Wave 2 M4–M6 active.
 
 ## Template for a New Date
 

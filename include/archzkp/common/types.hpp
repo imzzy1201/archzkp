@@ -94,7 +94,7 @@ ARCHZKP_HOST_DEV ARCHZKP_FORCE_INLINE int64_t clamp_int20(int64_t v) {
 
 // Arithmetic floor((acc + 2048) / 4096) saturated to [INT24_MIN, INT24_MAX] without signed overflow UB
 ARCHZKP_HOST_DEV ARCHZKP_FORCE_INLINE int32_t sat_round_shift12(int64_t acc) {
-    constexpr int64_t POS_SAT_THRESH = (INT24_MAX << Q12_SHIFT) - Q12_HALF;  // 34,359,734,272
+    constexpr int64_t POS_SAT_THRESH = (INT24_MAX << Q12_SHIFT) - Q12_HALF;  // 34,359,732,224
     constexpr int64_t NEG_SAT_THRESH = (INT24_MIN << Q12_SHIFT) - Q12_HALF;  // -34,359,740,416
     if (acc >= POS_SAT_THRESH) return static_cast<int32_t>(INT24_MAX);
     if (acc <= NEG_SAT_THRESH) return static_cast<int32_t>(INT24_MIN);

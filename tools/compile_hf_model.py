@@ -425,6 +425,16 @@ def compute_static_rope_omega_and_amp(
         low_freq_factor = float(rope_scaling.get("low_freq_factor", 1.0))
         high_freq_factor = float(rope_scaling.get("high_freq_factor", 4.0))
         old_ctx = float(rope_scaling["original_max_position_embeddings"])
+        if not (math.isfinite(factor) and factor > 0.0):
+            raise ValueError(f"Invalid llama3 RoPE factor={factor}")
+        if not (math.isfinite(low_freq_factor) and low_freq_factor > 0.0 and
+                math.isfinite(high_freq_factor) and high_freq_factor > low_freq_factor):
+            raise ValueError(
+                f"Invalid llama3 RoPE freq factors: low={low_freq_factor}, high={high_freq_factor} "
+                f"(require 0 < low_freq_factor < high_freq_factor)"
+            )
+        if not (math.isfinite(old_ctx) and old_ctx > 0.0):
+            raise ValueError(f"Invalid llama3 original_max_position_embeddings={old_ctx}")
         low_freq_wavelen = old_ctx / low_freq_factor
         high_freq_wavelen = old_ctx / high_freq_factor
         wavelen = (2.0 * math.pi) / base_inv_freq
@@ -437,11 +447,17 @@ def compute_static_rope_omega_and_amp(
         if not rope_scaling:
             raise ValueError("yarn RoPE requires rope_scaling parameters")
         factor = float(rope_scaling["factor"])
-        if factor <= 0.0:
+        if not (math.isfinite(factor) and factor > 0.0):
             raise ValueError(f"Invalid YaRN factor={factor}")
+        if not (math.isfinite(float(rope_theta)) and float(rope_theta) > 1.0):
+            raise ValueError(f"Invalid YaRN rope_theta={rope_theta} (must be > 1.0)")
         orig_max = float(rope_scaling["original_max_position_embeddings"])
         beta_fast = float(rope_scaling.get("beta_fast", 32.0))
         beta_slow = float(rope_scaling.get("beta_slow", 1.0))
+        if not (math.isfinite(orig_max) and orig_max > 0.0 and
+                math.isfinite(beta_fast) and beta_fast > 0.0 and
+                math.isfinite(beta_slow) and beta_slow > 0.0):
+            raise ValueError(f"Invalid YaRN parameters orig_max={orig_max}, beta_fast={beta_fast}, beta_slow={beta_slow}")
         mscale = float(rope_scaling.get("mscale", 1.0))
         mscale_all_dim = float(rope_scaling.get("mscale_all_dim", 0.0))
 
@@ -563,12 +579,29 @@ class LazySafetensorsReader:
                 for k, meta in hdr_json.items():
                     if k == "__metadata__":
                         continue
+                    if not isinstance(meta, dict):
+                        raise ValueError(f"Invalid safetensors metadata for tensor {k!r} in {p}")
+                    if k in self._entries:
+                        raise ValueError(f"Duplicate tensor key {k!r} across safetensors shards")
                     dtype_str = meta.get("dtype")
-                    if dtype_str not in _SAFETENSORS_DTYPE_ITEMSIZE:
+                    if not isinstance(dtype_str, str) or dtype_str not in _SAFETENSORS_DTYPE_ITEMSIZE:
                         raise ValueError(f"Unsupported dtype {dtype_str!r} for {k!r}")
-                    shape = tuple(int(x) for x in meta["shape"])
+                    raw_shape = meta.get("shape")
+                    if not isinstance(raw_shape, list) or not all(
+                        is_canonical_int(x) and int(x) >= 0 for x in raw_shape
+                    ):
+                        raise ValueError(f"Invalid safetensors shape {raw_shape!r} for {k!r} in {p}")
+                    shape = tuple(int(x) for x in raw_shape)
                     expected_nbytes = math.prod(shape) * _SAFETENSORS_DTYPE_ITEMSIZE[dtype_str]
-                    off_start, off_end = int(meta["data_offsets"][0]), int(meta["data_offsets"][1])
+                    raw_offsets = meta.get("data_offsets")
+                    if (
+                        not isinstance(raw_offsets, list)
+                        or len(raw_offsets) != 2
+                        or not is_canonical_int(raw_offsets[0])
+                        or not is_canonical_int(raw_offsets[1])
+                    ):
+                        raise ValueError(f"Invalid safetensors data_offsets {raw_offsets!r} for {k!r} in {p}")
+                    off_start, off_end = int(raw_offsets[0]), int(raw_offsets[1])
                     if off_start < 0 or off_end < off_start or off_end > payload_size:
                         raise ValueError(f"Out-of-bounds offsets for {k!r} in {p}")
                     if off_end - off_start != expected_nbytes:
@@ -689,18 +722,27 @@ def _resolve_hf_tokenizer(
         if not isinstance(base_vocab, dict):
             raise ValueError(f"Unsupported model.vocab type in {tok_json_path}")
         for tok_str, raw_tid in base_vocab.items():
+            if not is_canonical_int(raw_tid) or int(raw_tid) < 0:
+                raise ValueError(f"Invalid token ID {raw_tid!r} for {tok_str!r} in {tok_json_path}")
             tid = int(raw_tid)
             token_to_id[str(tok_str)] = tid
             allocated_ids.add(tid)
         for added in tok_obj.get("added_tokens", []):
-            tid = int(added["id"])
+            raw_tid = added.get("id") if isinstance(added, dict) else None
+            if not is_canonical_int(raw_tid) or int(raw_tid) < 0:
+                raise ValueError(f"Invalid added_token entry {added!r} in {tok_json_path}")
+            tid = int(raw_tid)
             content = added.get("content")
             if isinstance(content, str):
                 token_to_id[content] = tid
             allocated_ids.add(tid)
     elif vocab_json_path.exists():
         v_obj = json.loads(vocab_json_path.read_text(encoding="utf-8"))
+        if not isinstance(v_obj, dict):
+            raise ValueError(f"Expected dict in {vocab_json_path}")
         for tok_str, raw_tid in v_obj.items():
+            if not is_canonical_int(raw_tid) or int(raw_tid) < 0:
+                raise ValueError(f"Invalid token ID {raw_tid!r} for {tok_str!r} in {vocab_json_path}")
             tid = int(raw_tid)
             token_to_id[str(tok_str)] = tid
             allocated_ids.add(tid)
@@ -710,7 +752,12 @@ def _resolve_hf_tokenizer(
     if tok_cfg_path.exists():
         tc_obj = json.loads(tok_cfg_path.read_text(encoding="utf-8"))
         for k_id, info in tc_obj.get("added_tokens_decoder", {}).items():
-            tid = int(k_id)
+            try:
+                tid = int(k_id)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid added_tokens_decoder key {k_id!r} in {tok_cfg_path}") from exc
+            if tid < 0:
+                raise ValueError(f"Negative added_tokens_decoder ID {tid} in {tok_cfg_path}")
             allocated_ids.add(tid)
             if isinstance(info, dict) and isinstance(info.get("content"), str):
                 token_to_id[info["content"]] = tid
@@ -847,22 +894,57 @@ def open_hf_checkpoint_source(
     max_valid_id = int(np.flatnonzero(valid_mask)[-1])
 
     # Normalize RoPE settings identically to archzkp-toy
+    def _norm_rope_dict(raw: Dict[str, Any], src_name: str) -> Dict[str, Any]:
+        out = dict(raw)
+        has_rt = "rope_type" in out and out["rope_type"] is not None
+        has_t = "type" in out and out["type"] is not None
+        if has_rt and has_t and str(out["rope_type"]).lower() != str(out["type"]).lower():
+            raise ValueError(f"Conflicting RoPE type aliases in {src_name}: {out['rope_type']!r} vs {out['type']!r}")
+        if has_rt:
+            out["rope_type"] = str(out["rope_type"]).lower()
+        elif has_t:
+            out["rope_type"] = str(out["type"]).lower()
+        out.pop("type", None)
+        return out
+
     raw_rope_scaling = cfg.get("rope_scaling")
     raw_rope_params = cfg.get("rope_parameters")
+    if raw_rope_scaling is not None and not isinstance(raw_rope_scaling, dict):
+        raise ValueError(f"config.json rope_scaling must be a dict or null, got {type(raw_rope_scaling).__name__}")
+    if raw_rope_params is not None and not isinstance(raw_rope_params, dict):
+        raise ValueError(f"config.json rope_parameters must be a dict or null, got {type(raw_rope_params).__name__}")
+
     rope_scaling: Optional[Dict[str, Any]] = None
     rope_theta_val: Optional[float] = None
+    norm_legacy = _norm_rope_dict(raw_rope_scaling, "rope_scaling") if isinstance(raw_rope_scaling, dict) else None
     if isinstance(raw_rope_params, dict):
         if any(isinstance(v, dict) for v in raw_rope_params.values()):
-            first_sub = next(v for v in raw_rope_params.values() if isinstance(v, dict))
+            sub_dicts = [v for v in raw_rope_params.values() if isinstance(v, dict)]
+            if len(sub_dicts) != len(raw_rope_params):
+                raise ValueError("config.json rope_parameters mixes per-layer dicts and scalar entries")
+            norm_subs = [_norm_rope_dict(sd, "rope_parameters") for sd in sub_dicts]
+            first_sub = norm_subs[0]
+            if not all(sd == first_sub for sd in norm_subs[1:]):
+                raise ValueError(
+                    "config.json specifies distinct per-layer rope_parameters; "
+                    "compiler requires one uniform static RoPE configuration"
+                )
             norm_params = dict(first_sub)
         else:
-            norm_params = dict(raw_rope_params)
+            norm_params = _norm_rope_dict(raw_rope_params, "rope_parameters")
         if "rope_theta" in norm_params and norm_params["rope_theta"] is not None:
             rope_theta_val = float(norm_params["rope_theta"])
-        rope_scaling = dict(raw_rope_scaling) if isinstance(raw_rope_scaling, dict) else {}
-        rope_scaling.update(norm_params)
-    elif isinstance(raw_rope_scaling, dict):
-        rope_scaling = dict(raw_rope_scaling)
+        if norm_legacy is not None:
+            merged = dict(norm_legacy)
+            for k, v in norm_params.items():
+                if k in merged and merged[k] != v:
+                    raise ValueError(f"Conflicting RoPE key {k!r} between rope_scaling and rope_parameters")
+                merged[k] = v
+            rope_scaling = merged
+        else:
+            rope_scaling = norm_params
+    elif norm_legacy is not None:
+        rope_scaling = norm_legacy
 
     top_rope_theta = cfg.get("rope_theta")
     if top_rope_theta is not None:

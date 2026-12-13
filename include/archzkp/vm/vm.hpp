@@ -57,6 +57,9 @@ struct TokenizerSpec {
 
     static TokenizerSpec load_from_file(const std::string& path);
 
+    // Canonical BLAKE2b-256(person="ARCHZKP_TOK_V1") digest matching compile_hf_model.py & archzkp-toy
+    Digest256 compute_digest() const;
+
     void validate_for_tier(const TierConfig& tier) const;
     void validate_online_io(
         const std::vector<uint32_t>& prompt,
@@ -132,6 +135,9 @@ struct StaticModelBundle {
 
     // Validates all 44 tables, tokenizer digest match, and Phase-1 DAG/pivot/SSA invariants
     void validate(const TokenizerSpec& tok) const;
+
+    // Fast structural/routing validation (checks all 44 sizes & 43 metadata tables, skips 24GB W int20 scan)
+    void validate_metadata(const TokenizerSpec& tok) const;
 
     int32_t w_at(uint32_t block_id, uint32_t r, uint32_t c) const noexcept {
         const size_t D = tier.D;

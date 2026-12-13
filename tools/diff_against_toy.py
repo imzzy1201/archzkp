@@ -16,6 +16,7 @@ Verifies 100% bit-for-bit equality across:
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 import struct
 import subprocess
@@ -181,6 +182,106 @@ def _run_serve_and_compare(
     print(f"  [BIT-EXACT PASS] {label:<18s} backend={backend:<4s} resp={resp_ids} ({stats_line})", flush=True)
 
 
+def _run_compiler_negative_tests(tmpdir: Path, serve_bin: Optional[Path], valid_model: Optional[Path], valid_tok: Optional[Path]) -> None:
+    def write_safetensors(path: Path, header_obj: dict, payload: bytes) -> None:
+        hdr = json.dumps(header_obj).encode("utf-8")
+        path.write_bytes(struct.pack("<Q", len(hdr)) + hdr + payload)
+
+    # M-4: negative safetensors shape rejected
+    neg_st = tmpdir / "neg_shape.safetensors"
+    write_safetensors(neg_st, {"w": {"dtype": "F32", "shape": [-2, -2], "data_offsets": [0, 16]}}, b"\x00" * 16)
+    try:
+        prod_compiler.LazySafetensorsReader([neg_st])
+        raise AssertionError("Expected LazySafetensorsReader to reject negative shape")
+    except ValueError:
+        pass
+
+    # M-4 / L-3: duplicate tensor key across shards rejected
+    s1 = tmpdir / "dup1.safetensors"
+    s2 = tmpdir / "dup2.safetensors"
+    write_safetensors(s1, {"dup_w": {"dtype": "F32", "shape": [4], "data_offsets": [0, 16]}}, b"\x00" * 16)
+    write_safetensors(s2, {"dup_w": {"dtype": "F32", "shape": [4], "data_offsets": [0, 16]}}, b"\x00" * 16)
+    try:
+        prod_compiler.LazySafetensorsReader([s1, s2])
+        raise AssertionError("Expected LazySafetensorsReader to reject duplicate shard key")
+    except ValueError:
+        pass
+
+    # M-4: negative token ID in tokenizer.json rejected
+    tok_dir = tmpdir / "bad_tok_dir"
+    tok_dir.mkdir(exist_ok=True)
+    (tok_dir / "tokenizer.json").write_text(json.dumps({"model": {"vocab": {"bad": -3, "ok": 0}}}), encoding="utf-8")
+    try:
+        prod_compiler._resolve_hf_tokenizer(tok_dir, {"vocab_size": 4, "eos_token_id": 0})
+        raise AssertionError("Expected _resolve_hf_tokenizer to reject negative token ID")
+    except ValueError:
+        pass
+
+    # L-3: llama3 high_freq_factor == low_freq_factor -> ValueError (no ZeroDivisionError)
+    try:
+        prod_compiler.compute_static_rope_omega_and_amp(
+            16, 16, 10000.0,
+            rope_type="llama3",
+            rope_scaling={"rope_type": "llama3", "factor": 8.0, "low_freq_factor": 2.0, "high_freq_factor": 2.0, "original_max_position_embeddings": 8192},
+        )
+        raise AssertionError("Expected ValueError for llama3 high == low")
+    except ValueError:
+        pass
+
+    # L-3: yarn rope_theta == 1.0 -> ValueError (no ZeroDivisionError)
+    try:
+        prod_compiler.compute_static_rope_omega_and_amp(
+            16, 16, 1.0,
+            rope_type="yarn",
+            rope_scaling={"rope_type": "yarn", "factor": 2.0, "original_max_position_embeddings": 4096},
+        )
+        raise AssertionError("Expected ValueError for yarn rope_theta <= 1")
+    except ValueError:
+        pass
+
+    # L-3: mismatched nested rope_parameters rejected by open_hf_source
+    bad_hf = tmpdir / "bad_hf_rope"
+    bad_hf.mkdir(exist_ok=True)
+    write_safetensors(bad_hf / "model.safetensors", {"model.embed_tokens.weight": {"dtype": "F32", "shape": [4, 16], "data_offsets": [0, 256]}}, b"\x00" * 256)
+    (bad_hf / "tokenizer.json").write_text(json.dumps({"model": {"vocab": {"a": 0, "b": 1, "c": 2, "d": 3}}}), encoding="utf-8")
+    (bad_hf / "config.json").write_text(json.dumps({
+        "model_type": "llama",
+        "vocab_size": 4,
+        "hidden_size": 16,
+        "intermediate_size": 16,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 1,
+        "num_key_value_heads": 1,
+        "tie_word_embeddings": True,
+        "eos_token_id": 0,
+        "rope_parameters": {
+            "full_attention": {"rope_theta": 10000.0},
+            "sliding_attention": {"rope_theta": 500000.0},
+        },
+    }), encoding="utf-8")
+    try:
+        prod_compiler.open_hf_checkpoint_source(bad_hf)
+        raise AssertionError("Expected ValueError for distinct per-layer rope_parameters")
+    except ValueError as exc:
+        if "distinct per-layer rope_parameters" not in str(exc):
+            raise AssertionError(f"Unexpected ValueError message: {exc}") from exc
+
+    # L-2 / M-3: CLI rejects negative and u32-overflowing prompt IDs and max-new-tokens
+    if serve_bin is not None and valid_model is not None and valid_tok is not None:
+        for bad_args in (
+            ["--prompt-ids", "4294967298,-5", "--max-new-tokens", "2"],
+            ["--prompt-ids", "2,3", "--max-new-tokens", "-1"],
+        ):
+            proc = subprocess.run(
+                [str(serve_bin), "--model", str(valid_model), "--tokenizer", str(valid_tok), "--backend", "cpu", *bad_args],
+                capture_output=True, text=True, check=False,
+            )
+            if proc.returncode == 0:
+                raise AssertionError(f"Expected CLI to reject {bad_args}, but exited 0:\n{proc.stdout}")
+
+    print("[PASS] M-4 / L-2 / L-3 compiler & CLI negative security checks", flush=True)
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Bit-exact differential regression against archzkp-toy")
     ap.add_argument("--toy-repo", type=str, default=None, help="Path to archived archzkp-toy repo")
@@ -214,6 +315,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         # 1. TINY heterogeneous models: Mini-Llama, Mini-Qwen2, Mini-Qwen3
         tiny_prompt = [2, 5, 11, 7]
+        first_model: Optional[Path] = None
+        first_tok: Optional[Path] = None
         for arch in ("llama", "qwen2", "qwen3"):
             label = f"TINY_{arch}"
             toy_spec = make_toy_heterogeneous_spec(arch, vocab_size=48, eos_token_ids=(1,), seed=1234)
@@ -233,11 +336,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 t_path = tmpdir / f"{label}.azkp_tok"
                 prod_bundle.tokenizer.save(t_path)
                 prod_bundle.save_model(m_path)
+                if first_model is None:
+                    first_model, first_tok = m_path, t_path
                 for be in backends:
                     _run_serve_and_compare(
                         serve_bin, m_path, t_path, tiny_prompt, args.max_new_tokens,
                         toy_resp, toy_wit, be, label, tmpdir,
                     )
+
+        _run_compiler_negative_tests(tmpdir, serve_bin, first_model, first_tok)
 
         # 2. SMALL real pretrained HuggingFace karpathy/tinyllamas stories260K
         if stories_bin is not None and stories_bin.exists():

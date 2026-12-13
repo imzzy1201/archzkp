@@ -1,8 +1,12 @@
 #include "archzkp/common/luts.hpp"
 #include "archzkp/vm/vm.hpp"
 
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -113,7 +117,14 @@ void test_imma_gemm_3x3() {
     run_case(1, 128, 128, 202, false);
     run_case(37, 43, 128, 303, false);
     run_case(32, 128, 256, 404, true);   // Extreme INT24_MIN/MAX x INT20_MIN/MAX corners
-    std::cout << "[PASS] H100 3x3 mixed u8/s8 PTX IMMA GEMM bit-exactness (random + extreme INT24/INT20 corners)\n";
+
+    // L-4: Edge cases M=0, N=0, K=0
+    int64_t dummy_c[4] = {99, 99, 99, 99};
+    CudaVmEngine::test_imma_gemm_exact(nullptr, nullptr, dummy_c, 0, 8, 16);
+    CudaVmEngine::test_imma_gemm_exact(nullptr, nullptr, dummy_c, 8, 0, 16);
+    CudaVmEngine::test_imma_gemm_exact(nullptr, nullptr, dummy_c, 2, 2, 0);
+    ARCHZKP_CHECK(dummy_c[0] == 0 && dummy_c[1] == 0 && dummy_c[2] == 0 && dummy_c[3] == 0);
+    std::cout << "[PASS] H100 3x3 mixed u8/s8 PTX IMMA GEMM bit-exactness (random + extreme INT24/INT20 + M/N/K=0)\n";
 }
 
 void assert_witness_equal(const BatchWitnessBus& a, const BatchWitnessBus& b, const std::string& tag) {
@@ -199,7 +210,7 @@ void build_builtin_tiny_fixture(StaticModelBundle& m, TokenizerSpec& tok) {
     tok.valid_vocab[29] = 0U;  // vocab hole
     tok.is_eos.assign(32U, 0U);
     tok.is_eos[1] = 1U;
-    tok.tokenizer_digest.fill(0x5AU);
+    tok.tokenizer_digest = tok.compute_digest();
 
     m.protocol_version = PROTOCOL_VERSION;
     m.tier = tier;
@@ -396,12 +407,251 @@ void verify_model_parity(
               << " (CPU == CUDA == IMMA 100% bit-identical!)\n";
 }
 
+void test_security_hardening_regressions() {
+    StaticModelBundle m;
+    TokenizerSpec tok;
+    build_builtin_tiny_fixture(m, tok);
+
+    // H-2: Forged tokenizer_digest rejected on validate_for_tier AND load_from_file
+    {
+        TokenizerSpec bad_tok = tok;
+        bad_tok.tokenizer_digest[0] ^= 0xFFU;
+        bool threw = false;
+        try {
+            bad_tok.validate_for_tier(m.tier);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        ARCHZKP_CHECK(threw);
+
+        const std::string tmp_tok = "/tmp/archzkp_test_bad_tok.azkp_tok";
+        BinaryWriter bw;
+        bw.write_fixed_magic(AZKP_TOK_MAGIC);
+        bw.write_u32_le(bad_tok.V_tok);
+        bw.write_u32_le(bad_tok.D);
+        bw.write_u32_le(bad_tok.B_tok);
+        bw.write_u32_le(bad_tok.B_V);
+        bw.write_u32_le(bad_tok.V_pad);
+        bw.write_bytes(bad_tok.valid_vocab);
+        bw.write_bytes(bad_tok.is_eos);
+        bw.write_bytes(bad_tok.tokenizer_digest);
+        bw.save_to_file(tmp_tok);
+        bool load_threw = false;
+        try {
+            (void)TokenizerSpec::load_from_file(tmp_tok);
+        } catch (const std::exception&) {
+            load_threw = true;
+        }
+        std::remove(tmp_tok.c_str());
+        ARCHZKP_CHECK(load_threw);
+    }
+
+    // M-2: Pre-EOF 8B file size check (must reject BEFORE allocating 24 GiB!)
+    {
+        const std::string tmp_mdl = "/tmp/archzkp_test_trunc_8b.azkp_model";
+        BinaryWriter bw;
+        bw.write_fixed_magic(AZKP_MODEL_MAGIC);
+        bw.write_string(PROTOCOL_VERSION);
+        bw.write_string("8B");
+        bw.write_bytes(tok.tokenizer_digest);
+        bw.write_u8(AZKP_ELEM_U32_LE);
+        bw.write_u64_le(32768ULL);
+        bw.save_to_file(tmp_mdl);
+        bool trunc_threw = false;
+        try {
+            (void)StaticModelBundle::load_from_file(tmp_mdl);
+        } catch (const std::exception&) {
+            trunc_threw = true;
+        }
+        std::remove(tmp_mdl.c_str());
+        ARCHZKP_CHECK(trunc_threw);
+    }
+
+    // M-2: Empty dst_emb in validate() & out-of-range dst_emb in CompiledSchedule::build() (no SEGV)
+    {
+        StaticModelBundle bad_m = m;
+        bad_m.dst_emb.clear();
+        bool threw = false;
+        try {
+            bad_m.validate(tok);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        ARCHZKP_CHECK(threw);
+
+        StaticModelBundle bad_sched = m;
+        bad_sched.dst_emb[0] = 999999U;
+        bool sched_threw = false;
+        try {
+            (void)CompiledSchedule::build(bad_sched);
+        } catch (const std::exception&) {
+            sched_threw = true;
+        }
+        ARCHZKP_CHECK(sched_threw);
+    }
+
+    // M-3: CudaVmEngine::generate_greedy rejects prompt_len + max_new_tokens > max_seq_len upfront
+    if (cuda_vm_available()) {
+        CudaVmEngine eng(m, tok, 16U);
+        bool threw = false;
+        try {
+            (void)eng.generate_greedy({2U, 3U, 4U, 5U}, 100U, CudaLinearKernelMode::PTX_IMMA_3X3);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        ARCHZKP_CHECK(threw);
+    }
+
+    std::cout << "[PASS] Security hardening regressions (H-2 forged digest, M-2 OOM/size/bounds, M-3 seq cap)\n";
+}
+
+// H-1 (G8): Constant-work timing test on 1B container (40 vs 102,400 active micro-ops at T=64)
+void test_g8_constant_work_1b() {
+    if (!cuda_vm_available()) {
+        std::cout << "[SKIP] test_g8_constant_work_1b (no CUDA GPU available)\n";
+        return;
+    }
+    const auto tier = TierConfig::get("1B");
+    const uint32_t D = tier.D;  // 128
+    const auto& luts = PublicLuts::instance();
+
+    TokenizerSpec tok;
+    tok.V_tok = 256U;
+    tok.D = D;
+    tok.B_tok = 2U;
+    tok.B_V = 2U;
+    tok.V_pad = 256U;
+    tok.valid_vocab.assign(256U, 1U);
+    tok.is_eos.assign(256U, 0U);
+    tok.is_eos[1] = 1U;
+    tok.tokenizer_digest = tok.compute_digest();
+
+    auto make_1b_model = [&](uint32_t target_mm) -> StaticModelBundle {
+        StaticModelBundle m;
+        m.protocol_version = PROTOCOL_VERSION;
+        m.tier = tier;
+        m.tokenizer_digest = tok.tokenizer_digest;
+        m.active_drawer.assign(tier.S_cap, 0U);
+        m.W_packed.assign(static_cast<size_t>(tier.R_cap) * D * D * 3ULL, 0U);
+        m.is_real_emb.assign(tier.B_emb_max, 0U);
+        m.dst_emb.assign(tier.B_emb_max, 1U);
+        m.emb_base.assign(tier.B_emb_max, 0U);
+        m.is_real_mm.assign(tier.I_mm, 0U);
+        m.src_X.assign(tier.I_mm, 0U);
+        m.acc_slot.assign(tier.I_mm, 0U);
+        m.wid.assign(tier.I_mm, 0U);
+        m.is_real_lin.assign(tier.N_lin, 0U);
+        m.dst_lin.assign(tier.N_lin, 1U);
+        m.res_en.assign(tier.N_lin, 0U);
+        m.src_res.assign(tier.N_lin, 0U);
+        m.fanin_lin.assign(tier.N_lin, 0U);
+        m.beta.assign(static_cast<size_t>(tier.N_lin) * D, 0);
+        m.is_real_norm.assign(tier.B_norm, 0U);
+        m.src_norm.assign(tier.B_norm, 0U);
+        m.dst_norm.assign(tier.B_norm, 1U);
+        m.grp_id.assign(tier.B_norm, 0U);
+        m.valid_norm_col.assign(static_cast<size_t>(tier.B_norm) * D, 0U);
+        m.gamma.assign(static_cast<size_t>(tier.B_norm) * D, 0);
+        m.b_grp.assign(tier.G_norm, 0U);
+        m.pivot_norm.assign(tier.G_norm, 1U);
+        m.count_norm.assign(tier.G_norm, 0U);
+        m.eff_dim.assign(tier.G_norm, 1U);
+        m.m_dim.assign(tier.G_norm, 0U);
+        m.eps_scaled.assign(tier.G_norm, 1ULL);
+        m.num_scale.assign(tier.G_norm, luts.lookup_norm_scale(1U));
+        m.is_real_rope.assign(tier.B_rope, 0U);
+        m.src_rope.assign(tier.B_rope, 0U);
+        m.dst_rope.assign(tier.B_rope, 1U);
+        m.rope_amp.assign(tier.B_rope, 0U);
+        m.Omega.assign(static_cast<size_t>(tier.B_rope) * (D / 2U), 0U);
+        m.is_real_swiglu.assign(tier.B_swiglu, 0U);
+        m.src_gate.assign(tier.B_swiglu, 0U);
+        m.src_up.assign(tier.B_swiglu, 0U);
+        m.dst_swiglu.assign(tier.B_swiglu, 1U);
+        m.is_real_attn.assign(tier.B_attn, 0U);
+        m.src_Q.assign(tier.B_attn, 0U);
+        m.src_K.assign(tier.B_attn, 0U);
+        m.src_V.assign(tier.B_attn, 0U);
+        m.dst_O.assign(tier.B_attn, 1U);
+        m.q_scale.assign(tier.B_attn, 0U);
+        m.W_swa.assign(tier.B_attn, 1U);
+
+        // 16 embed drawers (1..16) -> fanin=16 per linear slot
+        m.active_drawer[0] = 1U;
+        for (uint32_t e = 0; e < 16U; ++e) {
+            m.active_drawer[1U + e] = 1U;
+            m.is_real_emb[e] = 1U;
+            m.dst_emb[e] = 1U + e;
+            m.emb_base[e] = 1U + e * tok.B_tok;
+        }
+        const uint32_t fanin = 16U;
+        const uint32_t n_extra_slots = (target_mm > 32U) ? ((target_mm - 32U) / fanin) : 0U;
+        uint32_t mm_cur = 0U;
+        uint32_t wid_cur = 64U;
+        auto add_slot = [&](uint32_t u, uint32_t dst_d, uint32_t f) {
+            m.active_drawer[dst_d] = 1U;
+            m.is_real_lin[u] = 1U;
+            m.dst_lin[u] = dst_d;
+            m.fanin_lin[u] = f;
+            for (uint32_t k = 0; k < f; ++k) {
+                m.is_real_mm[mm_cur] = 1U;
+                m.src_X[mm_cur] = 1U + (k % 16U);
+                m.acc_slot[mm_cur] = u;
+                m.wid[mm_cur] = wid_cur++;
+                ++mm_cur;
+            }
+        };
+        for (uint32_t u = 0; u < n_extra_slots; ++u) {
+            add_slot(u, 17U + u, fanin);
+        }
+        // Two logit drawers at S_cap - 2, S_cap - 1
+        add_slot(n_extra_slots, tier.S_cap - 2U, fanin);
+        add_slot(n_extra_slots + 1U, tier.S_cap - 1U, fanin);
+        m.validate_metadata(tok);
+        return m;
+    };
+
+    const std::vector<uint32_t> prompt(63, 2U);
+    auto measure = [&](uint32_t target_mm, CudaLinearKernelMode mode, bool aux) -> double {
+        StaticModelBundle m = make_1b_model(target_mm);
+        CudaVmEngine eng(m, tok, 64U);
+        const auto gen = eng.generate_greedy(prompt, 1U, mode);
+        // Warmup 1 run
+        (void)eng.run_batch_witness(prompt, gen.response_tokens, 1U, mode, aux);
+        std::vector<double> samples;
+        samples.reserve(3);
+        for (int rep = 0; rep < 3; ++rep) {
+            const auto t0 = std::chrono::steady_clock::now();
+            (void)eng.run_batch_witness(prompt, gen.response_tokens, 1U, mode, aux);
+            const auto t1 = std::chrono::steady_clock::now();
+            samples.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+        }
+        std::sort(samples.begin(), samples.end());
+        return samples[1];
+    };
+
+    for (auto mode : {CudaLinearKernelMode::PTX_IMMA_3X3, CudaLinearKernelMode::DENSE_SCALAR}) {
+        const char* mname = (mode == CudaLinearKernelMode::PTX_IMMA_3X3) ? "IMMA" : "SCALAR";
+        for (bool aux : {false, true}) {
+            const double t_sparse = measure(40U, mode, aux);
+            const double t_dense  = measure(102400U, mode, aux);
+            const double ratio = (t_sparse > t_dense) ? (t_sparse / t_dense) : (t_dense / t_sparse);
+            std::cout << "  [G8 1B T=64 " << mname << " aux=" << (aux ? "true" : "false") << "] "
+                      << "40_mm=" << std::fixed << std::setprecision(2) << t_sparse << " ms vs "
+                      << "102400_mm=" << t_dense << " ms (ratio=" << ratio << "x)\n";
+            ARCHZKP_CHECK(ratio < 1.15);
+        }
+    }
+    std::cout << "[PASS] H-1 (G8) constant-work 1B batch witness timing audit\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     try {
         test_isqrt_and_pack();
         test_imma_gemm_3x3();
+        test_security_hardening_regressions();
 
         // Always run built-in self-contained TINY fixture
         {
@@ -411,11 +661,12 @@ int main(int argc, char** argv) {
             verify_model_parity(m, tok, {2U, 5U, 9U, 3U}, 6U, "builtin_TINY", true);
         }
 
-        // Optional external model parity test via CLI flags:
-        // test_m1_vm_imma --model <m> --tok <t> [--prompt-ids 1,2,3] [--max-new-tokens 8] [--skip-aux]
+        // Optional external model parity test & G8 1B timing test via CLI flags:
+        // test_m1_vm_imma --model <m> --tok <t> [--prompt-ids 1,2,3] [--max-new-tokens 8] [--skip-aux] [--g8-test-1b]
         std::string model_path, tok_path, prompt_csv;
         uint32_t max_new = 4U;
         bool check_aux = true;
+        bool run_g8_1b = false;
         for (int i = 1; i < argc; ++i) {
             std::string a(argv[i]);
             if (a == "--model" && i + 1 < argc) model_path = argv[++i];
@@ -423,6 +674,10 @@ int main(int argc, char** argv) {
             else if (a == "--prompt-ids" && i + 1 < argc) prompt_csv = argv[++i];
             else if (a == "--max-new-tokens" && i + 1 < argc) max_new = static_cast<uint32_t>(std::stoul(argv[++i]));
             else if (a == "--skip-aux") check_aux = false;
+            else if (a == "--g8-test-1b") run_g8_1b = true;
+        }
+        if (run_g8_1b) {
+            test_g8_constant_work_1b();
         }
         if (!model_path.empty() && !tok_path.empty()) {
             const auto tok = TokenizerSpec::load_from_file(tok_path);

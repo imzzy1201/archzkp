@@ -16,6 +16,124 @@ namespace archzkp {
 
 namespace {
 
+// Self-contained RFC 7693 BLAKE2b-256 with 16-byte personalization (matches hashlib.blake2b(digest_size=32, person=...))
+struct Blake2b256Person {
+    uint64_t h[8];
+    uint64_t t[2];
+    uint8_t  buf[128];
+    size_t   buflen;
+
+    static constexpr uint64_t IV[8] = {
+        0x6a09e667f3bcc908ULL, 0xbb67ae8584caa73bULL,
+        0x3c6ef372fe94f82bULL, 0xa54ff53a5f1d36f1ULL,
+        0x510e527fade682d1ULL, 0x9b05688c2b3e6c1fULL,
+        0x1f83d9abfb41bd6bULL, 0x5be0cd19137e2179ULL,
+    };
+
+    static inline uint64_t rotr64(uint64_t w, unsigned c) noexcept {
+        return (w >> c) | (w << (64U - c));
+    }
+
+    static inline uint64_t load64_le(const uint8_t* p) noexcept {
+        uint64_t v = 0;
+        for (int i = 0; i < 8; ++i) v |= static_cast<uint64_t>(p[i]) << (8 * i);
+        return v;
+    }
+
+    static inline void store64_le(uint8_t* p, uint64_t v) noexcept {
+        for (int i = 0; i < 8; ++i) p[i] = static_cast<uint8_t>((v >> (8 * i)) & 0xFFULL);
+    }
+
+    void init(const char* person, size_t person_len) noexcept {
+        uint8_t p16[16];
+        std::memset(p16, 0, sizeof(p16));
+        const size_t n = std::min<size_t>(person_len, 16);
+        if (n > 0) std::memcpy(p16, person, n);
+        for (int i = 0; i < 8; ++i) h[i] = IV[i];
+        h[0] ^= 0x01010020ULL;  // outlen=32, keylen=0, fanout=1, depth=1
+        h[6] ^= load64_le(p16);
+        h[7] ^= load64_le(p16 + 8);
+        t[0] = 0;
+        t[1] = 0;
+        buflen = 0;
+    }
+
+    void compress(const uint8_t block[128], bool last) noexcept {
+        static constexpr uint8_t SIGMA[12][16] = {
+            {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
+            {14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3},
+            {11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4},
+            {7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8},
+            {9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13},
+            {2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9},
+            {12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11},
+            {13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10},
+            {6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5},
+            {10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0},
+            {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
+            {14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3},
+        };
+        uint64_t m[16];
+        for (int i = 0; i < 16; ++i) m[i] = load64_le(block + i * 8);
+        uint64_t v[16];
+        for (int i = 0; i < 8; ++i) {
+            v[i] = h[i];
+            v[i + 8] = IV[i];
+        }
+        v[12] ^= t[0];
+        v[13] ^= t[1];
+        if (last) v[14] = ~v[14];
+
+        auto G = [&](int r, int i, uint64_t& a, uint64_t& b, uint64_t& c, uint64_t& d) {
+            a = a + b + m[SIGMA[r][2 * i]];
+            d = rotr64(d ^ a, 32U);
+            c = c + d;
+            b = rotr64(b ^ c, 24U);
+            a = a + b + m[SIGMA[r][2 * i + 1]];
+            d = rotr64(d ^ a, 16U);
+            c = c + d;
+            b = rotr64(b ^ c, 63U);
+        };
+        for (int r = 0; r < 12; ++r) {
+            G(r, 0, v[0], v[4], v[8], v[12]);
+            G(r, 1, v[1], v[5], v[9], v[13]);
+            G(r, 2, v[2], v[6], v[10], v[14]);
+            G(r, 3, v[3], v[7], v[11], v[15]);
+            G(r, 4, v[0], v[5], v[10], v[15]);
+            G(r, 5, v[1], v[6], v[11], v[12]);
+            G(r, 6, v[2], v[7], v[8], v[13]);
+            G(r, 7, v[3], v[4], v[9], v[14]);
+        }
+        for (int i = 0; i < 8; ++i) h[i] ^= v[i] ^ v[i + 8];
+    }
+
+    void update(const uint8_t* data, size_t len) noexcept {
+        size_t off = 0;
+        while (off < len) {
+            if (buflen == 128) {
+                t[0] += 128ULL;
+                if (t[0] < 128ULL) t[1] += 1ULL;
+                compress(buf, false);
+                buflen = 0;
+            }
+            const size_t take = std::min<size_t>(128 - buflen, len - off);
+            std::memcpy(buf + buflen, data + off, take);
+            buflen += take;
+            off += take;
+        }
+    }
+
+    Digest256 finalize() noexcept {
+        t[0] += static_cast<uint64_t>(buflen);
+        if (t[0] < static_cast<uint64_t>(buflen)) t[1] += 1ULL;
+        if (buflen < 128) std::memset(buf + buflen, 0, 128 - buflen);
+        compress(buf, true);
+        Digest256 out{};
+        for (int i = 0; i < 4; ++i) store64_le(out.data() + i * 8, h[i]);
+        return out;
+    }
+};
+
 void read_exact(std::ifstream& ifs, void* dst, size_t nbytes, const char* what) {
     if (nbytes == 0) return;
     ifs.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(nbytes));
@@ -170,18 +288,63 @@ TokenizerSpec TokenizerSpec::load_from_file(const std::string& path) {
     if (n_eos == 0U || n_valid <= n_eos) {
         throw std::runtime_error("TokenizerSpec requires >= 1 EOS and >= 1 non-EOS valid token");
     }
+    if (tok.compute_digest() != tok.tokenizer_digest) {
+        throw std::runtime_error("TokenizerSpec digest mismatch in " + path);
+    }
     return tok;
+}
+
+Digest256 TokenizerSpec::compute_digest() const {
+    if (V_pad == 0U || (V_pad % 8U) != 0U || valid_vocab.size() != V_pad || is_eos.size() != V_pad) {
+        throw std::runtime_error("Invalid TokenizerSpec sizes for compute_digest");
+    }
+    Blake2b256Person st;
+    st.init("ARCHZKP_TOK_V1", 14);
+    const uint64_t hdr[5] = {
+        static_cast<uint64_t>(V_tok),
+        static_cast<uint64_t>(D),
+        static_cast<uint64_t>(B_tok),
+        static_cast<uint64_t>(B_V),
+        static_cast<uint64_t>(V_pad),
+    };
+    uint8_t le8[8];
+    for (uint64_t v : hdr) {
+        Blake2b256Person::store64_le(le8, v);
+        st.update(le8, 8);
+    }
+    const size_t packed_bytes = static_cast<size_t>(V_pad) / 8ULL;
+    std::vector<uint8_t> packed(packed_bytes, 0U);
+    auto pack_bits_le = [&](const std::vector<uint8_t>& bits) {
+        std::fill(packed.begin(), packed.end(), 0U);
+        for (size_t i = 0; i < V_pad; ++i) {
+            if (bits[i] != 0U) {
+                packed[i >> 3U] |= static_cast<uint8_t>(1U << (i & 7U));
+            }
+        }
+        st.update(packed.data(), packed.size());
+    };
+    pack_bits_le(valid_vocab);
+    pack_bits_le(is_eos);
+    return st.finalize();
 }
 
 void TokenizerSpec::validate_for_tier(const TierConfig& tier) const {
     if (D != tier.D) {
         throw std::runtime_error("Tokenizer D does not match tier D");
     }
+    const auto dims = TokenizerDims::from_v_tok(V_tok, D);
+    if (V_tok < 2U || B_tok != dims.B_tok || B_V != dims.B_V || V_pad != dims.V_pad ||
+        valid_vocab.size() != V_pad || is_eos.size() != V_pad) {
+        throw std::runtime_error("Inconsistent TokenizerSpec dimensions");
+    }
     if (!(tier.S_cap > 1U + B_V)) {
         throw std::runtime_error("Tier S_cap must exceed 1 + B_V");
     }
     if (!(B_tok < tier.R_cap)) {
         throw std::runtime_error("Tokenizer B_tok must be < tier R_cap");
+    }
+    if (compute_digest() != tokenizer_digest) {
+        throw std::runtime_error("TokenizerSpec digest does not match tokenizer contents");
     }
 }
 
@@ -250,10 +413,16 @@ uint32_t TokenizerSpec::greedy_select_token(const int32_t* logits_v_pad) const {
 // ============================================================================
 
 StaticModelBundle StaticModelBundle::load_from_file(const std::string& path) {
-    std::ifstream ifs(path, std::ios::binary);
+    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
     if (!ifs) {
         throw std::runtime_error("Failed to open .azkp_model file: " + path);
     }
+    const std::streamoff raw_file_size = ifs.tellg();
+    if (raw_file_size < 48) {
+        throw std::runtime_error("Truncated .azkp_model file: " + path);
+    }
+    const uint64_t file_size = static_cast<uint64_t>(raw_file_size);
+    ifs.seekg(0, std::ios::beg);
 
     char magic[8];
     read_exact(ifs, magic, 8, "AZKPMDL1 magic");
@@ -273,6 +442,22 @@ StaticModelBundle StaticModelBundle::load_from_file(const std::string& path) {
     const auto schema = build_static_table_schema(b.tier);
     if (schema.size() != NUM_STATIC_TABLES) {
         throw std::runtime_error("Internal schema mismatch");
+    }
+
+    // Verify exact file byte size BEFORE allocating any giant W_packed buffer (prevents 24 GiB OOM DoS)
+    const uint64_t header_pos = static_cast<uint64_t>(ifs.tellg());
+    uint64_t expected_payload = 0ULL;
+    for (const auto& desc : schema) {
+        uint64_t elem_bytes = 4ULL;
+        if (desc.name == "W") {
+            elem_bytes = 3ULL;
+        } else if (desc.name == "eps_scaled" || desc.name == "num_scale") {
+            elem_bytes = 8ULL;
+        }
+        expected_payload += 9ULL + desc.num_elems * elem_bytes;
+    }
+    if (file_size < header_pos || (file_size - header_pos) != expected_payload) {
+        throw std::runtime_error("Truncated or oversized .azkp_model payload in " + path);
     }
 
     // Read all 44 tables in exact build_static_table_schema(tier) order
@@ -340,39 +525,72 @@ StaticModelBundle StaticModelBundle::load_from_file(const std::string& path) {
     return b;
 }
 
-void StaticModelBundle::validate(const TokenizerSpec& tok) const {
+void StaticModelBundle::validate_metadata(const TokenizerSpec& tok) const {
     tok.validate_for_tier(tier);
     if (tokenizer_digest != tok.tokenizer_digest) {
         throw std::runtime_error("Model tokenizer_digest does not match TokenizerSpec");
     }
 
     const uint32_t D = tier.D;
+    ARCHZKP_CHECK(D == 16U || D == 128U);
     const auto& luts = PublicLuts::instance();
 
+    // Check exact sizes of ALL 44 static tables BEFORE indexing into any vector
     ARCHZKP_CHECK(active_drawer.size() == tier.S_cap);
     ARCHZKP_CHECK(W_packed.size() == static_cast<size_t>(tier.R_cap) * D * D * 3ULL);
+    ARCHZKP_CHECK(is_real_emb.size() == tier.B_emb_max);
+    ARCHZKP_CHECK(dst_emb.size() == tier.B_emb_max);
+    ARCHZKP_CHECK(emb_base.size() == tier.B_emb_max);
+    ARCHZKP_CHECK(is_real_mm.size() == tier.I_mm);
+    ARCHZKP_CHECK(src_X.size() == tier.I_mm);
+    ARCHZKP_CHECK(acc_slot.size() == tier.I_mm);
+    ARCHZKP_CHECK(wid.size() == tier.I_mm);
+    ARCHZKP_CHECK(is_real_lin.size() == tier.N_lin);
+    ARCHZKP_CHECK(dst_lin.size() == tier.N_lin);
+    ARCHZKP_CHECK(res_en.size() == tier.N_lin);
+    ARCHZKP_CHECK(src_res.size() == tier.N_lin);
+    ARCHZKP_CHECK(fanin_lin.size() == tier.N_lin);
+    ARCHZKP_CHECK(beta.size() == static_cast<size_t>(tier.N_lin) * D);
+    ARCHZKP_CHECK(is_real_norm.size() == tier.B_norm);
+    ARCHZKP_CHECK(src_norm.size() == tier.B_norm);
+    ARCHZKP_CHECK(dst_norm.size() == tier.B_norm);
+    ARCHZKP_CHECK(grp_id.size() == tier.B_norm);
+    ARCHZKP_CHECK(valid_norm_col.size() == static_cast<size_t>(tier.B_norm) * D);
+    ARCHZKP_CHECK(gamma.size() == static_cast<size_t>(tier.B_norm) * D);
+    ARCHZKP_CHECK(b_grp.size() == tier.G_norm);
+    ARCHZKP_CHECK(pivot_norm.size() == tier.G_norm);
+    ARCHZKP_CHECK(count_norm.size() == tier.G_norm);
+    ARCHZKP_CHECK(eff_dim.size() == tier.G_norm);
+    ARCHZKP_CHECK(m_dim.size() == tier.G_norm);
+    ARCHZKP_CHECK(eps_scaled.size() == tier.G_norm);
+    ARCHZKP_CHECK(num_scale.size() == tier.G_norm);
+    ARCHZKP_CHECK(is_real_rope.size() == tier.B_rope);
+    ARCHZKP_CHECK(src_rope.size() == tier.B_rope);
+    ARCHZKP_CHECK(dst_rope.size() == tier.B_rope);
+    ARCHZKP_CHECK(rope_amp.size() == tier.B_rope);
+    ARCHZKP_CHECK(Omega.size() == static_cast<size_t>(tier.B_rope) * (D / 2U));
+    ARCHZKP_CHECK(is_real_swiglu.size() == tier.B_swiglu);
+    ARCHZKP_CHECK(src_gate.size() == tier.B_swiglu);
+    ARCHZKP_CHECK(src_up.size() == tier.B_swiglu);
+    ARCHZKP_CHECK(dst_swiglu.size() == tier.B_swiglu);
+    ARCHZKP_CHECK(is_real_attn.size() == tier.B_attn);
+    ARCHZKP_CHECK(src_Q.size() == tier.B_attn);
+    ARCHZKP_CHECK(src_K.size() == tier.B_attn);
+    ARCHZKP_CHECK(src_V.size() == tier.B_attn);
+    ARCHZKP_CHECK(dst_O.size() == tier.B_attn);
+    ARCHZKP_CHECK(q_scale.size() == tier.B_attn);
+    ARCHZKP_CHECK(W_swa.size() == tier.B_attn);
+
     ARCHZKP_CHECK(active_drawer[0] == 1U);
     for (uint32_t b = 0; b < tok.B_V; ++b) {
         ARCHZKP_CHECK(active_drawer[tier.S_cap - tok.B_V + b] == 1U);
     }
 
-    // W[0] must be identically zero; all packed weights must be int20 (byte2 in [-8, 7])
+    // W[0] must be identically zero
     const size_t tile_bytes = static_cast<size_t>(D) * D * 3ULL;
     for (size_t i = 0; i < tile_bytes; ++i) {
         ARCHZKP_CHECK(W_packed[i] == 0U);
     }
-    const size_t total_w_elems = static_cast<size_t>(tier.R_cap) * D * D;
-    bool w_ok = true;
-#ifdef _OPENMP
-#pragma omp parallel for reduction(&& : w_ok) schedule(static)
-#endif
-    for (int64_t i = 0; i < static_cast<int64_t>(total_w_elems); ++i) {
-        const int8_t t2 = static_cast<int8_t>(W_packed[static_cast<size_t>(i) * 3ULL + 2ULL]);
-        if (t2 < -8 || t2 > 7) {
-            w_ok = false;
-        }
-    }
-    ARCHZKP_CHECK(w_ok);
 
     check_bool_vec(active_drawer, "active_drawer");
     check_bool_vec(is_real_emb, "is_real_emb");
@@ -526,48 +744,92 @@ void StaticModelBundle::validate(const TokenizerSpec& tok) const {
     ARCHZKP_CHECK(write_hist == active_drawer);
 }
 
+void StaticModelBundle::validate(const TokenizerSpec& tok) const {
+    validate_metadata(tok);
+    // Full int20 range scan over W_packed (byte2 signed int8 must lie in [-8, 7])
+    const uint32_t D = tier.D;
+    const size_t total_w_elems = static_cast<size_t>(tier.R_cap) * D * D;
+    bool w_ok = true;
+#ifdef _OPENMP
+#pragma omp parallel for reduction(&& : w_ok) schedule(static)
+#endif
+    for (int64_t i = 0; i < static_cast<int64_t>(total_w_elems); ++i) {
+        const int8_t t2 = static_cast<int8_t>(W_packed[static_cast<size_t>(i) * 3ULL + 2ULL]);
+        if (t2 < -8 || t2 > 7) {
+            w_ok = false;
+        }
+    }
+    ARCHZKP_CHECK(w_ok);
+}
+
 // ============================================================================
 // 3. CompiledSchedule Builder (with Topological Wave Decomposition)
 // ============================================================================
 
 CompiledSchedule CompiledSchedule::build(const StaticModelBundle& m) {
     const auto& t = m.tier;
+    ARCHZKP_CHECK(m.active_drawer.size() == t.S_cap);
+    ARCHZKP_CHECK(m.is_real_emb.size() == t.B_emb_max && m.dst_emb.size() == t.B_emb_max);
+    ARCHZKP_CHECK(m.is_real_lin.size() == t.N_lin && m.dst_lin.size() == t.N_lin &&
+                  m.res_en.size() == t.N_lin && m.src_res.size() == t.N_lin);
+    ARCHZKP_CHECK(m.is_real_mm.size() == t.I_mm && m.src_X.size() == t.I_mm &&
+                  m.acc_slot.size() == t.I_mm && m.wid.size() == t.I_mm);
+    ARCHZKP_CHECK(m.is_real_norm.size() == t.B_norm && m.src_norm.size() == t.B_norm &&
+                  m.dst_norm.size() == t.B_norm && m.grp_id.size() == t.B_norm);
+    ARCHZKP_CHECK(m.is_real_rope.size() == t.B_rope && m.src_rope.size() == t.B_rope &&
+                  m.dst_rope.size() == t.B_rope);
+    ARCHZKP_CHECK(m.is_real_swiglu.size() == t.B_swiglu && m.src_gate.size() == t.B_swiglu &&
+                  m.src_up.size() == t.B_swiglu && m.dst_swiglu.size() == t.B_swiglu);
+    ARCHZKP_CHECK(m.is_real_attn.size() == t.B_attn && m.src_Q.size() == t.B_attn &&
+                  m.src_K.size() == t.B_attn && m.src_V.size() == t.B_attn && m.dst_O.size() == t.B_attn);
+
     CompiledSchedule sched;
     sched.op_kind_by_drawer.assign(t.S_cap, OpKind::NONE);
     sched.op_idx_by_drawer.assign(t.S_cap, 0U);
 
     for (uint32_t u = 0; u < t.B_emb_max; ++u) {
         if (m.is_real_emb[u] == 1U) {
+            ARCHZKP_CHECK(m.dst_emb[u] >= 1U && m.dst_emb[u] < t.S_cap);
             sched.op_kind_by_drawer[m.dst_emb[u]] = OpKind::EMB;
             sched.op_idx_by_drawer[m.dst_emb[u]] = u;
         }
     }
     for (uint32_t u = 0; u < t.N_lin; ++u) {
         if (m.is_real_lin[u] == 1U) {
+            ARCHZKP_CHECK(m.dst_lin[u] >= 1U && m.dst_lin[u] < t.S_cap);
+            if (m.res_en[u] == 1U) ARCHZKP_CHECK(m.src_res[u] < m.dst_lin[u]);
             sched.op_kind_by_drawer[m.dst_lin[u]] = OpKind::LIN;
             sched.op_idx_by_drawer[m.dst_lin[u]] = u;
         }
     }
     for (uint32_t u = 0; u < t.B_norm; ++u) {
         if (m.is_real_norm[u] == 1U) {
+            ARCHZKP_CHECK(m.dst_norm[u] >= 1U && m.dst_norm[u] < t.S_cap);
+            ARCHZKP_CHECK(m.src_norm[u] < m.dst_norm[u] && m.grp_id[u] < t.G_norm);
             sched.op_kind_by_drawer[m.dst_norm[u]] = OpKind::NORM_SLOT;
             sched.op_idx_by_drawer[m.dst_norm[u]] = u;
         }
     }
     for (uint32_t u = 0; u < t.B_rope; ++u) {
         if (m.is_real_rope[u] == 1U) {
+            ARCHZKP_CHECK(m.dst_rope[u] >= 1U && m.dst_rope[u] < t.S_cap);
+            ARCHZKP_CHECK(m.src_rope[u] < m.dst_rope[u]);
             sched.op_kind_by_drawer[m.dst_rope[u]] = OpKind::ROPE;
             sched.op_idx_by_drawer[m.dst_rope[u]] = u;
         }
     }
     for (uint32_t u = 0; u < t.B_swiglu; ++u) {
         if (m.is_real_swiglu[u] == 1U) {
+            ARCHZKP_CHECK(m.dst_swiglu[u] >= 1U && m.dst_swiglu[u] < t.S_cap);
+            ARCHZKP_CHECK(m.src_gate[u] < m.dst_swiglu[u] && m.src_up[u] < m.dst_swiglu[u]);
             sched.op_kind_by_drawer[m.dst_swiglu[u]] = OpKind::SWIGLU;
             sched.op_idx_by_drawer[m.dst_swiglu[u]] = u;
         }
     }
     for (uint32_t h = 0; h < t.B_attn; ++h) {
         if (m.is_real_attn[h] == 1U) {
+            ARCHZKP_CHECK(m.dst_O[h] >= 1U && m.dst_O[h] < t.S_cap);
+            ARCHZKP_CHECK(m.src_Q[h] < m.dst_O[h] && m.src_K[h] < m.dst_O[h] && m.src_V[h] < m.dst_O[h]);
             sched.op_kind_by_drawer[m.dst_O[h]] = OpKind::ATTN;
             sched.op_idx_by_drawer[m.dst_O[h]] = h;
         }
@@ -583,6 +845,7 @@ CompiledSchedule CompiledSchedule::build(const StaticModelBundle& m) {
     sched.lin_mm_offsets.assign(t.N_lin + 1U, 0U);
     for (uint32_t i = 0; i < t.I_mm; ++i) {
         if (m.is_real_mm[i] == 1U) {
+            ARCHZKP_CHECK(m.acc_slot[i] < t.N_lin && m.src_X[i] < t.S_cap && m.wid[i] < t.R_cap);
             sched.lin_mm_offsets[m.acc_slot[i] + 1U] += 1U;
         }
     }
