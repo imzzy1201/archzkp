@@ -111,6 +111,7 @@ struct DevBlake2b256 {
         v[13] ^= t1;
         if (last) v[14] = ~v[14];
 
+        #pragma unroll 1
         for (int r = 0; r < 12; ++r) {
             const uint8_t* s = kPcsBlake2bSigma[r];
             dev_g(v[0], v[4], v[8], v[12], m[s[0]], m[s[1]]);
@@ -218,6 +219,7 @@ __global__ void hash_aux_tree_leaves_ext_kernel(uint32_t tree_tag,
     st.update_u64_le(n_code);
     st.update_u64_le(col);
     st.update_bytes(salts + col * 16ULL, 16U);
+    #pragma unroll 1
     for (uint32_t r = 0; r < num_rows; ++r) {
         const ExtField e = cw[static_cast<uint64_t>(r) * n_code + col];
         st.update_u64_le(e.c0.v);

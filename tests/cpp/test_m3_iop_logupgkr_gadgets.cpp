@@ -1106,7 +1106,74 @@ void test_audit_regressions_m3() {
         ARCHZKP_CHECK(pcs_8b.num_claims() > 33);
     }
 
-    std::cout << "  [OK] M3 audit regressions passed (C-2, H-1a/b post-beta, M-1, L-2, L-4, 8B k=32 all closed)\n"
+    // 6. R4 M-1 Regression: 8B T=262,144 ZC[18] shape {2048, 131072, 262144, 128} (num_vars = 53 <= 56):
+    //    Verify product_shape allows up to 2^56 (matching ZeroCheckProof::deserialize's num_vars <= 56)
+    //    and verify_gruen_zerocheck walks all 53 rounds cleanly without throwing or triggering UBSan!
+    {
+        const std::vector<uint32_t> shp_53 = {2048U, 131072U, 262144U, 128U};  // 2^11 * 2^17 * 2^18 * 2^7 = 2^53
+        constexpr uint32_t kEll = 53U;
+        constexpr uint32_t kDeg = 3U;
+        constexpr uint32_t kPrivDeg = 3U;
+        constexpr uint32_t kNumEnd = 2U;
+
+        ZeroCheckProof zp_53;
+        zp_53.mode = ZeroCheckMode::POINTWISE;
+        zp_53.num_vars = kEll;
+        zp_53.degree = kDeg;
+        zp_53.priv_degree = kPrivDeg;
+        zp_53.num_end_values = kNumEnd;
+        zp_53.hs = ExtField::one();
+        zp_53.round_scalars.assign(static_cast<size_t>(kEll) * kDeg, ExtField::one());
+        zp_53.y_coeffs.assign(kPrivDeg, ExtField::one());
+        zp_53.end_values.assign(kNumEnd, ExtField::one());
+
+        BinaryWriter bw;
+        zp_53.serialize(bw);
+        BinaryReader br(bw.data());
+        const auto zp_rt = ZeroCheckProof::deserialize(br, ZeroCheckMode::POINTWISE, kEll, kDeg, kPrivDeg, kNumEnd);
+        ARCHZKP_CHECK(br.remaining() == 0);
+        ARCHZKP_CHECK(zp_rt.num_vars == kEll);
+
+        const std::vector<TableRegistration> regs_53 = {
+            TableRegistration::make("q_b_d", {2048U, 128U}),
+            TableRegistration::make("s_single", {16U}),
+        };
+        const auto lay_53 = JointMatrixLayout::build(0, false, regs_53, 64, 64, reg, true, 4096);
+        MasterTreeCommitment comm_53;
+        comm_53.layout = lay_53;
+
+        const std::array<PcsColRef, 2> priv_53 = {{
+            PcsColRef{"q_b_d", 0, 0, shp_53, {0U, 3U}, false, false, false},
+            PcsColRef{"s_single", 0, 1, shp_53, {}, true, false, false},
+        }};
+        const std::array<PublicCol, 1> pub_53 = {{
+            PublicCol::const_one(shp_53, "one_53"),
+        }};
+        PointwisePolyCallback cb_53;
+        cb_53.degree = kDeg;
+        cb_53.priv_degree = kPrivDeg;
+        cb_53.eval_ext = [](const ExtField* p, const ExtField* b) -> ExtField {
+            return p[0] * p[0] * p[1] - b[0];
+        };
+
+        Transcript tr_53("ZC18_8B_53VARS");
+        VerifierPcsSession pcs_53(reg);
+        pcs_53.register_tree(comm_53, &tr_53);
+        const auto zout_53 = verify_gruen_zerocheck(
+            "zc18_8b_t262k", ZeroCheckMode::POINTWISE, shp_53, priv_53, pub_53, cb_53, zp_rt, pcs_53, tr_53);
+        ARCHZKP_CHECK(zout_53.endpoint.size() == kEll);
+        ARCHZKP_CHECK(zout_53.end_refs.size() == kNumEnd);
+        ARCHZKP_CHECK(pcs_53.num_claims() == 3);
+
+        // Shapes exceeding 2^56 must still be rejected cleanly!
+        const std::vector<uint32_t> shp_57 = {32768U, 131072U, 262144U, 128U};  // 2^57 > 2^56
+        ARCHZKP_CHECK(expect_throws([&]() {
+            PcsColRef too_big{"x", 0, 0, shp_57, {}, true, false, false};
+            (void)too_big.domain_size();
+        }));
+    }
+
+    std::cout << "  [OK] M3 audit regressions passed (C-2, H-1a/b post-beta, M-1, L-2, L-4, 8B k=32 & 53-var ZC[18] all closed)\n"
               << std::flush;
 }
 

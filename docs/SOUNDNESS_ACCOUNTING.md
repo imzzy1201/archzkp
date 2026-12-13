@@ -53,7 +53,7 @@ For all multi-tree proofs in `archzkp` — 2-tree `SetupProof` ($\le 9$ RS domai
 
 ---
 
-## 3. IOP & Gadget Soundness Ledger (All Algebraic Errors $\ll 2^{-155}$)
+## 3. IOP & Gadget Soundness Ledger (All Algebraic Errors $\ll 2^{-142}$, $< 2^{-155}$ at $T = 2048$)
 
 Every interactive IOP round draws challenges uniformly in $\mathbb{E}$ ($|\mathbb{E}| \approx 2^{192}$):
 
@@ -64,7 +64,7 @@ Every interactive IOP round draws challenges uniformly in $\mathbb{E}$ ($|\mathb
 | Row-Merge ZK Sum-Check ($T \le 4$ trees, $\ell_R \le 25$, degree 2) | $T \cdot (2 \ell_R + 1) / |\mathbb{E}|$ | $< 2^{-184}$ |
 | Recursive Code-Switch 4-round Sum-Checks ($R \le 4$ rounds) | $R \cdot (2 \cdot 4) / |\mathbb{E}|$ | $< 2^{-187}$ |
 | Delayed-Extension Gruen `ZeroCheck` ($\ell \le 53$, $d \le 3$, `PSC Y` $d_Y \le 3$; roots & `start_form_opt` absorbed pre-$\tau/\varepsilon$) | $(d \cdot \ell + d_Y + 1 + \ell) / |\mathbb{E}|$ | $< 2^{-184}$ per call |
-| ZK-Masked `LogUp-GKR` (roots absorbed pre-$\alpha/\gamma$; pre-$\beta$-pinned degree-3 ZK nonzero gate $B_Q \cdot B_T \cdot \text{mask}[s_{rm}] = z_{\text{nz}} \neq 0$ closing adaptive zero-denominator bypass) | $\bigl(d_{\text{col}} + L_Q + L_T + \sum_s (2\ell_s^2 + 6\ell_s) + 10K + 12\bigr) / |\mathbb{E}|$ | $< 2^{-163}$ per lookup |
+| ZK-Masked `LogUp-GKR` (roots absorbed pre-$\alpha/\gamma$; pre-$\beta$-pinned degree-3 ZK nonzero gate $B_Q \cdot B_T \cdot \text{mask}[s_{rm}] = z_{\text{nz}} \neq 0$ closing adaptive zero-denominator bypass) | $\bigl(d_{\text{col}} + L_Q + L_T + \sum_s (2\ell_s^2 + 6\ell_s) + 10K + 12\bigr) / |\mathbb{E}|$ | $< 2^{-155}$ per lookup ($\approx 2^{-142.8}$ at $T = 262{,}144$, keeping end-to-end discrete soundness $\ge 129.00$ bits $\gg 128$ bits) |
 | Single-Pass 1/2-Axis `AuthFold` ($\boldsymbol{\tau}_{\text{kept}} \in \mathbb{E}^{\ell_{\text{kept}}}$) | $\ell_{\text{kept}} / |\mathbb{E}|$ | $< 2^{-187}$ per fold |
 | `ZK_SumBridge` (2 plain `SUM` Sum-Checks sharing hidden `S_br`) | $(d_1 \ell_1 + d_2 \ell_2 + d_{Y,1} + d_{Y,2} + 2) / |\mathbb{E}|$ | $< 2^{-184}$ per bridge |
 | `SatRoundShift12` batching challenge $\eta$ (4 constraints) | $3 / |\mathbb{E}|$ | $< 2^{-190}$ |

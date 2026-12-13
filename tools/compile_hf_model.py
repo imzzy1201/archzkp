@@ -387,6 +387,18 @@ def _yarn_get_mscale(scale: float, mscale: float = 1.0) -> float:
     return 0.1 * mscale * math.log(scale) + 1.0
 
 
+def _parse_positive_finite_float(val: Any, name: str) -> float:
+    if isinstance(val, (bool, np.bool_)):
+        raise ValueError(f"Invalid boolean {name}={val!r}; expected finite positive float")
+    try:
+        f = float(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid {name}={val!r}; expected finite positive float") from exc
+    if not (math.isfinite(f) and f > 0.0):
+        raise ValueError(f"Invalid {name}={val!r}; expected finite positive float")
+    return f
+
+
 def compute_static_rope_omega_and_amp(
     head_dim: int,
     D_tile: int,
@@ -405,8 +417,7 @@ def compute_static_rope_omega_and_amp(
     if rtype not in ("default", "linear", "llama3", "yarn"):
         raise ValueError(f"Unsupported rope_type {rtype!r}")
 
-    if isinstance(rope_theta, bool) or not math.isfinite(float(rope_theta)) or float(rope_theta) <= 0.0:
-        raise ValueError(f"Invalid rope_theta={rope_theta!r}; expected finite positive float")
+    rope_theta = _parse_positive_finite_float(rope_theta, "rope_theta")
     half = head_dim // 2
     m_idx = np.arange(half, dtype=np.float64)
     base_inv_freq = 1.0 / (float(rope_theta) ** ((2.0 * m_idx) / float(head_dim)))
@@ -868,7 +879,7 @@ def open_hf_checkpoint_source(
     def _check_partial_rotary(val: Any, ctx: str) -> None:
         if val is None:
             return
-        if isinstance(val, bool):
+        if isinstance(val, (bool, np.bool_)):
             raise ValueError(f"Invalid boolean {ctx}={val!r}; expected numeric partial_rotary_factor == 1.0")
         try:
             prf = float(val)
@@ -962,7 +973,7 @@ def open_hf_checkpoint_source(
         else:
             norm_params = _norm_rope_dict(raw_rope_params, "rope_parameters")
         if "rope_theta" in norm_params and norm_params["rope_theta"] is not None:
-            rope_theta_val = float(norm_params["rope_theta"])
+            rope_theta_val = _parse_positive_finite_float(norm_params["rope_theta"], "rope_parameters.rope_theta")
         if norm_legacy is not None:
             merged = dict(norm_legacy)
             for k, v in norm_params.items():
@@ -977,7 +988,7 @@ def open_hf_checkpoint_source(
 
     top_rope_theta = cfg.get("rope_theta")
     if top_rope_theta is not None:
-        rope_theta = float(top_rope_theta)
+        rope_theta = _parse_positive_finite_float(top_rope_theta, "config.rope_theta")
     elif rope_theta_val is not None:
         rope_theta = rope_theta_val
     else:
@@ -1072,6 +1083,7 @@ def open_tinyllamas_source(
     rope_theta: float = 10000.0,
 ) -> StreamingModelSource:
     """Exact loader for karpathy/tinyllamas stories260K.bin (llama2.c legacy format)."""
+    rope_theta = _parse_positive_finite_float(rope_theta, "rope_theta")
     raw = Path(model_bin_path).read_bytes()
     if len(raw) < 28:
         raise ValueError(f"Truncated tinyllamas checkpoint {model_bin_path}")
@@ -1174,7 +1186,7 @@ def open_tinyllamas_source(
         eos_token_ids=tuple(sorted(set(int(x) for x in eos_token_ids))),
         valid_token_mask=None,
         rms_norm_eps=float(rms_norm_eps),
-        rope_theta=float(rope_theta),
+        rope_theta=rope_theta,
         rope_type="default",
         rope_scaling=None,
         use_sliding_window=False,

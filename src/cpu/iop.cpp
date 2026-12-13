@@ -35,8 +35,8 @@ inline uint64_t product_shape(std::span<const uint32_t> shape) {
         if (d == 0U || !is_pow2_u64(d)) {
             throw std::invalid_argument("Shape dimension must be a power of 2");
         }
-        if (prod > (1ULL << 48) / static_cast<uint64_t>(d)) {
-            throw std::invalid_argument("Shape product exceeds 2^48 limit");
+        if (prod > (1ULL << 56) / static_cast<uint64_t>(d)) {
+            throw std::invalid_argument("Shape product exceeds 2^56 limit");
         }
         prod *= static_cast<uint64_t>(d);
     }
