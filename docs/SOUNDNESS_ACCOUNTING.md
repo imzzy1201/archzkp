@@ -21,17 +21,17 @@ This document gives the exact non-interactive Random Oracle Model (ROM) soundnes
 
 ## 2. Exact PCS Proximity & Opening Soundness (`ca` vs. `d3`)
 
-For any Joint Master Tree with $M$ rows ($M \le 2^{\ell_R}$, $\ell_R \le 12$), message width $K_0 = 2^{k_0} \le 2^{24}$, codeword length $n_0 = 8 K_0 \le 2^{27}$, optional periodic mask row of length $K_{\text{zk}} \le K_0$ ($n_{\text{zk}} = 8 K_{\text{zk}} \mid n_0$), and $R \le 3$ recursive $16\times$ `Fold + Code-Switch` rounds down to $K_R \le 4,096$ ($n_R = 8 K_R$):
+For any Joint Master Tree with $M$ rows ($M \le 2^{\ell_R}$, $\ell_R \le 25$), message width $K_0 = 2^{k_0} \le 2^{28}$, codeword length $n_0 = 8 K_0 \le 2^{31}$, optional periodic mask row of length $K_{\text{zk}} \le K_0$ ($n_{\text{zk}} = 8 K_{\text{zk}} \mid n_0$), and $R \le 4$ recursive $16\times$ `Fold + Code-Switch` rounds down to $K_R \le 4,096$ ($n_R = 8 K_R$):
 
 ### 2.1 Algebraic Folding / Proximity Error (Correlated Agreement)
 At Pass 0, the $M$-row matrix $A$ is folded by the multilinear tensor vector $\mathbf{w}_R = \mathrm{eq}(r_0, \dots, r_{\ell_R - 1})$ (sampled via $\ell_R$ binary folds $(1 - r_b) A_0 + r_b A_1$) and combined with blinding polynomial $B_0$ via nonzero $\lambda_{\text{init}}$. At each recursive Code-Switch round $r \in \{0, \dots, R - 1\}$, the 16 stride-16 rows $U_0, \dots, U_{15}$ are folded via $\mathbf{w}_r = \mathrm{eq}(\gamma_{r,0}, \dots, \gamma_{r,3})$ (4 binary folds) and combined with blinding row $B^{(r)}$ via nonzero $\lambda_r$.
 
 - **Under `--regime=ca` (`[BCIKS20]` Theorem 1.2 & 1.6, $\delta = \frac{1-\rho}{2} = \frac{7}{16}$)**:
   Each affine binary fold $(1 - z) u + z v$ or $b + \lambda u$ has correlated-agreement error $\le \frac{n_r}{|\mathbb{E}|}$ in the unique-decoding regime ($\delta_{\text{disc}} = (1-\rho)/2 - \frac{1}{n_r}$; even at the smallest possible base codeword $n_r = 4096$, the discrete gap loses at most $0.08$ bits across $q \le 161$ queries, which is explicitly absorbed inside the 5-bit union/discrete slack below). Summing over $\ell_R + 1$ folds at Pass 0, 1 fold for `m_blind`, and $5$ folds per recursive round across $R \le 4$ rounds:
-  $$\varepsilon_{\text{CA, alg}} \le \frac{(\ell_R + 1) n_0 + n_0 + \sum_{r=0}^{R-1} 5 n_{r+1}}{|\mathbb{E}|} \le \frac{15 \cdot 2^{27}}{2^{192}} \approx 2^{-161.1}$$
+  $$\varepsilon_{\text{CA, alg}} \le \frac{(\ell_R + 1) n_0 + n_0 + \sum_{r=0}^{R-1} 5 n_{r+1}}{|\mathbb{E}|} \le \frac{28 \cdot 2^{31}}{2^{192}} \approx 2^{-156.2}$$
 - **Under `--regime=d3` (`[AHIV17]` / `Ligerito` elementary $d/3$ bound, $\delta = \frac{1-\rho}{3} = \frac{7}{24}$)**:
   Because every fold in our protocol is decomposed into **2-row affine combinations** (`(1 - z) a + z b` across $\ell_R$ bits, `B_0 + lambda * row`, and 4 binary bits + `B^(r) + lambda_r * row` per 16-way round), the elementary unique-decoding distance lemma (`[AHIV17]` Lemma 4.3 / `Ligerito` elementary bound: if any input row has relative Hamming distance $\ge \delta = (1-\rho)/3$ from $\mathrm{RS}[K, n]$, then a random affine line misses the $\delta$-ball except with probability $\le \frac{n}{|\mathbb{E}|}$ — relying on zero list-decoding or Johnson-bound theorems!) applies at every binary fold:
-  $$\varepsilon_{\text{d3, alg}} \le \frac{(\ell_R + 1) n_0 + n_0 + \sum_{r=0}^{R-1} 5 n_{r+1}}{|\mathbb{E}|} \le 2^{-161.1}$$
+  $$\varepsilon_{\text{d3, alg}} \le \frac{(\ell_R + 1) n_0 + n_0 + \sum_{r=0}^{R-1} 5 n_{r+1}}{|\mathbb{E}|} \le 2^{-156.2}$$
 
 ### 2.2 Lifted Collision-Free Coset Query Error (Exact Maclaurin Bound)
 Let $n_{\min} := \min(n_R, n_{\text{zk}})$ (or $n_R$ when no periodic mask row is attached). The verifier samples $q$ **distinct** base indices $u_1, \dots, u_q \in [0, n_{\min})$ without replacement, and independently lifts each $u_t$ to $j^{(0)}_t = u_t + s_t \cdot n_{\min} \in [0, n_0)$ using a rejection-free uniform $s_t \in [0, n_0 / n_{\min})$.
@@ -61,9 +61,9 @@ Every interactive IOP round draws challenges uniformly in $\mathbb{E}$ ($|\mathb
 | :--- | :--- | :---: |
 | `BAT-sigma` linear claim batching ($\chi$, $C \le 10^5$ claims; all `LinearForm`s fully absorbed before $\chi$) | $(C - 1) / |\mathbb{E}|$ | $< 2^{-175}$ |
 | Cross-tree Row-Merge combining ($\rho_{\text{merge}}$, $T \le 4$ trees) | $(T - 1) / |\mathbb{E}|$ | $< 2^{-190}$ |
-| Row-Merge ZK Sum-Check ($T$ trees, $\ell_R \le 12$, degree 2) | $T \cdot (2 \ell_R + 1) / |\mathbb{E}|$ | $< 2^{-186}$ |
-| Recursive Code-Switch 4-round Sum-Checks ($R \le 3$ rounds) | $R \cdot (2 \cdot 4) / |\mathbb{E}|$ | $< 2^{-187}$ |
-| Delayed-Extension Gruen `ZeroCheck` ($\ell \le 27$, $d \le 3$, `PSC Y` $d_Y \le 3$; roots & `start_form_opt` absorbed pre-$\tau/\varepsilon$) | $(d \cdot \ell + d_Y + 1 + \ell) / |\mathbb{E}|$ | $< 2^{-185}$ per call |
+| Row-Merge ZK Sum-Check ($T \le 4$ trees, $\ell_R \le 25$, degree 2) | $T \cdot (2 \ell_R + 1) / |\mathbb{E}|$ | $< 2^{-184}$ |
+| Recursive Code-Switch 4-round Sum-Checks ($R \le 4$ rounds) | $R \cdot (2 \cdot 4) / |\mathbb{E}|$ | $< 2^{-187}$ |
+| Delayed-Extension Gruen `ZeroCheck` ($\ell \le 53$, $d \le 3$, `PSC Y` $d_Y \le 3$; roots & `start_form_opt` absorbed pre-$\tau/\varepsilon$) | $(d \cdot \ell + d_Y + 1 + \ell) / |\mathbb{E}|$ | $< 2^{-184}$ per call |
 | ZK-Masked `LogUp-GKR` (roots absorbed pre-$\alpha/\gamma$; pre-$\beta$-pinned degree-3 ZK nonzero gate $B_Q \cdot B_T \cdot \text{mask}[s_{rm}] = z_{\text{nz}} \neq 0$ closing adaptive zero-denominator bypass) | $\bigl(d_{\text{col}} + L_Q + L_T + \sum_s (2\ell_s^2 + 6\ell_s) + 10K + 12\bigr) / |\mathbb{E}|$ | $< 2^{-163}$ per lookup |
 | Single-Pass 1/2-Axis `AuthFold` ($\boldsymbol{\tau}_{\text{kept}} \in \mathbb{E}^{\ell_{\text{kept}}}$) | $\ell_{\text{kept}} / |\mathbb{E}|$ | $< 2^{-187}$ per fold |
 | `ZK_SumBridge` (2 plain `SUM` Sum-Checks sharing hidden `S_br`) | $(d_1 \ell_1 + d_2 \ell_2 + d_{Y,1} + d_{Y,2} + 2) / |\mathbb{E}|$ | $< 2^{-184}$ per bridge |

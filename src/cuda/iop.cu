@@ -167,19 +167,24 @@ void cuda_fold_mle_ext(std::span<const ExtField> in_vals,
     const size_t half = out_vals.size();
     ARCHZKP_CHECK(in_vals.size() == 2 * half);
     if (half == 0) return;
-    DeviceBuf<ExtField> d_in(in_vals.size(), "malloc fold_ext in");
-    DeviceBuf<ExtField> d_out(half, "malloc fold_ext out");
-    check_cuda(cudaMemcpy(d_in.get(), in_vals.data(), in_vals.size() * sizeof(ExtField), cudaMemcpyHostToDevice),
-               "memcpy fold_ext in");
+
+    // Stream in 4M-output strips (<= 288 MiB GPU VRAM regardless of half)
+    constexpr size_t kChunkHalf = 1ULL << 22;
+    const size_t cap = std::min(half, kChunkHalf);
+    DeviceBuf<ExtField> d_in(2 * cap, "malloc fold_ext in");
+    DeviceBuf<ExtField> d_out(cap, "malloc fold_ext out");
 
     const dim3 block(256);
-    const unsigned blocks = static_cast<unsigned>(std::min<size_t>((half + 255ULL) / 256ULL, 65535ULL));
-    const dim3 grid(blocks);
-    fold_mle_ext_kernel<<<grid, block>>>(d_in.get(), half, challenge, d_out.get());
-    check_cuda(cudaGetLastError(), "fold_mle_ext_kernel");
-    check_cuda(cudaDeviceSynchronize(), "sync fold_mle_ext");
-    check_cuda(cudaMemcpy(out_vals.data(), d_out.get(), half * sizeof(ExtField), cudaMemcpyDeviceToHost),
-               "memcpy fold_ext out");
+    for (size_t off = 0; off < half; off += cap) {
+        const size_t take = std::min(cap, half - off);
+        check_cuda(cudaMemcpy(d_in.get(), in_vals.data() + 2 * off, 2 * take * sizeof(ExtField), cudaMemcpyHostToDevice),
+                   "memcpy fold_ext in");
+        const unsigned blocks = static_cast<unsigned>(std::min<size_t>((take + 255ULL) / 256ULL, 65535ULL));
+        fold_mle_ext_kernel<<<dim3(blocks), block>>>(d_in.get(), take, challenge, d_out.get());
+        check_cuda(cudaGetLastError(), "fold_mle_ext_kernel");
+        check_cuda(cudaMemcpy(out_vals.data() + off, d_out.get(), take * sizeof(ExtField), cudaMemcpyDeviceToHost),
+                   "memcpy fold_ext out");
+    }
 }
 
 void cuda_lift_fold_mle_fp(std::span<const Fp> in_vals,
@@ -188,19 +193,24 @@ void cuda_lift_fold_mle_fp(std::span<const Fp> in_vals,
     const size_t half = out_vals.size();
     ARCHZKP_CHECK(in_vals.size() == 2 * half);
     if (half == 0) return;
-    DeviceBuf<Fp> d_in(in_vals.size(), "malloc lift_fold in");
-    DeviceBuf<ExtField> d_out(half, "malloc lift_fold out");
-    check_cuda(cudaMemcpy(d_in.get(), in_vals.data(), in_vals.size() * sizeof(Fp), cudaMemcpyHostToDevice),
-               "memcpy lift_fold in");
+
+    // Stream in 4M-output strips (<= 160 MiB GPU VRAM regardless of half)
+    constexpr size_t kChunkHalf = 1ULL << 22;
+    const size_t cap = std::min(half, kChunkHalf);
+    DeviceBuf<Fp> d_in(2 * cap, "malloc lift_fold in");
+    DeviceBuf<ExtField> d_out(cap, "malloc lift_fold out");
 
     const dim3 block(256);
-    const unsigned blocks = static_cast<unsigned>(std::min<size_t>((half + 255ULL) / 256ULL, 65535ULL));
-    const dim3 grid(blocks);
-    lift_fold_mle_fp_kernel<<<grid, block>>>(d_in.get(), half, challenge, d_out.get());
-    check_cuda(cudaGetLastError(), "lift_fold_mle_fp_kernel");
-    check_cuda(cudaDeviceSynchronize(), "sync lift_fold_mle_fp");
-    check_cuda(cudaMemcpy(out_vals.data(), d_out.get(), half * sizeof(ExtField), cudaMemcpyDeviceToHost),
-               "memcpy lift_fold out");
+    for (size_t off = 0; off < half; off += cap) {
+        const size_t take = std::min(cap, half - off);
+        check_cuda(cudaMemcpy(d_in.get(), in_vals.data() + 2 * off, 2 * take * sizeof(Fp), cudaMemcpyHostToDevice),
+                   "memcpy lift_fold in");
+        const unsigned blocks = static_cast<unsigned>(std::min<size_t>((take + 255ULL) / 256ULL, 65535ULL));
+        lift_fold_mle_fp_kernel<<<dim3(blocks), block>>>(d_in.get(), take, challenge, d_out.get());
+        check_cuda(cudaGetLastError(), "lift_fold_mle_fp_kernel");
+        check_cuda(cudaMemcpy(out_vals.data() + off, d_out.get(), take * sizeof(ExtField), cudaMemcpyDeviceToHost),
+                   "memcpy lift_fold out");
+    }
 }
 
 void cuda_logup_gkr_reduce_layer(std::span<const ExtField> p_in,
@@ -210,23 +220,36 @@ void cuda_logup_gkr_reduce_layer(std::span<const ExtField> p_in,
     const size_t half = p_out.size();
     ARCHZKP_CHECK(p_in.size() == 2 * half && q_in.size() == 2 * half && q_out.size() == half);
     if (half == 0) return;
-    DeviceBuf<ExtField> d_pi(2 * half, "malloc gkr d_pi");
-    DeviceBuf<ExtField> d_qi(2 * half, "malloc gkr d_qi");
-    DeviceBuf<ExtField> d_po(half, "malloc gkr d_po");
-    DeviceBuf<ExtField> d_qo(half, "malloc gkr d_qo");
 
-    check_cuda(cudaMemcpy(d_pi.get(), p_in.data(), 2 * half * sizeof(ExtField), cudaMemcpyHostToDevice), "memcpy d_pi");
-    check_cuda(cudaMemcpy(d_qi.get(), q_in.data(), 2 * half * sizeof(ExtField), cudaMemcpyHostToDevice), "memcpy d_qi");
+    // Stream in 4M-output strips (<= 576 MiB GPU VRAM regardless of half)
+    constexpr size_t kChunkHalf = 1ULL << 22;
+    const size_t cap = std::min(half, kChunkHalf);
+    DeviceBuf<ExtField> d_pi(2 * cap, "malloc gkr d_pi");
+    DeviceBuf<ExtField> d_qi(2 * cap, "malloc gkr d_qi");
+    DeviceBuf<ExtField> d_po(cap, "malloc gkr d_po");
+    DeviceBuf<ExtField> d_qo(cap, "malloc gkr d_qo");
 
     const dim3 block(256);
-    const unsigned blocks = static_cast<unsigned>(std::min<size_t>((half + 255ULL) / 256ULL, 65535ULL));
-    const dim3 grid(blocks);
-    logup_gkr_reduce_layer_kernel<<<grid, block>>>(d_pi.get(), d_qi.get(), half, d_po.get(), d_qo.get());
-    check_cuda(cudaGetLastError(), "logup_gkr_reduce_layer_kernel");
-    check_cuda(cudaDeviceSynchronize(), "sync logup_gkr_reduce_layer");
+    for (size_t off = 0; off < half; off += cap) {
+        const size_t take = std::min(cap, half - off);
+        check_cuda(cudaMemcpy(d_pi.get(), p_in.data() + off, take * sizeof(ExtField), cudaMemcpyHostToDevice),
+                   "memcpy d_pi lo");
+        check_cuda(cudaMemcpy(d_pi.get() + take, p_in.data() + half + off, take * sizeof(ExtField), cudaMemcpyHostToDevice),
+                   "memcpy d_pi hi");
+        check_cuda(cudaMemcpy(d_qi.get(), q_in.data() + off, take * sizeof(ExtField), cudaMemcpyHostToDevice),
+                   "memcpy d_qi lo");
+        check_cuda(cudaMemcpy(d_qi.get() + take, q_in.data() + half + off, take * sizeof(ExtField), cudaMemcpyHostToDevice),
+                   "memcpy d_qi hi");
 
-    check_cuda(cudaMemcpy(p_out.data(), d_po.get(), half * sizeof(ExtField), cudaMemcpyDeviceToHost), "memcpy p_out");
-    check_cuda(cudaMemcpy(q_out.data(), d_qo.get(), half * sizeof(ExtField), cudaMemcpyDeviceToHost), "memcpy q_out");
+        const unsigned blocks = static_cast<unsigned>(std::min<size_t>((take + 255ULL) / 256ULL, 65535ULL));
+        logup_gkr_reduce_layer_kernel<<<dim3(blocks), block>>>(d_pi.get(), d_qi.get(), take, d_po.get(), d_qo.get());
+        check_cuda(cudaGetLastError(), "logup_gkr_reduce_layer_kernel");
+
+        check_cuda(cudaMemcpy(p_out.data() + off, d_po.get(), take * sizeof(ExtField), cudaMemcpyDeviceToHost),
+                   "memcpy p_out");
+        check_cuda(cudaMemcpy(q_out.data() + off, d_qo.get(), take * sizeof(ExtField), cudaMemcpyDeviceToHost),
+                   "memcpy q_out");
+    }
 }
 
 void cuda_logup_gkr_round_evals(std::span<const ExtField> p0,
@@ -239,43 +262,65 @@ void cuda_logup_gkr_round_evals(std::span<const ExtField> p0,
                                 std::array<ExtField, 3>& evals_out) {
     const size_t n = p0.size();
     const size_t half = n >> 1;
+    const size_t n_lo = eq_lo.size();
+    const size_t n_hi = eq_hi.size();
     ARCHZKP_CHECK(n >= 2 && (n & 1U) == 0U);
     ARCHZKP_CHECK(q0.size() == n && p1.size() == n && q1.size() == n);
-    ARCHZKP_CHECK(is_pow2_u64(eq_lo.size()) && is_pow2_u64(eq_hi.size()));
-    ARCHZKP_CHECK(half == eq_lo.size() * eq_hi.size());
+    ARCHZKP_CHECK(is_pow2_u64(n_lo) && is_pow2_u64(n_hi));
+    ARCHZKP_CHECK(half == n_lo * n_hi);
 
-    const unsigned num_blocks = static_cast<unsigned>(
-        std::min<size_t>(256ULL, (half + 255ULL) / 256ULL));
+    // Stream over eq_hi strips so each strip has <= 2^22 pairs (<= 768 MiB GPU VRAM total!)
+    constexpr size_t kChunkHalf = 1ULL << 22;
+    const size_t hi_cap = std::min(n_hi, std::max<size_t>(1ULL, kChunkHalf / n_lo));
+    const size_t cap_half = hi_cap * n_lo;
+    const size_t cap_n = 2 * cap_half;
+    const unsigned max_blocks = static_cast<unsigned>(
+        std::min<size_t>(256ULL, (cap_half + 255ULL) / 256ULL));
 
-    DeviceBuf<ExtField> d_p0(n, "malloc d_p0");
-    DeviceBuf<ExtField> d_q0(n, "malloc d_q0");
-    DeviceBuf<ExtField> d_p1(n, "malloc d_p1");
-    DeviceBuf<ExtField> d_q1(n, "malloc d_q1");
-    DeviceBuf<ExtField> d_elo(eq_lo.size(), "malloc d_elo");
-    DeviceBuf<ExtField> d_ehi(eq_hi.size(), "malloc d_ehi");
-    DeviceBuf<ExtField> d_bout(3ULL * num_blocks, "malloc d_bout");
+    DeviceBuf<ExtField> d_p0(cap_n, "malloc d_p0");
+    DeviceBuf<ExtField> d_q0(cap_n, "malloc d_q0");
+    DeviceBuf<ExtField> d_p1(cap_n, "malloc d_p1");
+    DeviceBuf<ExtField> d_q1(cap_n, "malloc d_q1");
+    DeviceBuf<ExtField> d_elo(n_lo, "malloc d_elo");
+    DeviceBuf<ExtField> d_ehi(hi_cap, "malloc d_ehi");
+    DeviceBuf<ExtField> d_bout(3ULL * max_blocks, "malloc d_bout");
 
-    check_cuda(cudaMemcpy(d_p0.get(), p0.data(), n * sizeof(ExtField), cudaMemcpyHostToDevice), "memcpy d_p0");
-    check_cuda(cudaMemcpy(d_q0.get(), q0.data(), n * sizeof(ExtField), cudaMemcpyHostToDevice), "memcpy d_q0");
-    check_cuda(cudaMemcpy(d_p1.get(), p1.data(), n * sizeof(ExtField), cudaMemcpyHostToDevice), "memcpy d_p1");
-    check_cuda(cudaMemcpy(d_q1.get(), q1.data(), n * sizeof(ExtField), cudaMemcpyHostToDevice), "memcpy d_q1");
-    check_cuda(cudaMemcpy(d_elo.get(), eq_lo.data(), eq_lo.size() * sizeof(ExtField), cudaMemcpyHostToDevice), "memcpy d_elo");
-    check_cuda(cudaMemcpy(d_ehi.get(), eq_hi.data(), eq_hi.size() * sizeof(ExtField), cudaMemcpyHostToDevice), "memcpy d_ehi");
+    check_cuda(cudaMemcpy(d_elo.get(), eq_lo.data(), n_lo * sizeof(ExtField), cudaMemcpyHostToDevice), "memcpy d_elo");
 
-    logup_gkr_round_evals_kernel<<<num_blocks, 256>>>(
-        d_p0.get(), d_q0.get(), d_p1.get(), d_q1.get(), d_elo.get(), d_ehi.get(), eq_lo.size(), half, lambda_k, d_bout.get());
-    check_cuda(cudaGetLastError(), "logup_gkr_round_evals_kernel");
-    check_cuda(cudaDeviceSynchronize(), "sync logup_gkr_round_evals");
-
-    std::vector<ExtField> h_bout(3ULL * num_blocks);
-    check_cuda(cudaMemcpy(h_bout.data(), d_bout.get(), h_bout.size() * sizeof(ExtField), cudaMemcpyDeviceToHost),
-               "memcpy h_bout");
-
+    std::vector<ExtField> h_bout(3ULL * max_blocks);
     evals_out = {ExtField::zero(), ExtField::zero(), ExtField::zero()};
-    for (unsigned b = 0; b < num_blocks; ++b) {
-        evals_out[0] += h_bout[3U * b + 0U];
-        evals_out[1] += h_bout[3U * b + 1U];
-        evals_out[2] += h_bout[3U * b + 2U];
+
+    for (size_t hi_off = 0; hi_off < n_hi; hi_off += hi_cap) {
+        const size_t hi_take = std::min(hi_cap, n_hi - hi_off);
+        const size_t strip_half = hi_take * n_lo;
+        const size_t strip_n = 2 * strip_half;
+        const size_t elem_off = 2 * hi_off * n_lo;
+        const unsigned num_blocks = static_cast<unsigned>(
+            std::min<size_t>(256ULL, (strip_half + 255ULL) / 256ULL));
+
+        check_cuda(cudaMemcpy(d_p0.get(), p0.data() + elem_off, strip_n * sizeof(ExtField), cudaMemcpyHostToDevice),
+                   "memcpy d_p0");
+        check_cuda(cudaMemcpy(d_q0.get(), q0.data() + elem_off, strip_n * sizeof(ExtField), cudaMemcpyHostToDevice),
+                   "memcpy d_q0");
+        check_cuda(cudaMemcpy(d_p1.get(), p1.data() + elem_off, strip_n * sizeof(ExtField), cudaMemcpyHostToDevice),
+                   "memcpy d_p1");
+        check_cuda(cudaMemcpy(d_q1.get(), q1.data() + elem_off, strip_n * sizeof(ExtField), cudaMemcpyHostToDevice),
+                   "memcpy d_q1");
+        check_cuda(cudaMemcpy(d_ehi.get(), eq_hi.data() + hi_off, hi_take * sizeof(ExtField), cudaMemcpyHostToDevice),
+                   "memcpy d_ehi");
+
+        logup_gkr_round_evals_kernel<<<num_blocks, 256>>>(
+            d_p0.get(), d_q0.get(), d_p1.get(), d_q1.get(), d_elo.get(), d_ehi.get(), n_lo, strip_half, lambda_k,
+            d_bout.get());
+        check_cuda(cudaGetLastError(), "logup_gkr_round_evals_kernel");
+        check_cuda(cudaMemcpy(h_bout.data(), d_bout.get(), 3ULL * num_blocks * sizeof(ExtField), cudaMemcpyDeviceToHost),
+                   "memcpy h_bout");
+
+        for (unsigned b = 0; b < num_blocks; ++b) {
+            evals_out[0] += h_bout[3U * b + 0U];
+            evals_out[1] += h_bout[3U * b + 1U];
+            evals_out[2] += h_bout[3U * b + 2U];
+        }
     }
 }
 

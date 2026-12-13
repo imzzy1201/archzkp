@@ -343,7 +343,7 @@ struct Fp {
 };
 
 // Cubic extension field E = F_P[v] / (v^3 - 2) (~192-bit field, 24 bytes).
-// Irreducible because 3 | (P - 1) and 2^((P - 1) / 3) == 2^128 == P - 2^32 != 1 (mod P), so 2 is a cubic non-residue.
+// Irreducible because 3 | (P - 1) and ((P - 1) / 3) mod 192 == 64, so 2^((P - 1) / 3) == 2^64 == 2^32 - 1 != 1 (mod P).
 struct ExtField {
     Fp c0;
     Fp c1;

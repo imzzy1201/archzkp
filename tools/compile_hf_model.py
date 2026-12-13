@@ -405,6 +405,8 @@ def compute_static_rope_omega_and_amp(
     if rtype not in ("default", "linear", "llama3", "yarn"):
         raise ValueError(f"Unsupported rope_type {rtype!r}")
 
+    if isinstance(rope_theta, bool) or not math.isfinite(float(rope_theta)) or float(rope_theta) <= 0.0:
+        raise ValueError(f"Invalid rope_theta={rope_theta!r}; expected finite positive float")
     half = head_dim // 2
     m_idx = np.arange(half, dtype=np.float64)
     base_inv_freq = 1.0 / (float(rope_theta) ** ((2.0 * m_idx) / float(head_dim)))

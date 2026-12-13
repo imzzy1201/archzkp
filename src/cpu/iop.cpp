@@ -343,7 +343,8 @@ void compute_logup_gkr_layer_round_evals(std::span<const ExtField> p0,
     const size_t half = p0.size() >> 1;
     ARCHZKP_CHECK(half == eq_lo.size() * eq_hi.size());
 #if defined(ARCHZKP_CUDA_ENABLED)
-    if (prefer_cuda && half >= 4096 && is_cuda_available()) {
+    // Chunked GPU strip kernel caps VRAM <= 768 MiB whenever eq_lo.size() <= 2^22
+    if (prefer_cuda && half >= 4096 && eq_lo.size() <= (1ULL << 22) && is_cuda_available()) {
         cuda::cuda_logup_gkr_round_evals(p0, q0, p1, q1, eq_lo, eq_hi, lambda_k, evals_out);
         return;
     }
@@ -892,7 +893,7 @@ ZeroCheckProof ZeroCheckProof::deserialize(BinaryReader& r,
                                            uint32_t degree,
                                            uint32_t priv_degree,
                                            uint32_t num_end_values) {
-    if (num_vars > 48U || degree < 1U || degree > 3U || priv_degree > 3U || num_end_values > 1024U) {
+    if (num_vars > 56U || degree < 1U || degree > 3U || priv_degree > 3U || num_end_values > 1024U) {
         throw std::invalid_argument("ZeroCheckProof::deserialize parameter out of bounds");
     }
     ZeroCheckProof p;
@@ -1984,10 +1985,11 @@ void build_gkr_fraction_layers(std::vector<ExtField> p_leaf,
 }
 
 // Prove one GKR fraction-addition tree from root hidden forms (c_p_root, c_q_root) down to leaf point & claims.
-// Uses accelerated CUDA/OpenMP Gruen round evaluation on layers!
+// Consumes and immediately frees each layer_p[k+1]/layer_q[k+1] after r = 0 (zero-copy spans on r = 0),
+// cutting 8B peak host RAM inside prove_single_gkr_tree from 168 GiB down to 72 GiB!
 GkrTreeProof prove_single_gkr_tree(std::string_view prefix,
-                                   const std::vector<std::vector<ExtField>>& layers_p,
-                                   const std::vector<std::vector<ExtField>>& layers_q,
+                                   std::vector<std::vector<ExtField>>& layers_p,
+                                   std::vector<std::vector<ExtField>>& layers_q,
                                    LinearForm c_p_cur,
                                    LinearForm c_q_cur,
                                    ProverPcsSession& pcs,
@@ -2000,6 +2002,11 @@ GkrTreeProof prove_single_gkr_tree(std::string_view prefix,
     tp.log2_size = ell;
     tp.layer_proofs.resize(ell);
 
+    if (!layers_p.empty()) {
+        std::vector<ExtField>{}.swap(layers_p[0]);
+        std::vector<ExtField>{}.swap(layers_q[0]);
+    }
+
     std::vector<ExtField> r_cur;
     for (uint32_t k = 0; k < ell; ++k) {
         const std::string lpref = std::string(prefix) + "/L" + std::to_string(k);
@@ -2010,8 +2017,9 @@ GkrTreeProof prove_single_gkr_tree(std::string_view prefix,
 
         ARCHZKP_CHECK(k <= 46U);
         const size_t half = size_t(1) << k;
-        const auto& pc = layers_p[k + 1U];
-        const auto& qc = layers_q[k + 1U];
+        auto& pc = layers_p[k + 1U];
+        auto& qc = layers_q[k + 1U];
+        ARCHZKP_CHECK(pc.size() == 2 * half && qc.size() == 2 * half);
 
         const auto shp = gkr_layer_shape(k);
         std::array<PcsColRef, 4> vcols;
@@ -2029,16 +2037,7 @@ GkrTreeProof prove_single_gkr_tree(std::string_view prefix,
             return (v[0] * v[3] + v[2] * v[1]) + lam_k * (v[1] * v[3]);
         };
 
-        std::array<VirtualExtColData, 4> vdata = {
-            VirtualExtColData{std::span<const ExtField>(pc.data(), half)},
-            VirtualExtColData{std::span<const ExtField>(qc.data(), half)},
-            VirtualExtColData{std::span<const ExtField>(pc.data() + half, half)},
-            VirtualExtColData{std::span<const ExtField>(qc.data() + half, half)},
-        };
-
-        // Fast path for large GKR layers when CUDA is available: use our specialized CUDA kernel inside
-        // prove_gruen_zerocheck? Even better: for k >= 12 with CUDA, run exact bit-identical specialized loop
-        // matching prove_gruen_zerocheck transcript 100%!
+        // Fast path for large GKR layers when CUDA is available: zero-copy spans on r = 0 + immediate layer free!
         if (k >= 12U && pcs.prefer_cuda() && is_cuda_available()) {
             // Specialized GPU-accelerated Gruen EQ_EVAL matching prove_gruen_zerocheck transcript bit-for-bit!
             tr.absorb_bytes("zc/stmt", std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(lpref.data()), lpref.size()));
@@ -2070,10 +2069,7 @@ GkrTreeProof prove_single_gkr_tree(std::string_view prefix,
             const ExtField eps = squeeze_ext_nonzero(tr, "zc/eps");
             ExtField cur = zp.hs + eps * start_k.public_part();
 
-            std::vector<ExtField> cur_p0(pc.begin(), pc.begin() + static_cast<ptrdiff_t>(half));
-            std::vector<ExtField> cur_q0(qc.begin(), qc.begin() + static_cast<ptrdiff_t>(half));
-            std::vector<ExtField> cur_p1(pc.begin() + static_cast<ptrdiff_t>(half), pc.end());
-            std::vector<ExtField> cur_q1(qc.begin() + static_cast<ptrdiff_t>(half), qc.end());
+            std::vector<ExtField> cur_p0, cur_q0, cur_p1, cur_q1;
             std::vector<ExtField> gammas(k);
 
             for (uint32_t r = 0; r < k; ++r) {
@@ -2083,8 +2079,17 @@ GkrTreeProof prove_single_gkr_tree(std::string_view prefix,
                 const auto eq_lo = build_eq_table(std::span<const ExtField>(r_cur).subspan(r + 1U, m_lo));
                 const auto eq_hi = build_eq_table(std::span<const ExtField>(r_cur).subspan(r + 1U + m_lo, m_hi));
 
+                const std::span<const ExtField> s_p0 =
+                    (r == 0U) ? std::span<const ExtField>(pc.data(), half) : std::span<const ExtField>(cur_p0);
+                const std::span<const ExtField> s_q0 =
+                    (r == 0U) ? std::span<const ExtField>(qc.data(), half) : std::span<const ExtField>(cur_q0);
+                const std::span<const ExtField> s_p1 =
+                    (r == 0U) ? std::span<const ExtField>(pc.data() + half, half) : std::span<const ExtField>(cur_p1);
+                const std::span<const ExtField> s_q1 =
+                    (r == 0U) ? std::span<const ExtField>(qc.data() + half, half) : std::span<const ExtField>(cur_q1);
+
                 std::array<ExtField, 3> f_ev{};
-                compute_logup_gkr_layer_round_evals(cur_p0, cur_q0, cur_p1, cur_q1, eq_lo, eq_hi, lam_k, true, f_ev);
+                compute_logup_gkr_layer_round_evals(s_p0, s_q0, s_p1, s_q1, eq_lo, eq_hi, lam_k, true, f_ev);
                 std::array<ExtField, 3> c_mono{};
                 evals_to_monomial_coeffs(f_ev, c_mono);
                 const ExtField g1 = hpoly.u_spatial(r, 1U) + eps * c_mono[1];
@@ -2098,23 +2103,30 @@ GkrTreeProof prove_single_gkr_tree(std::string_view prefix,
                 gammas[r] = gr;
                 cur = (g2 * gr + g1) * gr + g0;
 
-                const size_t nh = cur_p0.size() >> 1;
-                std::vector<ExtField> np0(nh), nq0(nh), np1(nh), nq1(nh);
+                const size_t nh = s_p0.size() >> 1;
+                auto fold_one = [&](std::span<const ExtField> src, std::vector<ExtField>& dst) {
+                    dst.resize(nh);
 #if defined(ARCHZKP_CUDA_ENABLED)
-                if (nh >= 4096) {
-                    cuda::cuda_fold_mle_ext(cur_p0, gr, np0);
-                    cuda::cuda_fold_mle_ext(cur_q0, gr, nq0);
-                    cuda::cuda_fold_mle_ext(cur_p1, gr, np1);
-                    cuda::cuda_fold_mle_ext(cur_q1, gr, nq1);
-                } else
-#endif
-                {
-                    for (size_t i = 0; i < nh; ++i) {
-                        np0[i] = cur_p0[2 * i] + gr * (cur_p0[2 * i + 1] - cur_p0[2 * i]);
-                        nq0[i] = cur_q0[2 * i] + gr * (cur_q0[2 * i + 1] - cur_q0[2 * i]);
-                        np1[i] = cur_p1[2 * i] + gr * (cur_p1[2 * i + 1] - cur_p1[2 * i]);
-                        nq1[i] = cur_q1[2 * i] + gr * (cur_q1[2 * i + 1] - cur_q1[2 * i]);
+                    if (nh >= 4096) {
+                        cuda::cuda_fold_mle_ext(src, gr, dst);
+                        return;
                     }
+#endif
+                    for (size_t i = 0; i < nh; ++i) {
+                        dst[i] = src[2 * i] + gr * (src[2 * i + 1] - src[2 * i]);
+                    }
+                };
+                std::vector<ExtField> np0, np1, nq0, nq1;
+                fold_one(s_p0, np0);
+                fold_one(s_p1, np1);
+                if (r == 0U) {
+                    // Release full-width layers_p[k+1] BEFORE allocating nq0/nq1 (-12 GiB extra peak RAM on 8B!)
+                    std::vector<ExtField>{}.swap(pc);
+                }
+                fold_one(s_q0, nq0);
+                fold_one(s_q1, nq1);
+                if (r == 0U) {
+                    std::vector<ExtField>{}.swap(qc);
                 }
                 cur_p0 = std::move(np0);
                 cur_q0 = std::move(nq0);
@@ -2168,8 +2180,16 @@ GkrTreeProof prove_single_gkr_tree(std::string_view prefix,
             continue;
         }
 
+        const std::array<VirtualExtColData, 4> vdata = {
+            VirtualExtColData{std::span<const ExtField>(pc.data(), half)},
+            VirtualExtColData{std::span<const ExtField>(qc.data(), half)},
+            VirtualExtColData{std::span<const ExtField>(pc.data() + half, half)},
+            VirtualExtColData{std::span<const ExtField>(qc.data() + half, half)},
+        };
         auto [zp, zout] = prove_gruen_zerocheck(
             lpref, ZeroCheckMode::EQ_EVAL, shp, vcols, {}, poly, pcs, tr, &start_k, r_cur, vdata);
+        std::vector<ExtField>{}.swap(pc);
+        std::vector<ExtField>{}.swap(qc);
         tp.layer_proofs[k] = std::move(zp);
 
         const ExtField xi = tr.squeeze_ext(lpref + "/xi");
