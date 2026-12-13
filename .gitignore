@@ -54,6 +54,9 @@ tmp/
 *.azkp_cm
 *.azkp_proof
 
+# Reference repositories (read-only external/sibling implementations, never committed)
+references/
+
 # OS / Editor files
 .DS_Store
 Thumbs.db
