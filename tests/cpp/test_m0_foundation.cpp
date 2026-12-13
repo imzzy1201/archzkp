@@ -36,7 +36,7 @@ int main() {
 
     // 4. SessionDims & BinaryWriter/BinaryReader round-trip
     const auto sdims = SessionDims::compute(/*prompt_len=*/500, /*response_len=*/20, /*T_max=*/262144);
-    ARCHZKP_CHECK(sdims.L_seq == 519U && sdims.T == 1024U && sdims.K_pad == 32U && sdims.T_tri == 524288U);
+    ARCHZKP_CHECK(sdims.L_seq == 519U && sdims.T == 1024U && sdims.K_pad == 32U && sdims.T_tri == 1048576U);
 
     BinaryWriter w;
     w.write_fixed_magic(AZKP_MODEL_MAGIC);

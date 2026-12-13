@@ -13,7 +13,7 @@ Record repository maintenance, architectural decisions, C++20/CUDA implementatio
 
 ## Date Index
 
-- [2026-12-13](2026-12-13.md): Initialized `archzkp` C++20/CUDA H100 production repository, finalized the 18-technique architecture & dual-regime recursive PCS plan, committed M0 shared interface headers/CMake, and launched Wave 1 development.
+- [2026-12-13](2026-12-13.md): Initialized `archzkp` C++20/CUDA H100 production repo, committed M0 shared foundation & SHA-256-pinned public LUTs (`T_u16`, `T_fn`, `T_norm_scale`), added 8-GPU quota Slurm CI scripts, and launched Wave 1 workers.
 
 ## Template for a New Date
 
