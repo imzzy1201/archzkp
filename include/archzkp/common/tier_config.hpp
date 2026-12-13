@@ -1,0 +1,228 @@
+#pragma once
+
+#include "archzkp/common/types.hpp"
+
+#include <cmath>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+
+namespace archzkp {
+
+ARCHZKP_HOST_DEV ARCHZKP_FORCE_INLINE constexpr bool is_pow2_u64(uint64_t x) {
+    return x > 0 && (x & (x - 1ULL)) == 0ULL;
+}
+
+ARCHZKP_HOST_DEV ARCHZKP_FORCE_INLINE constexpr uint64_t next_pow2_u64(uint64_t x) {
+    if (x <= 1ULL) return 1ULL;
+    uint64_t p = 1ULL;
+    while (p < x) {
+        p <<= 1U;
+    }
+    return p;
+}
+
+ARCHZKP_HOST_DEV ARCHZKP_FORCE_INLINE constexpr uint32_t log2_exact_u64(uint64_t x) {
+    uint32_t k = 0;
+    while ((1ULL << k) < x) {
+        ++k;
+    }
+    return k;
+}
+
+struct TierConfig {
+    std::string tier_id;
+    uint32_t S_cap;       // Total activation drawers (power of 2)
+    uint32_t D;           // Tile column width (16 for TINY/SMALL, 128 for 1B/8B)
+    uint32_t R_cap;       // Static D x D weight block capacity
+    uint32_t I_mm;        // LinearPool micro-op capacity
+    uint32_t N_lin;       // LinearPool output slot capacity
+    uint32_t B_norm;      // RMSNorm slot capacity
+    uint32_t G_norm;      // RMSNorm group capacity (>= B_norm)
+    uint32_t B_swiglu;    // SwiGLU slot capacity
+    uint32_t B_rope;      // RoPE slot capacity
+    uint32_t B_attn;      // Single-head AttentionPool capacity
+    uint32_t B_emb_max;   // EmbedPool max drawer width
+    uint32_t T_max;       // Max public context window
+    uint32_t Q_rep_default;  // Default online query quota per re-blinded replica
+
+    uint32_t F_max() const noexcept { return 65536U / D; }
+    uint32_t C_norm_max() const noexcept { return 32768U / D; }
+
+    static TierConfig get(const std::string& id) {
+        if (id == "TINY") {
+            return TierConfig{
+                "TINY",
+                /*S_cap=*/128,
+                /*D=*/16,
+                /*R_cap=*/2048,
+                /*I_mm=*/2048,
+                /*N_lin=*/128,
+                /*B_norm=*/32,
+                /*G_norm=*/32,
+                /*B_swiglu=*/32,
+                /*B_rope=*/16,
+                /*B_attn=*/8,
+                /*B_emb_max=*/16,
+                /*T_max=*/256,
+                /*Q_rep_default=*/64,
+            };
+        }
+        if (id == "SMALL") {
+            return TierConfig{
+                "SMALL",
+                /*S_cap=*/512,
+                /*D=*/16,
+                /*R_cap=*/2048,
+                /*I_mm=*/2048,
+                /*N_lin=*/512,
+                /*B_norm=*/128,
+                /*G_norm=*/128,
+                /*B_swiglu=*/64,
+                /*B_rope=*/64,
+                /*B_attn=*/64,
+                /*B_emb_max=*/16,
+                /*T_max=*/512,
+                /*Q_rep_default=*/256,
+            };
+        }
+        if (id == "1B") {
+            return TierConfig{
+                "1B",
+                /*S_cap=*/8192,
+                /*D=*/128,
+                /*R_cap=*/131072,
+                /*I_mm=*/131072,
+                /*N_lin=*/8192,
+                /*B_norm=*/2048,
+                /*G_norm=*/2048,
+                /*B_swiglu=*/2048,
+                /*B_rope=*/1024,
+                /*B_attn=*/512,
+                /*B_emb_max=*/128,
+                /*T_max=*/262144,
+                /*Q_rep_default=*/4096,
+            };
+        }
+        if (id == "8B") {
+            return TierConfig{
+                "8B",
+                /*S_cap=*/32768,
+                /*D=*/128,
+                /*R_cap=*/524288,
+                /*I_mm=*/524288,
+                /*N_lin=*/32768,
+                /*B_norm=*/8192,
+                /*G_norm=*/8192,
+                /*B_swiglu=*/8192,
+                /*B_rope=*/4096,
+                /*B_attn=*/2048,
+                /*B_emb_max=*/128,
+                /*T_max=*/262144,
+                /*Q_rep_default=*/4096,
+            };
+        }
+        throw std::invalid_argument("Unknown tier_id: " + id + " (expected TINY, SMALL, 1B, or 8B)");
+    }
+};
+
+struct RegimeParams {
+    SecurityRegime regime;
+    uint32_t target_security_bits;    // 128 for production
+    uint32_t rs_rate_inv;             // 8 -> rho = 1/8
+    uint32_t pow_bits;                // Default 28 (or 24; 0 allowed only in non-128b unit-test presets)
+    uint32_t q_pcs;                   // Sampled columns per PCS opening round
+    uint32_t cap_depth;               // Fixed Merkle Cap-Layer depth = floor(log2(q_pcs))
+    uint32_t periodic_mask_n_zk;      // Short periodic mask codeword domain (e.g., 8192)
+    uint32_t code_switch_fold;        // Row folding factor per recursive round (16)
+    uint32_t code_switch_base_limit;  // Stop recursion when message length <= 4096
+
+    static RegimeParams make_production(SecurityRegime reg, uint32_t pow_bits = 28) {
+        if (pow_bits > 32) {
+            throw std::invalid_argument("pow_bits must be <= 32");
+        }
+        const uint32_t rate_inv = 8U;  // rho = 1/8
+        const double rho = 1.0 / static_cast<double>(rate_inv);
+        const double delta = (reg == SecurityRegime::CA_D2)
+                                 ? ((1.0 - rho) / 2.0)   // 7/16 = 0.4375 -> 0.83007 bits/col
+                                 : ((1.0 - rho) / 3.0);  // 7/24 = 0.29167 -> 0.49750 bits/col
+        const double bits_per_col = -std::log2(1.0 - delta);
+        // 128-bit target + 3-bit multi-round union slack, minus PoW grinding bits
+        const uint32_t needed_col_bits = (131U > pow_bits) ? (131U - pow_bits) : 16U;
+        const uint32_t q = static_cast<uint32_t>(std::ceil(static_cast<double>(needed_col_bits) / bits_per_col));
+        uint32_t h = 0;
+        while ((1U << (h + 1U)) <= q) {
+            ++h;
+        }
+        return RegimeParams{
+            /*regime=*/reg,
+            /*target_security_bits=*/128U,
+            /*rs_rate_inv=*/rate_inv,
+            /*pow_bits=*/pow_bits,
+            /*q_pcs=*/q,
+            /*cap_depth=*/h,
+            /*periodic_mask_n_zk=*/8192U,
+            /*code_switch_fold=*/16U,
+            /*code_switch_base_limit=*/4096U,
+        };
+    }
+
+    // Fast unit-test preset (reduced q_pcs=24, pow_bits=8) explicitly tagged target_security_bits=0
+    static RegimeParams make_fast_test(SecurityRegime reg = SecurityRegime::CA_D2) {
+        return RegimeParams{
+            /*regime=*/reg,
+            /*target_security_bits=*/0U,
+            /*rs_rate_inv=*/8U,
+            /*pow_bits=*/8U,
+            /*q_pcs=*/24U,
+            /*cap_depth=*/4U,
+            /*periodic_mask_n_zk=*/512U,
+            /*code_switch_fold=*/16U,
+            /*code_switch_base_limit=*/256U,
+        };
+    }
+};
+
+struct TokenizerDims {
+    uint32_t V_tok;
+    uint32_t D;
+    uint32_t B_tok;
+    uint32_t B_V;
+    uint32_t V_pad;
+
+    static TokenizerDims from_v_tok(uint32_t v_tok, uint32_t D) {
+        if (v_tok == 0 || D == 0 || !is_pow2_u64(D)) {
+            throw std::invalid_argument("Invalid V_tok or tile width D");
+        }
+        const uint32_t b_tok = (v_tok + D - 1U) / D;
+        const uint32_t b_v = static_cast<uint32_t>(next_pow2_u64(b_tok));
+        return TokenizerDims{v_tok, D, b_tok, b_v, b_v * D};
+    }
+};
+
+struct SessionDims {
+    uint32_t prompt_len;
+    uint32_t response_len;
+    uint32_t L_seq;    // prompt_len + response_len - 1
+    uint32_t T;        // next_pow2(max(L_seq, 2))
+    uint32_t K_pad;    // next_pow2(max(response_len, 1)) for output-only Greedy & LM Head
+    uint32_t T_tri;    // next_pow2(T * (T + 1) / 2) for causal lower-triangular AttentionPool
+
+    static SessionDims compute(uint32_t prompt_len, uint32_t response_len, uint32_t T_max) {
+        if (prompt_len == 0 || response_len == 0) {
+            throw std::invalid_argument("prompt_len and response_len must be >= 1");
+        }
+        const uint64_t total_tokens = static_cast<uint64_t>(prompt_len) + static_cast<uint64_t>(response_len);
+        if (total_tokens > static_cast<uint64_t>(T_max)) {
+            throw std::invalid_argument("prompt_len + response_len exceeds tier T_max");
+        }
+        const uint32_t l_seq = prompt_len + response_len - 1U;
+        const uint32_t t_val = static_cast<uint32_t>(next_pow2_u64(l_seq < 2U ? 2U : l_seq));
+        const uint32_t k_pad = static_cast<uint32_t>(next_pow2_u64(response_len));
+        const uint64_t tri_raw = (static_cast<uint64_t>(t_val) * (static_cast<uint64_t>(t_val) + 1ULL)) / 2ULL;
+        const uint32_t t_tri = static_cast<uint32_t>(next_pow2_u64(tri_raw));
+        return SessionDims{prompt_len, response_len, l_seq, t_val, k_pad, t_tri};
+    }
+};
+
+}  // namespace archzkp
