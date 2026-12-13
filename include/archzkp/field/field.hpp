@@ -138,7 +138,7 @@ struct WideAcc {
         asm("add.cc.u64 %0, %0, %3;\n\t"
             "addc.cc.u64 %1, %1, %4;\n\t"
             "addc.u32 %2, %2, 0;\n\t"
-            : "+l"(lo), "+l"(hi), "+r"(carry)
+            : "+&l"(lo), "+&l"(hi), "+r"(carry)
             : "l"(p_lo), "l"(p_hi));
 #else
         const uint64_t nlo = lo + p_lo;
@@ -156,7 +156,7 @@ struct WideAcc {
         asm("add.cc.u64 %0, %0, %3;\n\t"
             "addc.cc.u64 %1, %1, %4;\n\t"
             "addc.u32 %2, %2, %5;\n\t"
-            : "+l"(lo), "+l"(hi), "+r"(carry)
+            : "+&l"(lo), "+&l"(hi), "+r"(carry)
             : "l"(p_lo), "l"(p_hi), "r"(p_cy));
 #else
         const uint64_t nlo = lo + p_lo;
@@ -181,7 +181,7 @@ struct WideAcc {
         asm("mad.lo.cc.u64 %0, %3, %4, %0;\n\t"
             "madc.hi.cc.u64 %1, %3, %4, %1;\n\t"
             "addc.u32 %2, %2, 0;\n\t"
-            : "+l"(lo), "+l"(hi), "+r"(carry)
+            : "+&l"(lo), "+&l"(hi), "+r"(carry)
             : "l"(a), "l"(b));
 #else
         uint64_t p_lo = 0, p_hi = 0;
@@ -195,7 +195,7 @@ struct WideAcc {
         asm("sub.cc.u64 %0, %0, %3;\n\t"
             "subc.cc.u64 %1, %1, %4;\n\t"
             "subc.u32 %2, %2, 0;\n\t"
-            : "+l"(lo), "+l"(hi), "+r"(carry)
+            : "+&l"(lo), "+&l"(hi), "+r"(carry)
             : "l"(p_lo), "l"(p_hi));
 #else
         const uint64_t b1 = (lo < p_lo) ? 1ULL : 0ULL;
@@ -279,13 +279,14 @@ struct Fp {
     ARCHZKP_HOST_DEV constexpr bool operator==(Fp o) const noexcept { return v == o.v; }
     ARCHZKP_HOST_DEV constexpr bool operator!=(Fp o) const noexcept { return v != o.v; }
 
-    // Multiply by 2^s (mod P) for s in [0, 95] without 64-bit multiplication.
+    // Multiply by 2^s (mod P) for any uint32_t s without 64-bit multiplication (2^192 == 1 mod P).
     ARCHZKP_HOST_DEV constexpr Fp mul_pow2(uint32_t s) const noexcept {
-        return from_raw_unchecked(detail::mul_pow2_raw(v, s));
+        return mul_pow2_mod192(s);
     }
 
-    // Multiply by 2^e (mod P) for e in [0, 191] using 2^96 == -1 (mod P).
+    // Multiply by 2^e (mod P) for any uint32_t e using 2^96 == -1 and 2^192 == 1 (mod P).
     ARCHZKP_HOST_DEV constexpr Fp mul_pow2_mod192(uint32_t e) const noexcept {
+        e %= 192U;
         if (e < 96U) {
             return from_raw_unchecked(detail::mul_pow2_raw(v, e));
         }
@@ -306,10 +307,11 @@ struct Fp {
     }
 
     // Multiplicative inverse via Fermat's Little Theorem: a^(P - 2) mod P.
-    // Throws std::domain_error on 0 on host.
+    // Throws std::domain_error on 0 on host; traps fail-closed on device.
     ARCHZKP_HOST_DEV Fp inv() const {
         if (v == 0ULL) {
 #if defined(__CUDA_ARCH__)
+            __trap();
             return zero();
 #else
             throw std::domain_error("Fp::inv(): division by zero");
@@ -467,10 +469,11 @@ struct ExtField {
     }
 
     // Exact inverse in F_P[v] / (v^3 - 2).
-    // Throws std::domain_error on 0 on host.
+    // Throws std::domain_error on 0 on host; traps fail-closed on device.
     ARCHZKP_HOST_DEV ExtField inv() const {
         if (is_zero()) {
 #if defined(__CUDA_ARCH__)
+            __trap();
             return zero();
 #else
             throw std::domain_error("ExtField::inv(): division by zero");
@@ -583,6 +586,21 @@ void cuda_field_ops_parity(std::span<const Fp> a_fp, std::span<const Fp> b_fp,
                            std::span<const ExtField> a_ext, std::span<const ExtField> b_ext,
                            std::span<ExtField> out_ext_mul, std::span<ExtField> out_ext_inv,
                            std::span<ExtField> out_dot3);
+void cuda_wide_acc_aliasing_parity(std::span<const uint64_t> in_lo,
+                                   std::span<const uint64_t> in_hi,
+                                   std::span<const uint32_t> in_cy,
+                                   std::span<uint64_t> out_add_mul_lo,
+                                   std::span<uint64_t> out_add_mul_hi,
+                                   std::span<uint32_t> out_add_mul_cy,
+                                   std::span<uint64_t> out_add128_lo,
+                                   std::span<uint64_t> out_add128_hi,
+                                   std::span<uint32_t> out_add128_cy,
+                                   std::span<uint64_t> out_add160_lo,
+                                   std::span<uint64_t> out_add160_hi,
+                                   std::span<uint32_t> out_add160_cy,
+                                   std::span<uint64_t> out_sub128_lo,
+                                   std::span<uint64_t> out_sub128_hi,
+                                   std::span<uint32_t> out_sub128_cy);
 }  // namespace cuda
 #endif
 

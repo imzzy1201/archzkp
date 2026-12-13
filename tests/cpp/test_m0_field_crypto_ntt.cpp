@@ -94,19 +94,21 @@ void test_fp_and_ext_algebra() {
         }
     }
 
-    // Shift-only mul_pow2 and mul_pow2_mod192 exactness
+    // Shift-only mul_pow2 and mul_pow2_mod192 exactness (including L-4 out-of-range reduction mod 192)
     std::mt19937_64 rng(0x20260901ULL);
     for (int t = 0; t < 64; ++t) {
         const Fp x = (t < static_cast<int>(corners.size())) ? Fp::from_raw_unchecked(corners[t]) : rand_fp(rng);
         Fp p2 = Fp::one();
         for (uint32_t e = 0; e < 192U; ++e) {
-            if (e < 96U) {
-                ARCHZKP_CHECK(x.mul_pow2(e) == x * p2);
-            }
+            ARCHZKP_CHECK(x.mul_pow2(e) == x * p2);
             ARCHZKP_CHECK(x.mul_pow2_mod192(e) == x * p2);
             p2 = p2 + p2;
         }
         ARCHZKP_CHECK(p2 == Fp::one());  // 2^192 == 1 (mod P)
+        for (uint32_t big_e : {96U, 97U, 192U, 193U, 384U, 1000U, 0xFFFFFFFFU}) {
+            ARCHZKP_CHECK(x.mul_pow2(big_e) == x * Fp(2ULL).pow(big_e));
+            ARCHZKP_CHECK(x.mul_pow2_mod192(big_e) == x * Fp(2ULL).pow(big_e));
+        }
     }
 
     // Randomized Fp axioms & Fermat inverse
@@ -394,6 +396,12 @@ void test_crypto_blake2b_merkle_prf_transcript() {
         ARCHZKP_CHECK(tr_v.verify_pow("pcs_pow", bits, nonce));
         ARCHZKP_CHECK(tr_p.state() == tr_v.state());
 
+        if (bits == 0U) {
+            // L-3: pow_bits == 0 must reject non-zero nonce
+            ARCHZKP_CHECK(nonce == 0ULL);
+            Transcript tr_nonzero = tr_a;
+            ARCHZKP_CHECK(!tr_nonzero.verify_pow("pcs_pow", 0U, 0xDEADBEEFULL));
+        }
         if (bits >= 8U) {
             // Find a bad nonce that fails verify_pow
             Transcript tr_bad = tr_a;
@@ -407,6 +415,19 @@ void test_crypto_blake2b_merkle_prf_transcript() {
             }
             ARCHZKP_CHECK(rejected);
         }
+    }
+
+    // L-1: pow_bits > 32 must be rejected cleanly
+    {
+        Transcript tr_over = tr_a;
+        bool threw_pow = false;
+        try {
+            (void)tr_over.grind_pow("pcs_pow", 33U, /*prefer_cuda=*/false);
+        } catch (const std::invalid_argument&) {
+            threw_pow = true;
+        }
+        ARCHZKP_CHECK(threw_pow);
+        ARCHZKP_CHECK(!tr_over.verify_pow("pcs_pow", 33U, 0ULL));
     }
 
     std::cout << "[PASS] RFC 7693 BLAKE2b, Merkle domain-sep, PrfDeriver, Transcript & CPU PoW\n";
@@ -482,7 +503,48 @@ void test_cpu_ntt_and_rs_encode() {
         }
     }
 
-    std::cout << "[PASS] CPU shift-twiddle NTT & 8-coset RS row encoding canonical order\n";
+    // H-2 regression: rs_encode_rows overflow / wraparound inputs must throw std::invalid_argument
+    {
+        auto expect_rs_throw = [](size_t num_rows, size_t k_msg, uint32_t rate_inv, bool prefer_cuda) {
+            std::vector<Fp> empty_f;
+            std::vector<ExtField> empty_e;
+            bool threw_f = false;
+            try {
+                rs_encode_rows_fp(empty_f, num_rows, k_msg, rate_inv, empty_f, prefer_cuda);
+            } catch (const std::invalid_argument&) {
+                threw_f = true;
+            }
+            ARCHZKP_CHECK(threw_f);
+
+            bool threw_e = false;
+            try {
+                rs_encode_rows_ext(empty_e, num_rows, k_msg, rate_inv, empty_e, prefer_cuda);
+            } catch (const std::invalid_argument&) {
+                threw_e = true;
+            }
+            ARCHZKP_CHECK(threw_e);
+        };
+        // k_msg * rate_inv wraps 64-bit to 0
+        expect_rs_throw(1, size_t(1ULL << 62), 8U, false);
+        // k_msg * rate_inv exceeds 2^32 without wrapping 64-bit
+        expect_rs_throw(1, size_t(1ULL << 32), 2U, false);
+        // num_rows * k_msg and num_rows * n_code wrap 64-bit to 0 with empty spans
+        expect_rs_throw(size_t(1ULL << 54), 1024, 8U, false);
+        // num_rows == 0 with non-empty span
+        {
+            std::vector<Fp> one_f(16, Fp::one());
+            std::vector<Fp> out_f(128, Fp::zero());
+            bool threw_nz = false;
+            try {
+                rs_encode_rows_fp(one_f, 0, 16, 8U, out_f, false);
+            } catch (const std::invalid_argument&) {
+                threw_nz = true;
+            }
+            ARCHZKP_CHECK(threw_nz);
+        }
+    }
+
+    std::cout << "[PASS] CPU shift-twiddle NTT & 8-coset RS row encoding canonical order (+ H-2 overflow checks)\n";
 }
 
 void test_cuda_parity_and_benchmarks() {
@@ -522,10 +584,79 @@ void test_cuda_parity_and_benchmarks() {
         for (size_t i = 0; i < N / 3; ++i) {
             ARCHZKP_CHECK(g_dot3[i] == ExtField::dot3(ae.data() + 3 * i, be.data() + 3 * i));
         }
-        std::cout << "[PASS] CUDA == CPU bit-exact Field & ExtField (PTX mad.lo.cc/madc.hi.cc) parity\n";
+
+        // C-1 regression: explicit PTX WideAcc aliasing parity (add_mul, add_u128, add_u160, sub_u128)
+        constexpr size_t M = 4096;
+        std::vector<uint64_t> in_lo(M), in_hi(M);
+        std::vector<uint32_t> in_cy(M);
+        const std::array<uint64_t, 6> u64_edges = {
+            0ULL, 1ULL, 0xFFFFFFFFULL, 0x8000000000000000ULL, GOLDILOCKS_P - 1ULL, UINT64_MAX};
+        for (size_t i = 0; i < M; ++i) {
+            in_lo[i] = (i < 36) ? u64_edges[i / 6] : rng();
+            in_hi[i] = (i < 36) ? u64_edges[i % 6] : rng();
+            in_cy[i] = static_cast<uint32_t>(i < 36 ? i : (rng() & 0xFFFFU));
+        }
+        std::vector<uint64_t> am_lo(M), am_hi(M), a128_lo(M), a128_hi(M), a160_lo(M), a160_hi(M), s128_lo(M), s128_hi(M);
+        std::vector<uint32_t> am_cy(M), a128_cy(M), a160_cy(M), s128_cy(M);
+        cuda::cuda_wide_acc_aliasing_parity(
+            in_lo, in_hi, in_cy,
+            am_lo, am_hi, am_cy,
+            a128_lo, a128_hi, a128_cy,
+            a160_lo, a160_hi, a160_cy,
+            s128_lo, s128_hi, s128_cy);
+        for (size_t i = 0; i < M; ++i) {
+            {
+                detail::WideAcc w{in_lo[i], in_hi[i], in_cy[i]};
+                w.add_mul(w.lo, w.hi);
+                w.add_mul(w.hi, w.lo);
+                ARCHZKP_CHECK(am_lo[i] == w.lo && am_hi[i] == w.hi && am_cy[i] == w.carry);
+            }
+            {
+                detail::WideAcc w{in_lo[i], in_hi[i], in_cy[i]};
+                w.add_u128(w.hi, w.lo);
+                ARCHZKP_CHECK(a128_lo[i] == w.lo && a128_hi[i] == w.hi && a128_cy[i] == w.carry);
+            }
+            {
+                detail::WideAcc w{in_lo[i], in_hi[i], in_cy[i]};
+                w.add_u160(w.hi, w.lo, w.carry);
+                ARCHZKP_CHECK(a160_lo[i] == w.lo && a160_hi[i] == w.hi && a160_cy[i] == w.carry);
+            }
+            {
+                detail::WideAcc w{in_lo[i], in_hi[i], in_cy[i] + 2U};
+                w.sub_u128(w.hi, w.lo);
+                ARCHZKP_CHECK(s128_lo[i] == w.lo && s128_hi[i] == w.hi && s128_cy[i] == w.carry);
+            }
+        }
+        std::cout << "[PASS] CUDA == CPU bit-exact Field, ExtField & PTX WideAcc aliasing (C-1) parity\n";
     }
 
-    // 2. Merkle tree CPU == CUDA parity
+    // 2. Merkle tree CPU == CUDA parity + M-5 direct entrypoint validation (n=0, 1, 3)
+    {
+        std::vector<Digest256> out;
+        bool threw0 = false;
+        try {
+            cuda::cuda_build_merkle_tree_from_leaves(std::span<const Digest256>{}, out);
+        } catch (const std::invalid_argument&) {
+            threw0 = true;
+        }
+        ARCHZKP_CHECK(threw0);
+
+        std::vector<Digest256> three(3);
+        bool threw3 = false;
+        try {
+            cuda::cuda_build_merkle_tree_from_leaves(three, out);
+        } catch (const std::invalid_argument&) {
+            threw3 = true;
+        }
+        ARCHZKP_CHECK(threw3);
+
+        std::vector<Digest256> one(1);
+        one[0] = blake2b_merkle_leaf(std::span<const uint8_t>{});
+        std::vector<Digest256> cpu1, gpu1;
+        build_merkle_tree_from_leaves(one, cpu1, /*prefer_cuda=*/false);
+        cuda::cuda_build_merkle_tree_from_leaves(one, gpu1);
+        ARCHZKP_CHECK(cpu1 == gpu1);
+    }
     for (size_t n : {size_t(2), size_t(64), size_t(4096), size_t(65536)}) {
         std::vector<Digest256> leaves(n);
         for (size_t i = 0; i < n; ++i) {
@@ -598,7 +729,29 @@ void test_cuda_parity_and_benchmarks() {
             ARCHZKP_CHECK(cpu_cwe == gpu_cwe);
         }
     }
-    std::cout << "[PASS] CUDA == CPU bit-exact 8-coset RS row encoding parity\n";
+    // H-2 CUDA regression: rs_encode_rows overflow / wraparound inputs on GPU path
+    {
+        std::vector<Fp> empty_f;
+        std::vector<ExtField> empty_e;
+        for (auto [nr, km, ri] : std::vector<std::tuple<size_t, size_t, uint32_t>>{
+                 {1, size_t(1ULL << 62), 8U},
+                 {1, size_t(1ULL << 32), 2U},
+                 {size_t(1ULL << 54), 1024, 8U}}) {
+            bool threw_f = false, threw_e = false;
+            try {
+                rs_encode_rows_fp(empty_f, nr, km, ri, empty_f, /*prefer_cuda=*/true);
+            } catch (const std::invalid_argument&) {
+                threw_f = true;
+            }
+            try {
+                rs_encode_rows_ext(empty_e, nr, km, ri, empty_e, /*prefer_cuda=*/true);
+            } catch (const std::invalid_argument&) {
+                threw_e = true;
+            }
+            ARCHZKP_CHECK(threw_f && threw_e);
+        }
+    }
+    std::cout << "[PASS] CUDA == CPU bit-exact 8-coset RS row encoding parity (+ H-2 overflow checks)\n";
 
     // 5. H100 28-bit PoW grinding benchmark (< 15 ms target!)
     {

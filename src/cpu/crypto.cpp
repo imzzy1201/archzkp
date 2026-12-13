@@ -144,8 +144,8 @@ uint64_t cpu_grind_pow(const Digest256& pow_seed, uint32_t pow_bits) {
     if (pow_bits == 0U) {
         return 0ULL;
     }
-    if (pow_bits > 64U) {
-        throw std::invalid_argument("grind_pow: pow_bits must be <= 64");
+    if (pow_bits > 32U) {
+        throw std::invalid_argument("grind_pow: pow_bits must be <= 32");
     }
 
     uint64_t seed_words[4];
@@ -157,13 +157,12 @@ uint64_t cpu_grind_pow(const Digest256& pow_seed, uint32_t pow_bits) {
     std::atomic<uint64_t> winner{UINT64_MAX};
 
 #if defined(_OPENMP)
-    const int nthreads = omp_get_max_threads();
 #pragma omp parallel
     {
         const int tid = omp_get_thread_num();
+        const int nthreads = omp_get_num_threads();
         uint64_t nonce = static_cast<uint64_t>(tid);
         const uint64_t stride = static_cast<uint64_t>(nthreads);
-        uint32_t local_iter = 0;
         while (!found.load(std::memory_order_relaxed)) {
             const uint64_t top64 = pow_eval_top64(seed_words, nonce);
             if (check_top64_pow(top64, pow_bits)) {
@@ -172,11 +171,10 @@ uint64_t cpu_grind_pow(const Digest256& pow_seed, uint32_t pow_bits) {
                 found.store(true, std::memory_order_relaxed);
                 break;
             }
-            nonce += stride;
-            ++local_iter;
-            if ((local_iter & 0x3FFU) == 0U && found.load(std::memory_order_relaxed)) {
+            if (nonce > UINT64_MAX - stride) {
                 break;
             }
+            nonce += stride;
         }
     }
 #else
@@ -186,8 +184,14 @@ uint64_t cpu_grind_pow(const Digest256& pow_seed, uint32_t pow_bits) {
             found.store(true, std::memory_order_relaxed);
             break;
         }
+        if (nonce == UINT64_MAX) {
+            break;
+        }
     }
 #endif
+    if (!found.load(std::memory_order_relaxed)) {
+        throw std::runtime_error("cpu_grind_pow: 64-bit nonce space exhausted without solution");
+    }
     return winner.load(std::memory_order_relaxed);
 }
 
@@ -768,8 +772,8 @@ void Transcript::absorb_pow_nonce(std::string_view label, uint32_t pow_bits, uin
 }
 
 uint64_t Transcript::grind_pow(std::string_view label, uint32_t pow_bits, bool prefer_cuda) {
-    if (pow_bits > 64U) {
-        throw std::invalid_argument("Transcript::grind_pow: pow_bits must be <= 64");
+    if (pow_bits > 32U) {
+        throw std::invalid_argument("Transcript::grind_pow: pow_bits must be <= 32");
     }
     const Digest256 pow_seed = derive_pow_seed(label, pow_bits);
     uint64_t nonce = 0ULL;
@@ -790,8 +794,15 @@ uint64_t Transcript::grind_pow(std::string_view label, uint32_t pow_bits, bool p
 }
 
 bool Transcript::verify_pow(std::string_view label, uint32_t pow_bits, uint64_t nonce) {
-    if (pow_bits > 64U) {
+    if (pow_bits > 32U) {
         return false;
+    }
+    if (pow_bits == 0U) {
+        if (nonce != 0ULL) {
+            return false;
+        }
+        absorb_pow_nonce(label, 0U, 0ULL);
+        return true;
     }
     const Digest256 pow_seed = derive_pow_seed(label, pow_bits);
     uint8_t msg[40];

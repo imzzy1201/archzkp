@@ -15,6 +15,25 @@ inline void check_cuda(cudaError_t err, const char* what) {
     }
 }
 
+template <typename T>
+struct DeviceBuf {
+    T* ptr = nullptr;
+
+    DeviceBuf() noexcept = default;
+    explicit DeviceBuf(size_t count, const char* what) {
+        if (count > 0) {
+            check_cuda(cudaMalloc(&ptr, count * sizeof(T)), what);
+        }
+    }
+    ~DeviceBuf() noexcept {
+        if (ptr != nullptr) {
+            (void)cudaFree(ptr);
+        }
+    }
+    DeviceBuf(const DeviceBuf&) = delete;
+    DeviceBuf& operator=(const DeviceBuf&) = delete;
+};
+
 __device__ __constant__ uint64_t d_BLAKE2B_IV[8] = {
     0x6a09e667f3bcc908ULL, 0xbb67ae8584caa73bULL,
     0x3c6ef372fe94f82bULL, 0xa54ff53a5f1d36f1ULL,
@@ -261,20 +280,25 @@ inline uint64_t host_load_u64_le(const uint8_t* p) noexcept {
 void cuda_build_merkle_tree_from_leaves(std::span<const Digest256> leaves,
                                         std::vector<Digest256>& tree_nodes_out) {
     const size_t n = leaves.size();
+    if (n == 0 || !is_pow2_u64(static_cast<uint64_t>(n))) {
+        throw std::invalid_argument("cuda_build_merkle_tree_from_leaves: leaves.size() must be a power of 2");
+    }
     tree_nodes_out.resize(2 * n);
     tree_nodes_out[0] = Digest256{};
     std::memcpy(tree_nodes_out.data() + n, leaves.data(), n * sizeof(Digest256));
+    if (n == 1) {
+        return;
+    }
 
-    uint8_t* d_tree = nullptr;
     const size_t total_bytes = 2 * n * sizeof(Digest256);
-    check_cuda(cudaMalloc(&d_tree, total_bytes), "cudaMalloc d_tree");
-    check_cuda(cudaMemcpy(d_tree + n * 32, leaves.data(), n * 32, cudaMemcpyHostToDevice),
+    DeviceBuf<uint8_t> d_tree(total_bytes, "cudaMalloc d_tree");
+    check_cuda(cudaMemcpy(d_tree.ptr + n * 32, leaves.data(), n * 32, cudaMemcpyHostToDevice),
                "cudaMemcpy leaves H2D");
 
     constexpr int kBlock = 256;
     for (size_t level = n >> 1; level >= 1; level >>= 1) {
         const int grid = static_cast<int>((level + kBlock - 1) / kBlock);
-        merkle_level_kernel<<<grid, kBlock>>>(d_tree, level);
+        merkle_level_kernel<<<grid, kBlock>>>(d_tree.ptr, level);
         check_cuda(cudaGetLastError(), "merkle_level_kernel launch");
         if (level == 1) {
             break;
@@ -283,17 +307,16 @@ void cuda_build_merkle_tree_from_leaves(std::span<const Digest256> leaves,
     check_cuda(cudaDeviceSynchronize(), "merkle_level_kernel sync");
 
     // Copy internal nodes [1 .. n-1] back to host (leaves [n .. 2n-1] are already populated)
-    check_cuda(cudaMemcpy(tree_nodes_out.data() + 1, d_tree + 32, (n - 1) * 32, cudaMemcpyDeviceToHost),
+    check_cuda(cudaMemcpy(tree_nodes_out.data() + 1, d_tree.ptr + 32, (n - 1) * 32, cudaMemcpyDeviceToHost),
                "cudaMemcpy internal nodes D2H");
-    cudaFree(d_tree);
 }
 
 uint64_t cuda_grind_pow(const Digest256& pow_seed, uint32_t pow_bits) {
     if (pow_bits == 0U) {
         return 0ULL;
     }
-    if (pow_bits > 64U) {
-        throw std::invalid_argument("cuda_grind_pow: pow_bits must be <= 64");
+    if (pow_bits > 32U) {
+        throw std::invalid_argument("cuda_grind_pow: pow_bits must be <= 32");
     }
 
     const uint64_t s0 = host_load_u64_le(pow_seed.data() + 0);
@@ -301,10 +324,8 @@ uint64_t cuda_grind_pow(const Digest256& pow_seed, uint32_t pow_bits) {
     const uint64_t s2 = host_load_u64_le(pow_seed.data() + 16);
     const uint64_t s3 = host_load_u64_le(pow_seed.data() + 24);
 
-    int* d_found = nullptr;
-    unsigned long long* d_winner = nullptr;
-    check_cuda(cudaMalloc(&d_found, sizeof(int)), "cudaMalloc d_found");
-    check_cuda(cudaMalloc(&d_winner, sizeof(unsigned long long)), "cudaMalloc d_winner");
+    DeviceBuf<int> d_found(1, "cudaMalloc d_found");
+    DeviceBuf<unsigned long long> d_winner(1, "cudaMalloc d_winner");
 
     constexpr int kGrid = 2048;
     constexpr int kBlock = 256;
@@ -316,26 +337,28 @@ uint64_t cuda_grind_pow(const Digest256& pow_seed, uint32_t pow_bits) {
     unsigned long long h_winner = ~0ULL;
 
     while (!h_found) {
-        check_cuda(cudaMemset(d_found, 0, sizeof(int)), "cudaMemset d_found");
+        check_cuda(cudaMemset(d_found.ptr, 0, sizeof(int)), "cudaMemset d_found");
         h_winner = ~0ULL;
-        check_cuda(cudaMemcpy(d_winner, &h_winner, sizeof(unsigned long long), cudaMemcpyHostToDevice),
+        check_cuda(cudaMemcpy(d_winner.ptr, &h_winner, sizeof(unsigned long long), cudaMemcpyHostToDevice),
                    "cudaMemcpy d_winner init");
 
-        pow_grind_kernel<<<kGrid, kBlock>>>(s0, s1, s2, s3, pow_bits, base_nonce, kIters, d_found, d_winner);
+        pow_grind_kernel<<<kGrid, kBlock>>>(
+            s0, s1, s2, s3, pow_bits, base_nonce, kIters, d_found.ptr, d_winner.ptr);
         check_cuda(cudaGetLastError(), "pow_grind_kernel launch");
         check_cuda(cudaDeviceSynchronize(), "pow_grind_kernel sync");
 
-        check_cuda(cudaMemcpy(&h_found, d_found, sizeof(int), cudaMemcpyDeviceToHost), "D2H d_found");
+        check_cuda(cudaMemcpy(&h_found, d_found.ptr, sizeof(int), cudaMemcpyDeviceToHost), "D2H d_found");
         if (h_found) {
-            check_cuda(cudaMemcpy(&h_winner, d_winner, sizeof(unsigned long long), cudaMemcpyDeviceToHost),
+            check_cuda(cudaMemcpy(&h_winner, d_winner.ptr, sizeof(unsigned long long), cudaMemcpyDeviceToHost),
                        "D2H d_winner");
             break;
+        }
+        if (base_nonce > UINT64_MAX - batch_size) {
+            throw std::runtime_error("cuda_grind_pow: 64-bit nonce space exhausted without solution");
         }
         base_nonce += batch_size;
     }
 
-    cudaFree(d_found);
-    cudaFree(d_winner);
     return static_cast<uint64_t>(h_winner);
 }
 

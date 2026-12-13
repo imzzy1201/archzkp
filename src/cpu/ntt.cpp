@@ -223,18 +223,23 @@ void cpu_rs_encode_rows_impl(std::span<const T> coeffs_row_major,
                              size_t k_msg,
                              uint32_t rate_inv,
                              std::span<T> codewords_row_major_out) {
-    if (!is_pow2_u64(static_cast<uint64_t>(k_msg)) || !is_pow2_u64(static_cast<uint64_t>(rate_inv))) {
+    if (k_msg == 0 || rate_inv == 0 ||
+        !is_pow2_u64(static_cast<uint64_t>(k_msg)) ||
+        !is_pow2_u64(static_cast<uint64_t>(rate_inv))) {
         throw std::invalid_argument("rs_encode_rows: k_msg and rate_inv must be powers of 2");
     }
-    const uint64_t n_code_u64 = static_cast<uint64_t>(k_msg) * static_cast<uint64_t>(rate_inv);
-    if (n_code_u64 > (1ULL << GOLDILOCKS_TWO_ADICITY)) {
+    constexpr uint64_t kMaxDomain = 1ULL << GOLDILOCKS_TWO_ADICITY;
+    const uint64_t k_msg_u64 = static_cast<uint64_t>(k_msg);
+    const uint64_t rate_u64 = static_cast<uint64_t>(rate_inv);
+    if (k_msg_u64 > kMaxDomain || rate_u64 > (kMaxDomain / k_msg_u64)) {
         throw std::invalid_argument("rs_encode_rows: k_msg * rate_inv exceeds 2^32");
     }
+    const uint64_t n_code_u64 = k_msg_u64 * rate_u64;
     const size_t n_code = static_cast<size_t>(n_code_u64);
-    if (coeffs_row_major.size() != num_rows * k_msg) {
+    if (coeffs_row_major.size() % k_msg != 0 || coeffs_row_major.size() / k_msg != num_rows) {
         throw std::invalid_argument("rs_encode_rows: coeffs_row_major size mismatch");
     }
-    if (codewords_row_major_out.size() != num_rows * n_code) {
+    if (codewords_row_major_out.size() % n_code != 0 || codewords_row_major_out.size() / n_code != num_rows) {
         throw std::invalid_argument("rs_encode_rows: codewords_row_major_out size mismatch");
     }
     if (num_rows == 0) {
