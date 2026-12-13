@@ -31,7 +31,7 @@ Under a shared public tokenizer, container tier (`1B` or `8B`), realized padded 
 
 ## 3. Milestone Tracker (`M0` $\to$ `M6`)
 
-- [ ] **`M0`**: CMake (C++20 + CUDA `sm_90a` + OpenMP), Goldilocks $\mathbb{F}_P[v]/(v^3-2)$ (`dot3` 130-bit delayed reduction), SIMD/CUDA BLAKE2b + PoW grinder, and 8-coset shift-twiddle Four-Step NTT.
+- [x] **`M0`**: CMake (C++20 + CUDA `sm_90a` + OpenMP), Goldilocks $\mathbb{F}_P[v]/(v^3-2)$ (`dot3` 130-bit delayed reduction), SIMD/CUDA BLAKE2b + PoW grinder (`7.8 ms` median 28b on H100), and 8-coset shift-twiddle Four-Step NTT (`97.3 ms` for $2^{26}$ points on H100).
 - [ ] **`M1`**: Offline HF `.safetensors` compiler, CPU/CUDA `Q12.12` Tile-Bus VM, `3×3` `u8/s8` PTX `IMMA` frontend, and bit-exact parity gate against `archzkp-toy`.
 - [ ] **`M2`**: Ultra-flat Joint Master Trees, 32B PRF seed vault, `Cap-Layer` Merkle paths, periodic `mask row` (`x mod n_zk`), `BAT-sigma` batcher, and 3-round $16\times$ Recursive `Fold + Code-Switch` PCS (`ca` & `d3`).
 - [ ] **`M3`**: Delayed-extension Gruen `ZeroCheck` ($h(1)$ omission, lazy broadcast), ZK-masked `LogUp-GKR` + `LogUp*`, 2-axis `AuthFold`, and 6-column degree-3 `SatRoundShift12` over `T_u16`.

@@ -13,7 +13,7 @@ Record repository maintenance, architectural decisions, C++20/CUDA implementatio
 
 ## Date Index
 
-- [2026-12-13](2026-12-13.md): Initialized `archzkp` C++20/CUDA H100 production repo, committed M0 shared foundation & SHA-256-pinned public LUTs (`T_u16`, `T_fn`, `T_norm_scale`), added 8-GPU quota Slurm CI scripts, and launched Wave 1 workers.
+- [2026-12-13](2026-12-13.md): Completed M0 on H100 (`F_P[v]/(v^3-2)` `dot3`, RFC 7693 BLAKE2b/Merkle, 28b PoW `7.82 ms` median, 8-coset Four-Step CUDA NTT `97.3 ms` @ `2^26`, SHA-256-verified LUTs & 8-GPU Slurm CI); Wave 1 M1–M3 active.
 
 ## Template for a New Date
 
