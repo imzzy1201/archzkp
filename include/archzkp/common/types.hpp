@@ -14,6 +14,15 @@
 #define ARCHZKP_FORCE_INLINE inline
 #endif
 
+// Release-safe assertion macro (never stripped by -DNDEBUG)
+#define ARCHZKP_CHECK(cond)                                                                      \
+    do {                                                                                         \
+        if (!(cond)) {                                                                           \
+            throw std::runtime_error(std::string("ARCHZKP_CHECK failed: ") + #cond + " at " +   \
+                                     __FILE__ + ":" + std::to_string(__LINE__));                 \
+        }                                                                                        \
+    } while (0)
+
 namespace archzkp {
 
 // Goldilocks prime: P = 2^64 - 2^32 + 1 = 0xFFFFFFFF00000001
