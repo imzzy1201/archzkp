@@ -13,7 +13,7 @@ Record repository maintenance, architectural decisions, C++20/CUDA implementatio
 
 ## Date Index
 
-- [2026-12-13](2026-12-13.md): Built M0–M4 on H100 (`7.8ms` PoW, `97.3ms` `2^26` NTT, `111.1 tok/s` `IMMA`, `1.00x` G8, `0.52 GiB` PCS, `1.24 MiB` setup, `0.97 MiB` link), passed M0/M1 re-audits, remediated M2–M4 audits, M5–M6 active.
+- [2026-12-13](2026-12-13.md): Built & independently audited M0–M4 to `PASS` (`7.8ms` PoW, `97.3ms` `2^26` NTT, `111.1 tok/s` `IMMA`, `1.00x` G8, `0.52 GiB` PCS, `1.24 MiB` setup, `0.97 MiB` link); M5–M6 benchmarks & red-team audit active.
 
 ## Template for a New Date
 
