@@ -44,11 +44,11 @@ inline uint64_t product_shape(std::span<const uint32_t> shape) {
 }
 
 inline std::vector<uint32_t> gkr_layer_shape(uint32_t k) {
-    ARCHZKP_CHECK(k <= 40U);
+    ARCHZKP_CHECK(k <= 46U);
     if (k <= 30U) {
         return {1U << k};
     }
-    return {1U << 16U, 1U << (k - 16U)};
+    return {1U << 23U, 1U << (k - 23U)};
 }
 
 // Compact bit extraction: given `x` and `mask`, pack the bits of `x` at positions where `mask` is 1.
@@ -892,7 +892,7 @@ ZeroCheckProof ZeroCheckProof::deserialize(BinaryReader& r,
                                            uint32_t degree,
                                            uint32_t priv_degree,
                                            uint32_t num_end_values) {
-    if (num_vars > 40U || degree < 1U || degree > 3U || priv_degree > 3U || num_end_values > 1024U) {
+    if (num_vars > 48U || degree < 1U || degree > 3U || priv_degree > 3U || num_end_values > 1024U) {
         throw std::invalid_argument("ZeroCheckProof::deserialize parameter out of bounds");
     }
     ZeroCheckProof p;
@@ -2008,7 +2008,7 @@ GkrTreeProof prove_single_gkr_tree(std::string_view prefix,
         LinearForm start_k = c_p_cur;
         start_k.add_scaled(c_q_cur, lam_k);
 
-        ARCHZKP_CHECK(k <= 40U);
+        ARCHZKP_CHECK(k <= 46U);
         const size_t half = size_t(1) << k;
         const auto& pc = layers_p[k + 1U];
         const auto& qc = layers_q[k + 1U];
@@ -2214,7 +2214,7 @@ void verify_single_gkr_tree(std::string_view prefix,
         LinearForm start_k = c_p_cur;
         start_k.add_scaled(c_q_cur, lam_k);
 
-        ARCHZKP_CHECK(k <= 40U);
+        ARCHZKP_CHECK(k <= 46U);
         const auto shp = gkr_layer_shape(k);
         std::array<PcsColRef, 4> vcols;
         for (int c = 0; c < 4; ++c) {

@@ -1032,9 +1032,23 @@ std::vector<uint8_t> read_vault_file_strict_0600(const std::string& path) {
     return out;
 }
 
+void verify_vault_dir_strict_0700(const std::string& dir_path) {
+    struct stat dst {};
+    if (::lstat(dir_path.c_str(), &dst) != 0 || S_ISLNK(dst.st_mode) || !S_ISDIR(dst.st_mode)) {
+        throw std::runtime_error("ModelVault: invalid or symlinked vault directory: " + dir_path);
+    }
+    if ((dst.st_mode & 0077) != 0) {
+        throw std::runtime_error("ModelVault: refusing vault directory with group/world permissions (expected 0700): " +
+                                 dir_path);
+    }
+    if (dst.st_uid != ::geteuid()) {
+        throw std::runtime_error("ModelVault: refusing vault directory not owned by current user: " + dir_path);
+    }
+}
+
 class ScopedFileLock {
 public:
-    explicit ScopedFileLock(const std::string& lock_path) {
+    explicit ScopedFileLock(const std::string& lock_path, bool shared = false) {
         fd_ = ::open(lock_path.c_str(), O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (fd_ < 0) {
             throw std::runtime_error("ModelVault: failed to securely open lock file: " + lock_path);
@@ -1045,7 +1059,19 @@ public:
             fd_ = -1;
             throw std::runtime_error("ModelVault: lock file is not a regular file: " + lock_path);
         }
-        if (::flock(fd_, LOCK_EX | LOCK_NB) != 0) {
+        if ((st.st_mode & 0077) != 0) {
+            ::close(fd_);
+            fd_ = -1;
+            throw std::runtime_error("ModelVault: refusing lock file with group/world permissions (expected 0600): " +
+                                     lock_path);
+        }
+        if (st.st_uid != ::geteuid()) {
+            ::close(fd_);
+            fd_ = -1;
+            throw std::runtime_error("ModelVault: refusing lock file not owned by current user: " + lock_path);
+        }
+        const int op = (shared ? LOCK_SH : LOCK_EX) | LOCK_NB;
+        if (::flock(fd_, op) != 0) {
             ::close(fd_);
             fd_ = -1;
             throw std::runtime_error("ModelVault: concurrent vault access locked: " + lock_path);
@@ -1064,6 +1090,8 @@ private:
     int fd_ = -1;
 };
 #else
+void verify_vault_dir_strict_0700(const std::string&) {}
+
 void atomic_write_file_0600(const std::string& dir_path,
                             const std::string& filename,
                             std::span<const uint8_t> data) {
@@ -1085,9 +1113,17 @@ std::vector<uint8_t> read_vault_file_strict_0600(const std::string& path) {
 
 class ScopedFileLock {
 public:
-    explicit ScopedFileLock(const std::string&) {}
+    explicit ScopedFileLock(const std::string&, bool = false) {}
 };
 #endif
+
+inline bool ct_eq_32(const Digest256& a, const Digest256& b) noexcept {
+    uint8_t diff = 0U;
+    for (size_t i = 0; i < 32; ++i) {
+        diff |= static_cast<uint8_t>(a[i] ^ b[i]);
+    }
+    return diff == 0U;
+}
 
 Digest256 compute_vault_header_mac(const Seed256& prf_seed, std::span<const uint8_t> body) {
     static constexpr uint8_t kTag[14] = {'A', 'Z', 'K', 'P', '_', 'V', 'L', 'T', '_', 'H', 'M', 'A', 'C', '1'};
@@ -1136,7 +1172,7 @@ void decode_quota_payload(const Seed256& prf_seed,
     max_out = r.read_u64_le();
     root_out = read_digest(r);
     const Digest256 got_mac = read_digest(r);
-    if (got_mac != expected_mac) {
+    if (!ct_eq_32(got_mac, expected_mac)) {
         throw std::runtime_error("ModelVault: quota_state.bin keyed MAC mismatch");
     }
 }
@@ -2643,7 +2679,8 @@ uint32_t ProverPcsSession::alloc_mask_slots(size_t count) {
         throw std::runtime_error("Cannot allocate scalar mask slots without a periodic-mask tree");
     }
     const uint64_t cap = max_mask_slots();
-    if (static_cast<uint64_t>(next_mask_slot_) + static_cast<uint64_t>(count) > cap) {
+    if (static_cast<uint64_t>(next_mask_slot_) > cap ||
+        static_cast<uint64_t>(count) > cap - static_cast<uint64_t>(next_mask_slot_)) {
         throw std::runtime_error("Periodic scalar mask bank capacity exceeded (need larger periodic_mask_n_zk)");
     }
     const uint32_t base = next_mask_slot_;
@@ -3162,7 +3199,8 @@ uint32_t VerifierPcsSession::alloc_mask_slots(size_t count) {
         throw std::runtime_error("Verifier: cannot allocate scalar mask slots without periodic-mask tree");
     }
     const uint64_t cap = max_mask_slots();
-    if (static_cast<uint64_t>(next_mask_slot_) + static_cast<uint64_t>(count) > cap) {
+    if (static_cast<uint64_t>(next_mask_slot_) > cap ||
+        static_cast<uint64_t>(count) > cap - static_cast<uint64_t>(next_mask_slot_)) {
         throw std::runtime_error("Verifier: periodic scalar mask bank capacity exceeded");
     }
     const uint32_t base = next_mask_slot_;
@@ -3728,16 +3766,16 @@ void ModelVault::create(const ModelVaultHeader& header) const {
     const std::filesystem::path dir(dir_path_);
     const std::filesystem::path hdr_path = dir / "vault_header.bin";
     const std::filesystem::path quota_path = dir / "quota_state.bin";
-    if (std::filesystem::exists(hdr_path) || std::filesystem::exists(quota_path)) {
-        throw std::runtime_error("ModelVault already initialized at " + dir_path_ +
-                                 "; refusing to overwrite or reset query quota");
-    }
 
 #if !defined(_WIN32)
+    // Check lstat on vault_dir BEFORE touching any child path (blocks symlink traversal on pre-existing dir_path_)
     struct stat dst {};
     if (::lstat(dir_path_.c_str(), &dst) == 0) {
         if (S_ISLNK(dst.st_mode) || !S_ISDIR(dst.st_mode)) {
             throw std::runtime_error("ModelVault: refusing symlink or non-directory vault path: " + dir_path_);
+        }
+        if (dst.st_uid != ::geteuid()) {
+            throw std::runtime_error("ModelVault: refusing vault directory not owned by current user: " + dir_path_);
         }
         if (::chmod(dir_path_.c_str(), 0700) != 0) {
             throw std::runtime_error("ModelVault: chmod 0700 failed: " + dir_path_);
@@ -3746,15 +3784,31 @@ void ModelVault::create(const ModelVaultHeader& header) const {
         if (::mkdir(dir_path_.c_str(), 0700) != 0 && errno != EEXIST) {
             throw std::runtime_error("ModelVault: mkdir 0700 failed: " + dir_path_);
         }
+        verify_vault_dir_strict_0700(dir_path_);
+    }
+    struct stat fst {};
+    if (::lstat(hdr_path.c_str(), &fst) == 0 || ::lstat(quota_path.c_str(), &fst) == 0) {
+        throw std::runtime_error("ModelVault already initialized at " + dir_path_ +
+                                 "; refusing to overwrite or reset query quota");
     }
 #else
+    if (std::filesystem::exists(hdr_path) || std::filesystem::exists(quota_path)) {
+        throw std::runtime_error("ModelVault already initialized at " + dir_path_ +
+                                 "; refusing to overwrite or reset query quota");
+    }
     std::filesystem::create_directories(dir);
 #endif
 
     ScopedFileLock lock(dir_path_ + "/.vault.lock");
+#if !defined(_WIN32)
+    if (::lstat(hdr_path.c_str(), &fst) == 0 || ::lstat(quota_path.c_str(), &fst) == 0) {
+        throw std::runtime_error("ModelVault already initialized (under lock): " + dir_path_);
+    }
+#else
     if (std::filesystem::exists(hdr_path) || std::filesystem::exists(quota_path)) {
         throw std::runtime_error("ModelVault already initialized (under lock): " + dir_path_);
     }
+#endif
 
     BinaryWriter hw;
     hw.write_fixed_magic(kVaultHdrMagic);
@@ -3776,14 +3830,11 @@ void ModelVault::create(const ModelVaultHeader& header) const {
     atomic_write_file_0600(dir_path_, "quota_state.bin", q_payload);
 }
 
-ModelVaultHeader ModelVault::load() const {
-#if !defined(_WIN32)
-    struct stat dst {};
-    if (::lstat(dir_path_.c_str(), &dst) != 0 || S_ISLNK(dst.st_mode) || !S_ISDIR(dst.st_mode)) {
-        throw std::runtime_error("ModelVault: invalid or symlinked vault directory: " + dir_path_);
-    }
-#endif
-    const auto h_raw = read_vault_file_strict_0600(dir_path_ + "/vault_header.bin");
+namespace {
+
+ModelVaultHeader load_vault_unlocked(const std::string& dir_path) {
+    verify_vault_dir_strict_0700(dir_path);
+    const auto h_raw = read_vault_file_strict_0600(dir_path + "/vault_header.bin");
     if (h_raw.size() < 40) {
         throw std::runtime_error("ModelVault: truncated vault_header.bin");
     }
@@ -3808,27 +3859,36 @@ ModelVaultHeader ModelVault::load() const {
     hdr.cap_nodes.resize(size_t(1) << hdr.cap_depth);
     for (auto& d : hdr.cap_nodes) d = read_digest(r);
     const Digest256 got_mac = read_digest(r);
-    if (!r.eof() || got_mac != expected_mac) {
+    if (!r.eof() || !ct_eq_32(got_mac, expected_mac)) {
         throw std::runtime_error("ModelVault: vault_header.bin keyed MAC mismatch");
     }
     if (!verify_cap_root(hdr.root, hdr.cap_nodes)) {
         throw std::runtime_error("ModelVault: stored cap_nodes do not match root");
     }
 
-    const auto q_raw = read_vault_file_strict_0600(dir_path_ + "/quota_state.bin");
+    const auto q_raw = read_vault_file_strict_0600(dir_path + "/quota_state.bin");
     uint64_t q_used = 0, q_max = 0;
     Digest256 q_root{};
     decode_quota_payload(hdr.prf_seed, q_raw, q_used, q_max, q_root);
-    if (q_max != hdr.max_queries || q_root != hdr.root || q_used > hdr.max_queries) {
+    if (q_max != hdr.max_queries || !ct_eq_32(q_root, hdr.root) || q_used > hdr.max_queries) {
         throw std::runtime_error("ModelVault: quota_state.bin does not match vault_header.bin");
     }
     hdr.used_queries = q_used;
     return hdr;
 }
 
+}  // namespace
+
+ModelVaultHeader ModelVault::load() const {
+    verify_vault_dir_strict_0700(dir_path_);
+    ScopedFileLock lock(dir_path_ + "/.vault.lock", /*shared=*/true);
+    return load_vault_unlocked(dir_path_);
+}
+
 uint64_t ModelVault::consume_query_quota() const {
-    ScopedFileLock lock(dir_path_ + "/.vault.lock");
-    const ModelVaultHeader hdr = load();
+    verify_vault_dir_strict_0700(dir_path_);
+    ScopedFileLock lock(dir_path_ + "/.vault.lock", /*shared=*/false);
+    const ModelVaultHeader hdr = load_vault_unlocked(dir_path_);
     if (hdr.max_queries == 0ULL) {
         throw QuotaExhaustedError("ModelVault is permanently sealed (max_queries == 0; C_{M,0} cannot serve online queries)");
     }

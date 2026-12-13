@@ -11,6 +11,10 @@
 #include <string>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
+
 #if defined(_OPENMP)
 #include <omp.h>
 #endif
@@ -453,9 +457,10 @@ void run_symbolic_manifest_audit() {
                 count_tree_rs_domains(plan.tree2_layout, rp) +
                 count_tree_rs_domains(plan.tree3_layout, rp);
             const double rho = 1.0 / static_cast<double>(rp.rs_rate_inv);
-            const double delta = (reg == SecurityRegime::CA_D2) ? ((1.0 - rho) / 2.0) : ((1.0 - rho) / 3.0);
+            const double delta_cont = (reg == SecurityRegime::CA_D2) ? ((1.0 - rho) / 2.0) : ((1.0 - rho) / 3.0);
+            const double delta_disc = delta_cont - (1.0 / 4096.0);
             const double eff_bits =
-                static_cast<double>(rp.q_pcs) * (-std::log2(1.0 - delta)) +
+                static_cast<double>(rp.q_pcs) * (-std::log2(1.0 - delta_disc)) +
                 static_cast<double>(rp.pow_bits) -
                 std::log2(static_cast<double>(total_domains));
             ARCHZKP_CHECK(eff_bits >= 128.0);
@@ -483,6 +488,45 @@ void run_symbolic_manifest_audit() {
             }
         }
     }
+    // Exhaustive T in [2 .. T_max] OnlinePoolPlan::build + mask-slot + discrete >= 128b sweep across ALL 4 tiers!
+    uint32_t max_domains_seen = 0U;
+    double min_disc_bits_seen = 1e9;
+    for (const char* tid : {"TINY", "SMALL", "1B", "8B"}) {
+        const auto tier = TierConfig::get(tid);
+        const uint32_t v_tok = (tier.D == 128U) ? 151936U : ((tier.tier_id == "TINY") ? 100U : 512U);
+        const auto tok_dims = TokenizerDims::from_v_tok(v_tok, tier.D);
+        const uint64_t rep_open = static_cast<uint64_t>(tier.Q_rep_default) + 1ULL;
+        for (uint32_t T = 2U; T <= tier.T_max; T <<= 1U) {
+            const uint32_t r_len = 1U;
+            const uint32_t p_len = T - r_len;
+            const auto sdims = SessionDims::compute(p_len, r_len, tier.T_max);
+            ARCHZKP_CHECK(sdims.T == T);
+            for (const auto reg : {SecurityRegime::CA_D2, SecurityRegime::STRICT_D3}) {
+                const auto rp = RegimeParams::make_production(reg, 28U);
+                const auto plan = OnlinePoolPlan::build(tier, tok_dims, sdims, rep_open, rp);
+                ARCHZKP_CHECK(plan.tree1_layout.n_code <= (1ULL << 31));
+                ARCHZKP_CHECK(plan.required_mask_slots <= plan.tree1_layout.max_usable_mask_slots(rp.q_pcs));
+                const uint32_t dom =
+                    count_tree_rs_domains(plan.tree0_layout, rp) +
+                    count_tree_rs_domains(plan.tree1_layout, rp) +
+                    count_tree_rs_domains(plan.tree2_layout, rp) +
+                    count_tree_rs_domains(plan.tree3_layout, rp);
+                if (dom > max_domains_seen) max_domains_seen = dom;
+                const double rho = 1.0 / static_cast<double>(rp.rs_rate_inv);
+                const double delta_disc =
+                    ((reg == SecurityRegime::CA_D2) ? ((1.0 - rho) / 2.0) : ((1.0 - rho) / 3.0)) - (1.0 / 4096.0);
+                const double bits =
+                    static_cast<double>(rp.q_pcs) * (-std::log2(1.0 - delta_disc)) +
+                    static_cast<double>(rp.pow_bits) - std::log2(static_cast<double>(dom));
+                if (bits < min_disc_bits_seen) min_disc_bits_seen = bits;
+                ARCHZKP_CHECK(bits >= 128.0);
+            }
+            if (T == tier.T_max) break;
+        }
+    }
+    std::cout << "[PASS] Exhaustive T=2..T_max sweep across TINY/SMALL/1B/8B (up to T=262144): max_domains="
+              << max_domains_seen << ", min_discrete_soundness=" << std::setprecision(2) << min_disc_bits_seen
+              << "b >= 128.00b!\n";
     std::cout << "[PASS] Symbolic manifest audit: 1B (T=16..1024) & 8B (T=16..2048) >= 128.0b soundness & size targets!\n";
 }
 
@@ -687,9 +731,16 @@ int main(int argc, char** argv) {
         run_symbolic_manifest_audit();
 
         if (run_1b || run_8b) {
+            const uint64_t pid =
+#if !defined(_WIN32)
+                static_cast<uint64_t>(::getpid());
+#else
+                0ULL;
+#endif
             const fs::path tmp_root = fs::temp_directory_path() /
-                                      ("archzkp_test_m6_" + std::to_string(
-                                          std::chrono::steady_clock::now().time_since_epoch().count()));
+                                      ("archzkp_test_m6_" + std::to_string(pid) + "_" +
+                                       std::to_string(
+                                           std::chrono::steady_clock::now().time_since_epoch().count()));
             fs::create_directories(tmp_root);
             if (run_1b) {
                 run_live_tier_benchmark("1B", q06_model, q06_tok, run_families, tmp_root);

@@ -10,6 +10,10 @@
 #include <string>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
+
 namespace {
 
 using namespace archzkp;
@@ -767,9 +771,16 @@ void test_small_tier_e2e(const fs::path& tmp_root) {
 
 int main() {
     try {
+        const uint64_t pid =
+#if !defined(_WIN32)
+            static_cast<uint64_t>(::getpid());
+#else
+            0ULL;
+#endif
         const fs::path tmp_root = fs::temp_directory_path() /
-                                  ("archzkp_test_m5_" + std::to_string(
-                                      std::chrono::steady_clock::now().time_since_epoch().count()));
+                                  ("archzkp_test_m5_" + std::to_string(pid) + "_" +
+                                   std::to_string(
+                                       std::chrono::steady_clock::now().time_since_epoch().count()));
         fs::create_directories(tmp_root);
 
 #if defined(ARCHZKP_CUDA_ENABLED)

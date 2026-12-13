@@ -76,13 +76,24 @@ std::vector<uint32_t> parse_id_list(const std::string& raw) {
 }
 
 std::string json_escape(const std::string& s) {
+    static constexpr char kHex[] = "0123456789abcdef";
     std::string out;
     out.reserve(s.size() + 8);
-    for (char c : s) {
-        if (c == '\\') out += "\\\\";
-        else if (c == '"') out += "\\\"";
-        else if (c == '\n') out += "\\n";
-        else out.push_back(c);
+    for (unsigned char uc : s) {
+        if (uc == '\\') out += "\\\\";
+        else if (uc == '"') out += "\\\"";
+        else if (uc == '\b') out += "\\b";
+        else if (uc == '\f') out += "\\f";
+        else if (uc == '\n') out += "\\n";
+        else if (uc == '\r') out += "\\r";
+        else if (uc == '\t') out += "\\t";
+        else if (uc < 0x20U) {
+            out += "\\u00";
+            out.push_back(kHex[(uc >> 4U) & 0x0FU]);
+            out.push_back(kHex[uc & 0x0FU]);
+        } else {
+            out.push_back(static_cast<char>(uc));
+        }
     }
     return out;
 }

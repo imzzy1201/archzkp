@@ -169,6 +169,12 @@ int main(int argc, char** argv) {
         auto make_regime = [&](const archzkp::PublicStaticCommitment& cm) {
             const archzkp::SecurityRegime reg_enum =
                 has_regime ? archzkp::parse_regime(regime_str) : cm.regime;
+            if (!fast_test && !has_pow_bits && cm.pow_bits < 24U) {
+                throw std::runtime_error(
+                    "archzkp_verify: commitment uses reduced pow_bits < 24 (" +
+                    std::to_string(cm.pow_bits) +
+                    "); pass --pow-bits <N> or --fast-test explicitly to accept non-default PoW");
+            }
             const uint32_t eff_pow = has_pow_bits ? pow_bits : cm.pow_bits;
             return fast_test ? archzkp::RegimeParams::make_fast_test(reg_enum)
                              : archzkp::RegimeParams::make_production(reg_enum, eff_pow);
@@ -196,6 +202,9 @@ int main(int argc, char** argv) {
             const auto t1 = std::chrono::steady_clock::now();
             const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
             std::cout << "[archzkp_verify] mode=setup PASS tier=" << tier.tier_id
+                      << " regime=" << archzkp::regime_to_string(regime.regime)
+                      << " pow_bits=" << regime.pow_bits
+                      << " q_pcs=" << regime.q_pcs
                       << " verify_ms=" << ms
                       << " master_digest=" << archzkp::digest256_to_hex(master_digest) << "\n";
             return 0;
@@ -220,6 +229,9 @@ int main(int argc, char** argv) {
             const auto t1 = std::chrono::steady_clock::now();
             const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
             std::cout << "[archzkp_verify] mode=link PASS tier=" << tier.tier_id
+                      << " regime=" << archzkp::regime_to_string(regime.regime)
+                      << " pow_bits=" << regime.pow_bits
+                      << " q_pcs=" << regime.q_pcs
                       << " verify_ms=" << ms
                       << " replica_digest=" << archzkp::digest256_to_hex(rep_digest) << "\n";
             return 0;
@@ -253,6 +265,9 @@ int main(int argc, char** argv) {
             const size_t sym_bytes = archzkp::compute_symbolic_inference_bytes(
                 tier, tok_dims, sdims, replica_cm.max_openings, regime);
             std::cout << "[archzkp_verify] mode=infer PASS tier=" << tier.tier_id
+                      << " regime=" << archzkp::regime_to_string(regime.regime)
+                      << " pow_bits=" << regime.pow_bits
+                      << " q_pcs=" << regime.q_pcs
                       << " proof_bytes=" << sym_bytes
                       << " verify_ms=" << ms << "\n";
             return 0;
@@ -291,6 +306,9 @@ int main(int argc, char** argv) {
         const auto t1 = std::chrono::steady_clock::now();
         const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         std::cout << "[archzkp_verify] mode=full PASS tier=" << tier.tier_id
+                  << " regime=" << archzkp::regime_to_string(regime.regime)
+                  << " pow_bits=" << regime.pow_bits
+                  << " q_pcs=" << regime.q_pcs
                   << " verify_ms=" << ms
                   << " replica_digest=" << archzkp::digest256_to_hex(rep_digest) << "\n";
         return 0;

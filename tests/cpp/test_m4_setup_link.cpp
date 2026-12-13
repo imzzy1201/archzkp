@@ -10,6 +10,10 @@
 #include <string>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
+
 namespace {
 
 using namespace archzkp;
@@ -324,7 +328,16 @@ StaticModelBundle build_heterogeneous_model(const std::string& tier_id,
 class TempDirGuard {
 public:
     explicit TempDirGuard(const std::string& tag) {
-        const auto base = fs::temp_directory_path() / ("archzkp_m4_" + tag + "_" + std::to_string(counter_++));
+        const uint64_t pid =
+#if !defined(_WIN32)
+            static_cast<uint64_t>(::getpid());
+#else
+            0ULL;
+#endif
+        const uint64_t ts = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+        const auto base = fs::temp_directory_path() /
+                          ("archzkp_m4_" + tag + "_" + std::to_string(pid) + "_" +
+                           std::to_string(ts) + "_" + std::to_string(counter_++));
         fs::remove_all(base);
         fs::create_directories(base);
         path_ = base;

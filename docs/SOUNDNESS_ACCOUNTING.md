@@ -1,8 +1,8 @@
 # `archzkp` 128-Bit Soundness & Zero-Knowledge Accounting
 
 This document gives the exact non-interactive Random Oracle Model (ROM) soundness error ledger and information-theoretic zero-knowledge proof for both OOD-free unique-decoding presets in `archzkp`:
-- **`--regime=ca`** *(default)*: `[BCIKS20]` unique-decoding Correlated Agreement ($\delta = \frac{1-\rho}{2} = \frac{7}{16}$, $q = 126$, $w_{\text{pow}} = 28$).
-- **`--regime=d3`** *(zero-external-theorem)*: `[AHIV17]` / `Ligerito` elementary distance bound ($\delta = \frac{1-\rho}{3} = \frac{7}{24}$, $q = 210$, $w_{\text{pow}} = 28$).
+- **`--regime=ca`** *(default)*: `[BCIKS20]` unique-decoding Correlated Agreement ($\delta = \frac{1-\rho}{2} = \frac{7}{16}$, $q = 127$, $w_{\text{pow}} = 28$).
+- **`--regime=d3`** *(zero-external-theorem)*: `[AHIV17]` / `Ligerito` elementary distance bound ($\delta = \frac{1-\rho}{3} = \frac{7}{24}$, $q = 212$, $w_{\text{pow}} = 28$).
 
 ---
 
@@ -14,7 +14,7 @@ This document gives the exact non-interactive Random Oracle Model (ROM) soundnes
 | Challenge extension field $\mathbb{E}$ | $\mathbb{F}_P[v]/(v^3 - 2)$ | $|\mathbb{E}| = P^3 \approx 2^{192.00} - 3 \cdot 2^{160}$ |
 | Hash / Random Oracle $H$ | RFC 7693 BLAKE2b-256 / 512 | Collision resistance $128$ bits ($2^{-256}$ per pair), 512-bit mod $P$ squeezing bias $< 2^{-448}$ |
 | Reed–Solomon rate $\rho$ | $\rho = 1 / 8$ (`rate_inv = 8`) | Unique-decoding radius $\delta_{\text{UD}} = (1-\rho)/2 = 7/16 = 0.4375$ |
-| Max codeword length $n_{\text{code}}$ | $\le 2^{30}$ (`8B` tier at $T = 2048$) | Strictly within $2^{32}$ Goldilocks radix-2 subgroup |
+| Max codeword length $n_{\text{code}}$ | $\le 2^{31}$ (`8B` tier up to $T = 262{,}144$) | Strictly within $2^{32}$ Goldilocks radix-2 subgroup |
 | Fiat–Shamir PoW grinding | $w_{\text{pow}} = 28$ bits (or $24$) | 64-bit nonce bound to full transcript state before column sampling |
 
 ---
@@ -27,7 +27,7 @@ For any Joint Master Tree with $M$ rows ($M \le 2^{\ell_R}$, $\ell_R \le 12$), m
 At Pass 0, the $M$-row matrix $A$ is folded by the multilinear tensor vector $\mathbf{w}_R = \mathrm{eq}(r_0, \dots, r_{\ell_R - 1})$ (sampled via $\ell_R$ binary folds $(1 - r_b) A_0 + r_b A_1$) and combined with blinding polynomial $B_0$ via nonzero $\lambda_{\text{init}}$. At each recursive Code-Switch round $r \in \{0, \dots, R - 1\}$, the 16 stride-16 rows $U_0, \dots, U_{15}$ are folded via $\mathbf{w}_r = \mathrm{eq}(\gamma_{r,0}, \dots, \gamma_{r,3})$ (4 binary folds) and combined with blinding row $B^{(r)}$ via nonzero $\lambda_r$.
 
 - **Under `--regime=ca` (`[BCIKS20]` Theorem 1.2 & 1.6, $\delta = \frac{1-\rho}{2} = \frac{7}{16}$)**:
-  Each affine binary fold $(1 - z) u + z v$ or $b + \lambda u$ has correlated-agreement error $\le \frac{n_r}{|\mathbb{E}|}$ in the unique-decoding regime ($\delta < (1-\rho)/2$ strictly for $\delta = (1-\rho)/2 - \frac{1}{n_r}$; at $n_r \ge 2^{14}$ the discrete gap $1/n_r$ affects $-\log_2(1-\delta)$ by $< 10^{-4}$ bits). Summing over $\ell_R + 1$ folds at Pass 0, 1 fold for `m_blind`, and $5$ folds per recursive round across $R \le 3$ rounds:
+  Each affine binary fold $(1 - z) u + z v$ or $b + \lambda u$ has correlated-agreement error $\le \frac{n_r}{|\mathbb{E}|}$ in the unique-decoding regime ($\delta_{\text{disc}} = (1-\rho)/2 - \frac{1}{n_r}$; even at the smallest possible base codeword $n_r = 4096$, the discrete gap loses at most $0.08$ bits across $q \le 161$ queries, which is explicitly absorbed inside the 5-bit union/discrete slack below). Summing over $\ell_R + 1$ folds at Pass 0, 1 fold for `m_blind`, and $5$ folds per recursive round across $R \le 4$ rounds:
   $$\varepsilon_{\text{CA, alg}} \le \frac{(\ell_R + 1) n_0 + n_{\text{zk}} + \sum_{r=0}^{R-1} 5 n_{r+1}}{|\mathbb{E}|} \le \frac{14 \cdot 2^{27}}{2^{192}} \approx 2^{-161.2}$$
 - **Under `--regime=d3` (`[AHIV17]` / `Ligerito` elementary $d/3$ bound, $\delta = \frac{1-\rho}{3} = \frac{7}{24}$)**:
   Because every fold in our protocol is decomposed into **2-row affine combinations** (`(1 - z) a + z b` across $\ell_R$ bits, `B_0 + lambda * row`, and 4 binary bits + `B^(r) + lambda_r * row` per 16-way round), the elementary unique-decoding distance lemma (`[AHIV17]` Lemma 4.3 / `Ligerito` elementary bound: if any input row has relative Hamming distance $\ge \delta = (1-\rho)/3$ from $\mathrm{RS}[K, n]$, then a random affine line misses the $\delta$-ball except with probability $\le \frac{n}{|\mathbb{E}|}$ — relying on zero list-decoding or Johnson-bound theorems!) applies at every binary fold:
@@ -41,15 +41,15 @@ Let $n_{\min} := \min(n_R, n_{\text{zk}})$ (or $n_R$ when no periodic mask row i
   $$\Pr[\text{all } q \text{ queries miss } S_d] = \frac{1}{\binom{n_{\min}}{q}} \sum_{0 \le u_1 < \dots < u_q < n_{\min}} \prod_{t=1}^{q} (1 - p_{u_t}) \;\le\; \left(\frac{1}{n_{\min}} \sum_{u=0}^{n_{\min}-1} (1 - p_u)\right)^q \;\le\; (1 - \delta)^q$$
 - Union-bounding across all $R + 2 \le 5$ domains ($n_0, n_1, n_2, n_3, n_{\text{zk}}$) and combining with $w_{\text{pow}}$-bit Fiat–Shamir PoW grinding in the ROM (each adversary trial failing the $w_{\text{pow}}$-bit BLAKE2b prefix check is discarded before sampling columns):
 
-| Preset (`rate_inv = 8`, 4-bit union slack) | $\delta$ | $-\log_2(1-\delta)$ | $q_{\text{pcs}}$ | Single-Domain Query Bits | $+ w_{\text{pow}}$ | 1-Tree ($\le 5$ domains, $-2.32$b) | 4-Tree Online ($\le 16$ domains, $-4.00$b) |
+| Preset (`rate_inv = 8`, 5-bit union + discrete slack) | $\delta$ | $-\log_2(1-\delta)$ | $q_{\text{pcs}}$ | Discrete Query Bits ($n_{\min}=4096$) | $+ w_{\text{pow}}$ | 1-Tree ($\le 5$ dom, $-2.32$b) | 4-Tree Online ($\le 18$ dom, $-4.17$b) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`--regime=ca`** (`pow_bits = 28`) | $7/16 = 0.43750$ | `0.830075` | **`126`** | `104.59` bits | `132.59` bits | **`130.27 bits > 128`** | **`128.59 bits > 128`** |
-| **`--regime=d3`** (`pow_bits = 28`) | $7/24 = 0.29167$ | `0.497504` | **`210`** | `104.48` bits | `132.48` bits | **`130.15 bits > 128`** | **`128.48 bits > 128`** |
-| **`--regime=ca`** (`pow_bits = 24`) | $7/16$ | `0.830075` | **`131`** | `108.74` bits | `132.74` bits | **`130.42 bits > 128`** | **`128.74 bits > 128`** |
-| **`--regime=d3`** (`pow_bits = 24`) | $7/24$ | `0.497504` | **`218`** | `108.46` bits | `132.46` bits | **`130.13 bits > 128`** | **`128.46 bits > 128`** |
+| **`--regime=ca`** (`pow_bits = 28`) | $7/16 = 0.43750$ | `0.830075` | **`127`** | `105.34` bits | `133.34` bits | **`131.02 bits > 128`** | **`129.17 bits > 128`** |
+| **`--regime=d3`** (`pow_bits = 28`) | $7/24 = 0.29167$ | `0.497504` | **`212`** | `105.37` bits | `133.37` bits | **`131.04 bits > 128`** | **`129.20 bits > 128`** |
+| **`--regime=ca`** (`pow_bits = 24`) | $7/16$ | `0.830075` | **`132`** | `109.49` bits | `133.49` bits | **`131.17 bits > 128`** | **`129.32 bits > 128`** |
+| **`--regime=d3`** (`pow_bits = 24`) | $7/24$ | `0.497504` | **`220`** | `109.34` bits | `133.34` bits | **`131.02 bits > 128`** | **`129.17 bits > 128`** |
 
-For all multi-tree proofs in `archzkp` — 2-tree `SetupProof` ($\le 9$ RS domains, $-\log_2(9) = -3.17$ bits), 3-tree `ReplicaLinkProof` ($\le 10$ RS domains, $-\log_2(10) = -3.32$ bits), and 4-tree online `InferenceProof` (Tree 0 Static + Tree 1 Primary + Periodic Mask + Tree 2 Round-1 + Tree 3 Round-2 $\implies$ at most **16 RS domains** for $k_{\text{msg},1} \le 2^{24}$ [$-\log_2(16) = -4.00$ bits], or **17 RS domains** on long-context `8B` $T = 2048$ where Tree 1 widens to $k_{\text{msg},1} = 2^{27}$ with $R = 4$ Code-Switch rounds [$-\log_2(17) = -4.09$ bits]):
-- Because `RegimeParams::make_production` budgets `needed_col_bits = 132 - pow_bits` (`4`-bit union slack), **BOTH `--regime=ca` ($q = 126 \implies 128.59$ bits at 16 domains, $128.50$ bits at 17 domains) AND `--regime=d3` ($q = 210 \implies 128.48$ bits at 16 domains, $128.39$ bits at 17 domains)** achieve **strictly $> 128.00$-bit soundness** across every tier (`TINY`, `SMALL`, `1B`, `8B`) and every context length $T \le 2048$!
+For all multi-tree proofs in `archzkp` — 2-tree `SetupProof` ($\le 9$ RS domains, $-\log_2(9) = -3.17$ bits), 3-tree `ReplicaLinkProof` ($\le 10$ RS domains, $-\log_2(10) = -3.32$ bits), and 4-tree online `InferenceProof` (Tree 0 Static + Tree 1 Primary + Periodic Mask + Tree 2 Round-1 + Tree 3 Round-2 $\implies$ at most **18 RS domains** even at `8B` $T = T_{\max} = 262{,}144$ with `max_openings >= 65537`, $-\log_2(18) = -4.17$ bits):
+- Because `RegimeParams::make_production` budgets `needed_col_bits = 133 - pow_bits` (`5`-bit union slack covering up to $2^5 = 32$ RS domains plus the discrete $\delta_{\text{disc}} = \delta - 1/n_{\min}$ gap at $n_{\min} \ge 4096$), **BOTH `--regime=ca` AND `--regime=d3`** achieve **strictly $> 128.00$-bit discrete and continuous soundness across ALL 33 valid `pow_bits in [0..32]`** (`>= 128.86` bits at 18 domains for every `pow_bits in [0..32]`, and `>= 129.17` bits at default `pow_bits = 28`) across every tier (`TINY`, `SMALL`, `1B`, `8B`) and every context length $T \in [2, T_{\max}]$!
 
 ---
 

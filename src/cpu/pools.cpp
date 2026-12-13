@@ -35,7 +35,7 @@ std::vector<ExtField> FlatSlicePlacement::extend_point(std::span<const ExtField>
 FlatPackPlan FlatPackPlan::build(std::span<const FlatSliceSpec> specs, uint64_t max_chunk_elems) {
     ARCHZKP_CHECK(!specs.empty());
     ARCHZKP_CHECK(is_pow2_u64(max_chunk_elems));
-    constexpr uint64_t kMaxDedicatedChunkElems = 1ULL << 40;
+    constexpr uint64_t kMaxDedicatedChunkElems = 1ULL << 46;
 
     std::vector<FlatSliceSpec> sorted(specs.begin(), specs.end());
     for (size_t i = 0; i < sorted.size(); ++i) {
@@ -184,15 +184,15 @@ inline Seed256 derive_online_tree_seed(const Seed256& base, std::string_view tag
     return st.finalize_256();
 }
 
-// 64-bit-safe power-of-2 chunk shape (avoids 32-bit shift/cast overflow for len >= 2^31)
+// 64-bit-safe power-of-2 chunk shape (avoids 32-bit shift/cast overflow for len in [2^31 .. 2^46])
 inline std::vector<uint32_t> flat_chunk_shape(uint64_t len) {
     ARCHZKP_CHECK(len > 0ULL && is_pow2_u64(len));
     const uint32_t k = log2_exact_u64(len);
-    ARCHZKP_CHECK(k <= 40U);
+    ARCHZKP_CHECK(k <= 46U);
     if (k <= 30U) {
         return {1U << k};
     }
-    return {1U << 16, 1U << (k - 16U)};
+    return {1U << 23U, 1U << (k - 23U)};
 }
 
 inline uint64_t choose_tree1_k_data(uint64_t total_elems) noexcept {
@@ -202,14 +202,17 @@ inline uint64_t choose_tree1_k_data(uint64_t total_elems) noexcept {
     if (total_elems <= (1ULL << 29)) return 1ULL << 22;
     if (total_elems <= (1ULL << 31)) return 1ULL << 23;
     if (total_elems <= (1ULL << 33)) return 1ULL << 25;
-    return 1ULL << 26;
+    if (total_elems <= (1ULL << 35)) return 1ULL << 26;
+    return 1ULL << 27;
 }
 
 inline uint64_t choose_tree2_k_data(uint64_t total_elems) noexcept {
     if (total_elems <= (1ULL << 18)) return 1ULL << 14;
     if (total_elems <= (1ULL << 22)) return 1ULL << 18;
     if (total_elems <= (1ULL << 26)) return 1ULL << 21;
-    return 1ULL << 23;
+    if (total_elems <= (1ULL << 30)) return 1ULL << 23;
+    if (total_elems <= (1ULL << 32)) return 1ULL << 25;
+    return 1ULL << 26;
 }
 
 inline uint64_t choose_tree3_k_data(uint64_t total_elems) noexcept {
@@ -4280,7 +4283,8 @@ void verify_online_pools(const PublicStaticCommitment& replica_cm,
                          const std::vector<uint32_t>& response,
                          const OnlinePoolsProof& proof,
                          const RegimeParams& regime,
-                         Transcript& tr) {
+                         Transcript& tr,
+                         std::optional<uint32_t> max_new_tokens_opt) {
     replica_cm.validate();
     if (!replica_cm.is_replica) {
         throw std::runtime_error(
@@ -4301,7 +4305,8 @@ void verify_online_pools(const PublicStaticCommitment& replica_cm,
     if (response.empty() || response.size() > tier.T_max) {
         throw std::runtime_error("verify_online_pools: invalid response length");
     }
-    tok.validate_online_io(prompt, response, static_cast<uint32_t>(response.size()), tier);
+    const uint32_t eff_max_new = max_new_tokens_opt.value_or(static_cast<uint32_t>(response.size()));
+    tok.validate_online_io(prompt, response, eff_max_new, tier);
     const auto tok_dims = TokenizerDims::from_v_tok(tok.V_tok, tok.D);
     const auto sdims = SessionDims::compute(
         static_cast<uint32_t>(prompt.size()), static_cast<uint32_t>(response.size()), tier.T_max);

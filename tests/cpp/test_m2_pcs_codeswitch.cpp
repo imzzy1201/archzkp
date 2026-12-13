@@ -504,11 +504,11 @@ void test_model_vault_atomic_quota_and_sealing() {
         std::filesystem::temp_directory_path() /
         ("archzkp_vault_test_" + std::to_string(
 #if !defined(_WIN32)
-            ::getpid()
+            static_cast<uint64_t>(::getpid())
 #else
-            12345
+            12345ULL
 #endif
-        ));
+        ) + "_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     std::filesystem::remove_all(base_tmp);
     std::filesystem::create_directories(base_tmp);
 
@@ -602,6 +602,22 @@ void test_model_vault_atomic_quota_and_sealing() {
             ::unlink(lockp.c_str());
             ARCHZKP_CHECK(::symlink(targetp.c_str(), lockp.c_str()) == 0);
             ARCHZKP_CHECK(expect_throws([&]() { (void)slv.consume_query_quota(); }));
+        }
+        // #278-3: Group/world-accessible vault_dir (0777) and .vault.lock (0666) MUST be refused by load() & consume_query_quota()!
+        {
+            const std::string ddir = (base_tmp / "dir_perm_test").string();
+            ModelVault dv(ddir);
+            dv.create(hdr);
+            ARCHZKP_CHECK(::chmod(ddir.c_str(), 0777) == 0);
+            ARCHZKP_CHECK(expect_throws([&]() { (void)dv.load(); }));
+            ARCHZKP_CHECK(expect_throws([&]() { (void)dv.consume_query_quota(); }));
+            ARCHZKP_CHECK(::chmod(ddir.c_str(), 0700) == 0);
+            // Restore 0700 -> works again; now chmod 0666 .vault.lock -> MUST fail both load() & consume_query_quota()!
+            ARCHZKP_CHECK(dv.load().max_queries == 3ULL);
+            ARCHZKP_CHECK(::chmod((ddir + "/.vault.lock").c_str(), 0666) == 0);
+            ARCHZKP_CHECK(expect_throws([&]() { (void)dv.load(); }));
+            ARCHZKP_CHECK(expect_throws([&]() { (void)dv.consume_query_quota(); }));
+            ARCHZKP_CHECK(::chmod((ddir + "/.vault.lock").c_str(), 0600) == 0);
         }
 #endif
     }

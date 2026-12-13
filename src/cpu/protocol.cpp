@@ -474,7 +474,7 @@ void verify_inference(const Digest256& expected_replica_digest,
         max_new_tokens, sdims, client_nonce, regime);
 
     // 5. Verify all 4 pools + BusWiring + batched lookups + unified 4-tree BAT-sigma PCS
-    verify_online_pools(replica_cm, tok, prompt, response, proof.pools_proof, regime, tr);
+    verify_online_pools(replica_cm, tok, prompt, response, proof.pools_proof, regime, tr, max_new_tokens);
 }
 
 Digest256 verify_inference_with_link(const Digest256& verified_master_digest,

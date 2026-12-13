@@ -3,6 +3,7 @@
 #include "archzkp/common/types.hpp"
 
 #include <cassert>
+#include <cmath>
 #include <iostream>
 
 int main() {
@@ -32,11 +33,25 @@ int main() {
         ARCHZKP_CHECK(tier.G_norm >= tier.B_norm);
     }
 
-    // 3. Dual security regime checks (rho = 1/8, 28-bit PoW, 4-bit union slack <= 16 domains -> q=126 CA, q=210 d/3)
+    // 3. Dual security regime checks (rho = 1/8, 28-bit PoW, 5-bit union/discrete slack -> q=127 CA, q=212 d/3)
     const auto ca = RegimeParams::make_production(SecurityRegime::CA_D2, 28);
     const auto d3 = RegimeParams::make_production(SecurityRegime::STRICT_D3, 28);
-    ARCHZKP_CHECK(ca.q_pcs == 126U && ca.cap_depth == 6U);
-    ARCHZKP_CHECK(d3.q_pcs == 210U && d3.cap_depth == 7U);
+    ARCHZKP_CHECK(ca.q_pcs == 127U && ca.cap_depth == 6U);
+    ARCHZKP_CHECK(d3.q_pcs == 212U && d3.cap_depth == 7U);
+
+    // Exhaustive sweep: ALL 33 pow_bits in [0..32] MUST clear >= 128.00 discrete bits at 18 RS domains & min_n=4096
+    for (uint32_t pb = 0U; pb <= 32U; ++pb) {
+        for (const auto reg_enum : {SecurityRegime::CA_D2, SecurityRegime::STRICT_D3}) {
+            const auto rp = RegimeParams::make_production(reg_enum, pb);
+            const double rho = 1.0 / static_cast<double>(rp.rs_rate_inv);
+            const double delta_cont = (reg_enum == SecurityRegime::CA_D2) ? ((1.0 - rho) / 2.0) : ((1.0 - rho) / 3.0);
+            const double delta_disc = delta_cont - (1.0 / 4096.0);
+            const double disc_bits =
+                static_cast<double>(rp.q_pcs) * (-std::log2(1.0 - delta_disc)) +
+                static_cast<double>(pb) - std::log2(18.0);
+            ARCHZKP_CHECK(disc_bits >= 128.0);
+        }
+    }
 
     // 4. SessionDims (including 64-bit T_tri for T >= 65536) & overflow guards
     const auto sdims = SessionDims::compute(/*prompt_len=*/500, /*response_len=*/20, /*T_max=*/262144);
@@ -76,6 +91,6 @@ int main() {
     try { (void)r_bad.read_fp_raw(); } catch (const std::runtime_error&) { threw_noncanon = true; }
     ARCHZKP_CHECK(threw_noncanon);
 
-    std::cout << "[PASS] test_m0_foundation (44-table schema, dual regimes q=126/210, binary IO)\n";
+    std::cout << "[PASS] test_m0_foundation (44-table schema, dual regimes q=127/212, 33-pow discrete >=128b, binary IO)\n";
     return 0;
 }

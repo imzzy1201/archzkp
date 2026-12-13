@@ -20,6 +20,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import struct
 import sys
@@ -861,6 +862,30 @@ def open_hf_checkpoint_source(
     if hidden_act not in ("silu", "swish"):
         raise ValueError(f"Unsupported hidden_act={hidden_act!r}; expected silu/swish")
 
+    # Reject partial rotary embeddings (compiler assumes full head_dim rotation)
+    def _check_partial_rotary(val: Any, ctx: str) -> None:
+        if val is None:
+            return
+        try:
+            prf = float(val)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid {ctx}={val!r}") from exc
+        if not math.isfinite(prf) or abs(prf - 1.0) > 1e-12:
+            raise ValueError(
+                f"Unsupported partial rotary embeddings ({ctx}={prf}); archzkp requires partial_rotary_factor == 1.0"
+            )
+
+    _check_partial_rotary(cfg.get("partial_rotary_factor"), "config.partial_rotary_factor")
+    for _rkey in ("rope_scaling", "rope_parameters"):
+        _robj = cfg.get(_rkey)
+        if isinstance(_robj, dict):
+            _check_partial_rotary(_robj.get("partial_rotary_factor"), f"{_rkey}.partial_rotary_factor")
+            for _subk, _subv in _robj.items():
+                if isinstance(_subv, dict):
+                    _check_partial_rotary(
+                        _subv.get("partial_rotary_factor"), f"{_rkey}.{_subk}.partial_rotary_factor"
+                    )
+
     total_layers = int(cfg.get("num_hidden_layers") or cfg["n_layers"])
     num_layers = total_layers if max_layers is None else min(int(max_layers), total_layers)
     d_model = int(cfg.get("hidden_size") or cfg["embed_dim"])
@@ -1047,9 +1072,29 @@ def open_tinyllamas_source(
     if len(raw) < 28:
         raise ValueError(f"Truncated tinyllamas checkpoint {model_bin_path}")
     dim, hidden_dim, n_layers, n_heads, n_kv_heads, raw_vocab, seq_len = struct.unpack_from("<7i", raw, 0)
+    if (
+        dim <= 0
+        or hidden_dim <= 0
+        or n_layers <= 0
+        or n_heads <= 0
+        or n_kv_heads <= 0
+        or raw_vocab == 0
+        or seq_len <= 0
+    ):
+        raise ValueError(
+            f"Invalid non-positive header fields in tinyllamas checkpoint {model_bin_path}: "
+            f"dim={dim}, hidden_dim={hidden_dim}, n_layers={n_layers}, n_heads={n_heads}, "
+            f"n_kv_heads={n_kv_heads}, raw_vocab={raw_vocab}, seq_len={seq_len}"
+        )
+    if (dim % n_heads) != 0:
+        raise ValueError(f"Invalid tinyllamas header: dim={dim} not divisible by n_heads={n_heads}")
+    if (n_heads % n_kv_heads) != 0:
+        raise ValueError(f"Invalid tinyllamas header: n_heads={n_heads} not divisible by n_kv_heads={n_kv_heads}")
     shared_weights = raw_vocab > 0
     vocab_size = abs(int(raw_vocab))
     head_dim = dim // n_heads
+    if head_dim < 2 or (head_dim % 2) != 0:
+        raise ValueError(f"Invalid tinyllamas header: head_dim={head_dim} must be even and >= 2")
     kv_dim = n_kv_heads * head_dim
 
     expected_floats = (
@@ -2082,6 +2127,8 @@ def compile_streaming_model(
 def _parse_shuffle_seed(raw: Optional[str]) -> Optional[int | bytes]:
     if raw is None or raw.lower() == "none":
         return None
+    if raw.lower() == "random":
+        return os.urandom(32)
     if raw.startswith("0x") or len(raw) == 64:
         hx = raw[2:] if raw.startswith("0x") else raw
         b = bytes.fromhex(hx)
@@ -2107,7 +2154,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--max-layers", type=int, default=None, help="Optional layer truncation for quick tests")
     ap.add_argument("--vocab-size", type=int, default=None, help="Vocab size for --synthetic")
     ap.add_argument("--model-seed", type=int, default=1234, help="Weight RNG seed for --synthetic")
-    ap.add_argument("--shuffle-seed", type=str, default="20261209", help="Pool shuffle seed (int, 64-hex 32B, or 'none')")
+    ap.add_argument(
+        "--shuffle-seed",
+        type=str,
+        default="random",
+        help="Pool shuffle seed ('random' [CSPRNG default], int, 64-hex 32B, or 'none')",
+    )
     ap.add_argument("--verbose", action="store_true", help="Print progress and occupancy")
     args = ap.parse_args(argv)
 

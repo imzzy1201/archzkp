@@ -149,7 +149,7 @@ struct RegimeParams {
     uint32_t pow_bits;                // Default 28 (or 24; 0 allowed only in non-128b unit-test presets)
     uint32_t q_pcs;                   // Sampled columns per PCS opening round
     uint32_t cap_depth;               // Fixed Merkle Cap-Layer depth = floor(log2(q_pcs))
-    uint32_t periodic_mask_n_zk;      // Short periodic mask codeword domain (e.g., 8192)
+    uint32_t periodic_mask_n_zk;      // Minimum periodic mask message width k_zk (e.g., 8192 -> n_zk_code >= 8 * 8192)
     uint32_t code_switch_fold;        // Row folding factor per recursive round (16)
     uint32_t code_switch_base_limit;  // Stop recursion when message length <= 4096
 
@@ -163,8 +163,8 @@ struct RegimeParams {
                                  ? ((1.0 - rho) / 2.0)   // 7/16 = 0.4375 -> 0.83007 bits/col
                                  : ((1.0 - rho) / 3.0);  // 7/24 = 0.29167 -> 0.49750 bits/col
         const double bits_per_col = -std::log2(1.0 - delta);
-        // 128-bit target + 4-bit multi-tree/round union slack (<= 16 RS domains across 4-tree online proofs), minus PoW bits
-        const uint32_t needed_col_bits = (132U > pow_bits) ? (132U - pow_bits) : 16U;
+        // 128-bit target + 5-bit union/discrete slack (<= 32 RS domains + 1/n_r unique-decoding gap across all pow_bits)
+        const uint32_t needed_col_bits = (133U > pow_bits) ? (133U - pow_bits) : 16U;
         const uint32_t q = static_cast<uint32_t>(std::ceil(static_cast<double>(needed_col_bits) / bits_per_col));
         uint32_t h = 0;
         while ((1U << (h + 1U)) <= q) {

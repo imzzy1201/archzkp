@@ -149,6 +149,14 @@ Digest256 blake2b_256_personalized(std::string_view person, std::span<const uint
     return out;
 }
 
+inline bool ct_eq_32_sl(const Digest256& a, const Digest256& b) noexcept {
+    uint8_t diff = 0U;
+    for (size_t i = 0; i < 32; ++i) {
+        diff |= static_cast<uint8_t>(a[i] ^ b[i]);
+    }
+    return diff == 0U;
+}
+
 inline bool is_zero_digest(const Digest256& d) noexcept {
     uint8_t acc = 0;
     for (uint8_t b : d) acc |= b;
@@ -1885,7 +1893,7 @@ void authenticate_tokenizer_spec(const TokenizerSpec& tok, const TierConfig& tie
         throw std::runtime_error("TokenizerSpec requires >= 1 EOS and >= 1 non-EOS valid token");
     }
     const Digest256 recomputed = compute_tokenizer_digest(tok);
-    if (recomputed != tok.tokenizer_digest) {
+    if (!ct_eq_32_sl(recomputed, tok.tokenizer_digest)) {
         throw std::runtime_error("TokenizerSpec digest mismatch against recomputed BLAKE2b-256");
     }
 }
@@ -2605,7 +2613,7 @@ ReplicaLinkResult prove_replica_link(const StaticModelBundle& model,
                                   std::to_string(master_hdr.max_queries) + ")");
     }
     // H-2: Enforce fresh independent replica PRF seed BEFORE burning any master quota
-    if (replica_prf_seed == master_hdr.prf_seed) {
+    if (ct_eq_32_sl(replica_prf_seed, master_hdr.prf_seed)) {
         throw std::invalid_argument(
             "prove_replica_link: replica_prf_seed must differ from master prf_seed for independent re-blinding");
     }
@@ -2626,7 +2634,7 @@ ReplicaLinkResult prove_replica_link(const StaticModelBundle& model,
     // M-1: Reconstruct sealed master tree & verify exact Merkle root match BEFORE burning any master quota
     const JointMasterTree master_tree = commit_static_master_tree(
         model, master_hdr.prf_seed, master_cm.max_openings, regime, prefer_cuda);
-    if (master_tree.root() != master_cm.static_master_root) {
+    if (!ct_eq_32_sl(master_tree.root(), master_cm.static_master_root)) {
         throw std::runtime_error(
             "prove_replica_link: reconstructed master tree root does not match sealed master C_{M,0} root "
             "(model bundle mismatch or regime/q_pcs mismatch, e.g. missing or extra --fast-test)");
@@ -2638,7 +2646,7 @@ ReplicaLinkResult prove_replica_link(const StaticModelBundle& model,
     const JointMasterTree replica_tree = commit_static_master_tree(
         model, replica_prf_seed, replica_max_openings, regime, prefer_cuda);
     // H-2: Reject self-link / identical commitment root BEFORE burning any master quota
-    if (replica_tree.root() == master_cm.static_master_root) {
+    if (ct_eq_32_sl(replica_tree.root(), master_cm.static_master_root)) {
         throw std::runtime_error(
             "prove_replica_link: replica static_master_root must differ from sealed master C_{M,0} root");
     }
@@ -2727,16 +2735,16 @@ Digest256 verify_replica_link(const Digest256& verified_master_digest,
         throw std::runtime_error("verify_replica_link: replica_cm must have is_replica == true");
     }
     const Digest256 actual_master_digest = master_cm.commitment_digest();
-    if (actual_master_digest != verified_master_digest) {
+    if (!ct_eq_32_sl(actual_master_digest, verified_master_digest)) {
         throw std::runtime_error("verify_replica_link: master_cm digest does not match verified_master_digest");
     }
-    if (replica_cm.linked_master_digest != verified_master_digest) {
+    if (!ct_eq_32_sl(replica_cm.linked_master_digest, verified_master_digest)) {
         throw std::runtime_error("verify_replica_link: replica_cm.linked_master_digest mismatch");
     }
     if (replica_cm.tier_id != master_cm.tier_id) {
         throw std::runtime_error("verify_replica_link: tier_id mismatch between master_cm and replica_cm");
     }
-    if (replica_cm.tokenizer_digest != master_cm.tokenizer_digest) {
+    if (!ct_eq_32_sl(replica_cm.tokenizer_digest, master_cm.tokenizer_digest)) {
         throw std::runtime_error("verify_replica_link: tokenizer_digest mismatch between master_cm and replica_cm");
     }
     if (master_cm.regime != regime.regime || replica_cm.regime != regime.regime ||

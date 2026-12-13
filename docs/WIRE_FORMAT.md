@@ -63,7 +63,7 @@ AuxLeaf(col_idx) = BLAKE2b-256(
 
 ## 3. Fixed-Depth `Cap-Layer` Merkle Opening (`CapMerkleOpening`)
 
-Let `D = log2(n_code)`, `h = min(regime.cap_depth, D)` (`h = 6` for `--regime=ca` with `q = 126`; `h = 7` for `--regime=d3` with `q = 210`), and `q = regime.q_pcs`.
+Let `D = log2(n_code)`, `h = min(regime.cap_depth, D)` (`h = 6` for `--regime=ca` with `q = 127`; `h = 7` for `--regime=d3` with `q = 212`), and `q = regime.q_pcs`.
 
 ```text
 CapMerkleOpening:
@@ -204,13 +204,13 @@ Stored inside a `0700` non-symlink directory as two `0600` POSIX-`fsync`ed, atom
   root         : 32B Digest256 (bound to vault_header.bin)
   mac          : 32B keyed BLAKE2b-256(key=prf_seed, "AZKP_VLT_QMAC1" || preceding_56_bytes)
 ```
-Note: Extension-field master tree row blinding tails derive each limb via rejection-free keyed BLAKE2b-512 with disjoint domain tag `"AZKP_PRF_ER1"` over the full `(uint32_t tree_id, uint64_t row_idx, uint64_t blinder_idx, uint8_t limb_idx)` tuple, eliminating any stream-ID collision with `"AZKP_PRF_F1"`, `"AZKP_PRF_E1"`, or `"AZKP_PRF_S1"`.
+Note: Extension-field master tree row blinding tails derive each limb via rejection-free keyed BLAKE2b-512 with disjoint 12-byte domain tag `"AZKP_PRF_ER1"` over the full `(uint32_t tree_id, uint64_t row_idx, uint64_t blinder_idx, uint8_t limb_idx)` tuple, eliminating any stream-ID collision with `"AZKP_PRF_FP1"`, `"AZKP_PRF_EX1"`, or `"AZKP_PRF_SL1"`.
 
 ---
 
 ## 7. Production Proof-Size Budgets (`1B` & `8B`, `T = 512`, 28-bit PoW)
 
-| Component | `1B` `--regime=ca` (`q=126, h=6`) | `1B` `--regime=d3` (`q=210, h=7`) | `8B` `--regime=ca` (`q=126, h=6`) | `8B` `--regime=d3` (`q=210, h=7`) |
+| Component | `1B` `--regime=ca` (`q=127, h=6`) | `1B` `--regime=d3` (`q=212, h=7`) | `8B` `--regime=ca` (`q=127, h=6`) | `8B` `--regime=d3` (`q=212, h=7`) |
 | :--- | :---: | :---: | :---: | :---: |
 | Static Master Opening (`M=512 / 1024`, `n=2^26 / 2^27`) | `1.02 MiB` | `1.68 MiB` | `1.59 MiB` | `2.62 MiB` |
 | Online Master Opening (`M=1024 / 2048` + `mask row`) | `1.71 MiB` | `2.73 MiB` | `2.89 MiB` | `4.64 MiB` |

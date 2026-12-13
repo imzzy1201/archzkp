@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -13,6 +14,10 @@
 #include <random>
 #include <string>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -424,7 +429,15 @@ void test_security_hardening_regressions() {
         }
         ARCHZKP_CHECK(threw);
 
-        const std::string tmp_tok = "/tmp/archzkp_test_bad_tok.azkp_tok";
+        const auto uniq_tag = std::to_string(
+#if !defined(_WIN32)
+            static_cast<uint64_t>(::getpid())
+#else
+            0ULL
+#endif
+        ) + "_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+        const std::string tmp_tok =
+            (std::filesystem::temp_directory_path() / ("archzkp_test_bad_tok_" + uniq_tag + ".azkp_tok")).string();
         BinaryWriter bw;
         bw.write_fixed_magic(AZKP_TOK_MAGIC);
         bw.write_u32_le(bad_tok.V_tok);
@@ -448,7 +461,15 @@ void test_security_hardening_regressions() {
 
     // M-2: Pre-EOF 8B file size check (must reject BEFORE allocating 24 GiB!)
     {
-        const std::string tmp_mdl = "/tmp/archzkp_test_trunc_8b.azkp_model";
+        const auto uniq_tag = std::to_string(
+#if !defined(_WIN32)
+            static_cast<uint64_t>(::getpid())
+#else
+            0ULL
+#endif
+        ) + "_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+        const std::string tmp_mdl =
+            (std::filesystem::temp_directory_path() / ("archzkp_test_trunc_8b_" + uniq_tag + ".azkp_model")).string();
         BinaryWriter bw;
         bw.write_fixed_magic(AZKP_MODEL_MAGIC);
         bw.write_string(PROTOCOL_VERSION);
