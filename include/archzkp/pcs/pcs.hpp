@@ -107,6 +107,7 @@ struct JointMatrixLayout {
     uint32_t tree_id = 0;
     bool is_ext = false;
     bool has_periodic_mask = false;
+    bool has_static_ood_anchor = false;
 
     uint64_t m_rows = 0;       // Actual stacked data rows (>= 1)
     uint64_t m_rows_pow2 = 0;  // next_pow2(m_rows)
@@ -134,7 +135,8 @@ struct JointMatrixLayout {
                                    uint64_t b_tail,
                                    const RegimeParams& regime,
                                    bool attach_periodic_mask = false,
-                                   uint64_t min_mask_slots = 0);
+                                   uint64_t min_mask_slots = 0,
+                                   bool has_static_ood_anchor = false);
 
     void validate(const RegimeParams& regime) const;
     void absorb_into(Transcript& tr, std::string_view prefix) const;
@@ -231,9 +233,14 @@ bool verify_cap_merkle_opening(const Digest256& expected_root,
 // Committed Joint Master Tree (Prover Secret State + Verifier Handle)
 // ============================================================================
 
+// Deterministically derive commitment-time static OOD point z_static in F_{P^3} \ F_P
+// from (layout, root) via Transcript("AZKP_STATIC_OOD_V2").
+ExtField derive_static_ood_point(const JointMatrixLayout& layout, const Digest256& root);
+
 struct MasterTreeCommitment {
     JointMatrixLayout layout;
     Digest256 root{};
+    std::vector<ExtField> static_ood_evals{};
 };
 
 class JointMasterTree {
@@ -258,7 +265,12 @@ public:
     const JointMatrixLayout& layout() const noexcept { return layout_; }
     const Digest256& root() const noexcept { return root_; }
     const Seed256& prf_seed() const noexcept { return prf_seed_; }
-    MasterTreeCommitment commitment() const { return MasterTreeCommitment{layout_, root_}; }
+    const std::vector<ExtField>& static_ood_evals() const noexcept { return static_ood_evals_; }
+    MasterTreeCommitment commitment() const { return MasterTreeCommitment{layout_, root_, static_ood_evals_}; }
+
+    // Deterministically compute commitment-time static OOD row evaluations A_0[r](z_static)
+    // (length m_rows iff layout_.has_static_ood_anchor, empty otherwise).
+    void compute_static_ood_anchor();
 
     std::vector<Digest256> cap_layer(uint32_t requested_cap_depth) const;
 
@@ -300,6 +312,7 @@ private:
     JointMatrixLayout layout_{};
     Seed256 prf_seed_{};
     Digest256 root_{};
+    std::vector<ExtField> static_ood_evals_;  // Length m_rows iff layout_.has_static_ood_anchor
     bool prefer_cuda_ = true;
 
     std::vector<Fp> data_fp_;                 // m_rows * k_data if !is_ext (always populated)
@@ -438,6 +451,7 @@ struct CodeSwitchRoundProof {
 struct TreeOpeningProof {
     RowMergeSumCheckProof row_merge_sc;
     Digest256 b0_root{};                    // Merkle root of 1-row blinding tree B_0 (+ periodic B_1)
+    std::vector<ExtField> b0_static_ood;    // 1 ExtField (+24B) iff layout.has_static_ood_anchor: B_{0,t}(z_static)
     ExtField v0_claim = ExtField::zero();   // Serialized iff has_explicit_v0 (tree_idx < num_trees - 1)
     bool has_explicit_v0 = false;
     std::vector<ExtField> ood_evals;        // O = regime.num_ood_samples masked OOD evals u_t^(0)(z_{ood,t})
@@ -723,6 +737,26 @@ void cuda_open_columns_ext(const Seed256& prf_seed,
                            std::span<const Fp> eval_xs,
                            std::span<ExtField> ext_cols_out);
 
+// Streaming GPU row evaluation at a single extension-field point z in F_{P^3} (with on-GPU PRF blinders)
+// for commitment-time static OOD anchoring: out_evals[r] = sum_{c<k_data+b_tail} row[r, c] * z^c.
+void cuda_eval_rows_fp_at_ext(const Seed256& prf_seed,
+                              uint32_t tree_id,
+                              std::span<const Fp> data_fp_row_major,
+                              uint64_t m_rows,
+                              uint64_t k_data,
+                              uint64_t b_tail,
+                              ExtField z,
+                              std::span<ExtField> out_evals);
+
+void cuda_eval_rows_ext_at_ext(const Seed256& prf_seed,
+                               uint32_t tree_id,
+                               std::span<const ExtField> data_ext_row_major,
+                               uint64_t m_rows,
+                               uint64_t k_data,
+                               uint64_t b_tail,
+                               ExtField z,
+                               std::span<ExtField> out_evals);
+
 // Streaming GPU combine_rows uploading only [0..k_data) and generating/accumulating [k_data..k_data+b_tail) on GPU.
 void cuda_combine_rows_with_blinders_fp(const Seed256& prf_seed,
                                         uint32_t tree_id,
@@ -977,11 +1011,18 @@ public:
                          std::span<const ExtField> w_row,
                          ExtField lambda_init);
 
-    // Masked OOD Pinning (II.1, --regime=johnson) directly in HBM3:
+    // Masked & Static OOD Pinning (II.1, --regime=johnson) directly in HBM3:
+    //   eval_b0_ood(z_static): evaluates B_{0,t}(z_static) = sum_c d_b0_[c] * z_static^c on GPU (Step 2).
     //   eval_u0_ood(z_ood): evaluates y_ood = sum_{c=0}^{k_msg-1} d_u_cur_[c] * z_ood^c on GPU.
     //   add_ood_pin(alpha_ood, z_ood): updates d_q_cur_[c] += alpha_ood * z_ood^c for c in [0..k_msg) on GPU.
+    ExtField eval_b0_ood(ExtField z_static) const;
     ExtField eval_u0_ood(ExtField z_ood) const;
     void add_ood_pin(ExtField alpha_ood, ExtField z_ood);
+
+    // Download current (d_u_cur_, d_q_cur_) of length k_cur to host for graceful CPU fallback (LOW #2).
+    void download_current_state(uint64_t k_cur,
+                                std::vector<ExtField>& u_cur_out,
+                                std::vector<ExtField>& q_cur_out) const;
 
     bool begin_fold_round(uint32_t fold_factor,
                           uint64_t k_next,

@@ -27,7 +27,8 @@ Digest256 hex_to_digest256(const std::string& hex);
 // Symbolic Architecture-Hiding Byte-Exact Manifest (Depends ONLY on Public Dims)
 // ============================================================================
 
-size_t compute_symbolic_cm_bytes(const TierConfig& tier);
+size_t compute_symbolic_cm_bytes(const TierConfig& tier,
+                                 SecurityRegime regime = SecurityRegime::CA_D2);
 
 size_t compute_symbolic_setup_bytes(const TierConfig& tier,
                                     uint64_t master_max_openings,

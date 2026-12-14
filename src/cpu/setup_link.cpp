@@ -2055,6 +2055,29 @@ void authenticate_tokenizer_spec(const TokenizerSpec& tok, const TierConfig& tie
 // 2. Static Master Tree Layout, Commitment & PublicStaticCommitment
 // ============================================================================
 
+uint64_t static_master_m_rows(const TierConfig& tier) {
+    check_tier_setup_bounds(tier);
+    const auto schema = build_static_table_schema(tier);
+    ARCHZKP_CHECK(schema.size() == NUM_STATIC_TABLES);
+
+    uint64_t total_elems = 0;
+    for (const auto& desc : schema) {
+        total_elems += desc.num_elems;
+    }
+    const uint64_t k_data =
+        (total_elems <= (1ULL << 22)) ? (1ULL << 14) :
+        (total_elems <= (1ULL << 32)) ? (1ULL << 22) : (1ULL << 23);
+
+    uint64_t cursor = 0;
+    for (const auto& desc : schema) {
+        const uint64_t align = std::min<uint64_t>(desc.num_elems, k_data);
+        cursor = (cursor + align - 1ULL) & ~(align - 1ULL);
+        cursor += desc.num_elems;
+    }
+    const uint64_t m_rows = (cursor + k_data - 1ULL) / k_data;
+    return (m_rows == 0ULL) ? 1ULL : m_rows;
+}
+
 JointMatrixLayout build_static_master_layout(const TierConfig& tier,
                                              uint64_t max_openings,
                                              const RegimeParams& regime) {
@@ -2063,10 +2086,12 @@ JointMatrixLayout build_static_master_layout(const TierConfig& tier,
         throw std::invalid_argument("build_static_master_layout: max_openings must be >= 1");
     }
     const uint64_t per_open = static_cast<uint64_t>(regime.per_opening_blinding_slots());
-    if (per_open == 0ULL || max_openings > (std::numeric_limits<uint64_t>::max() / per_open)) {
+    const uint64_t anchor_slots = 3ULL * static_cast<uint64_t>(regime.num_ood_samples);
+    if (per_open == 0ULL ||
+        max_openings > ((std::numeric_limits<uint64_t>::max() - anchor_slots) / per_open)) {
         throw std::overflow_error("build_static_master_layout: b_tail overflow");
     }
-    const uint64_t b_tail = regime.blinding_tail_for_openings(max_openings);
+    const uint64_t b_tail = regime.static_blinding_tail_for_openings(max_openings);
 
     const auto schema = build_static_table_schema(tier);
     ARCHZKP_CHECK(schema.size() == NUM_STATIC_TABLES);
@@ -2101,7 +2126,8 @@ JointMatrixLayout build_static_master_layout(const TierConfig& tier,
         b_tail,
         regime,
         /*attach_periodic_mask=*/false,
-        /*min_mask_slots=*/0ULL);
+        /*min_mask_slots=*/0ULL,
+        /*has_static_ood_anchor=*/(regime.num_ood_samples > 0U));
 }
 
 JointMasterTree commit_static_master_tree(const StaticModelBundle& model,
@@ -2215,11 +2241,27 @@ JointMasterTree commit_static_master_tree(const StaticModelBundle& model,
     return JointMasterTree::commit_fp(layout, prf_seed, spans, prefer_cuda);
 }
 
+size_t PublicStaticCommitment::exact_wire_bytes(const TierConfig& tier, SecurityRegime regime) {
+    const size_t sood_bytes =
+        (regime == SecurityRegime::JOHNSON_OOD)
+            ? (static_cast<size_t>(static_master_m_rows(tier)) * 24ULL)
+            : 0ULL;
+    return 8ULL                                  // AZKPCM01
+           + 4ULL + std::strlen(PROTOCOL_VERSION) // protocol_version
+           + 4ULL + tier.tier_id.size()          // tier_id
+           + 1ULL                                // regime
+           + 4ULL                                // pow_bits
+           + 1ULL                                // is_replica
+           + 8ULL                                // max_openings
+           + 32ULL + 32ULL + 32ULL               // tokenizer_digest, static_master_root, linked_master_digest
+           + sood_bytes;                         // static_ood_evals (m_rows * 24B iff JOHNSON_OOD)
+}
+
 void PublicStaticCommitment::validate() const {
     if (protocol_version != PROTOCOL_VERSION) {
         throw std::runtime_error("PublicStaticCommitment: unsupported protocol_version: " + protocol_version);
     }
-    (void)TierConfig::get(tier_id);
+    const auto tier = TierConfig::get(tier_id);
     if (regime != SecurityRegime::CA_D2 && regime != SecurityRegime::STRICT_D3 &&
         regime != SecurityRegime::JOHNSON_OOD) {
         throw std::runtime_error("PublicStaticCommitment: invalid SecurityRegime");
@@ -2240,6 +2282,16 @@ void PublicStaticCommitment::validate() const {
         }
         if (is_zero_digest(linked_master_digest)) {
             throw std::runtime_error("PublicStaticCommitment: replica C_{M,j} must have non-zero linked_master_digest");
+        }
+    }
+    const size_t expected_sood =
+        (regime == SecurityRegime::JOHNSON_OOD) ? static_cast<size_t>(static_master_m_rows(tier)) : 0ULL;
+    if (static_ood_evals.size() != expected_sood) {
+        throw std::runtime_error("PublicStaticCommitment: static_ood_evals length mismatch for tier/regime");
+    }
+    for (const auto& e : static_ood_evals) {
+        if (e.c0.v >= GOLDILOCKS_P || e.c1.v >= GOLDILOCKS_P || e.c2.v >= GOLDILOCKS_P) {
+            throw std::runtime_error("PublicStaticCommitment: non-canonical ExtField limb in static_ood_evals");
         }
     }
 }
@@ -2266,6 +2318,12 @@ Digest256 PublicStaticCommitment::commitment_digest() const {
     st.update(tokenizer_digest);
     st.update(static_master_root);
     st.update(linked_master_digest);
+    st.update_u64_le(static_ood_evals.size());
+    for (const auto& e : static_ood_evals) {
+        st.update_u64_le(e.c0.v);
+        st.update_u64_le(e.c1.v);
+        st.update_u64_le(e.c2.v);
+    }
     return st.finalize_256();
 }
 
@@ -2284,6 +2342,10 @@ void PublicStaticCommitment::absorb_into(Transcript& tr, std::string_view prefix
     tr.absorb_digest(p + "/tok_digest", tokenizer_digest);
     tr.absorb_digest(p + "/root", static_master_root);
     tr.absorb_digest(p + "/linked_master", linked_master_digest);
+    tr.absorb_u64(p + "/num_static_ood", static_ood_evals.size());
+    if (!static_ood_evals.empty()) {
+        tr.absorb_ext_vec(p + "/static_ood_evals", static_ood_evals);
+    }
     tr.absorb_digest(p + "/cm_digest", commitment_digest());
 }
 
@@ -2296,6 +2358,7 @@ MasterTreeCommitment PublicStaticCommitment::to_master_tree_commitment(const Reg
     return MasterTreeCommitment{
         build_static_master_layout(tier, max_openings, regime_params),
         static_master_root,
+        static_ood_evals,
     };
 }
 
@@ -2311,6 +2374,9 @@ void PublicStaticCommitment::serialize(BinaryWriter& w) const {
     write_digest(w, tokenizer_digest);
     write_digest(w, static_master_root);
     write_digest(w, linked_master_digest);
+    for (const auto& e : static_ood_evals) {
+        write_ext_le(w, e);
+    }
 }
 
 PublicStaticCommitment PublicStaticCommitment::deserialize(BinaryReader& r) {
@@ -2333,6 +2399,14 @@ PublicStaticCommitment PublicStaticCommitment::deserialize(BinaryReader& r) {
     cm.tokenizer_digest = read_digest(r);
     cm.static_master_root = read_digest(r);
     cm.linked_master_digest = read_digest(r);
+    if (cm.regime == SecurityRegime::JOHNSON_OOD) {
+        const auto tier = TierConfig::get(cm.tier_id);
+        const size_t n_sood = static_cast<size_t>(static_master_m_rows(tier));
+        cm.static_ood_evals.resize(n_sood);
+        for (auto& e : cm.static_ood_evals) {
+            e = read_ext_canonical(r);
+        }
+    }
     cm.validate();
     return cm;
 }
@@ -2367,21 +2441,23 @@ PublicStaticCommitment PublicStaticCommitment::load_from_file(const std::string&
                                       (static_cast<uint32_t>(hdr[toff + 1]) << 8) |
                                       (static_cast<uint32_t>(hdr[toff + 2]) << 16) |
                                       (static_cast<uint32_t>(hdr[toff + 3]) << 24);
-                if (tlen <= 8U && static_cast<size_t>(got) >= toff + 4ULL + tlen) {
+                if (tlen <= 8U && static_cast<size_t>(got) >= toff + 4ULL + tlen + 1ULL) {
                     const std::string tid(reinterpret_cast<const char*>(hdr + toff + 4ULL), tlen);
-                    try {
-                        const auto tier = TierConfig::get(tid);
-                        exact_cm_bytes = 8ULL + 4ULL + ver_len + 4ULL + tier.tier_id.size() +
-                                         1ULL + 4ULL + 1ULL + 8ULL + 96ULL;
-                    } catch (const std::exception&) {
-                        exact_cm_bytes = 0;
+                    const uint8_t reg_u8 = hdr[toff + 4ULL + tlen];
+                    if (reg_u8 <= 2U) {
+                        try {
+                            const auto tier = TierConfig::get(tid);
+                            exact_cm_bytes = exact_wire_bytes(tier, static_cast<SecurityRegime>(reg_u8));
+                        } catch (const std::exception&) {
+                            exact_cm_bytes = 0;
+                        }
                     }
                 }
             }
         }
     }
     const auto raw = (exact_cm_bytes > 0) ? BinaryReader::load_file_exact(path, exact_cm_bytes)
-                                          : BinaryReader::load_file_bounded(path, 256ULL);
+                                          : BinaryReader::load_file_bounded(path, 65536ULL);
     BinaryReader r(raw);
     auto cm = deserialize(r);
     if (!r.eof()) {
@@ -2545,6 +2621,7 @@ SetupResult prove_setup(const StaticModelBundle& model,
     master_cm.tokenizer_digest = tok.tokenizer_digest;
     master_cm.static_master_root = master_tree.root();
     master_cm.linked_master_digest = Digest256{};
+    master_cm.static_ood_evals = master_tree.static_ood_evals();
     master_cm.validate();
 
     // Generate & commit all 41 Setup Auxiliary Witness tables into Tree 1 (with shared periodic mask row)
@@ -2877,6 +2954,10 @@ ReplicaLinkResult prove_replica_link(const StaticModelBundle& model,
             "prove_replica_link: reconstructed master tree root does not match sealed master C_{M,0} root "
             "(model bundle mismatch or regime/q_pcs mismatch, e.g. missing or extra --fast-test)");
     }
+    if (master_tree.static_ood_evals() != master_cm.static_ood_evals) {
+        throw std::runtime_error(
+            "prove_replica_link: reconstructed master tree static_ood_evals mismatch with master_cm");
+    }
 
     // Exclusively reserve replica_vault_dir via a dedicated .vault_init.lock (separate from .vault.lock
     // so ModelVault::create never self-deadlocks on Win32 LockFileEx) BEFORE consuming master quota!
@@ -2938,6 +3019,7 @@ ReplicaLinkResult prove_replica_link(const StaticModelBundle& model,
     replica_cm.tokenizer_digest = master_cm.tokenizer_digest;
     replica_cm.static_master_root = replica_tree.root();
     replica_cm.linked_master_digest = master_digest;
+    replica_cm.static_ood_evals = replica_tree.static_ood_evals();
     replica_cm.validate();
 
     // Hedge link session_seed against (eff_replica_seed, replica_root, master_link_index)

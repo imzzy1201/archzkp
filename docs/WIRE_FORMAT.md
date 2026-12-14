@@ -120,12 +120,13 @@ CodeSwitchRoundProof:
   opened_cols              : q * (F + 1) * 24B ExtField     (U_0..U_{F-1}, B^(r) per opened col)
 ```
 
-### 4.3 `TreeOpeningProof` (with Optional Masked OOD Evaluation for `--regime=johnson`)
-For tree `t` with `R` recursive code-switch rounds ending at `K_base` (`<= code_switch_base_limit`) and `O = regime.num_ood_samples` (`0` for `ca`/`d3`, `1` for `johnson`):
+### 4.3 `TreeOpeningProof` (with Commitment-Time Static OOD Anchor & Masked OOD for `--regime=johnson`)
+For tree `t` with `R` recursive code-switch rounds ending at `K_base` (`<= code_switch_base_limit`), `S = layout.has_static_ood_anchor ? 1 : 0` (`1` on reusable static commitments `C_{M,0}` / `C_{M,j}` under `--regime=johnson`, `0` on ephemeral trees and `ca`/`d3`), and `O = regime.num_ood_samples` (`0` for `ca`/`d3`, `1` for `johnson`):
 ```text
 TreeOpeningProof:
   row_merge_sc             : RowMergeSumCheckProof
   b0_root                  : 32B Digest256
+  [b0_static_ood           : S * 24B ExtField]              (present iff S == 1; B_{0,t}(z_static), absorbed BEFORE lambda_init!)
   [v0_claim                : 24B ExtField]                  (present iff t < num_trees - 1)
   [ood_evals[0 .. O - 1]   : O * 24B ExtField]              (present iff O > 0; masked u_t^(0)(z_{ood,t})!)
   rounds[0 .. R - 1]       : CodeSwitchRoundProof[r]
@@ -137,7 +138,7 @@ TreeOpeningProof:
   b0_opened                : q * 24B ExtField
   [b1_opened               : q * 24B ExtField]              (present iff has_periodic_mask)
 ```
-**OOD Overhead**: Exactly `+24 bytes` per tree (`+96 bytes` across all 4 online trees!), while cutting `q` from `128 -> 75` and `h` from `7 -> 6` saves **`~1.0–1.7 MiB`** (`-35%`)!
+**OOD Overhead**: `ood_evals` adds `+24 bytes` per tree (`+96 bytes` across 4 online trees) and `b0_static_ood` adds `+24 bytes` on `Tree 0` (`+24B` total on `|\pi_infer|` and `|\pi_setup|`, `+48B` on `|\pi_link|`), while cutting `q` from `128 -> 75` and `h` from `7 -> 6` saves **`~1.0–1.7 MiB`** (`-35%`)!
 
 ### 4.4 Top-Level `BatSigmaPcsProof`
 ```text
@@ -146,6 +147,23 @@ BatSigmaPcsProof:
   m_blind[0 .. K_zk - 1]   : K_zk * 24B ExtField            (0 bytes if no periodic-mask tree)
   pow_nonce                : 8B u64 LE                      (leading_zero_bits(BLAKE3-256(0x03 || pow_seed || LE64(pow_nonce))) >= pow_bits; pow_nonce == 0 when pow_bits == 0)
   tree_proofs[0 .. T - 1]  : TreeOpeningProof[t]
+```
+
+### 4.5 `PublicStaticCommitment` (`AZKPCM01`, Reusable Static Master `C_{M,0}` & Replica `C_{M,j}`)
+Let `M_static = static_master_m_rows(tier)` (`35` on `TINY`, `36` on `SMALL`, `514` on `1B`, `1026` on `8B`). Under `--regime=johnson`, `PublicStaticCommitment` pins `static_ood_evals[r] = A_0[r](z_static)` at `z_static = derive_static_ood_point(layout, static_master_root) in F_{P^3} \ F_P` (bound into `commitment_digest()`, transcripts, and `load_from_file` exact-size checks):
+```text
+PublicStaticCommitment:
+  magic                     : "AZKPCM01" (8B)
+  protocol_version          : u32_le(len) || "ARCHZKP-PROD-V2"
+  tier_id                   : u32_le(len) || utf8_bytes
+  regime                    : u8 (0 = CA_D2, 1 = STRICT_D3, 2 = JOHNSON_OOD)
+  pow_bits                  : u32_le (<= 32)
+  is_replica                : u8 (0 = master C_{M,0}, 1 = replica C_{M,j})
+  max_openings              : u64_le (>= 1; >= 2 for replicas)
+  tokenizer_digest          : 32B Digest256
+  static_master_root        : 32B Digest256
+  linked_master_digest      : 32B Digest256 (all-zero on C_{M,0}; C_{M,0}.commitment_digest() on C_{M,j})
+  [static_ood_evals[0..M-1] : M_static * 24B ExtField] (present iff regime == JOHNSON_OOD; 0 bytes for ca / d3)
 ```
 
 ---

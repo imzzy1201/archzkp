@@ -351,6 +351,13 @@ int main() {
     ARCHZKP_CHECK(ca.per_opening_blinding_slots() == 128U);
     ARCHZKP_CHECK(d3.per_opening_blinding_slots() == 214U);
     ARCHZKP_CHECK(jh.per_opening_blinding_slots() == 76U);
+    // Exact rank-(N+3) base-field blinding tail for reusable static commitments with static OOD anchor:
+    ARCHZKP_CHECK(jh.static_blinding_tail_for_openings(1ULL) == 79ULL);
+    ARCHZKP_CHECK(jh.static_blinding_tail_for_openings(2ULL) == 155ULL);
+    ARCHZKP_CHECK(jh.static_blinding_tail_for_openings(4097ULL) == 311375ULL);
+    ARCHZKP_CHECK(jh.static_blinding_tail_for_openings(6900ULL) == 524403ULL);
+    ARCHZKP_CHECK(ca.static_blinding_tail_for_openings(4097ULL) == 524416ULL);
+    ARCHZKP_CHECK(jh.static_blinding_tail_for_openings(6900ULL) <= ca.static_blinding_tail_for_openings(4097ULL));
     ARCHZKP_CHECK(RegimeParams::effective_q_rep_for_budget(4096U, jh) == 6899U);
 
     // Fast-test presets preserve num_ood_samples per regime
@@ -366,9 +373,9 @@ int main() {
     ARCHZKP_CHECK(std::fabs(jh_delta - 0.628768939877) < 1e-9);
     ARCHZKP_CHECK(std::fabs(jh_bpc - 1.429610672109) < 1e-9);
     ARCHZKP_CHECK(RegimeParams::johnson_list_size_bound(SecurityRegime::JOHNSON_OOD, 8U) == 80U);
-    // [BCHKS25] MCA + 1 masked OOD collision soundness at max domain n = 2^32 over |E| = P^3 ~= 2^192
+    // [BCIKS20] Thm 4.1 / [BCHKS25] Thm 4.6 MCA + 1 masked/static OOD collision soundness at max domain n = 2^32
     const double jh_alg_bits = RegimeParams::johnson_algebraic_soundness_bits(1ULL << 32, 8U);
-    ARCHZKP_CHECK(jh_alg_bits > 135.5);
+    ARCHZKP_CHECK(jh_alg_bits > 133.0 && jh_alg_bits < 134.0);
 
     // Verify johnson at pow_bits = 28 clears 129.70 continuous / 129.62 discrete 46-domain bits
     const double jh_cont_46 = 28.0 + 75.0 * jh_bpc - std::log2(46.0);

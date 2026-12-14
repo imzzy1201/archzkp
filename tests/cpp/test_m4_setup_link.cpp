@@ -412,18 +412,48 @@ void test_tokenizer_and_commitment_wire() {
         bh.update(cm.tokenizer_digest);
         bh.update(cm.static_master_root);
         bh.update(cm.linked_master_digest);
+        bh.update_u64_le(cm.static_ood_evals.size());
+        for (const auto& e : cm.static_ood_evals) {
+            bh.update_u64_le(e.c0.v);
+            bh.update_u64_le(e.c1.v);
+            bh.update_u64_le(e.c2.v);
+        }
         ARCHZKP_CHECK(cm.commitment_digest() == bh.finalize_256());
+        ARCHZKP_CHECK(w.size() == PublicStaticCommitment::exact_wire_bytes(tier, SecurityRegime::CA_D2));
 
+        // JOHNSON_OOD requires exact static_master_m_rows(tier) static_ood_evals!
+        const size_t n_sood = static_cast<size_t>(static_master_m_rows(tier));
         auto cm_j = cm;
         cm_j.regime = SecurityRegime::JOHNSON_OOD;
+        // Empty static_ood_evals on JOHNSON_OOD must be rejected
+        ARCHZKP_CHECK(expect_throws([&]() { cm_j.validate(); }));
+        cm_j.static_ood_evals.resize(n_sood);
+        for (size_t i = 0; i < n_sood; ++i) {
+            cm_j.static_ood_evals[i] = ExtField(
+                Fp::from_raw_unchecked(100ULL + i),
+                Fp::from_raw_unchecked(200ULL + i),
+                Fp::from_raw_unchecked(300ULL + i));
+        }
         BinaryWriter wj;
         cm_j.serialize(wj);
+        ARCHZKP_CHECK(wj.size() == PublicStaticCommitment::exact_wire_bytes(tier, SecurityRegime::JOHNSON_OOD));
         BinaryReader rj(wj.data());
         const auto parsed_j = PublicStaticCommitment::deserialize(rj);
         ARCHZKP_CHECK(rj.eof());
         ARCHZKP_CHECK(parsed_j.regime == SecurityRegime::JOHNSON_OOD);
+        ARCHZKP_CHECK(parsed_j.static_ood_evals == cm_j.static_ood_evals);
         ARCHZKP_CHECK(parsed_j.commitment_digest() == cm_j.commitment_digest());
         ARCHZKP_CHECK(parsed_j.commitment_digest() != cm.commitment_digest());
+
+        // Changing 1 limb of static_ood_evals must change commitment_digest()
+        auto cm_j2 = cm_j;
+        cm_j2.static_ood_evals[0] += ExtField::one();
+        ARCHZKP_CHECK(cm_j2.commitment_digest() != cm_j.commitment_digest());
+
+        // Non-empty static_ood_evals on CA_D2 must be rejected
+        auto bad_ca_sood = cm;
+        bad_ca_sood.static_ood_evals.push_back(ExtField::one());
+        ARCHZKP_CHECK(expect_throws([&]() { bad_ca_sood.validate(); }));
     }
 
     // Master commitment with non-zero linked_master_digest must be rejected
@@ -684,7 +714,77 @@ void test_negative_setup_and_tamper_rejection(const StaticModelBundle& good_mode
         ARCHZKP_CHECK(expect_throws([&]() { (void)verify_setup(su.master_cm, bad_tok, su.proof, reg); }));
     }
 
-    std::cout << "[PASS] Test 4: Negative Setup rejection (cyclic DAG, dup SSA, bad int20, W[0], pivot barrier, tampered proofs)\n";
+    // 7. JOHNSON_OOD Commitment-Time Static OOD Anchor tamper checks (cm.static_ood_evals & b0_static_ood)
+    {
+        const auto reg_j = RegimeParams::make_fast_test(SecurityRegime::JOHNSON_OOD);
+        const std::string mv_j = tmp.sub("jh_mv");
+        const std::string rv_j = tmp.sub("jh_rv");
+        const auto su_j = prove_setup(good_model, tok, mv_j, 2ULL, reg_j, make_det_seed(63), make_det_seed(64), prefer_cuda);
+        ARCHZKP_CHECK(su_j.master_cm.static_ood_evals.size() ==
+                      static_cast<size_t>(static_master_m_rows(good_model.tier)));
+        ARCHZKP_CHECK(su_j.proof.pcs_proof.tree_proofs[0].b0_static_ood.size() == 1U);
+        ARCHZKP_CHECK(su_j.proof.pcs_proof.tree_proofs[1].b0_static_ood.empty());
+        const Digest256 m_j_dig = verify_setup(su_j.master_cm, tok, su_j.proof, reg_j);
+        ARCHZKP_CHECK(m_j_dig == su_j.master_digest);
+
+        // Save/load_from_file exact size check for JOHNSON_OOD PublicStaticCommitment
+        const std::string cm_j_file = tmp.sub("cm_j.bin");
+        su_j.master_cm.save_to_file(cm_j_file);
+        const auto loaded_j = PublicStaticCommitment::load_from_file(cm_j_file);
+        ARCHZKP_CHECK(loaded_j.static_ood_evals == su_j.master_cm.static_ood_evals);
+        ARCHZKP_CHECK(loaded_j.commitment_digest() == su_j.master_digest);
+
+        // 7a. Tamper cm.static_ood_evals in verify_setup -> REJECTED!
+        {
+            auto bad_cm = su_j.master_cm;
+            bad_cm.static_ood_evals[0] += ExtField::one();
+            ARCHZKP_CHECK(expect_throws([&]() { (void)verify_setup(bad_cm, tok, su_j.proof, reg_j); }));
+        }
+        // 7b. Tamper b0_static_ood in SetupProof -> REJECTED!
+        {
+            auto bad_p = su_j.proof;
+            bad_p.pcs_proof.tree_proofs[0].b0_static_ood[0] += ExtField::one();
+            ARCHZKP_CHECK(expect_throws([&]() { (void)verify_setup(su_j.master_cm, tok, bad_p, reg_j); }));
+        }
+        // 7c. Tamper master_cm.static_ood_evals in prove_replica_link -> rejected pre-flight with 0 quota burned!
+        {
+            auto bad_cm = su_j.master_cm;
+            bad_cm.static_ood_evals.back() += ExtField::one();
+            ARCHZKP_CHECK(expect_throws([&]() {
+                (void)prove_replica_link(good_model, bad_cm, mv_j, tmp.sub("jh_bad_rv"), 4ULL,
+                                         reg_j, make_det_seed(65), make_det_seed(66), prefer_cuda);
+            }));
+            ARCHZKP_CHECK(ModelVault(mv_j).used_queries() == 0ULL);
+        }
+        // 7d. Valid JOHNSON_OOD ReplicaLink + tamper replica_cm.static_ood_evals & b0_static_ood on Tree 0/1!
+        const auto lk_j = prove_replica_link(good_model, su_j.master_cm, mv_j, rv_j, 4ULL,
+                                             reg_j, make_det_seed(67), make_det_seed(68), prefer_cuda);
+        ARCHZKP_CHECK(lk_j.replica_cm.static_ood_evals.size() ==
+                      static_cast<size_t>(static_master_m_rows(good_model.tier)));
+        ARCHZKP_CHECK(lk_j.proof.pcs_proof.tree_proofs[0].b0_static_ood.size() == 1U);
+        ARCHZKP_CHECK(lk_j.proof.pcs_proof.tree_proofs[1].b0_static_ood.size() == 1U);
+        ARCHZKP_CHECK(lk_j.proof.pcs_proof.tree_proofs[2].b0_static_ood.empty());
+        ARCHZKP_CHECK(verify_replica_link(m_j_dig, su_j.master_cm, lk_j.replica_cm, lk_j.proof, reg_j) ==
+                      lk_j.replica_digest);
+
+        {
+            auto bad_rep_cm = lk_j.replica_cm;
+            bad_rep_cm.static_ood_evals[1] += ExtField::one();
+            ARCHZKP_CHECK(expect_throws([&]() {
+                (void)verify_replica_link(m_j_dig, su_j.master_cm, bad_rep_cm, lk_j.proof, reg_j);
+            }));
+        }
+        for (size_t ti : {size_t(0), size_t(1)}) {
+            auto bad_lk = lk_j.proof;
+            bad_lk.pcs_proof.tree_proofs[ti].b0_static_ood[0] += ExtField::one();
+            ARCHZKP_CHECK(expect_throws([&]() {
+                (void)verify_replica_link(m_j_dig, su_j.master_cm, lk_j.replica_cm, bad_lk, reg_j);
+            }));
+        }
+    }
+
+    std::cout << "[PASS] Test 4: Negative Setup rejection (cyclic DAG, dup SSA, bad int20, W[0], pivot barrier, "
+                 "tampered proofs + JOHNSON_OOD static_ood_evals/b0_static_ood tampers)\n";
 }
 
 void test_negative_link_mutation_and_quota(const StaticModelBundle& good_model,

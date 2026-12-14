@@ -176,15 +176,8 @@ Digest256 hex_to_digest256(const std::string& hex) {
 // Symbolic Architecture-Hiding Wire-Byte Manifest
 // ============================================================================
 
-size_t compute_symbolic_cm_bytes(const TierConfig& tier) {
-    return 8ULL                                  // AZKPCM01
-           + 4ULL + std::strlen(PROTOCOL_VERSION) // protocol_version
-           + 4ULL + tier.tier_id.size()          // tier_id
-           + 1ULL                                // regime
-           + 4ULL                                // pow_bits
-           + 1ULL                                // is_replica
-           + 8ULL                                // max_openings
-           + 32ULL + 32ULL + 32ULL;              // tokenizer_digest, static_master_root, linked_master_digest
+size_t compute_symbolic_cm_bytes(const TierConfig& tier, SecurityRegime regime) {
+    return PublicStaticCommitment::exact_wire_bytes(tier, regime);
 }
 
 size_t compute_symbolic_setup_bytes(const TierConfig& tier,
@@ -399,6 +392,10 @@ ProveInferenceResult prove_inference(const StaticModelBundle& model,
         throw std::runtime_error(
             "prove_inference: reconstructed/cached static tree root mismatch "
             "(check model file and --fast-test / q_pcs regime parameters)");
+    }
+    if (static_tree_ptr->static_ood_evals() != replica_cm.static_ood_evals) {
+        throw std::runtime_error(
+            "prove_inference: reconstructed/cached static tree static_ood_evals mismatch with replica_cm");
     }
 
     // 4. Compute exact full BatchWitnessBus (GPU or CPU) if not supplied

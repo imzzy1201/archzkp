@@ -380,6 +380,7 @@ DirectReplicaFixture mint_direct_replica_for_bench(const StaticModelBundle& mode
     cm.tokenizer_digest = tok.tokenizer_digest;
     cm.static_master_root = st.root();
     cm.linked_master_digest = dummy_master_digest;
+    cm.static_ood_evals = st.static_ood_evals();
     cm.validate();
 
     ModelVaultHeader hdr;
@@ -472,7 +473,7 @@ void run_symbolic_manifest_audit() {
                 ARCHZKP_CHECK(RegimeParams::johnson_algebraic_soundness_bits(max_n, rp.rs_rate_inv) >= 128.0);
             }
 
-            const size_t cm_b = compute_symbolic_cm_bytes(tier);
+            const size_t cm_b = compute_symbolic_cm_bytes(tier, reg);
             const size_t su_b = compute_symbolic_setup_bytes(tier, 17ULL, rp);
             const size_t lk_b = compute_symbolic_link_bytes(tier, 17ULL, c.rep_max_open, rp);
             const size_t in_b = compute_symbolic_inference_bytes(tier, tok_dims, sdims, c.rep_max_open, rp);

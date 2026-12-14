@@ -788,6 +788,9 @@ void verify_sat_round_shift12(std::string_view stmt_id,
 #if defined(ARCHZKP_CUDA_ENABLED)
 namespace cuda {
 
+// Multi-threaded OpenMP host memcpy (compiled with -fopenmp in src/cpu/iop.cpp for .cu callers!).
+void parallel_host_memcpy_omp(void* dst, const void* src, size_t bytes) noexcept;
+
 // Fold a flat ExtField array of length 2*half along LSB: out[i] = in[2*i] + r * (in[2*i+1] - in[2*i]).
 void cuda_fold_mle_ext(std::span<const ExtField> in_vals,
                        ExtField challenge,
@@ -875,12 +878,16 @@ struct GpuLogUpColSource {
     Fp scale = Fp::one();
     Fp shift = Fp::zero();
     uint8_t has_msb_pair = 0U;  // 0=none, 1=Fp(scale/shift vs pair_scale/pair_shift), 2=Ext(pair_ext_scale0 vs pair_ext_scale1)
+    uint8_t col_mode = 0U;      // 0=raw fp/ext table, 1=factored Kronecker eq_lo*eq_hi, 2=physical_index(Fp)
     Fp pair_scale = Fp::zero();
     Fp pair_shift = Fp::zero();
     ExtField pair_ext_scale0 = ExtField::zero();
     ExtField pair_ext_scale1 = ExtField::zero();
     std::span<const Fp> fp_data{};
     std::span<const ExtField> ext_data{};
+    std::span<const ExtField> kron_eq_lo{};
+    std::span<const ExtField> kron_eq_hi{};
+    uint32_t kron_m_lo = 0U;
 };
 
 // Host-side descriptor of one LogUp query or table segment (zero host ExtField leaf allocation!).
@@ -914,6 +921,9 @@ public:
     ~CudaLogUpGkrTree();
 
     uint32_t ell() const noexcept;
+
+    // Fetch Layer 0 root fraction (A_root, B_root) directly from the constructed HBM3 slab (single-build Pass-1 reuse!).
+    std::pair<ExtField, ExtField> root_values() const;
 
     // Download a small layer `layer_idx` (e.g. <= 2^12) to host vectors for small-k CPU path.
     void copy_layer_to_host(uint32_t layer_idx,
@@ -966,9 +976,20 @@ private:
     Impl* impl_ = nullptr;
 };
 
-// GPU LogUp* pushforward multiplicity accumulator (warp-aggregated Goldilocks ExtField atomicAdd):
+// GPU LogUp* pushforward multiplicity accumulator (zero-atomic warp-privatized Goldilocks ExtField accumulation):
 //   m_push_inout[k] += beta * eq_lo[i & lo_mask] * eq_hi[i >> log2_n_lo]
 // where k = (scale1 * idx1[i] + (has_idx2 ? scale2 * idx2[i] : 0) + shift).v < table_size.
+struct GpuLogUpStarPushInput {
+    std::span<const Fp> idx1_fp{};
+    Fp scale1 = Fp::one();
+    Fp shift = Fp::zero();
+    std::span<const Fp> idx2_fp{};
+    Fp scale2 = Fp::zero();
+    std::span<const ExtField> eq_lo{};
+    std::span<const ExtField> eq_hi{};
+    ExtField beta = ExtField::one();
+};
+
 void cuda_logup_star_accumulate_pushforward(std::span<const Fp> idx1_fp,
                                             Fp scale1,
                                             Fp shift,
@@ -978,6 +999,9 @@ void cuda_logup_star_accumulate_pushforward(std::span<const Fp> idx1_fp,
                                             std::span<const ExtField> eq_hi,
                                             ExtField beta,
                                             std::span<ExtField> m_push_inout);
+
+void cuda_logup_star_accumulate_pushforward_batch(std::span<const GpuLogUpStarPushInput> inputs,
+                                                  std::span<ExtField> m_push_inout);
 
 // GPU Jagged dense Sum-Check round 0 chunked eval + fold (D_fp * W_ext) & resident rounds r >= 1!
 void cuda_jagged_sc_round0_eval_chunk(std::span<const Fp> d_fp,
@@ -1008,6 +1032,96 @@ private:
     struct Impl;
     Impl* impl_ = nullptr;
 };
+
+// Flattened factored-Kronecker descriptors for 100% GPU-resident prove_jagged_reduction (zero host d_cur/w_cur!).
+struct GpuJaggedTerm1D {
+    uint64_t start_offset = 0ULL;
+    uint64_t len = 0ULL;
+    uint64_t eq_lo_off = 0ULL;
+    uint64_t eq_hi_off = 0ULL;
+    uint64_t lo_mask = 0ULL;
+    uint32_t m_lo = 0U;
+};
+
+struct GpuJaggedTerm2D {
+    uint64_t start_offset = 0ULL;
+    uint64_t num_rows_2d = 0ULL;
+    uint64_t row_len_2d = 0ULL;
+    uint64_t eq_rows_off = 0ULL;
+    uint64_t eq_clo_off = 0ULL;
+    uint64_t eq_chi_off = 0ULL;
+    uint64_t clo_mask = 0ULL;
+    uint32_t m_lo = 0U;
+};
+
+struct GpuJaggedWeightPlan {
+    std::vector<GpuJaggedTerm1D> terms_1d;
+    std::vector<GpuJaggedTerm2D> terms_2d;
+    std::vector<ExtField> eq_slab;
+};
+
+// 100% GPU-resident Factored-Kronecker Jagged Reduction Sum-Check session:
+// ZERO host ExtField d_cur/w_cur allocation, on-GPU Kronecker W_dense scatter,
+// overlapped pinned H2D upload of D_fp, and full HBM3 rounds 0..ell-1!
+class CudaJaggedReductionSession {
+public:
+    static bool can_fit_vram(size_t n_pack, uint32_t ell, size_t eq_slab_elems) noexcept;
+
+    CudaJaggedReductionSession(std::span<const Fp> d_dense_fp,
+                               uint32_t ell,
+                               const GpuJaggedWeightPlan& plan);
+    CudaJaggedReductionSession(const CudaJaggedReductionSession&) = delete;
+    CudaJaggedReductionSession& operator=(const CudaJaggedReductionSession&) = delete;
+    ~CudaJaggedReductionSession();
+
+    void eval_round(uint32_t r, std::array<ExtField, 3>& evals_out);
+    void fold_round(uint32_t r, ExtField gamma_r);
+    std::pair<ExtField, ExtField> fetch_endpoints();
+
+private:
+    struct Impl;
+    Impl* impl_ = nullptr;
+};
+
+// Fused single-pass dual 1-axis AuthFold over W_packed (implemented in src/cuda/pools_stream.cu):
+// folds W_packed once along axis c for BOTH eq_c0 and eq_c1 simultaneously (cuts 19.3 GB -> 6.4 GB H2D!).
+void cuda_auth_fold_w_packed_1axis_pair(std::span<const uint8_t> w_packed,
+                                        uint32_t R_cap,
+                                        uint32_t D,
+                                        std::span<const ExtField> eq_c0,
+                                        std::span<const ExtField> eq_c1,
+                                        std::span<ExtField> out_rd0,
+                                        std::span<ExtField> out_rd1);
+
+// Scoped HBM3 cache for a contiguous read-only host Fp span (e.g., Tree 1 data_fp()).
+// Any sub-span inside [host_ptr, host_ptr + len) resolves in O(1) to a zero-copy GPU pointer
+// across CudaZeroCheckSession, CudaLogUpGkrTree, CudaJaggedReductionSession, and LogUp* pushforward.
+class ScopedGpuFpSpanCache {
+public:
+    explicit ScopedGpuFpSpanCache(std::span<const Fp> host_fp);
+    ScopedGpuFpSpanCache(const ScopedGpuFpSpanCache&) = delete;
+    ScopedGpuFpSpanCache& operator=(const ScopedGpuFpSpanCache&) = delete;
+    ~ScopedGpuFpSpanCache();
+
+    bool active() const noexcept { return active_; }
+    void release() noexcept;
+
+private:
+    bool active_ = false;
+    const Fp* prev_host_base_ = nullptr;
+    size_t prev_len_ = 0ULL;
+    const Fp* prev_dev_base_ = nullptr;
+    Fp* owned_dev_ = nullptr;
+};
+
+// Fused GPU gather + row-wise ExtField dot product for T2_U_BAR, T2_W_BAR, and T2_P_MM (implemented in pools_stream.cu).
+void cuda_gather_and_dot_mm_bars(std::span<const ExtField> x_bar,
+                                 std::span<const ExtField> w_bar,
+                                 std::span<const uint32_t> src_x,
+                                 std::span<const uint32_t> wid,
+                                 uint32_t I_mm,
+                                 uint32_t D,
+                                 std::span<ExtField> out_p_mm);
 
 }  // namespace cuda
 #endif

@@ -606,9 +606,52 @@ void test_vandermonde_blinding_rank_audit() {
         bad_zk.k_zk = 64ULL;
         bad_zk.n_zk_code = 64ULL * bad_zk.rate_inv;
         ARCHZKP_CHECK(expect_throws([&]() { bad_zk.validate(jh_prod); }));
+
+        // 5. Exact Rank-(N+3) base-field Vandermonde + irreducible-cubic CRT rank check over F_P:
+        //    N = 2 * 75 = 150 distinct domain points in D_0 subset F_P* PLUS 1 static OOD point
+        //    z_static in F_{P^3} \ F_P (3 F_P-linear rows for c0, c1, c2) => exact rank 153 over F_P!
+        const uint32_t N_dom = 2U * jh_prod.q_pcs;  // 150
+        const uint32_t R_tot = N_dom + 3U;          // 153
+        const uint64_t kd_s = 1024ULL;
+        const uint64_t nc_s = 8ULL * 2048ULL;
+        const auto s_cols = tr.squeeze_distinct_indices("static_crt_cols", nc_s, N_dom);
+        ExtField z_st = tr.squeeze_ext("static_crt_z");
+        while (z_st.c1.is_zero() && z_st.c2.is_zero()) {
+            z_st = tr.squeeze_ext("static_crt_z_retry");
+        }
+        std::vector<std::vector<Fp>> v_crt(R_tot, std::vector<Fp>(R_tot));
+        for (uint32_t i = 0; i < N_dom; ++i) {
+            const Fp x = ntt_domain_point(nc_s, s_cols[i]);
+            Fp xpow = x.pow(kd_s);
+            for (uint32_t j = 0; j < R_tot; ++j) {
+                v_crt[i][j] = xpow;
+                xpow *= x;
+            }
+        }
+        ExtField zpow = z_st.pow(kd_s);
+        for (uint32_t j = 0; j < R_tot; ++j) {
+            v_crt[N_dom + 0U][j] = zpow.c0;
+            v_crt[N_dom + 1U][j] = zpow.c1;
+            v_crt[N_dom + 2U][j] = zpow.c2;
+            zpow *= z_st;
+        }
+        ARCHZKP_CHECK(matrix_rank_fp(v_crt) == R_tot);
+
+        // Anchored layout strictly enforces b_tail >= per_opening + 3 * num_ood_samples (79 for johnson)
+        ARCHZKP_CHECK(expect_throws([&]() {
+            (void)JointMatrixLayout::build(0, false, jregs, 256, 78, jh_prod, false, 0, /*has_static_ood_anchor=*/true);
+        }));
+        const auto slay =
+            JointMatrixLayout::build(0, false, jregs, 256, 79, jh_prod, false, 0, /*has_static_ood_anchor=*/true);
+        ARCHZKP_CHECK(slay.has_static_ood_anchor);
+        // CA_D2 (num_ood_samples == 0) must reject has_static_ood_anchor == true
+        const auto ca_prod = RegimeParams::make_production(SecurityRegime::CA_D2, 28U);
+        ARCHZKP_CHECK(expect_throws([&]() {
+            (void)JointMatrixLayout::build(0, false, jregs, 256, 256, ca_prod, false, 0, /*has_static_ood_anchor=*/true);
+        }));
     }
     std::cout << "  [OK] Bounded-query Vandermonde blinding full-rank audit (ca=" << q << "/" << q
-              << ", johnson=76/76 + strict b_tail>=76 validation)\n";
+              << ", johnson=76/76 + static CRT F_P-rank 153/153 + strict b_tail>=79 validation)\n";
 }
 
 void test_model_vault_atomic_quota_and_sealing() {
@@ -1524,6 +1567,261 @@ void test_johnson_ood_zero_round_base_case() {
     std::cout << "  [OK] Johnson OOD 0-round base-case prove/verify & OOD tamper rejection (" << bw.size() << " B)\n";
 }
 
+// Explicit CRITICAL #B1 Regression: Commitment-Time Static OOD Anchor + Split-Brain Hybrid Merkle Tree Equivocation Attack!
+void test_static_ood_anchor_and_split_brain_equivocation() {
+    const auto reg = RegimeParams::make_fast_test(SecurityRegime::JOHNSON_OOD);
+
+    // 1. Anchored 1-round CodeSwitch tree (m_rows=4, k_data=2048, b_tail=64, k_msg=4096) CPU == CUDA bit-exact parity
+    //    plus tamper rejection on both b0_static_ood and static_ood_evals!
+    {
+        const std::vector<TableRegistration> regs = {
+            TableRegistration::make("static_w0", {4U, 2048U}),
+        };
+        const auto lay = JointMatrixLayout::build(
+            /*tree_id=*/0U, /*is_ext=*/false, regs, /*target_k_data=*/2048ULL,
+            /*b_tail=*/64ULL, reg, /*attach_periodic_mask=*/false, /*min_mask_slots=*/0ULL,
+            /*has_static_ood_anchor=*/true);
+        ARCHZKP_CHECK(lay.has_static_ood_anchor && lay.m_rows == 4ULL && lay.k_msg == 4096ULL);
+
+        const auto w0 = make_random_fp(501, 4ULL * 2048ULL);
+        const std::array<std::span<const Fp>, 1> sp = {w0};
+        const auto tree_cpu = JointMasterTree::commit_fp(lay, make_seed(51), sp, false);
+        ARCHZKP_CHECK(tree_cpu.static_ood_evals().size() == 4ULL);
+
+        auto prove_anchored = [&](const JointMasterTree& tr_obj, bool prefer_cuda) {
+            Transcript tr("M2_STATIC_OOD_ANCHOR");
+            ProverPcsSession pcs(reg, make_seed(52), prefer_cuda);
+            const uint32_t t0 = pcs.register_tree(&tr_obj, &tr);
+            const auto pt = tr.squeeze_ext_vec("pt", lay.tables[0].log2_elems);
+            const ExtField val = tr_obj.eval_table_mle(0U, pt);
+            pcs.add_open_public_claim(t0, 0U, pt, val);
+            const auto prf = pcs.finalize_and_prove(tr);
+            BinaryWriter bw;
+            prf.serialize(bw);
+            const std::array<JointMatrixLayout, 1> lays = {lay};
+            ARCHZKP_CHECK(bw.size() == BatSigmaPcsProof::exact_wire_bytes(lays, reg));
+            return std::make_tuple(val, bw.data(), prf, tr.state());
+        };
+
+        const auto [val_cpu, bytes_cpu, prf_cpu, state_cpu] = prove_anchored(tree_cpu, false);
+        ARCHZKP_CHECK(prf_cpu.tree_proofs[0].b0_static_ood.size() == 1U);
+
+        // Verify wire round-trip
+        {
+            const std::array<JointMatrixLayout, 1> lays = {lay};
+            BinaryReader br(bytes_cpu);
+            const auto parsed = BatSigmaPcsProof::deserialize(br, lays, reg);
+            ARCHZKP_CHECK(br.eof());
+            ARCHZKP_CHECK(parsed.tree_proofs[0].b0_static_ood == prf_cpu.tree_proofs[0].b0_static_ood);
+        }
+
+        auto run_verify = [&](const MasterTreeCommitment& comm, const BatSigmaPcsProof& cand, ExtField claimed_v) {
+            Transcript tr_v("M2_STATIC_OOD_ANCHOR");
+            VerifierPcsSession vpcs(reg);
+            const uint32_t vt = vpcs.register_tree(comm, &tr_v);
+            const auto vpt = tr_v.squeeze_ext_vec("pt", lay.tables[0].log2_elems);
+            vpcs.add_open_public_claim(vt, 0U, vpt, claimed_v);
+            vpcs.finalize_and_verify(cand, tr_v);
+            return tr_v.state();
+        };
+
+        ARCHZKP_CHECK(run_verify(tree_cpu.commitment(), prf_cpu, val_cpu) == state_cpu);
+
+        // Tamper b0_static_ood -> MUST reject!
+        {
+            auto bad_prf = prf_cpu;
+            bad_prf.tree_proofs[0].b0_static_ood[0] += ExtField::one();
+            ARCHZKP_CHECK(expect_throws([&]() { (void)run_verify(tree_cpu.commitment(), bad_prf, val_cpu); }));
+        }
+        // Tamper static_ood_evals in commitment -> MUST reject!
+        {
+            auto bad_comm = tree_cpu.commitment();
+            bad_comm.static_ood_evals[2] += ExtField::one();
+            ARCHZKP_CHECK(expect_throws([&]() { (void)run_verify(bad_comm, prf_cpu, val_cpu); }));
+        }
+
+        if (is_cuda_available()) {
+            const auto tree_gpu = JointMasterTree::commit_fp(lay, make_seed(51), sp, true);
+            ARCHZKP_CHECK(tree_gpu.root() == tree_cpu.root());
+            ARCHZKP_CHECK(tree_gpu.static_ood_evals() == tree_cpu.static_ood_evals());
+            const auto [val_gpu, bytes_gpu, prf_gpu, state_gpu] = prove_anchored(tree_gpu, true);
+            ARCHZKP_CHECK(val_gpu == val_cpu);
+            ARCHZKP_CHECK(bytes_gpu == bytes_cpu);
+            ARCHZKP_CHECK(state_gpu == state_cpu);
+            ARCHZKP_CHECK(run_verify(tree_gpu.commitment(), prf_gpu, val_gpu) == state_gpu);
+        }
+    }
+
+    // 2. Explicit Split-Brain Hybrid Merkle Tree Equivocation Attack:
+    //    Construct a hybrid Merkle tree whose left half of columns [0 .. n_code/2) come from RS(A^(1))
+    //    and right half [n_code/2 .. n_code) come from RS(A^(2)) (A^(1) != A^(2)), anchor
+    //    static_ood_evals to A^(1) at z_static = derive_static_ood_point(layout, R_hybrid),
+    //    and prove that opening A^(2) is deterministically rejected — even if EVERY queried Merkle
+    //    opening path for A^(2) succeeds!
+    {
+        const std::vector<TableRegistration> regs = {
+            TableRegistration::make("model_weights", {4U, 128U}),
+        };
+        const auto lay = JointMatrixLayout::build(
+            /*tree_id=*/0U, /*is_ext=*/false, regs, /*target_k_data=*/128ULL,
+            /*b_tail=*/64ULL, reg, /*attach_periodic_mask=*/false, /*min_mask_slots=*/0ULL,
+            /*has_static_ood_anchor=*/true);
+        ARCHZKP_CHECK(lay.m_rows == 4ULL && lay.k_msg == 256ULL && lay.n_code == 2048ULL);
+
+        const auto model_a1 = make_random_fp(601, 4ULL * 128ULL);
+        auto model_a2 = model_a1;
+        model_a2[0] += Fp::from_raw_unchecked(1337ULL);   // Distinct malicious model A^(2) != A^(1)
+        model_a2[257] += Fp::from_raw_unchecked(4242ULL);
+
+        const Seed256 seed = make_seed(61);
+        const std::array<std::span<const Fp>, 1> sp1 = {model_a1};
+        const std::array<std::span<const Fp>, 1> sp2 = {model_a2};
+        const auto tree1 = JointMasterTree::commit_fp(lay, seed, sp1, false);
+        const auto tree2 = JointMasterTree::commit_fp(lay, seed, sp2, false);
+        ARCHZKP_CHECK(tree1.root() != tree2.root());
+
+        // RS-encode both A^(1) and A^(2) full rows (data + PRF blinders + zero pad)
+        const size_t m_rows = static_cast<size_t>(lay.m_rows);
+        const size_t k_msg = static_cast<size_t>(lay.k_msg);
+        const size_t n_code = static_cast<size_t>(lay.n_code);
+        std::vector<Fp> coeffs1(m_rows * k_msg), coeffs2(m_rows * k_msg);
+        for (size_t r = 0; r < m_rows; ++r) {
+            tree1.materialize_row_fp(r, std::span<Fp>(coeffs1.data() + r * k_msg, k_msg));
+            tree2.materialize_row_fp(r, std::span<Fp>(coeffs2.data() + r * k_msg, k_msg));
+        }
+        std::vector<Fp> cw1(m_rows * n_code), cw2(m_rows * n_code);
+        rs_encode_rows_fp(coeffs1, m_rows, k_msg, lay.rate_inv, cw1, false);
+        rs_encode_rows_fp(coeffs2, m_rows, k_msg, lay.rate_inv, cw2, false);
+
+        // Build Split-Brain Hybrid Merkle Tree: left half from A^(1), right half from A^(2)!
+        const PrfDeriver prf(seed);
+        std::vector<Digest256> hybrid_nodes(2ULL * n_code);
+        std::vector<Fp> col_buf(m_rows);
+        for (size_t col = 0; col < n_code; ++col) {
+            const auto& src_cw = (col < n_code / 2) ? cw1 : cw2;
+            for (size_t r = 0; r < m_rows; ++r) {
+                col_buf[r] = src_cw[r * n_code + col];
+            }
+            const Salt128 salt = prf.derive_column_salt(lay.tree_id, static_cast<uint64_t>(col));
+            hybrid_nodes[n_code + col] = hash_master_leaf_fp(lay, static_cast<uint64_t>(col), salt, nullptr, col_buf);
+        }
+        for (size_t idx = n_code - 1; idx >= 1; --idx) {
+            hybrid_nodes[idx] = blake3_merkle_node(hybrid_nodes[2 * idx], hybrid_nodes[2 * idx + 1]);
+        }
+        const Digest256 r_hybrid = hybrid_nodes[1];
+
+        // Confirm hybrid Merkle tree verifies BOTH A^(1) columns on left half AND A^(2) columns on right half!
+        {
+            const std::array<uint64_t, 2> test_cols = {7ULL, n_code / 2ULL + 7ULL};
+            std::array<Salt128, 2> test_salts = {
+                prf.derive_column_salt(lay.tree_id, test_cols[0]),
+                prf.derive_column_salt(lay.tree_id, test_cols[1]),
+            };
+            const auto op = extract_cap_merkle_opening(hybrid_nodes, n_code, reg.cap_depth, test_cols, test_salts);
+            std::vector<Fp> c0(m_rows), c1(m_rows);
+            for (size_t r = 0; r < m_rows; ++r) {
+                c0[r] = cw1[r * n_code + test_cols[0]];
+                c1[r] = cw2[r * n_code + test_cols[1]];
+            }
+            const std::array<Digest256, 2> leaves = {
+                hash_master_leaf_fp(lay, test_cols[0], test_salts[0], nullptr, c0),
+                hash_master_leaf_fp(lay, test_cols[1], test_salts[1], nullptr, c1),
+            };
+            ARCHZKP_CHECK(verify_cap_merkle_opening(r_hybrid, op, test_cols, leaves));
+        }
+
+        // Anchor static_ood_evals at z_static(lay, r_hybrid) to A^(1), and confirm A^(2) differs at z_static!
+        const ExtField z_hybrid = derive_static_ood_point(lay, r_hybrid);
+        ARCHZKP_CHECK(!z_hybrid.c1.is_zero() || !z_hybrid.c2.is_zero());
+        auto eval_rows_at = [&](const std::vector<Fp>& coeffs, ExtField z) {
+            std::vector<ExtField> out(m_rows);
+            for (size_t r = 0; r < m_rows; ++r) {
+                ExtField acc = ExtField::zero();
+                for (int64_t c = static_cast<int64_t>(k_msg) - 1; c >= 0; --c) {
+                    acc = acc * z + ExtField(coeffs[r * k_msg + static_cast<size_t>(c)]);
+                }
+                out[r] = acc;
+            }
+            return out;
+        };
+        const auto sood_a1_hybrid = eval_rows_at(coeffs1, z_hybrid);
+        const auto sood_a2_hybrid = eval_rows_at(coeffs2, z_hybrid);
+        ARCHZKP_CHECK(sood_a1_hybrid != sood_a2_hybrid);
+
+        const MasterTreeCommitment comm_hybrid_anchored_to_a1{lay, r_hybrid, sood_a1_hybrid};
+
+        // Attack A: Even with a 100% valid Merkle oracle for A^(2) (using tree2.root(), so EVERY column query
+        //           passes Merkle verification for A^(2)!), anchoring static_ood_evals to A^(1) at z_static(tree2)
+        //           deterministically rejects opening A^(2)!
+        const ExtField z_t2 = derive_static_ood_point(lay, tree2.root());
+        const auto sood_a1_at_t2 = eval_rows_at(coeffs1, z_t2);
+        ARCHZKP_CHECK(sood_a1_at_t2 != tree2.static_ood_evals());
+        const MasterTreeCommitment comm_t2_anchored_to_a1{lay, tree2.root(), sood_a1_at_t2};
+
+        Transcript tr_a2("SPLIT_BRAIN_ATTACK");
+        ProverPcsSession pcs_a2(reg, make_seed(62), false);
+        const uint32_t t0 = pcs_a2.register_tree(&tree2, &tr_a2);
+        const auto pt = tr_a2.squeeze_ext_vec("pt", lay.tables[0].log2_elems);
+        const ExtField v2 = tree2.eval_table_mle(0U, pt);
+        pcs_a2.add_open_public_claim(t0, 0U, pt, v2);
+        const auto prf_a2 = pcs_a2.finalize_and_prove(tr_a2);
+
+        // Sanity: honest A^(2) verifies against its OWN anchor tree2.static_ood_evals()
+        {
+            Transcript tr_ok("SPLIT_BRAIN_ATTACK");
+            VerifierPcsSession v_ok(reg);
+            const uint32_t vt = v_ok.register_tree(tree2.commitment(), &tr_ok);
+            const auto vpt = tr_ok.squeeze_ext_vec("pt", lay.tables[0].log2_elems);
+            v_ok.add_open_public_claim(vt, 0U, vpt, v2);
+            v_ok.finalize_and_verify(prf_a2, tr_ok);
+        }
+
+        // Attack A1: Opening A^(2) against A^(1)-anchored commitment (same root as A^(2)) -> REJECTED!
+        ARCHZKP_CHECK(expect_throws([&]() {
+            Transcript tr_bad("SPLIT_BRAIN_ATTACK");
+            VerifierPcsSession v_bad(reg);
+            const uint32_t vt = v_bad.register_tree(comm_t2_anchored_to_a1, &tr_bad);
+            const auto vpt = tr_bad.squeeze_ext_vec("pt", lay.tables[0].log2_elems);
+            v_bad.add_open_public_claim(vt, 0U, vpt, v2);
+            v_bad.finalize_and_verify(prf_a2, tr_bad);
+        }));
+
+        // Attack A2: Opening A^(2) against the Split-Brain Hybrid Merkle commitment (R_hybrid, A^(1)(z_hybrid)) -> REJECTED!
+        ARCHZKP_CHECK(expect_throws([&]() {
+            Transcript tr_bad("SPLIT_BRAIN_ATTACK");
+            VerifierPcsSession v_bad(reg);
+            const uint32_t vt = v_bad.register_tree(comm_hybrid_anchored_to_a1, &tr_bad);
+            const auto vpt = tr_bad.squeeze_ext_vec("pt", lay.tables[0].log2_elems);
+            v_bad.add_open_public_claim(vt, 0U, vpt, v2);
+            v_bad.finalize_and_verify(prf_a2, tr_bad);
+        }));
+
+        // Attack B: Active malicious prover who builds a proof on A^(2) directly against `comm_hybrid_anchored_to_a1`
+        //           transcript (matching R_hybrid & sood_a1_hybrid in Step 0, honest Step 1 Row-Merge on A^(2),
+        //           honest B_0 & b0_static_ood = B_0(z_hybrid) in Step 2, honest u^(0) = B_0 + lam * w_R^T A^(2)
+        //           in Step 3) -> MUST fail base_poly inner-product check at Step 3 BEFORE Step 4 Merkle checks!
+        {
+            // Run the exact verifier transcript on comm_hybrid_anchored_to_a1 with a forged b0_static_ood attempt too
+            auto forged_prf = prf_a2;
+            forged_prf.tree_proofs[0].b0_static_ood[0] += (sood_a2_hybrid[0] - sood_a1_hybrid[0]);
+            bool rejected_step3 = false;
+            try {
+                Transcript tr_bad("SPLIT_BRAIN_ATTACK");
+                VerifierPcsSession v_bad(reg);
+                const uint32_t vt = v_bad.register_tree(comm_hybrid_anchored_to_a1, &tr_bad);
+                const auto vpt = tr_bad.squeeze_ext_vec("pt", lay.tables[0].log2_elems);
+                v_bad.add_open_public_claim(vt, 0U, vpt, v2);
+                v_bad.finalize_and_verify(forged_prf, tr_bad);
+            } catch (const std::runtime_error& ex) {
+                rejected_step3 = (std::string(ex.what()).find("base_poly inner product") != std::string::npos);
+            }
+            ARCHZKP_CHECK(rejected_step3);
+        }
+    }
+
+    std::cout << "  [OK] Commitment-time Static OOD Anchor parity + Split-Brain Hybrid Merkle Equivocation Attack REJECTED!\n";
+}
+
 void test_wave2_gpu_engines_parity() {
 #if defined(ARCHZKP_CUDA_ENABLED)
     if (!is_cuda_available()) return;
@@ -1691,6 +1989,7 @@ int main() {
 
     test_joint_packing_and_tensor_weights();
     test_johnson_ood_zero_round_base_case();
+    test_static_ood_anchor_and_split_brain_equivocation();
 
     // Fast test preset: 1-round on johnson + 2 rounds on ca, d3, johnson + full tamper suite
     test_recursive_codeswitch_and_tamper(SecurityRegime::JOHNSON_OOD, 8, 256, 1, false);

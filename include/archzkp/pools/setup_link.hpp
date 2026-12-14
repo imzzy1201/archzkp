@@ -90,9 +90,12 @@ void authenticate_tokenizer_spec(const TokenizerSpec& tok, const TierConfig& tie
 // 2. Static Master Tree Layout & PublicStaticCommitment (C_{M,0} and C_{M,j})
 // ============================================================================
 
+// Deterministic public-parameter-only row count m_rows of the 44-table static master matrix for `tier`.
+uint64_t static_master_m_rows(const TierConfig& tier);
+
 // Build deterministic public-parameter-only JointMatrixLayout packing all 44 static tables
-// (matching build_static_table_schema(tier) 1-to-1) with b_tail = regime.blinding_tail_for_openings(max_openings)
-// and ultra-flat wide geometry keeping n_code <= 2^27 << 2^32.
+// (matching build_static_table_schema(tier) 1-to-1) with b_tail = regime.static_blinding_tail_for_openings(max_openings),
+// has_static_ood_anchor = (regime.num_ood_samples > 0), and ultra-flat wide geometry keeping n_code <= 2^27 << 2^32.
 JointMatrixLayout build_static_master_layout(const TierConfig& tier,
                                              uint64_t max_openings,
                                              const RegimeParams& regime);
@@ -114,6 +117,11 @@ struct PublicStaticCommitment {
     Digest256 tokenizer_digest{};
     Digest256 static_master_root{};
     Digest256 linked_master_digest{};    // All-zero on C_{M,0}; equals C_{M,0}.commitment_digest() on C_{M,j}
+    // Commitment-time static OOD anchor evaluations A_0[r](z_static) for z_static in F_{P^3} \ F_P:
+    // exact length static_master_m_rows(tier) when regime == JOHNSON_OOD, empty (0) for CA_D2 / STRICT_D3.
+    std::vector<ExtField> static_ood_evals{};
+
+    static size_t exact_wire_bytes(const TierConfig& tier, SecurityRegime regime);
 
     // Validate structural consistency of all commitment metadata fields.
     void validate() const;

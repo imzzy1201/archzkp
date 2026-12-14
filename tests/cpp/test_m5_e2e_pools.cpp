@@ -509,7 +509,7 @@ void test_tiny_heterogeneous_hiding_and_regimes(const fs::path& tmp_root) {
             infer_sizes[k] = wire.size();
             resp_lens[k] = static_cast<uint32_t>(resp.size());
 
-            ARCHZKP_CHECK(cm_sizes[k] == compute_symbolic_cm_bytes(tier));
+            ARCHZKP_CHECK(cm_sizes[k] == compute_symbolic_cm_bytes(tier, regime.regime));
             ARCHZKP_CHECK(setup_sizes[k] == compute_symbolic_setup_bytes(tier, su.master_cm.max_openings, regime));
             ARCHZKP_CHECK(link_sizes[k] == compute_symbolic_link_bytes(tier, su.master_cm.max_openings, lk.replica_cm.max_openings, regime));
 

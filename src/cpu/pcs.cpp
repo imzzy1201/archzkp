@@ -412,6 +412,52 @@ ExtField eval_univariate_ext_parallel(std::span<const ExtField> coeffs, ExtField
     return acc;
 }
 
+// 2-way ILP Horner evaluation of P in F_P[X] at an extension-field point z in E.
+ExtField eval_univariate_fp_at_ext_ilp2(std::span<const Fp> coeffs, ExtField z) noexcept {
+    const size_t n = coeffs.size();
+    if (n == 0) return ExtField::zero();
+    const ExtField z2 = z * z;
+    ExtField ev = ExtField::zero();
+    ExtField od = ExtField::zero();
+    size_t i = n;
+    if (i & 1U) {
+        ev.c0 = coeffs[--i];
+    }
+    while (i > 0) {
+        od = od * z2;
+        od.c0 += coeffs[i - 1];
+        ev = ev * z2;
+        ev.c0 += coeffs[i - 2];
+        i -= 2;
+    }
+    return ev + od * z;
+}
+
+ExtField eval_univariate_fp_at_ext_parallel(std::span<const Fp> coeffs, ExtField z) noexcept {
+    const size_t n = coeffs.size();
+    if (n < 4096) {
+        return eval_univariate_fp_at_ext_ilp2(coeffs, z);
+    }
+    constexpr size_t kBlk = 4096;
+    const size_t nb = (n + kBlk - 1) / kBlk;
+    std::vector<ExtField> parts(nb, ExtField::zero());
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static)
+#endif
+    for (int64_t bi = 0; bi < static_cast<int64_t>(nb); ++bi) {
+        const size_t s0 = static_cast<size_t>(bi) * kBlk;
+        const size_t len = std::min(kBlk, n - s0);
+        parts[static_cast<size_t>(bi)] =
+            eval_univariate_fp_at_ext_ilp2(std::span<const Fp>(coeffs.data() + s0, len), z);
+    }
+    const ExtField z_step = z.pow(kBlk);
+    ExtField acc = parts[nb - 1];
+    for (size_t b = nb - 1; b > 0; --b) {
+        acc = acc * z_step + parts[b - 1];
+    }
+    return acc;
+}
+
 // Parallel addition q[c] += alpha * z^c for c = 0 .. q.size() - 1.
 void add_scaled_geom_powers_parallel(std::span<ExtField> q, ExtField alpha, ExtField z) noexcept {
     const size_t n = q.size();
@@ -2149,7 +2195,8 @@ JointMatrixLayout JointMatrixLayout::build(uint32_t tree_id,
                                            uint64_t b_tail,
                                            const RegimeParams& regime,
                                            bool attach_periodic_mask,
-                                           uint64_t min_mask_slots) {
+                                           uint64_t min_mask_slots,
+                                           bool has_static_ood_anchor) {
     if (regs.empty()) {
         throw std::invalid_argument("JointMatrixLayout::build requires at least 1 table");
     }
@@ -2157,9 +2204,14 @@ JointMatrixLayout JointMatrixLayout::build(uint32_t tree_id,
         target_k_data > (1ULL << GOLDILOCKS_TWO_ADICITY)) {
         throw std::invalid_argument("JointMatrixLayout target_k_data must be a power of 2 <= 2^32");
     }
+    if (has_static_ood_anchor && regime.num_ood_samples == 0U) {
+        throw std::invalid_argument("JointMatrixLayout: has_static_ood_anchor requires regime.num_ood_samples > 0");
+    }
     const uint64_t blinding_slots = static_cast<uint64_t>(regime.per_opening_blinding_slots());
-    if (b_tail < blinding_slots || b_tail > (1ULL << GOLDILOCKS_TWO_ADICITY)) {
-        throw std::invalid_argument("JointMatrixLayout b_tail out of valid range [q_pcs + num_ood_samples, 2^32]");
+    const uint64_t min_b_tail =
+        blinding_slots + (has_static_ood_anchor ? (3ULL * static_cast<uint64_t>(regime.num_ood_samples)) : 0ULL);
+    if (b_tail < min_b_tail || b_tail > (1ULL << GOLDILOCKS_TWO_ADICITY)) {
+        throw std::invalid_argument("JointMatrixLayout b_tail out of valid range");
     }
     if (!is_pow2_u64(regime.rs_rate_inv) || regime.rs_rate_inv < 2U || regime.rs_rate_inv > 1024U) {
         throw std::invalid_argument("Invalid rs_rate_inv in RegimeParams");
@@ -2172,6 +2224,7 @@ JointMatrixLayout JointMatrixLayout::build(uint32_t tree_id,
     lay.tree_id = tree_id;
     lay.is_ext = is_ext;
     lay.has_periodic_mask = attach_periodic_mask;
+    lay.has_static_ood_anchor = has_static_ood_anchor;
     lay.k_data = target_k_data;
     lay.log2_k_data = log2_exact_u64(target_k_data);
     lay.b_tail = b_tail;
@@ -2267,7 +2320,13 @@ void JointMatrixLayout::validate(const RegimeParams& regime) const {
     ARCHZKP_CHECK(k_data >= 1ULL && k_data <= kMaxDomain && is_pow2_u64(k_data) &&
                   log2_k_data == log2_exact_u64(k_data));
     const uint64_t blinding_slots = static_cast<uint64_t>(regime.per_opening_blinding_slots());
-    ARCHZKP_CHECK(b_tail >= blinding_slots && b_tail <= kMaxDomain);
+    if (has_static_ood_anchor) {
+        ARCHZKP_CHECK(regime.num_ood_samples > 0U);
+        const uint64_t min_b_tail = blinding_slots + 3ULL * static_cast<uint64_t>(regime.num_ood_samples);
+        ARCHZKP_CHECK(b_tail >= min_b_tail && b_tail <= kMaxDomain);
+    } else {
+        ARCHZKP_CHECK(b_tail >= blinding_slots && b_tail <= kMaxDomain);
+    }
     ARCHZKP_CHECK(k_data <= std::numeric_limits<uint64_t>::max() - b_tail);
     ARCHZKP_CHECK(is_pow2_u64(regime.rs_rate_inv) && regime.rs_rate_inv >= 2U);
     ARCHZKP_CHECK(rate_inv == regime.rs_rate_inv);
@@ -2329,6 +2388,7 @@ void JointMatrixLayout::absorb_into(Transcript& tr, std::string_view prefix) con
     tr.absorb_u64(p + "/tree_id", tree_id);
     tr.absorb_u64(p + "/is_ext", is_ext ? 1ULL : 0ULL);
     tr.absorb_u64(p + "/has_pmask", has_periodic_mask ? 1ULL : 0ULL);
+    tr.absorb_u64(p + "/has_static_ood", has_static_ood_anchor ? 1ULL : 0ULL);
     tr.absorb_u64(p + "/m_rows", m_rows);
     tr.absorb_u64(p + "/k_data", k_data);
     tr.absorb_u64(p + "/b_tail", b_tail);
@@ -2607,8 +2667,126 @@ bool verify_cap_merkle_opening(const Digest256& expected_root,
 }
 
 // ============================================================================
-// JointMasterTree
+// JointMasterTree & Commitment-Time Static OOD Anchor
 // ============================================================================
+
+ExtField derive_static_ood_point(const JointMatrixLayout& layout, const Digest256& root) {
+    Transcript tr("AZKP_STATIC_OOD_V2");
+    layout.absorb_into(tr, "sood/layout");
+    tr.absorb_digest("sood/root", root);
+    for (uint64_t attempt = 0;; ++attempt) {
+        const ExtField z = tr.squeeze_ext("sood/z#" + std::to_string(attempt));
+        if (!z.c1.is_zero() || !z.c2.is_zero()) {
+            return z;
+        }
+    }
+}
+
+void JointMasterTree::compute_static_ood_anchor() {
+    if (!layout_.has_static_ood_anchor) {
+        static_ood_evals_.clear();
+        return;
+    }
+    const size_t m_rows = static_cast<size_t>(layout_.m_rows);
+    const size_t k_data = static_cast<size_t>(layout_.k_data);
+    const size_t b_tail = static_cast<size_t>(layout_.b_tail);
+    const ExtField z = derive_static_ood_point(layout_, root_);
+    static_ood_evals_.resize(m_rows);
+
+#if defined(ARCHZKP_CUDA_ENABLED)
+    if (prefer_cuda_ && static_cast<uint64_t>(m_rows) * static_cast<uint64_t>(k_data + b_tail) >= 16384ULL &&
+        is_cuda_available() && cuda::cuda_query_free_vram_bytes() >= (512ULL << 20)) {
+        if (!layout_.is_ext) {
+            cuda::cuda_eval_rows_fp_at_ext(
+                prf_seed_, layout_.tree_id, data_fp_,
+                layout_.m_rows, layout_.k_data, layout_.b_tail, z, static_ood_evals_);
+        } else {
+            cuda::cuda_eval_rows_ext_at_ext(
+                prf_seed_, layout_.tree_id, data_ext_,
+                layout_.m_rows, layout_.k_data, layout_.b_tail, z, static_ood_evals_);
+        }
+        return;
+    }
+#endif
+
+    const PrfDeriver prf(prf_seed_);
+    const ExtField z_k_data = z.pow(layout_.k_data);
+    if (!layout_.is_ext) {
+        if (m_rows >= 4) {
+#if defined(_OPENMP)
+#pragma omp parallel
+#endif
+            {
+                std::vector<Fp> blinder_buf(b_tail);
+#if defined(_OPENMP)
+#pragma omp for schedule(static)
+#endif
+                for (int64_t r = 0; r < static_cast<int64_t>(m_rows); ++r) {
+                    const std::span<const Fp> row_data(data_fp_.data() + static_cast<size_t>(r) * k_data, k_data);
+                    ExtField val = eval_univariate_fp_at_ext_ilp2(row_data, z);
+                    if (b_tail > 0) {
+                        for (size_t j = 0; j < b_tail; ++j) {
+                            blinder_buf[j] = prf.derive_fp_blinder(
+                                layout_.tree_id, static_cast<uint64_t>(r), static_cast<uint64_t>(j));
+                        }
+                        val += z_k_data * eval_univariate_fp_at_ext_ilp2(blinder_buf, z);
+                    }
+                    static_ood_evals_[static_cast<size_t>(r)] = val;
+                }
+            }
+        } else {
+            std::vector<Fp> blinder_buf(b_tail);
+            for (size_t r = 0; r < m_rows; ++r) {
+                const std::span<const Fp> row_data(data_fp_.data() + r * k_data, k_data);
+                ExtField val = eval_univariate_fp_at_ext_parallel(row_data, z);
+                if (b_tail > 0) {
+                    prf.fill_fp_blinders(layout_.tree_id, static_cast<uint64_t>(r), blinder_buf);
+                    val += z_k_data * eval_univariate_fp_at_ext_parallel(blinder_buf, z);
+                }
+                static_ood_evals_[r] = val;
+            }
+        }
+    } else {
+        if (m_rows >= 4) {
+#if defined(_OPENMP)
+#pragma omp parallel
+#endif
+            {
+                std::vector<ExtField> blinder_buf(b_tail);
+#if defined(_OPENMP)
+#pragma omp for schedule(static)
+#endif
+                for (int64_t r = 0; r < static_cast<int64_t>(m_rows); ++r) {
+                    const std::span<const ExtField> row_data(
+                        data_ext_.data() + static_cast<size_t>(r) * k_data, k_data);
+                    ExtField val = eval_univariate_ext(row_data, z);
+                    if (b_tail > 0) {
+                        for (size_t j = 0; j < b_tail; ++j) {
+                            blinder_buf[j] = derive_ext_row_blinder(
+                                prf_seed_, layout_.tree_id, static_cast<uint64_t>(r), static_cast<uint64_t>(j));
+                        }
+                        val += z_k_data * eval_univariate_ext(blinder_buf, z);
+                    }
+                    static_ood_evals_[static_cast<size_t>(r)] = val;
+                }
+            }
+        } else {
+            std::vector<ExtField> blinder_buf(b_tail);
+            for (size_t r = 0; r < m_rows; ++r) {
+                const std::span<const ExtField> row_data(data_ext_.data() + r * k_data, k_data);
+                ExtField val = eval_univariate_ext_parallel(row_data, z);
+                if (b_tail > 0) {
+                    for (size_t j = 0; j < b_tail; ++j) {
+                        blinder_buf[j] = derive_ext_row_blinder(
+                            prf_seed_, layout_.tree_id, static_cast<uint64_t>(r), static_cast<uint64_t>(j));
+                    }
+                    val += z_k_data * eval_univariate_ext_parallel(blinder_buf, z);
+                }
+                static_ood_evals_[r] = val;
+            }
+        }
+    }
+}
 
 void JointMasterTree::materialize_row_fp(uint64_t row_idx, std::span<Fp> out_k_msg) const {
     ARCHZKP_CHECK(!layout_.is_ext && row_idx < layout_.m_rows && out_k_msg.size() == layout_.k_msg);
@@ -2726,6 +2904,9 @@ JointMasterTree JointMasterTree::commit_fp(const JointMatrixLayout& layout,
             tree.root_ = gpu_res.root;
             tree.tree_nodes_ = std::move(gpu_res.host_tree_nodes);
             tree.gpu_tree_nodes_ = std::move(gpu_res.gpu_tree_nodes);
+            if (layout.has_static_ood_anchor) {
+                tree.compute_static_ood_anchor();
+            }
             return tree;
         }
     }
@@ -2891,6 +3072,9 @@ JointMasterTree JointMasterTree::commit_fp(const JointMatrixLayout& layout,
 
     build_merkle_tree_vram_safe(leaves, tree.tree_nodes_, prefer_cuda);
     tree.root_ = tree.tree_nodes_[1];
+    if (layout.has_static_ood_anchor) {
+        tree.compute_static_ood_anchor();
+    }
     return tree;
 }
 
@@ -2976,6 +3160,9 @@ JointMasterTree JointMasterTree::commit_ext(const JointMatrixLayout& layout,
             tree.root_ = gpu_res.root;
             tree.tree_nodes_ = std::move(gpu_res.host_tree_nodes);
             tree.gpu_tree_nodes_ = std::move(gpu_res.gpu_tree_nodes);
+            if (layout.has_static_ood_anchor) {
+                tree.compute_static_ood_anchor();
+            }
             return tree;
         }
     }
@@ -3139,6 +3326,9 @@ JointMasterTree JointMasterTree::commit_ext(const JointMatrixLayout& layout,
 
     build_merkle_tree_vram_safe(leaves, tree.tree_nodes_, prefer_cuda);
     tree.root_ = tree.tree_nodes_[1];
+    if (layout.has_static_ood_anchor) {
+        tree.compute_static_ood_anchor();
+    }
     return tree;
 }
 
@@ -3677,6 +3867,7 @@ size_t TreeOpeningProof::exact_wire_bytes(const JointMatrixLayout& layout,
     total += RowMergeSumCheckProof::exact_wire_bytes(
         layout.log2_m_rows, has_mask_tree_in_session, has_explicit_v0);
     total += 32ULL;  // b0_root
+    if (layout.has_static_ood_anchor) total += 24ULL;  // b0_static_ood (B_{0,t}(z_static))
     if (has_explicit_v0) total += 24ULL;  // v0_claim
     total += static_cast<size_t>(regime.num_ood_samples) * 24ULL;  // ood_evals (II.1)
 
@@ -3705,6 +3896,9 @@ size_t TreeOpeningProof::exact_wire_bytes(const JointMatrixLayout& layout,
 void TreeOpeningProof::serialize(BinaryWriter& w) const {
     row_merge_sc.serialize(w);
     write_digest(w, b0_root);
+    for (const auto& e : b0_static_ood) {
+        write_ext_le(w, e);
+    }
     if (has_explicit_v0) {
         write_ext_le(w, v0_claim);
     }
@@ -3736,6 +3930,10 @@ TreeOpeningProof TreeOpeningProof::deserialize(BinaryReader& r,
     p.row_merge_sc = RowMergeSumCheckProof::deserialize(
         r, layout.log2_m_rows, has_mask_tree_in_session, has_explicit_v0);
     p.b0_root = read_digest(r);
+    if (layout.has_static_ood_anchor) {
+        p.b0_static_ood.resize(1);
+        p.b0_static_ood[0] = read_ext_canonical(r);
+    }
     if (has_explicit_v0) {
         p.v0_claim = read_ext_canonical(r);
     }
@@ -3837,6 +4035,11 @@ uint32_t ProverPcsSession::register_tree(const JointMasterTree* tree, Transcript
     ARCHZKP_CHECK(!finalized_);
     ARCHZKP_CHECK(tree != nullptr);
     tree->layout().validate(regime_);
+    if (tree->layout().has_static_ood_anchor) {
+        ARCHZKP_CHECK(tree->static_ood_evals().size() == static_cast<size_t>(tree->layout().m_rows));
+    } else {
+        ARCHZKP_CHECK(tree->static_ood_evals().empty());
+    }
     const uint32_t idx = static_cast<uint32_t>(trees_.size());
     if (tree->layout().has_periodic_mask) {
         if (mask_tree_idx_ != UINT32_MAX) {
@@ -3848,6 +4051,9 @@ uint32_t ProverPcsSession::register_tree(const JointMasterTree* tree, Transcript
     if (tr != nullptr) {
         tree->layout().absorb_into(*tr, "pcs_reg/t" + std::to_string(idx));
         tr->absorb_digest("pcs_reg/t" + std::to_string(idx) + "/root", tree->root());
+        if (tree->layout().has_static_ood_anchor) {
+            tr->absorb_ext_vec("pcs_reg/t" + std::to_string(idx) + "/static_ood_evals", tree->static_ood_evals());
+        }
     }
     return idx;
 }
@@ -3945,6 +4151,9 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
     for (size_t t = 0; t < num_trees; ++t) {
         trees_[t]->layout().absorb_into(tr, "pcs/t" + std::to_string(t));
         tr.absorb_digest("pcs/t" + std::to_string(t) + "/root", trees_[t]->root());
+        if (trees_[t]->layout().has_static_ood_anchor) {
+            tr.absorb_ext_vec("pcs/t" + std::to_string(t) + "/static_ood_evals", trees_[t]->static_ood_evals());
+        }
     }
     for (size_t ci = 0; ci < claims_.size(); ++ci) {
         absorb_linear_form(tr, "pcs/cl" + std::to_string(ci), claims_[ci]);
@@ -4112,6 +4321,7 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
     std::vector<cuda::CudaCodeSwitchWorkspace> cs_ws(num_trees);
 #endif
 
+    std::vector<ExtField> static_ood_zs(num_trees, ExtField::zero());
     proof.tau_init = ExtField::zero();
     for (size_t t = 0; t < num_trees; ++t) {
         const auto& lay = trees_[t]->layout();
@@ -4189,6 +4399,15 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
                 bt.gpu_tree_nodes = std::move(b0_res.gpu_tree_nodes);
                 proof.tree_proofs[t].b0_root = bt.root;
                 tr.absorb_digest("pcs/t" + std::to_string(t) + "/b0_root", bt.root);
+                if (lay.has_static_ood_anchor) {
+                    const ExtField z_static = derive_static_ood_point(lay, trees_[t]->root());
+                    static_ood_zs[t] = z_static;
+                    const ExtField b0_static = cs_ws[t].eval_b0_ood(z_static);
+                    proof.tree_proofs[t].b0_static_ood = {b0_static};
+                    tr.absorb_ext("pcs/t" + std::to_string(t) + "/b0_static_ood", b0_static);
+                } else {
+                    proof.tree_proofs[t].b0_static_ood.clear();
+                }
                 tree_caches[t].tensor_groups.clear();
                 tree_caches[t].tensor_groups.shrink_to_fit();
                 proof.tau_init += b0_dot_q;
@@ -4217,6 +4436,15 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
             b0_tree_tag, b0_polys[t], b1_span, lay.k_msg, lay.k_zk, lay.rate_inv, sess_prf, prefer_cuda_);
         proof.tree_proofs[t].b0_root = b0_trees[t].root;
         tr.absorb_digest("pcs/t" + std::to_string(t) + "/b0_root", b0_trees[t].root);
+        if (lay.has_static_ood_anchor) {
+            const ExtField z_static = derive_static_ood_point(lay, trees_[t]->root());
+            static_ood_zs[t] = z_static;
+            const ExtField b0_static = eval_univariate_ext_parallel(b0_polys[t], z_static);
+            proof.tree_proofs[t].b0_static_ood = {b0_static};
+            tr.absorb_ext("pcs/t" + std::to_string(t) + "/b0_static_ood", b0_static);
+        } else {
+            proof.tree_proofs[t].b0_static_ood.clear();
+        }
 
         q_col_trees[t] = materialize_folded_q_col_from_cache(
             lay, tree_caches[t], tree_denses[t], rm_outcomes[t].w_row, tree_scales[t]);
@@ -4253,6 +4481,173 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
         tp.rounds.resize(sched.size());
         fold_trees[t].resize(sched.size());
 
+        const auto run_cpu_cs_from = [&](size_t r_start,
+                                         std::vector<ExtField>& u_cur,
+                                         std::vector<ExtField>& q_cur,
+                                         ExtField v_cur) {
+            for (size_t r = r_start; r < sched.size(); ++r) {
+                const uint32_t F = sched[r].fold_factor;
+                const uint32_t logF = log2_exact_u64(F);
+                const size_t k_next = static_cast<size_t>(sched[r].k_next);
+                auto& rp = tp.rounds[r];
+                rp.fold_factor = F;
+                rp.log2_fold = logF;
+                rp.k_next = sched[r].k_next;
+                rp.n_next = sched[r].n_next;
+
+                // Reshape u_cur by stride-F into F rows U_0..U_{F-1} + 1 fresh random blinding row B^(r)
+                std::vector<ExtField> mat((static_cast<size_t>(F) + 1ULL) * k_next);
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (k_next >= 8192)
+#endif
+                for (int64_t c = 0; c < static_cast<int64_t>(k_next); ++c) {
+                    const size_t uc = static_cast<size_t>(c);
+                    for (uint32_t s = 0; s < F; ++s) {
+                        mat[static_cast<size_t>(s) * k_next + uc] = u_cur[uc * F + s];
+                    }
+                }
+                const uint32_t br_stream = 0x30000000U | (static_cast<uint32_t>(t) << 8) | static_cast<uint32_t>(r);
+                const auto br_dst = std::span<ExtField>(mat.data() + static_cast<size_t>(F) * k_next, k_next);
+#if defined(ARCHZKP_CUDA_ENABLED)
+                if (prefer_cuda_ && k_next >= 4096 && is_cuda_available() &&
+                    cuda::cuda_query_free_vram_bytes() >= (512ULL << 20)) {
+                    cuda::cuda_fill_ext_stream_blinders(hedged_session_seed, br_stream, 0ULL, br_dst);
+                } else
+#endif
+                {
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (k_next >= 512)
+#endif
+                    for (int64_t c = 0; c < static_cast<int64_t>(k_next); ++c) {
+                        br_dst[static_cast<size_t>(c)] = sess_prf.derive_ext_blinder(br_stream, static_cast<uint64_t>(c));
+                    }
+                }
+
+                const uint32_t fold_tree_tag = 0x50000000U | (static_cast<uint32_t>(t) << 8) | static_cast<uint32_t>(r);
+                fold_trees[t][r] = AuxExtTree::commit(
+                    fold_tree_tag, mat, F + 1U, sched[r].k_next, lay.rate_inv, sess_prf, prefer_cuda_);
+                rp.root = fold_trees[t][r].root;
+                const std::string rpref = "pcs/t" + std::to_string(t) + "/cs" + std::to_string(r);
+                tr.absorb_digest(rpref + "/root", rp.root);
+
+                // Reshape q_cur by stride-F into F rows Q_0..Q_{F-1} and run logF-round degree-2 Sum-Check
+                std::vector<std::vector<ExtField>> u_rows(F, std::vector<ExtField>(k_next));
+                std::vector<std::vector<ExtField>> q_rows(F, std::vector<ExtField>(k_next));
+                for (uint32_t s = 0; s < F; ++s) {
+                    std::memcpy(u_rows[s].data(), mat.data() + static_cast<size_t>(s) * k_next, k_next * sizeof(ExtField));
+                }
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (k_next >= 8192)
+#endif
+                for (int64_t c = 0; c < static_cast<int64_t>(k_next); ++c) {
+                    const size_t uc = static_cast<size_t>(c);
+                    for (uint32_t s = 0; s < F; ++s) {
+                        q_rows[s][uc] = q_cur[uc * F + s];
+                    }
+                }
+
+                rp.fold_sc_evals.resize(logF);
+                ExtField cur_sc = v_cur;
+                size_t cur_rows = F;
+                for (uint32_t b = 0; b < logF; ++b) {
+                    const size_t half = cur_rows >> 1;
+                    ExtField h0 = ExtField::zero();
+                    ExtField h1 = ExtField::zero();
+                    ExtField h2 = ExtField::zero();
+                    for (size_t idx = 0; idx < half; ++idx) {
+                        const auto& u0 = u_rows[2 * idx];
+                        const auto& u1 = u_rows[2 * idx + 1];
+                        const auto& q0 = q_rows[2 * idx];
+                        const auto& q1 = q_rows[2 * idx + 1];
+                        if (k_next >= 16384) {
+                            constexpr size_t kBlk = 16384;
+                            const size_t nb = (k_next + kBlk - 1) / kBlk;
+                            std::vector<std::array<ExtField, 3>> parts(nb);
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static)
+#endif
+                            for (int64_t bi = 0; bi < static_cast<int64_t>(nb); ++bi) {
+                                const size_t s0 = static_cast<size_t>(bi) * kBlk;
+                                const size_t sl = std::min(kBlk, k_next - s0);
+                                const ExtField p0 = ExtField::dot_n(std::span<const ExtField>(u0.data() + s0, sl),
+                                                                    std::span<const ExtField>(q0.data() + s0, sl));
+                                const ExtField p1 = ExtField::dot_n(std::span<const ExtField>(u1.data() + s0, sl),
+                                                                    std::span<const ExtField>(q1.data() + s0, sl));
+                                ExtField p2 = ExtField::zero();
+                                for (size_t c = s0; c < s0 + sl; ++c) {
+                                    const ExtField u2c = (u1[c] + u1[c]) - u0[c];
+                                    const ExtField q2c = (q1[c] + q1[c]) - q0[c];
+                                    p2 += u2c * q2c;
+                                }
+                                parts[static_cast<size_t>(bi)] = {p0, p1, p2};
+                            }
+                            for (const auto& pt : parts) {
+                                h0 += pt[0];
+                                h1 += pt[1];
+                                h2 += pt[2];
+                            }
+                        } else {
+                            h0 += ExtField::dot_n(u0, q0);
+                            h1 += ExtField::dot_n(u1, q1);
+                            ExtField acc2 = ExtField::zero();
+                            for (size_t c = 0; c < k_next; ++c) {
+                                const ExtField u2c = (u1[c] + u1[c]) - u0[c];
+                                const ExtField q2c = (q1[c] + q1[c]) - q0[c];
+                                acc2 += u2c * q2c;
+                            }
+                            h2 += acc2;
+                        }
+                    }
+                    ARCHZKP_CHECK(h0 + h1 == cur_sc);
+                    rp.fold_sc_evals[b] = {h0, h2};
+                    tr.absorb_ext(rpref + "/sc" + std::to_string(b) + "_h0", h0);
+                    tr.absorb_ext(rpref + "/sc" + std::to_string(b) + "_h2", h2);
+                    const ExtField gb = tr.squeeze_ext(rpref + "/sc" + std::to_string(b) + "_g");
+                    cur_sc = eval_quad_012(h0, cur_sc - h0, h2, gb);
+
+                    for (size_t idx = 0; idx < half; ++idx) {
+                        auto& u_dst = u_rows[idx];
+                        const auto& u0 = u_rows[2 * idx];
+                        const auto& u1 = u_rows[2 * idx + 1];
+                        auto& q_dst = q_rows[idx];
+                        const auto& q0 = q_rows[2 * idx];
+                        const auto& q1 = q_rows[2 * idx + 1];
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (k_next >= 8192)
+#endif
+                        for (int64_t c = 0; c < static_cast<int64_t>(k_next); ++c) {
+                            const size_t uc = static_cast<size_t>(c);
+                            u_dst[uc] = u0[uc] + gb * (u1[uc] - u0[uc]);
+                            q_dst[uc] = q0[uc] + gb * (q1[uc] - q0[uc]);
+                        }
+                    }
+                    cur_rows = half;
+                }
+
+                // Fold in blinding row B^(r)
+                const std::span<const ExtField> b_r(mat.data() + static_cast<size_t>(F) * k_next, k_next);
+                rp.tau_r = ExtField::dot_n(b_r, q_rows[0]);
+                tr.absorb_ext(rpref + "/tau_r", rp.tau_r);
+                const ExtField lam_r = squeeze_ext_nonzero(tr, rpref + "/lam_r");
+
+                u_cur.resize(k_next);
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (k_next >= 8192)
+#endif
+                for (int64_t c = 0; c < static_cast<int64_t>(k_next); ++c) {
+                    const size_t uc = static_cast<size_t>(c);
+                    u_cur[uc] = b_r[uc] + lam_r * u_rows[0][uc];
+                }
+                q_cur = std::move(q_rows[0]);
+                v_cur = rp.tau_r + lam_r * cur_sc;
+            }
+
+            // Base case polynomial
+            tp.base_poly = std::move(u_cur);
+            ARCHZKP_CHECK(ExtField::dot_n(tp.base_poly, q_cur) == v_cur);
+            tr.absorb_ext_vec("pcs/t" + std::to_string(t) + "/base_poly", tp.base_poly);
+        };
+
 #if defined(ARCHZKP_CUDA_ENABLED)
         if (cs_ws[t].active()) {
             ExtField v_cur = ExtField::zero();
@@ -4274,12 +4669,25 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
                 ARCHZKP_CHECK(v_cur == v_expected);
             }
 
+            // Commitment-time Static OOD Anchor Pinning (binds reusable static tree to unique codeword in Johnson ball!)
+            if (lay.has_static_ood_anchor) {
+                const ExtField y_static = ExtField::dot_n(rm_outcomes[t].w_row, trees_[t]->static_ood_evals());
+                const ExtField u_req = tp.b0_static_ood[0] + lambda_init * y_static;
+                const ExtField alpha_static =
+                    squeeze_ext_nonzero(tr, "pcs/t" + std::to_string(t) + "/alpha_static_ood");
+                cs_ws[t].add_ood_pin(alpha_static, static_ood_zs[t]);
+                v_cur += alpha_static * u_req;
+            }
+
             // Masked Out-Of-Domain (OOD) Pinning ([BCHKS25], --regime=johnson) directly in HBM3:
             tp.ood_evals.clear();
             if (regime_.num_ood_samples > 0U) {
                 tp.ood_evals.reserve(regime_.num_ood_samples);
                 std::vector<ExtField> ood_zs;
-                ood_zs.reserve(regime_.num_ood_samples);
+                ood_zs.reserve(regime_.num_ood_samples + (lay.has_static_ood_anchor ? 1U : 0U));
+                if (lay.has_static_ood_anchor) {
+                    ood_zs.push_back(static_ood_zs[t]);
+                }
                 for (uint32_t o = 0; o < regime_.num_ood_samples; ++o) {
                     const std::string opref = "pcs/t" + std::to_string(t) + "/ood" + std::to_string(o);
                     const ExtField z_ood = squeeze_ext_ood(tr, opref + "/z", lay.n_code, ood_zs);
@@ -4293,6 +4701,7 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
                 }
             }
 
+            bool fell_back_to_cpu = false;
             for (size_t r = 0; r < sched.size(); ++r) {
                 const uint32_t F = sched[r].fold_factor;
                 const uint32_t logF = log2_exact_u64(F);
@@ -4311,7 +4720,16 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
                 const bool ok = cs_ws[t].begin_fold_round(
                     F, k_next, lay.rate_inv, hedged_session_seed, br_stream, fold_tree_tag,
                     /*allow_gpu_resident_tree=*/true, fold_res, gpu_fold_coeffs, host_fold_coeffs);
-                ARCHZKP_CHECK(ok);
+                if (!ok) {
+                    // Graceful CPU fallback if VRAM tightened mid-session (LOW #2; keeps d_b0_ alive for Step 4!)
+                    std::vector<ExtField> u_fb;
+                    std::vector<ExtField> q_fb;
+                    cs_ws[t].download_current_state(sched[r].k_cur, u_fb, q_fb);
+                    cs_ws[t].release_fold_buffers();
+                    run_cpu_cs_from(r, u_fb, q_fb, v_cur);
+                    fell_back_to_cpu = true;
+                    break;
+                }
 
                 auto& ft = fold_trees[t][r];
                 ft.tree_tag = fold_tree_tag;
@@ -4353,12 +4771,14 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
                 v_cur = rp.tau_r + lam_r * cur_sc;
             }
 
-            const uint64_t k_base = sched.empty() ? lay.k_msg : sched.back().k_next;
-            std::vector<ExtField> q_base;
-            cs_ws[t].extract_base(k_base, tp.base_poly, q_base);
-            ARCHZKP_CHECK(ExtField::dot_n(tp.base_poly, q_base) == v_cur);
-            tr.absorb_ext_vec("pcs/t" + std::to_string(t) + "/base_poly", tp.base_poly);
-            cs_ws[t].release_fold_buffers();
+            if (!fell_back_to_cpu) {
+                const uint64_t k_base = sched.empty() ? lay.k_msg : sched.back().k_next;
+                std::vector<ExtField> q_base;
+                cs_ws[t].extract_base(k_base, tp.base_poly, q_base);
+                ARCHZKP_CHECK(ExtField::dot_n(tp.base_poly, q_base) == v_cur);
+                tr.absorb_ext_vec("pcs/t" + std::to_string(t) + "/base_poly", tp.base_poly);
+                cs_ws[t].release_fold_buffers();
+            }
             continue;
         }
 #endif
@@ -4387,6 +4807,16 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
             ARCHZKP_CHECK(v_cur == v_expected);
         }
 
+        // Commitment-time Static OOD Anchor Pinning (binds reusable static tree to unique codeword in Johnson ball!)
+        if (lay.has_static_ood_anchor) {
+            const ExtField y_static = ExtField::dot_n(rm_outcomes[t].w_row, trees_[t]->static_ood_evals());
+            const ExtField u_req = tp.b0_static_ood[0] + lambda_init * y_static;
+            const ExtField alpha_static =
+                squeeze_ext_nonzero(tr, "pcs/t" + std::to_string(t) + "/alpha_static_ood");
+            add_scaled_geom_powers_parallel(q_cur, alpha_static, static_ood_zs[t]);
+            v_cur += alpha_static * u_req;
+        }
+
         // Masked Out-Of-Domain (OOD) Pinning ([BCHKS25], --regime=johnson):
         // Pin u_t^(0) at O = regime_.num_ood_samples random points z_{ood,t,o} in E \ D_{0,t},
         // absorb y_{ood,t,o} = u_t^(0)(z_{ood,t,o}), and fold into (q_cur, v_cur) before CodeSwitch.
@@ -4394,7 +4824,10 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
         if (regime_.num_ood_samples > 0U) {
             tp.ood_evals.reserve(regime_.num_ood_samples);
             std::vector<ExtField> ood_zs;
-            ood_zs.reserve(regime_.num_ood_samples);
+            ood_zs.reserve(regime_.num_ood_samples + (lay.has_static_ood_anchor ? 1U : 0U));
+            if (lay.has_static_ood_anchor) {
+                ood_zs.push_back(static_ood_zs[t]);
+            }
             for (uint32_t o = 0; o < regime_.num_ood_samples; ++o) {
                 const std::string opref = "pcs/t" + std::to_string(t) + "/ood" + std::to_string(o);
                 const ExtField z_ood = squeeze_ext_ood(tr, opref + "/z", lay.n_code, ood_zs);
@@ -4408,167 +4841,7 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
             }
         }
 
-        for (size_t r = 0; r < sched.size(); ++r) {
-            const uint32_t F = sched[r].fold_factor;
-            const uint32_t logF = log2_exact_u64(F);
-            const size_t k_next = static_cast<size_t>(sched[r].k_next);
-            auto& rp = tp.rounds[r];
-            rp.fold_factor = F;
-            rp.log2_fold = logF;
-            rp.k_next = sched[r].k_next;
-            rp.n_next = sched[r].n_next;
-
-            // Reshape u_cur by stride-F into F rows U_0..U_{F-1} + 1 fresh random blinding row B^(r)
-            std::vector<ExtField> mat((static_cast<size_t>(F) + 1ULL) * k_next);
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (k_next >= 8192)
-#endif
-            for (int64_t c = 0; c < static_cast<int64_t>(k_next); ++c) {
-                const size_t uc = static_cast<size_t>(c);
-                for (uint32_t s = 0; s < F; ++s) {
-                    mat[static_cast<size_t>(s) * k_next + uc] = u_cur[uc * F + s];
-                }
-            }
-            const uint32_t br_stream = 0x30000000U | (static_cast<uint32_t>(t) << 8) | static_cast<uint32_t>(r);
-            const auto br_dst = std::span<ExtField>(mat.data() + static_cast<size_t>(F) * k_next, k_next);
-#if defined(ARCHZKP_CUDA_ENABLED)
-            if (prefer_cuda_ && k_next >= 4096 && is_cuda_available() &&
-                cuda::cuda_query_free_vram_bytes() >= (512ULL << 20)) {
-                cuda::cuda_fill_ext_stream_blinders(hedged_session_seed, br_stream, 0ULL, br_dst);
-            } else
-#endif
-            {
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (k_next >= 512)
-#endif
-                for (int64_t c = 0; c < static_cast<int64_t>(k_next); ++c) {
-                    br_dst[static_cast<size_t>(c)] = sess_prf.derive_ext_blinder(br_stream, static_cast<uint64_t>(c));
-                }
-            }
-
-            const uint32_t fold_tree_tag = 0x50000000U | (static_cast<uint32_t>(t) << 8) | static_cast<uint32_t>(r);
-            fold_trees[t][r] = AuxExtTree::commit(
-                fold_tree_tag, mat, F + 1U, sched[r].k_next, lay.rate_inv, sess_prf, prefer_cuda_);
-            rp.root = fold_trees[t][r].root;
-            const std::string rpref = "pcs/t" + std::to_string(t) + "/cs" + std::to_string(r);
-            tr.absorb_digest(rpref + "/root", rp.root);
-
-            // Reshape q_cur by stride-F into F rows Q_0..Q_{F-1} and run logF-round degree-2 Sum-Check
-            std::vector<std::vector<ExtField>> u_rows(F, std::vector<ExtField>(k_next));
-            std::vector<std::vector<ExtField>> q_rows(F, std::vector<ExtField>(k_next));
-            for (uint32_t s = 0; s < F; ++s) {
-                std::memcpy(u_rows[s].data(), mat.data() + static_cast<size_t>(s) * k_next, k_next * sizeof(ExtField));
-            }
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (k_next >= 8192)
-#endif
-            for (int64_t c = 0; c < static_cast<int64_t>(k_next); ++c) {
-                const size_t uc = static_cast<size_t>(c);
-                for (uint32_t s = 0; s < F; ++s) {
-                    q_rows[s][uc] = q_cur[uc * F + s];
-                }
-            }
-
-            rp.fold_sc_evals.resize(logF);
-            ExtField cur_sc = v_cur;
-            size_t cur_rows = F;
-            for (uint32_t b = 0; b < logF; ++b) {
-                const size_t half = cur_rows >> 1;
-                ExtField h0 = ExtField::zero();
-                ExtField h1 = ExtField::zero();
-                ExtField h2 = ExtField::zero();
-                for (size_t idx = 0; idx < half; ++idx) {
-                    const auto& u0 = u_rows[2 * idx];
-                    const auto& u1 = u_rows[2 * idx + 1];
-                    const auto& q0 = q_rows[2 * idx];
-                    const auto& q1 = q_rows[2 * idx + 1];
-                    if (k_next >= 16384) {
-                        constexpr size_t kBlk = 16384;
-                        const size_t nb = (k_next + kBlk - 1) / kBlk;
-                        std::vector<std::array<ExtField, 3>> parts(nb);
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static)
-#endif
-                        for (int64_t bi = 0; bi < static_cast<int64_t>(nb); ++bi) {
-                            const size_t s0 = static_cast<size_t>(bi) * kBlk;
-                            const size_t sl = std::min(kBlk, k_next - s0);
-                            const ExtField p0 = ExtField::dot_n(std::span<const ExtField>(u0.data() + s0, sl),
-                                                                std::span<const ExtField>(q0.data() + s0, sl));
-                            const ExtField p1 = ExtField::dot_n(std::span<const ExtField>(u1.data() + s0, sl),
-                                                                std::span<const ExtField>(q1.data() + s0, sl));
-                            ExtField p2 = ExtField::zero();
-                            for (size_t c = s0; c < s0 + sl; ++c) {
-                                const ExtField u2c = (u1[c] + u1[c]) - u0[c];
-                                const ExtField q2c = (q1[c] + q1[c]) - q0[c];
-                                p2 += u2c * q2c;
-                            }
-                            parts[static_cast<size_t>(bi)] = {p0, p1, p2};
-                        }
-                        for (const auto& pt : parts) {
-                            h0 += pt[0];
-                            h1 += pt[1];
-                            h2 += pt[2];
-                        }
-                    } else {
-                        h0 += ExtField::dot_n(u0, q0);
-                        h1 += ExtField::dot_n(u1, q1);
-                        ExtField acc2 = ExtField::zero();
-                        for (size_t c = 0; c < k_next; ++c) {
-                            const ExtField u2c = (u1[c] + u1[c]) - u0[c];
-                            const ExtField q2c = (q1[c] + q1[c]) - q0[c];
-                            acc2 += u2c * q2c;
-                        }
-                        h2 += acc2;
-                    }
-                }
-                ARCHZKP_CHECK(h0 + h1 == cur_sc);
-                rp.fold_sc_evals[b] = {h0, h2};
-                tr.absorb_ext(rpref + "/sc" + std::to_string(b) + "_h0", h0);
-                tr.absorb_ext(rpref + "/sc" + std::to_string(b) + "_h2", h2);
-                const ExtField gb = tr.squeeze_ext(rpref + "/sc" + std::to_string(b) + "_g");
-                cur_sc = eval_quad_012(h0, cur_sc - h0, h2, gb);
-
-                for (size_t idx = 0; idx < half; ++idx) {
-                    auto& u_dst = u_rows[idx];
-                    const auto& u0 = u_rows[2 * idx];
-                    const auto& u1 = u_rows[2 * idx + 1];
-                    auto& q_dst = q_rows[idx];
-                    const auto& q0 = q_rows[2 * idx];
-                    const auto& q1 = q_rows[2 * idx + 1];
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (k_next >= 8192)
-#endif
-                    for (int64_t c = 0; c < static_cast<int64_t>(k_next); ++c) {
-                        const size_t uc = static_cast<size_t>(c);
-                        u_dst[uc] = u0[uc] + gb * (u1[uc] - u0[uc]);
-                        q_dst[uc] = q0[uc] + gb * (q1[uc] - q0[uc]);
-                    }
-                }
-                cur_rows = half;
-            }
-
-            // Fold in blinding row B^(r)
-            const std::span<const ExtField> b_r(mat.data() + static_cast<size_t>(F) * k_next, k_next);
-            rp.tau_r = ExtField::dot_n(b_r, q_rows[0]);
-            tr.absorb_ext(rpref + "/tau_r", rp.tau_r);
-            const ExtField lam_r = squeeze_ext_nonzero(tr, rpref + "/lam_r");
-
-            u_cur.resize(k_next);
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (k_next >= 8192)
-#endif
-            for (int64_t c = 0; c < static_cast<int64_t>(k_next); ++c) {
-                const size_t uc = static_cast<size_t>(c);
-                u_cur[uc] = b_r[uc] + lam_r * u_rows[0][uc];
-            }
-            q_cur = std::move(q_rows[0]);
-            v_cur = rp.tau_r + lam_r * cur_sc;
-        }
-
-        // Base case polynomial
-        tp.base_poly = std::move(u_cur);
-        ARCHZKP_CHECK(ExtField::dot_n(tp.base_poly, q_cur) == v_cur);
-        tr.absorb_ext_vec("pcs/t" + std::to_string(t) + "/base_poly", tp.base_poly);
+        run_cpu_cs_from(0ULL, u_cur, q_cur, v_cur);
     }
 
     // Step 4: Fiat-Shamir PoW Grinding + Lifted Collision-Free Coset Column Openings (Pass 2)
@@ -4674,6 +4947,13 @@ VerifierPcsSession::VerifierPcsSession(const RegimeParams& regime) : regime_(reg
 uint32_t VerifierPcsSession::register_tree(const MasterTreeCommitment& comm, Transcript* tr) {
     ARCHZKP_CHECK(!finalized_);
     comm.layout.validate(regime_);
+    if (comm.layout.has_static_ood_anchor) {
+        if (comm.static_ood_evals.size() != static_cast<size_t>(comm.layout.m_rows)) {
+            throw std::runtime_error("Verifier: MasterTreeCommitment static_ood_evals length mismatch");
+        }
+    } else if (!comm.static_ood_evals.empty()) {
+        throw std::runtime_error("Verifier: unexpected static_ood_evals on non-anchored tree");
+    }
     const uint32_t idx = static_cast<uint32_t>(trees_.size());
     if (comm.layout.has_periodic_mask) {
         if (mask_tree_idx_ != UINT32_MAX) {
@@ -4685,6 +4965,9 @@ uint32_t VerifierPcsSession::register_tree(const MasterTreeCommitment& comm, Tra
     if (tr != nullptr) {
         comm.layout.absorb_into(*tr, "pcs_reg/t" + std::to_string(idx));
         tr->absorb_digest("pcs_reg/t" + std::to_string(idx) + "/root", comm.root);
+        if (comm.layout.has_static_ood_anchor) {
+            tr->absorb_ext_vec("pcs_reg/t" + std::to_string(idx) + "/static_ood_evals", comm.static_ood_evals);
+        }
     }
     return idx;
 }
@@ -4774,6 +5057,9 @@ void VerifierPcsSession::finalize_and_verify(const BatSigmaPcsProof& proof, Tran
     for (size_t t = 0; t < num_trees; ++t) {
         trees_[t].layout.absorb_into(tr, "pcs/t" + std::to_string(t));
         tr.absorb_digest("pcs/t" + std::to_string(t) + "/root", trees_[t].root);
+        if (trees_[t].layout.has_static_ood_anchor) {
+            tr.absorb_ext_vec("pcs/t" + std::to_string(t) + "/static_ood_evals", trees_[t].static_ood_evals);
+        }
     }
     for (size_t ci = 0; ci < claims_.size(); ++ci) {
         absorb_linear_form(tr, "pcs/cl" + std::to_string(ci), claims_[ci]);
@@ -4877,9 +5163,21 @@ void VerifierPcsSession::finalize_and_verify(const BatSigmaPcsProof& proof, Tran
         }
     }
 
-    // Step 2: Absorb B_0 roots, tau_init, squeeze lambda_init, absorb m_blind
+    // Step 2: Absorb B_0 roots (+ pre-lambda_init b0_static_ood for anchored trees), tau_init, squeeze lambda_init
+    std::vector<ExtField> static_ood_zs(num_trees, ExtField::zero());
     for (size_t t = 0; t < num_trees; ++t) {
-        tr.absorb_digest("pcs/t" + std::to_string(t) + "/b0_root", proof.tree_proofs[t].b0_root);
+        const auto& lay = trees_[t].layout;
+        const auto& tp = proof.tree_proofs[t];
+        tr.absorb_digest("pcs/t" + std::to_string(t) + "/b0_root", tp.b0_root);
+        if (lay.has_static_ood_anchor) {
+            if (tp.b0_static_ood.size() != 1U) {
+                throw std::runtime_error("Verifier: missing b0_static_ood on anchored tree " + std::to_string(t));
+            }
+            static_ood_zs[t] = derive_static_ood_point(lay, trees_[t].root);
+            tr.absorb_ext("pcs/t" + std::to_string(t) + "/b0_static_ood", tp.b0_static_ood[0]);
+        } else if (!tp.b0_static_ood.empty()) {
+            throw std::runtime_error("Verifier: unexpected b0_static_ood on non-anchored tree " + std::to_string(t));
+        }
     }
     tr.absorb_ext("pcs/tau_init", proof.tau_init);
     const ExtField lambda_init = squeeze_ext_nonzero(tr, "pcs/lambda_init");
@@ -4912,7 +5210,7 @@ void VerifierPcsSession::finalize_and_verify(const BatSigmaPcsProof& proof, Tran
             v_cur = proof.tau_init + lambda_init * tg_final - m_blind_dot_mc - v0_sum_prev;
         }
 
-        // Replay Masked Out-Of-Domain (OOD) Pinning ([BCHKS25], --regime=johnson) as rank-1 tensor claims!
+        // Replay Commitment-Time Static OOD Anchor + Online Masked OOD Pinning as rank-1 tensor claims!
         if (tp.ood_evals.size() != regime_.num_ood_samples) {
             throw std::runtime_error("Verifier: ood_evals count mismatch on tree " + std::to_string(t));
         }
@@ -4921,10 +5219,21 @@ void VerifierPcsSession::finalize_and_verify(const BatSigmaPcsProof& proof, Tran
             ExtField z_cur;
         };
         std::vector<OodTensorClaim> ood_claims;
+        ood_claims.reserve(regime_.num_ood_samples + (lay.has_static_ood_anchor ? 1U : 0U));
+        if (lay.has_static_ood_anchor) {
+            const ExtField y_static = ExtField::dot_n(rm_outcomes[t].w_row, trees_[t].static_ood_evals);
+            const ExtField u_req = tp.b0_static_ood[0] + lambda_init * y_static;
+            const ExtField alpha_static =
+                squeeze_ext_nonzero(tr, "pcs/t" + std::to_string(t) + "/alpha_static_ood");
+            v_cur += alpha_static * u_req;
+            ood_claims.push_back(OodTensorClaim{alpha_static, static_ood_zs[t]});
+        }
         if (regime_.num_ood_samples > 0U) {
-            ood_claims.reserve(regime_.num_ood_samples);
             std::vector<ExtField> ood_zs;
-            ood_zs.reserve(regime_.num_ood_samples);
+            ood_zs.reserve(regime_.num_ood_samples + (lay.has_static_ood_anchor ? 1U : 0U));
+            if (lay.has_static_ood_anchor) {
+                ood_zs.push_back(static_ood_zs[t]);
+            }
             for (uint32_t o = 0; o < regime_.num_ood_samples; ++o) {
                 const std::string opref = "pcs/t" + std::to_string(t) + "/ood" + std::to_string(o);
                 const ExtField z_ood = squeeze_ext_ood(tr, opref + "/z", lay.n_code, ood_zs);

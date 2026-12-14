@@ -775,6 +775,7 @@ DirectReplicaFixture mint_direct_replica(const StaticModelBundle& model,
     cm.tokenizer_digest = tok.tokenizer_digest;
     cm.static_master_root = st.root();
     cm.linked_master_digest = dummy_master_digest;
+    cm.static_ood_evals = st.static_ood_evals();
     cm.validate();
 
     ModelVaultHeader hdr;

@@ -154,8 +154,9 @@ struct RegimeParams {
     uint32_t code_switch_base_limit;  // Stop recursion when message length <= 4096
     uint32_t num_ood_samples;         // 0 for OOD-free CA_D2 / STRICT_D3; 1 for JOHNSON_OOD ([BCHKS25] + 1 masked OOD sample)
 
-    // Total per-row blinding slots consumed by a single PCS opening (q_pcs opened columns + num_ood_samples OOD points).
-    // At rho = 1/8, pow_bits = 28:
+    // Total per-row blinding slots consumed by a single ephemeral PCS opening (q_pcs opened columns + num_ood_samples).
+    // On ephemeral single-opening trees, online ood_evals is additionally masked by fresh ExtField B_{0,t},
+    // so per_opening_blinding_slots() is strictly conservative:
     //   CA_D2:       128 + 0 = 128 slots/opening
     //   STRICT_D3:   214 + 0 = 214 slots/opening
     //   JOHNSON_OOD:  75 + 1 =  76 slots/opening (1.68x blinding/quota headroom vs CA_D2!)
@@ -163,20 +164,36 @@ struct RegimeParams {
         return q_pcs + num_ood_samples;
     }
 
-    // Exact per-row blinding tail length B_tail needed for `max_openings` zero-knowledge PCS openings.
+    // Exact per-row base-field blinding tail length B_tail needed for a reusable static commitment with
+    // `max_openings` PCS openings PLUS a commitment-time static OOD anchor at z_static in F_{P^3} \ F_P.
+    // Theorem (Exact Rank N+3): For an F_P-row polynomial A_0[r](X), N = max_openings * q_pcs domain queries
+    // in F_P* plus 1 static OOD evaluation at z_static in F_{P^3} \ F_P impose N + 3 F_P-linear equations.
+    // Because the minimal polynomial m_{z_static}(X) in F_P[X] has exact degree 3, is irreducible over F_P,
+    // and is coprime to X^{K_data} * prod_i (X - x_i), the CRT map has exact full rank N + 3 over F_P.
+    // Hence B_tail = max_openings * (q_pcs + num_ood_samples) + 3 * num_ood_samples >= N + 3 unconditionally!
+    ARCHZKP_HOST_DEV constexpr uint64_t static_blinding_tail_for_openings(uint64_t max_openings) const noexcept {
+        return max_openings * static_cast<uint64_t>(per_opening_blinding_slots()) +
+               3ULL * static_cast<uint64_t>(num_ood_samples);
+    }
+
+    // Exact per-row blinding tail length B_tail needed for `max_openings` zero-knowledge PCS openings
+    // (includes +3 * num_ood_samples static OOD anchor rank budget for reusable static trees).
     ARCHZKP_HOST_DEV constexpr uint64_t blinding_tail_for_openings(uint64_t max_openings) const noexcept {
-        return max_openings * static_cast<uint64_t>(per_opening_blinding_slots());
+        return static_blinding_tail_for_openings(max_openings);
     }
 
     // Effective online replica query capacity preserving the same B_tail budget as CA_D2 (128 slots/opening).
-    // For JOHNSON_OOD (76 slots/opening), this scales Q_rep_default by ~1.68x (e.g., 4096 -> 6899 on 1B/8B).
+    // For JOHNSON_OOD (76 slots/opening + 3 static OOD rank slots), this scales Q_rep_default from 4096 -> 6899 on 1B/8B
+    // (6900 * 76 + 3 = 524,403 <= 4097 * 128 = 524,416).
     static uint32_t effective_q_rep_for_budget(uint32_t base_q_rep_ca, const RegimeParams& rp) noexcept {
         constexpr uint64_t kCaSlotsPerOpening = 128ULL;
         const uint64_t base_openings = static_cast<uint64_t>(base_q_rep_ca) + 1ULL;  // 1 link + Q_rep online
         const uint64_t slots = static_cast<uint64_t>(rp.per_opening_blinding_slots());
+        const uint64_t anchor_slots = 3ULL * static_cast<uint64_t>(rp.num_ood_samples);
         if (slots == 0ULL) return base_q_rep_ca;
         const uint64_t budget = base_openings * kCaSlotsPerOpening;
-        const uint64_t eff_openings = budget / slots;
+        if (budget <= anchor_slots) return 1U;
+        const uint64_t eff_openings = (budget - anchor_slots) / slots;
         return (eff_openings > 1ULL) ? static_cast<uint32_t>(eff_openings - 1ULL) : 1U;
     }
 
@@ -224,12 +241,13 @@ struct RegimeParams {
         return static_cast<uint32_t>(std::ceil(1.0 / (2.0 * eta * std::sqrt(rho))));
     }
 
-    // Exact log2 upper bound on [BCHKS25] Theorem 4.6 algebraic Mutual Correlated Agreement (MCA) error
-    // over E = F_{P^3} (|E| = P^3 ~= 2^192) for domain size n_code <= 2^32:
-    //   eps_MCA <= ((2 * (1 / (2 * eta * sqrt(rho)))^5) / 3) * n_code / |E|
-    //            = (2 / 3) * (10.5^5) * n_code * rho^(-2.5) / P^3  (matching whir/src/decoding.rs)
-    // Plus 1 masked OOD deep-algebraic collision bound: L^2 * k_msg / (2 * (|E| - n_code)).
-    // Returns negative log2 error (bits of algebraic soundness), strictly > 135 bits at n_code = 2^32!
+    // Exact log2 upper bound on [BCIKS20] Theorem 4.1 / [BCHKS25] Theorem 4.6 algebraic Mutual Correlated
+    // Agreement (MCA) error over E = F_{P^3} (|E| = P^3 ~= 2^192) for domain size n_code <= 2^32.
+    // With slack eta = sqrt(rho) / (2 * m) = sqrt(rho) / 20 (so m = 10 >= 3):
+    //   eps_MCA <= ((m + 1/2)^7 / (3 * rho^(3/2))) * n_code / |E|
+    //            = (10.5^7 / 3) * n_code * rho^(-1.5) / P^3  (~= 2^(-133.34) at n_code = 2^32, rho = 1/8).
+    // Plus 1 masked/static OOD deep-algebraic collision bound: L^2 * k_msg / (2 * (|E| - n_code)).
+    // Returns negative log2 error (bits of algebraic soundness), strictly > 133 bits at n_code = 2^32!
     static double johnson_algebraic_soundness_bits(uint64_t max_n_code, uint32_t rate_inv = 8U) {
         if (max_n_code == 0ULL || rate_inv < 2U) {
             throw std::invalid_argument("Invalid max_n_code or rate_inv");
@@ -237,12 +255,13 @@ struct RegimeParams {
         const double rho = 1.0 / static_cast<double>(rate_inv);
         const double log2_E = 3.0 * std::log2(static_cast<double>(GOLDILOCKS_P));  // ~192.000 bits
         const double log2_n = std::log2(static_cast<double>(max_n_code));
-        // [BCHKS25] Thm 4.6 / whir/src/decoding.rs: eps_MCA <= (2/3) * (10.5^5) * n * rho^(-2.5) / |E|
+        // [BCIKS20] Thm 4.1 / [BCHKS25] Thm 4.6 with m = 10 (eta = sqrt(rho) / (2*m) = sqrt(rho) / 20):
+        //   eps_MCA <= (10.5^7 / (3 * rho^1.5)) * n_code / |E|
         const double log2_mca_num =
-            std::log2(2.0 / 3.0) + 5.0 * std::log2(10.5) + log2_n - 2.5 * std::log2(rho);
+            7.0 * std::log2(10.5) - std::log2(3.0) + log2_n - 1.5 * std::log2(rho);
         const double mca_bits = log2_E - log2_mca_num;
 
-        // 1 masked OOD sample pairwise list collision bound: L^2 * k_msg / (2 * (|E| - n_code))
+        // 1 masked/static OOD sample pairwise list collision bound: L^2 * k_msg / (2 * (|E| - n_code))
         const double L = static_cast<double>(johnson_list_size_bound(SecurityRegime::JOHNSON_OOD, rate_inv));
         const double k_msg = static_cast<double>(max_n_code) * rho;
         const double log2_ood_num = 2.0 * std::log2(L) + std::log2(k_msg) - 1.0;

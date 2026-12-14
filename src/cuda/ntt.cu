@@ -396,7 +396,7 @@ int current_cuda_device_id() {
     return dev;
 }
 
-const Fp* get_cached_stage_twiddles_device(uint32_t n, uint32_t log_n, bool inverse) {
+const Fp* get_cached_stage_twiddles_device(uint32_t n, uint32_t log_n, bool inverse, cudaStream_t stream) {
     const int dev = current_cuda_device_id();
     const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(dev)) << 16) |
                          (static_cast<uint64_t>(log_n) << 1) |
@@ -410,19 +410,21 @@ const Fp* get_cached_stage_twiddles_device(uint32_t n, uint32_t log_n, bool inve
         }
     }
     const auto h_tw = build_stage_twiddles_host(n, inverse);
-    Fp* d_ptr = nullptr;
-    check_cuda(cudaMalloc(&d_ptr, h_tw.size() * sizeof(Fp)), "cudaMalloc cached stage_twiddles");
-    check_cuda(cudaMemcpy(d_ptr, h_tw.data(), h_tw.size() * sizeof(Fp), cudaMemcpyHostToDevice),
+    DeviceBuf<Fp> d_owner(h_tw.size(), "cudaMalloc cached stage_twiddles");
+    check_cuda(cudaMemcpyAsync(d_owner.ptr, h_tw.data(), h_tw.size() * sizeof(Fp),
+                               cudaMemcpyHostToDevice, stream),
                "H2D cached stage_twiddles");
+    check_cuda(cudaStreamSynchronize(stream), "sync cached stage_twiddles");
+
     std::lock_guard<std::mutex> lk(cache.mu);
-    const auto [it, inserted] = cache.stage_tw.emplace(key, d_ptr);
-    if (!inserted) {
-        (void)cudaFree(d_ptr);
+    const auto [it, inserted] = cache.stage_tw.emplace(key, d_owner.ptr);
+    if (inserted) {
+        d_owner.ptr = nullptr;  // Transferred to immortal per-device cache
     }
     return it->second;
 }
 
-TwoTableDeviceEntry get_cached_two_table_pows_device(uint32_t log_n, bool inverse) {
+TwoTableDeviceEntry get_cached_two_table_pows_device(uint32_t log_n, bool inverse, cudaStream_t stream) {
     const int dev = current_cuda_device_id();
     const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(dev)) << 16) |
                          (static_cast<uint64_t>(log_n) << 1) |
@@ -456,23 +458,22 @@ TwoTableDeviceEntry get_cached_two_table_pows_device(uint32_t log_n, bool invers
         cur *= hi_step;
     }
 
-    Fp* d_lo = nullptr;
-    Fp* d_hi = nullptr;
-    check_cuda(cudaMalloc(&d_lo, sz * sizeof(Fp)), "cudaMalloc cached tw_lo");
-    const cudaError_t err_hi = cudaMalloc(&d_hi, sz * sizeof(Fp));
-    if (err_hi != cudaSuccess) {
-        (void)cudaFree(d_lo);
-        check_cuda(err_hi, "cudaMalloc cached tw_hi");
-    }
-    check_cuda(cudaMemcpy(d_lo, h_lo.data(), sz * sizeof(Fp), cudaMemcpyHostToDevice), "H2D cached tw_lo");
-    check_cuda(cudaMemcpy(d_hi, h_hi.data(), sz * sizeof(Fp), cudaMemcpyHostToDevice), "H2D cached tw_hi");
+    DeviceBuf<Fp> d_lo_owner(sz, "cudaMalloc cached tw_lo");
+    DeviceBuf<Fp> d_hi_owner(sz, "cudaMalloc cached tw_hi");
+    check_cuda(cudaMemcpyAsync(d_lo_owner.ptr, h_lo.data(), sz * sizeof(Fp),
+                               cudaMemcpyHostToDevice, stream),
+               "H2D cached tw_lo");
+    check_cuda(cudaMemcpyAsync(d_hi_owner.ptr, h_hi.data(), sz * sizeof(Fp),
+                               cudaMemcpyHostToDevice, stream),
+               "H2D cached tw_hi");
+    check_cuda(cudaStreamSynchronize(stream), "sync cached two_table_pows");
 
-    const TwoTableDeviceEntry entry{d_lo, d_hi, lo_bits};
+    const TwoTableDeviceEntry entry{d_lo_owner.ptr, d_hi_owner.ptr, lo_bits};
     std::lock_guard<std::mutex> lk(cache.mu);
     const auto [it, inserted] = cache.two_tbl.emplace(key, entry);
-    if (!inserted) {
-        (void)cudaFree(d_lo);
-        (void)cudaFree(d_hi);
+    if (inserted) {
+        d_lo_owner.ptr = nullptr;
+        d_hi_owner.ptr = nullptr;
     }
     return it->second;
 }
@@ -487,7 +488,7 @@ void launch_smem_ntt_batch(T* d_data, size_t batch, uint32_t n, bool inverse,
     const size_t smem_bytes = static_cast<size_t>(n) * sizeof(T);
 
     // Prepare cached stage twiddles if log_n > 6 (stages 0..5 use register shift-twiddles!)
-    const Fp* d_tw = (log_n > 6U) ? get_cached_stage_twiddles_device(n, log_n, inverse) : nullptr;
+    const Fp* d_tw = (log_n > 6U) ? get_cached_stage_twiddles_device(n, log_n, inverse, stream) : nullptr;
 
     if (smem_bytes > 49152) {
         check_cuda(cudaFuncSetAttribute(smem_ntt_batch_kernel<T>,
@@ -591,7 +592,7 @@ void four_step_ntt_device(T*& d_buf, T*& d_tmp, size_t batch, size_t n,
     if (inverse) {
         omega_n = omega_n.inv();
     }
-    const TwoTableDeviceEntry tw = get_cached_two_table_pows_device(log_n, inverse);
+    const TwoTableDeviceEntry tw = get_cached_two_table_pows_device(log_n, inverse, stream);
     launch_transpose<T>(d_tmp, d_buf, batch, n2, n1,
                         true, tw.d_lo, tw.d_hi, tw.lo_bits, omega_n,
                         false, Fp::one(), stream);
@@ -691,7 +692,7 @@ void cuda_rs_encode_cosets_device_impl(const T* d_coeffs,
     T* d_tmp = ((swaps & 1U) == 0U) ? work_scratch : d_coset_cw;
 
     const Fp omega_n = primitive_root_of_unity(log_n_code);
-    const TwoTableDeviceEntry tw = get_cached_two_table_pows_device(log_n_code, /*inverse=*/false);
+    const TwoTableDeviceEntry tw = get_cached_two_table_pows_device(log_n_code, /*inverse=*/false, stream);
     constexpr int kBlock = 256;
     const int grid = static_cast<int>(std::min<size_t>((total_elems + kBlock - 1) / kBlock, 1ULL << 20));
     coset_scale_slice_kernel<T><<<grid, kBlock, 0, stream>>>(
@@ -764,7 +765,7 @@ void cuda_rs_encode_rows_device_impl(const T* d_coeffs,
     T* d_tmp = ((swaps & 1U) == 0U) ? d_cw : work_scratch;
 
     const Fp omega_n = primitive_root_of_unity(log_n_code);
-    const TwoTableDeviceEntry tw = get_cached_two_table_pows_device(log_n_code, /*inverse=*/false);
+    const TwoTableDeviceEntry tw = get_cached_two_table_pows_device(log_n_code, /*inverse=*/false, stream);
     constexpr int kBlock = 256;
     const int grid = static_cast<int>(std::min<size_t>((total_elems + kBlock - 1) / kBlock, 1ULL << 20));
     coset_scale_slice_kernel<T><<<grid, kBlock, 0, stream>>>(

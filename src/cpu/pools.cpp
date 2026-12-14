@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -13,6 +15,10 @@
 
 #if defined(__GLIBC__)
 #include <malloc.h>
+#endif
+
+#if defined(__linux__)
+#include <sys/mman.h>
 #endif
 
 #if defined(_OPENMP)
@@ -154,6 +160,51 @@ inline void trim_host_heap() noexcept {
     (void)malloc_trim(0);
 #endif
 }
+
+struct AlignedFpBuffer {
+    Fp* ptr = nullptr;
+    size_t count = 0ULL;
+
+    AlignedFpBuffer() = default;
+    explicit AlignedFpBuffer(size_t n) : count(n) {
+        if (n == 0ULL) return;
+        const size_t raw_bytes = n * sizeof(Fp);
+        const size_t align = (raw_bytes >= (2ULL << 20)) ? (2ULL << 20) : 64ULL;
+        const size_t alloc_bytes = ((raw_bytes + align - 1ULL) / align) * align;
+#if defined(_WIN32)
+        ptr = static_cast<Fp*>(_aligned_malloc(alloc_bytes, align));
+#else
+        if (posix_memalign(reinterpret_cast<void**>(&ptr), align, alloc_bytes) != 0) {
+            ptr = nullptr;
+        }
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+        if (ptr != nullptr && align == (2ULL << 20)) {
+            (void)madvise(ptr, alloc_bytes, MADV_HUGEPAGE);
+        }
+#endif
+#endif
+        if (ptr == nullptr) {
+            throw std::bad_alloc();
+        }
+    }
+    AlignedFpBuffer(const AlignedFpBuffer&) = delete;
+    AlignedFpBuffer& operator=(const AlignedFpBuffer&) = delete;
+    ~AlignedFpBuffer() { reset(); }
+
+    void reset() noexcept {
+        if (ptr != nullptr) {
+#if defined(_WIN32)
+            _aligned_free(ptr);
+#else
+            std::free(ptr);
+#endif
+            ptr = nullptr;
+            count = 0ULL;
+        }
+    }
+    Fp* data() noexcept { return ptr; }
+    const Fp* data() const noexcept { return ptr; }
+};
 
 template <size_t N>
 inline ExtField horner_batch_ext(const std::array<ExtField, N>& rels, ExtField eta) noexcept {
@@ -401,19 +452,25 @@ inline PcsColRef mk_virt_ref(std::string lbl,
 // 3. CPU / CUDA Folding & Witness Split Helpers
 // ============================================================================
 
-std::vector<ExtField> fold_w_packed_1axis(const StaticModelBundle& model,
-                                          std::span<const ExtField> alpha_c,
-                                          bool prefer_cuda) {
+void fold_w_packed_1axis_pair(const StaticModelBundle& model,
+                              std::span<const ExtField> alpha_c0,
+                              std::span<const ExtField> alpha_c1,
+                              std::vector<ExtField>& out0,
+                              std::vector<ExtField>& out1,
+                              bool prefer_cuda) {
     const uint32_t R = model.tier.R_cap;
     const uint32_t D = model.tier.D;
-    const auto eq_c = build_eq_table_local(alpha_c);
-    std::vector<ExtField> out(static_cast<size_t>(R) * D, ExtField::zero());
+    const auto eq_c0 = build_eq_table_local(alpha_c0);
+    const auto eq_c1 = build_eq_table_local(alpha_c1);
+    const size_t total_rd = static_cast<size_t>(R) * D;
+    if (out0.size() != total_rd) out0.resize(total_rd);
+    if (out1.size() != total_rd) out1.resize(total_rd);
 
 #if defined(ARCHZKP_CUDA_ENABLED)
     if (prefer_cuda && static_cast<uint64_t>(R) * D >= 4096ULL && is_cuda_available() &&
         cuda::cuda_pools_free_vram_bytes() >= 64ULL * 1024ULL * 1024ULL) {
-        cuda::cuda_auth_fold_w_packed_1axis(model.W_packed, R, D, eq_c, out);
-        return out;
+        cuda::cuda_auth_fold_w_packed_1axis_pair(model.W_packed, R, D, eq_c0, eq_c1, out0, out1);
+        return;
     }
 #else
     (void)prefer_cuda;
@@ -424,62 +481,24 @@ std::vector<ExtField> fold_w_packed_1axis(const StaticModelBundle& model,
 #endif
     for (int64_t r = 0; r < static_cast<int64_t>(R); ++r) {
         const uint8_t* w_r = model.W_packed.data() + static_cast<size_t>(r) * D * D * 3ULL;
-        ExtField* out_r = out.data() + static_cast<size_t>(r) * D;
+        ExtField* o0_r = out0.data() + static_cast<size_t>(r) * D;
+        ExtField* o1_r = out1.data() + static_cast<size_t>(r) * D;
         for (uint32_t k = 0; k < D; ++k) {
             const uint8_t* w_rk = w_r + static_cast<size_t>(k) * D * 3ULL;
-            ExtField acc = ExtField::zero();
+            ExtField acc0 = ExtField::zero();
+            ExtField acc1 = ExtField::zero();
             for (uint32_t c = 0; c < D; ++c) {
                 const int32_t wv = unpack_i24_3bytes(w_rk + static_cast<size_t>(c) * 3ULL);
                 if (wv != 0) {
-                    acc += eq_c[c] * Fp::from_signed(wv);
+                    const Fp wf = Fp::from_signed(wv);
+                    acc0 += eq_c0[c] * wf;
+                    acc1 += eq_c1[c] * wf;
                 }
             }
-            out_r[k] = acc;
+            o0_r[k] = acc0;
+            o1_r[k] = acc1;
         }
     }
-    return out;
-}
-
-std::vector<ExtField> fold_w_packed_2axis(const StaticModelBundle& model,
-                                          std::span<const ExtField> alpha_k,
-                                          std::span<const ExtField> alpha_c,
-                                          bool prefer_cuda) {
-    const uint32_t R = model.tier.R_cap;
-    const uint32_t D = model.tier.D;
-    const auto eq_k = build_eq_table_local(alpha_k);
-    const auto eq_c = build_eq_table_local(alpha_c);
-    std::vector<ExtField> out(R, ExtField::zero());
-
-#if defined(ARCHZKP_CUDA_ENABLED)
-    if (prefer_cuda && static_cast<uint64_t>(R) * D >= 4096ULL && is_cuda_available() &&
-        cuda::cuda_pools_free_vram_bytes() >= 64ULL * 1024ULL * 1024ULL) {
-        cuda::cuda_auth_fold_w_packed_2axis(model.W_packed, R, D, eq_k, eq_c, out);
-        return out;
-    }
-#else
-    (void)prefer_cuda;
-#endif
-
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (R >= 64U)
-#endif
-    for (int64_t r = 0; r < static_cast<int64_t>(R); ++r) {
-        const uint8_t* w_r = model.W_packed.data() + static_cast<size_t>(r) * D * D * 3ULL;
-        ExtField acc_r = ExtField::zero();
-        for (uint32_t k = 0; k < D; ++k) {
-            const uint8_t* w_rk = w_r + static_cast<size_t>(k) * D * 3ULL;
-            ExtField acc_k = ExtField::zero();
-            for (uint32_t c = 0; c < D; ++c) {
-                const int32_t wv = unpack_i24_3bytes(w_rk + static_cast<size_t>(c) * 3ULL);
-                if (wv != 0) {
-                    acc_k += eq_c[c] * Fp::from_signed(wv);
-                }
-            }
-            acc_r += eq_k[k] * acc_k;
-        }
-        out[static_cast<size_t>(r)] = acc_r;
-    }
-    return out;
 }
 
 std::vector<ExtField> fold_i32_bc(std::span<const int32_t> src,
@@ -801,26 +820,52 @@ void accumulate_hist_fp(std::span<const Fp> values,
         std::atomic<int> oob{0};
         const int max_t = omp_get_max_threads();
         const int n_threads = (num_bins > 65536U) ? std::min(max_t, 16) : max_t;
+        if (n <= 0xFFFFFFFFULL) {
 #pragma omp parallel num_threads(n_threads)
-        {
-            std::vector<uint64_t> local(num_bins, 0ULL);
-            int local_oob = 0;
+            {
+                std::vector<uint32_t> local(num_bins, 0U);
+                int local_oob = 0;
 #pragma omp for schedule(static) nowait
-            for (int64_t i = 0; i < static_cast<int64_t>(n); ++i) {
-                const uint64_t v = values[static_cast<size_t>(i)].v;
-                if (v >= num_bins) {
-                    local_oob = 1;
-                } else {
-                    local[static_cast<size_t>(v)] += 1ULL;
+                for (int64_t i = 0; i < static_cast<int64_t>(n); ++i) {
+                    const uint64_t v = values[static_cast<size_t>(i)].v;
+                    if (v >= num_bins) {
+                        local_oob = 1;
+                    } else {
+                        local[static_cast<size_t>(v)] += 1U;
+                    }
+                }
+                if (local_oob != 0) {
+                    oob.store(1, std::memory_order_relaxed);
+                }
+#pragma omp critical
+                {
+                    for (uint32_t b = 0U; b < num_bins; ++b) {
+                        counts[b] += static_cast<uint64_t>(local[b]);
+                    }
                 }
             }
-            if (local_oob != 0) {
-                oob.store(1, std::memory_order_relaxed);
-            }
-#pragma omp critical
+        } else {
+#pragma omp parallel num_threads(n_threads)
             {
-                for (uint32_t b = 0U; b < num_bins; ++b) {
-                    counts[b] += local[b];
+                std::vector<uint64_t> local(num_bins, 0ULL);
+                int local_oob = 0;
+#pragma omp for schedule(static) nowait
+                for (int64_t i = 0; i < static_cast<int64_t>(n); ++i) {
+                    const uint64_t v = values[static_cast<size_t>(i)].v;
+                    if (v >= num_bins) {
+                        local_oob = 1;
+                    } else {
+                        local[static_cast<size_t>(v)] += 1ULL;
+                    }
+                }
+                if (local_oob != 0) {
+                    oob.store(1, std::memory_order_relaxed);
+                }
+#pragma omp critical
+                {
+                    for (uint32_t b = 0U; b < num_bins; ++b) {
+                        counts[b] += local[b];
+                    }
                 }
             }
         }
@@ -1412,16 +1457,19 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
         out.r_tok_fp[t] = Fp::from_raw_unchecked(bus.r_tok[t]);
     }
 
-    // Allocate 1 contiguous dense Fp buffer for Jagged Tree 1 (m_rows_packed * k_data) with parallel zero-init!
+    // Allocate 1 contiguous THP-aligned dense Fp buffer for Jagged Tree 1 (m_rows_packed * k_data)
+    // with single-pass parallel first-touch zeroing (eliminates single-threaded std::vector page faults!).
+    trim_host_heap();
     const size_t t1_total_cells =
         static_cast<size_t>(plan.jagged_t1.m_rows_packed) * static_cast<size_t>(plan.jagged_t1.k_data);
-    std::vector<Fp> dense_fp(t1_total_cells);
+    AlignedFpBuffer dense_fp(t1_total_cells);
     {
+        Fp* dp = dense_fp.data();
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) if (t1_total_cells >= 65536ULL)
 #endif
         for (int64_t i = 0; i < static_cast<int64_t>(t1_total_cells); ++i) {
-            dense_fp[static_cast<size_t>(i)] = Fp::zero();
+            dp[static_cast<size_t>(i)] = Fp::zero();
         }
     }
 
@@ -1431,12 +1479,9 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
                              static_cast<size_t>(sl.exact_elems));
     };
 
-    const bool use_cuda =
-#if defined(ARCHZKP_CUDA_ENABLED)
-        prefer_cuda && is_cuda_available();
-#else
-        false;
-#endif
+    // Tree 1 witness packing writes directly into host DDR5 `dense_fp`: multi-core OpenMP runs at full
+    // DDR5 bandwidth without unpinned PCIe H2D+D2H round-trips or per-table cudaMalloc overhead.
+    constexpr bool use_cuda = false;
     (void)use_cuda;
 
     auto u16_ptr = [&](U16SliceId sid) -> Fp* {
@@ -2263,13 +2308,13 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
 
         for (size_t c = 0; c < plan.u16_plan.num_chunks(); ++c) {
             accumulate_hist_fp(tbl_span(plan.t1_u16_base + static_cast<uint32_t>(c)),
-                               T_U16_SIZE, counts_u16, prefer_cuda);
+                               T_U16_SIZE, counts_u16, /*prefer_cuda=*/false);
             counts_u16[0] += (plan.u16_plan.chunk_lens[c] - plan.u16_plan.chunk_used[c]);
         }
 
         for (size_t c = 0; c < plan.u12_plan.num_chunks(); ++c) {
             accumulate_hist_fp(tbl_span(plan.t1_u12_base + static_cast<uint32_t>(c)),
-                               T_U12_SIZE, counts_u12, prefer_cuda);
+                               T_U12_SIZE, counts_u12, /*prefer_cuda=*/false);
             counts_u12[0] += (plan.u12_plan.chunk_lens[c] - plan.u12_plan.chunk_used[c]);
         }
         for (uint32_t v = 0U; v < T_U12_SIZE; ++v) {
@@ -2280,7 +2325,7 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
 
         for (size_t c = 0; c < plan.u8_plan.num_chunks(); ++c) {
             accumulate_hist_fp(tbl_span(plan.t1_u8_base + static_cast<uint32_t>(c)),
-                               256U, counts_u8, prefer_cuda);
+                               256U, counts_u8, /*prefer_cuda=*/false);
             counts_u8[0] += (plan.u8_plan.chunk_lens[c] - plan.u8_plan.chunk_used[c]);
         }
         for (uint32_t v = 0U; v < 256U; ++v) {
@@ -2308,7 +2353,7 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
 
     out.tree1 = JointMasterTree::commit_fp(plan.tree1_layout, online_prf_seed, spans, prefer_cuda);
     release_vec(spans);
-    release_vec(dense_fp);
+    dense_fp.reset();
     trim_host_heap();
     return out;
 }
@@ -3131,8 +3176,34 @@ Tree2And3BuildOutput build_and_commit_tree2_and_tree3(const StaticModelBundle& m
 
     std::vector<std::vector<ExtField>> t2(NUM_TREE2_TABLES);
 
-    // Step 1 folds (strictly over valid public range v in [0, V_tok) for Jagged Z_logit_k & X_logit_t!)
-    t2[T2_W_STAR_EMB] = fold_w_packed_1axis(model, ch.alpha_emb_c, prefer_cuda);
+    // Parallel first-touch pre-allocation of the four large Tree 2 buffers (4x384 MiB on 1B)
+    // eliminates ~450 ms of single-threaded 4K page-fault stalls.
+    std::vector<ExtField> w_bar_tmp;
+    {
+        const size_t rd_sz = static_cast<size_t>(tier.R_cap) * D;
+        const size_t id_sz = static_cast<size_t>(tier.I_mm) * D;
+#if defined(_OPENMP)
+#pragma omp parallel sections if (rd_sz >= (1ULL << 20))
+        {
+#pragma omp section
+            { t2[T2_W_STAR_EMB].resize(rd_sz); }
+#pragma omp section
+            { w_bar_tmp.resize(rd_sz); }
+#pragma omp section
+            { t2[T2_U_BAR].resize(id_sz); }
+#pragma omp section
+            { t2[T2_W_BAR].resize(id_sz); }
+        }
+#else
+        t2[T2_W_STAR_EMB].resize(rd_sz);
+        w_bar_tmp.resize(rd_sz);
+        t2[T2_U_BAR].resize(id_sz);
+        t2[T2_W_BAR].resize(id_sz);
+#endif
+    }
+    // Fused single-pass dual 1-axis fold over W_packed: computes BOTH T2_W_STAR_EMB and w_bar_tmp
+    // while streaming 6.44 GB W_packed ONCE (and keeps w_bar_tmp for exact O(R_cap*D) Tree 3 fold!).
+    fold_w_packed_1axis_pair(model, ch.alpha_emb_c, ch.alpha_mm_c, t2[T2_W_STAR_EMB], w_bar_tmp, prefer_cuda);
     t2[T2_Y_STAR_EMB] = fold_i32_c(bus.Y_emb, tier.B_emb_max, T, D, eq_emb_c, prefer_cuda);
 
     t2[T2_Z_LOGIT_K_FOLD].assign(K_pad, ExtField::zero());
@@ -3188,47 +3259,60 @@ Tree2And3BuildOutput build_and_commit_tree2_and_tree3(const StaticModelBundle& m
         }
     }
 
-    // Step 2 LinearPool Round-1 tables
+    // Step 2 LinearPool Round-1 tables (keep x_bar_tmp & w_bar_tmp alive for Tree 3 to avoid re-streaming X & W!)
     t2[T2_A_ACC] = fold_i64_bc(bus.Acc_lin, tier.N_lin, T, D, eq_mm_t, eq_mm_c, prefer_cuda);
-    {
-        auto x_bar_tmp = fold_i32_b(bus.X, tier.S_cap, T, D, eq_mm_t, prefer_cuda);
-        t2[T2_U_BAR].resize(static_cast<size_t>(tier.I_mm) * D);
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (tier.I_mm >= 1024U)
-#endif
-        for (int64_t i = 0; i < static_cast<int64_t>(tier.I_mm); ++i) {
-            const uint32_t sx = model.src_X[static_cast<size_t>(i)];
-            std::memcpy(t2[T2_U_BAR].data() + static_cast<size_t>(i) * D,
-                        x_bar_tmp.data() + static_cast<size_t>(sx) * D,
-                        static_cast<size_t>(D) * sizeof(ExtField));
-        }
-    }
-    {
-        auto w_bar_tmp = fold_w_packed_1axis(model, ch.alpha_mm_c, prefer_cuda);
-        t2[T2_W_BAR].resize(static_cast<size_t>(tier.I_mm) * D);
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (tier.I_mm >= 1024U)
-#endif
-        for (int64_t i = 0; i < static_cast<int64_t>(tier.I_mm); ++i) {
-            const uint32_t w = model.wid[static_cast<size_t>(i)];
-            std::memcpy(t2[T2_W_BAR].data() + static_cast<size_t>(i) * D,
-                        w_bar_tmp.data() + static_cast<size_t>(w) * D,
-                        static_cast<size_t>(D) * sizeof(ExtField));
-        }
-    }
-    t2[T2_P_MM].resize(tier.I_mm);
-    t2[T2_G_SLOT].resize(tier.I_mm);
+    auto x_bar_tmp = fold_i32_b(bus.X, tier.S_cap, T, D, eq_mm_t, prefer_cuda);
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) if (tier.I_mm >= 1024U)
 #endif
     for (int64_t i = 0; i < static_cast<int64_t>(tier.I_mm); ++i) {
-        const size_t ui = static_cast<size_t>(i);
-        const ExtField* ub = t2[T2_U_BAR].data() + ui * D;
-        const ExtField* wb = t2[T2_W_BAR].data() + ui * D;
-        ExtField dot = ExtField::zero();
-        for (uint32_t k = 0; k < D; ++k) dot += ub[k] * wb[k];
-        t2[T2_P_MM][ui] = dot;
-        t2[T2_G_SLOT][ui] = eq_rho_u[model.acc_slot[ui]];
+        const uint32_t sx = model.src_X[static_cast<size_t>(i)];
+        std::memcpy(t2[T2_U_BAR].data() + static_cast<size_t>(i) * D,
+                    x_bar_tmp.data() + static_cast<size_t>(sx) * D,
+                    static_cast<size_t>(D) * sizeof(ExtField));
+    }
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (tier.I_mm >= 1024U)
+#endif
+    for (int64_t i = 0; i < static_cast<int64_t>(tier.I_mm); ++i) {
+        const uint32_t w = model.wid[static_cast<size_t>(i)];
+        std::memcpy(t2[T2_W_BAR].data() + static_cast<size_t>(i) * D,
+                    w_bar_tmp.data() + static_cast<size_t>(w) * D,
+                    static_cast<size_t>(D) * sizeof(ExtField));
+    }
+    t2[T2_P_MM].resize(tier.I_mm);
+    t2[T2_G_SLOT].resize(tier.I_mm);
+    bool did_gpu_pmm = false;
+#if defined(ARCHZKP_CUDA_ENABLED)
+    if (prefer_cuda && tier.I_mm >= 4096U && is_cuda_available()) {
+        const uint64_t need_b =
+            (x_bar_tmp.size() + w_bar_tmp.size() + static_cast<size_t>(tier.I_mm)) * sizeof(ExtField) +
+            2ULL * static_cast<size_t>(tier.I_mm) * sizeof(uint32_t) + (256ULL << 20);
+        if (cuda::cuda_pools_free_vram_bytes() >= need_b) {
+            cuda::cuda_gather_and_dot_mm_bars(x_bar_tmp, w_bar_tmp, model.src_X, model.wid, tier.I_mm, D, t2[T2_P_MM]);
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (tier.I_mm >= 4096U)
+#endif
+            for (int64_t i = 0; i < static_cast<int64_t>(tier.I_mm); ++i) {
+                t2[T2_G_SLOT][static_cast<size_t>(i)] = eq_rho_u[model.acc_slot[static_cast<size_t>(i)]];
+            }
+            did_gpu_pmm = true;
+        }
+    }
+#endif
+    if (!did_gpu_pmm) {
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (tier.I_mm >= 1024U)
+#endif
+        for (int64_t i = 0; i < static_cast<int64_t>(tier.I_mm); ++i) {
+            const size_t ui = static_cast<size_t>(i);
+            const ExtField* ub = t2[T2_U_BAR].data() + ui * D;
+            const ExtField* wb = t2[T2_W_BAR].data() + ui * D;
+            ExtField dot = ExtField::zero();
+            for (uint32_t k = 0; k < D; ++k) dot += ub[k] * wb[k];
+            t2[T2_P_MM][ui] = dot;
+            t2[T2_G_SLOT][ui] = eq_rho_u[model.acc_slot[ui]];
+        }
     }
 
     // Step 3 RMSNorm Round-1 tables
@@ -3303,7 +3387,7 @@ Tree2And3BuildOutput build_and_commit_tree2_and_tree3(const StaticModelBundle& m
     ARCHZKP_CHECK(tid2 == 2U);
     ch.squeeze_round2(tier, tr);
 
-    // Build tiny 1D Tree 3 (NO W_bar, NO X_bar: single-pass 2-axis folds directly from X and W!)
+    // Build tiny 1D Tree 3 directly from x_bar_tmp (24 MiB) & w_bar_tmp (384 MiB) — zero re-stream of X & W!
     const auto eq_mm_k = build_eq_table_local(ch.alpha_mm_k);
     std::vector<std::vector<ExtField>> t3(NUM_TREE3_TABLES);
     t3[T3_U_TILDE] = fold_ext_b(t2[T2_U_BAR], tier.I_mm, D, eq_mm_k, prefer_cuda);
@@ -3311,8 +3395,10 @@ Tree2And3BuildOutput build_and_commit_tree2_and_tree3(const StaticModelBundle& m
     t3[T3_W_TILDE] = fold_ext_b(t2[T2_W_BAR], tier.I_mm, D, eq_mm_k, prefer_cuda);
     release_vec(t2[T2_W_BAR]);
     release_vec(t2);
-    t3[T3_X_TILDE] = fold_i32_bc(bus.X, tier.S_cap, T, D, eq_mm_t, eq_mm_k, prefer_cuda);
-    t3[T3_WB_TILDE] = fold_w_packed_2axis(model, ch.alpha_mm_k, ch.alpha_mm_c, prefer_cuda);
+    t3[T3_X_TILDE] = fold_ext_b(x_bar_tmp, tier.S_cap, D, eq_mm_k, prefer_cuda);
+    release_vec(x_bar_tmp);
+    t3[T3_WB_TILDE] = fold_ext_b(w_bar_tmp, tier.R_cap, D, eq_mm_k, prefer_cuda);
+    release_vec(w_bar_tmp);
 
     {
         std::vector<std::span<const ExtField>> t3_spans(NUM_TREE3_TABLES);
@@ -3504,18 +3590,17 @@ std::pair<ZeroCheckProof, ZeroCheckOutput> prove_attn_qk_tri_contracted(
     const Fp fp_3 = Fp::from_raw_unchecked(3ULL);
 
     // ------------------------------------------------------------------------
-    // Phase 1: c-rounds (r = 0 .. l_D - 1), O(H * T * cur_D) via prefix/suffix scans
+    // Phase 1: c-rounds (r = 0 .. l_D - 1), cache-friendly h-parallel / contiguous-cp scans + in-place fold!
     // ------------------------------------------------------------------------
     std::vector<ExtField> Qlo, Qhi, K_cur, Krev;
     {
-        // Round r = 0 directly from compact int32_t bus.Q_hat & bus.K_attn (0 full-D ExtField copies!)
+        // Round r = 0 directly from compact int32_t bus.Q_hat & bus.K_attn (unit-stride cp inner loop, 64x fewer Ext*Ext!)
         const uint32_t half_D0 = D >> 1U;
-        const size_t n_tasks0 = static_cast<size_t>(H) * half_D0;
         std::array<ExtField, 4> f_ev0 = {ExtField::zero(), ExtField::zero(), ExtField::zero(), ExtField::zero()};
         {
             const int n_threads =
 #if defined(_OPENMP)
-                (n_tasks0 >= 64ULL) ? omp_get_max_threads() : 1;
+                (H >= 4U && static_cast<size_t>(H) * T * half_D0 >= 4096ULL) ? omp_get_max_threads() : 1;
 #else
                 1;
 #endif
@@ -3531,63 +3616,92 @@ std::pair<ZeroCheckProof, ZeroCheckOutput> prove_attn_qk_tri_contracted(
 #else
                     0;
 #endif
+                std::vector<ExtField> plo0(half_D0), plo1(half_D0), suf0(half_D0), suf1(half_D0);
                 ExtField loc0 = ExtField::zero();
                 ExtField loc1 = ExtField::zero();
                 ExtField loc2 = ExtField::zero();
 #if defined(_OPENMP)
 #pragma omp for schedule(static)
 #endif
-                for (int64_t ti = 0; ti < static_cast<int64_t>(n_tasks0); ++ti) {
-                    const uint32_t h = static_cast<uint32_t>(static_cast<size_t>(ti) / half_D0);
-                    const uint32_t cp = static_cast<uint32_t>(static_cast<size_t>(ti) - static_cast<size_t>(h) * half_D0);
-                    const uint32_t c0 = 2U * cp;
-                    const uint32_t c1 = c0 + 1U;
+                for (int64_t h_i = 0; h_i < static_cast<int64_t>(H); ++h_i) {
+                    const uint32_t h = static_cast<uint32_t>(h_i);
                     const int32_t* qh_h = bus.Q_hat.data() + static_cast<size_t>(h) * T * D;
                     const int32_t* ka_h = bus.K_attn.data() + static_cast<size_t>(h) * T * D;
 
+                    std::fill(plo0.begin(), plo0.end(), ExtField::zero());
+                    std::fill(plo1.begin(), plo1.end(), ExtField::zero());
                     ExtField a0 = ExtField::zero(), a1 = ExtField::zero(), a2 = ExtField::zero();
-                    // Lower-half prefix sum: P_lo[a] = sum_{b=0..a} eq_b[b] * K[h, b, c]
-                    ExtField plo0 = ExtField::zero(), plo1 = ExtField::zero();
-                    for (uint32_t a = 0; a < Th; ++a) {
-                        const int32_t k0i = ka_h[static_cast<size_t>(a) * D + c0];
-                        const int32_t k1i = ka_h[static_cast<size_t>(a) * D + c1];
-                        if (k0i != 0) plo0 += eq_b[a] * Fp::from_signed(k0i);
-                        if (k1i != 0) plo1 += eq_b[a] * Fp::from_signed(k1i);
 
-                        const Fp ql0 = Fp::from_signed(qh_h[static_cast<size_t>(a) * D + c0]);
-                        const Fp ql1 = Fp::from_signed(qh_h[static_cast<size_t>(a) * D + c1]);
-                        const Fp ql2 = ql1 + (ql1 - ql0);
-                        const ExtField plo2 = plo1 + (plo1 - plo0);
+                    // Lower-half prefix sum: P_lo[a] = sum_{b=0..a} eq_b[b] * K[h, b, c]
+                    for (uint32_t a = 0; a < Th; ++a) {
+                        const ExtField wb = eq_b[a];
                         const ExtField wa = eq_a[a];
-                        a0 += wa * (plo0 * ql0);
-                        a1 += wa * (plo1 * ql1);
-                        a2 += wa * (plo2 * ql2);
+                        const int32_t* ka_a = ka_h + static_cast<size_t>(a) * D;
+                        const int32_t* qh_a = qh_h + static_cast<size_t>(a) * D;
+                        ExtField s0 = ExtField::zero(), s1 = ExtField::zero(), s2 = ExtField::zero();
+                        for (uint32_t cp = 0; cp < half_D0; ++cp) {
+                            const int32_t k0i = ka_a[2U * cp];
+                            const int32_t k1i = ka_a[2U * cp + 1U];
+                            if (k0i != 0) plo0[cp] += wb * Fp::from_signed(k0i);
+                            if (k1i != 0) plo1[cp] += wb * Fp::from_signed(k1i);
+                            const Fp ql0 = Fp::from_signed(qh_a[2U * cp]);
+                            const Fp ql1 = Fp::from_signed(qh_a[2U * cp + 1U]);
+                            const Fp ql2 = ql1 + (ql1 - ql0);
+                            const ExtField p0 = plo0[cp];
+                            const ExtField p1 = plo1[cp];
+                            const ExtField p2 = p1 + (p1 - p0);
+                            s0 += p0 * ql0;
+                            s1 += p1 * ql1;
+                            s2 += p2 * ql2;
+                        }
+                        a0 += wa * s0;
+                        a1 += wa * s1;
+                        a2 += wa * s2;
                     }
+
                     // Upper-half suffix sum: P_hi[a] = sum_{b=a+1..T-1} eq_b[b] * K_rev[h, b, c]
-                    ExtField suf0 = ExtField::zero(), suf1 = ExtField::zero();
+                    std::fill(suf0.begin(), suf0.end(), ExtField::zero());
+                    std::fill(suf1.begin(), suf1.end(), ExtField::zero());
                     for (uint32_t b = Th; b < T; ++b) {
+                        const ExtField wb = eq_b[b];
                         const uint32_t b_rev = T - 1U - b;
-                        const int32_t k0i = ka_h[static_cast<size_t>(b_rev) * D + c0];
-                        const int32_t k1i = ka_h[static_cast<size_t>(b_rev) * D + c1];
-                        if (k0i != 0) suf0 += eq_b[b] * Fp::from_signed(k0i);
-                        if (k1i != 0) suf1 += eq_b[b] * Fp::from_signed(k1i);
+                        const int32_t* ka_br = ka_h + static_cast<size_t>(b_rev) * D;
+                        for (uint32_t cp = 0; cp < half_D0; ++cp) {
+                            const int32_t k0i = ka_br[2U * cp];
+                            const int32_t k1i = ka_br[2U * cp + 1U];
+                            if (k0i != 0) suf0[cp] += wb * Fp::from_signed(k0i);
+                            if (k1i != 0) suf1[cp] += wb * Fp::from_signed(k1i);
+                        }
                     }
                     for (int32_t a_s = static_cast<int32_t>(Th) - 1; a_s >= 0; --a_s) {
                         const uint32_t a = static_cast<uint32_t>(a_s);
                         const uint32_t a_rev = T - 1U - a;
-                        const Fp qh0 = Fp::from_signed(qh_h[static_cast<size_t>(a_rev) * D + c0]);
-                        const Fp qh1 = Fp::from_signed(qh_h[static_cast<size_t>(a_rev) * D + c1]);
-                        const Fp qh2 = qh1 + (qh1 - qh0);
-                        const ExtField suf2 = suf1 + (suf1 - suf0);
                         const ExtField wa = eq_a[a];
-                        a0 += wa * (suf0 * qh0);
-                        a1 += wa * (suf1 * qh1);
-                        a2 += wa * (suf2 * qh2);
+                        const int32_t* qh_ar = qh_h + static_cast<size_t>(a_rev) * D;
+                        ExtField s0 = ExtField::zero(), s1 = ExtField::zero(), s2 = ExtField::zero();
+                        for (uint32_t cp = 0; cp < half_D0; ++cp) {
+                            const Fp qh0 = Fp::from_signed(qh_ar[2U * cp]);
+                            const Fp qh1 = Fp::from_signed(qh_ar[2U * cp + 1U]);
+                            const Fp qh2 = qh1 + (qh1 - qh0);
+                            const ExtField p0 = suf0[cp];
+                            const ExtField p1 = suf1[cp];
+                            const ExtField p2 = p1 + (p1 - p0);
+                            s0 += p0 * qh0;
+                            s1 += p1 * qh1;
+                            s2 += p2 * qh2;
+                        }
+                        a0 += wa * s0;
+                        a1 += wa * s1;
+                        a2 += wa * s2;
                         if (a > 0U) {
-                            const int32_t k0i = ka_h[static_cast<size_t>(a_rev) * D + c0];
-                            const int32_t k1i = ka_h[static_cast<size_t>(a_rev) * D + c1];
-                            if (k0i != 0) suf0 += eq_b[a] * Fp::from_signed(k0i);
-                            if (k1i != 0) suf1 += eq_b[a] * Fp::from_signed(k1i);
+                            const ExtField wb = eq_b[a];
+                            const int32_t* ka_ar = ka_h + static_cast<size_t>(a_rev) * D;
+                            for (uint32_t cp = 0; cp < half_D0; ++cp) {
+                                const int32_t k0i = ka_ar[2U * cp];
+                                const int32_t k1i = ka_ar[2U * cp + 1U];
+                                if (k0i != 0) suf0[cp] += wb * Fp::from_signed(k0i);
+                                if (k1i != 0) suf1[cp] += wb * Fp::from_signed(k1i);
+                            }
                         }
                     }
                     const ExtField wh = eq_h[h];
@@ -3607,20 +3721,38 @@ std::pair<ZeroCheckProof, ZeroCheckOutput> prove_attn_qk_tri_contracted(
         }
         const ExtField g0 = commit_plain_round(0U, f_ev0);
 
-        // Fold round 0 directly into half_D0 ExtField arrays
-        Qlo.resize(static_cast<size_t>(H) * Th * half_D0);
-        Qhi.resize(static_cast<size_t>(H) * Th * half_D0);
-        K_cur.resize(static_cast<size_t>(H) * T * half_D0);
-        Krev.resize(static_cast<size_t>(H) * T * half_D0);
+        // Parallel-allocate & fold round 0 directly into fixed-stride half_D0 ExtField arrays
+        const size_t str_D = half_D0;
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (static_cast<size_t>(H) * T * half_D0 >= 8192ULL)
+#pragma omp parallel sections if (static_cast<size_t>(H) * T * str_D >= 65536ULL)
+#endif
+        {
+#if defined(_OPENMP)
+#pragma omp section
+#endif
+            Qlo.resize(static_cast<size_t>(H) * Th * str_D);
+#if defined(_OPENMP)
+#pragma omp section
+#endif
+            Qhi.resize(static_cast<size_t>(H) * Th * str_D);
+#if defined(_OPENMP)
+#pragma omp section
+#endif
+            K_cur.resize(static_cast<size_t>(H) * T * str_D);
+#if defined(_OPENMP)
+#pragma omp section
+#endif
+            Krev.resize(static_cast<size_t>(H) * T * str_D);
+        }
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (static_cast<size_t>(H) * T * str_D >= 8192ULL)
 #endif
         for (int64_t h_i = 0; h_i < static_cast<int64_t>(H); ++h_i) {
             const uint32_t h = static_cast<uint32_t>(h_i);
             const int32_t* qh_h = bus.Q_hat.data() + static_cast<size_t>(h) * T * D;
             const int32_t* ka_h = bus.K_attn.data() + static_cast<size_t>(h) * T * D;
             for (uint32_t a = 0; a < Th; ++a) {
-                const size_t dst = (static_cast<size_t>(h) * Th + a) * half_D0;
+                const size_t dst = (static_cast<size_t>(h) * Th + a) * str_D;
                 const int32_t* q_lo_p = qh_h + static_cast<size_t>(a) * D;
                 const int32_t* q_hi_p = qh_h + static_cast<size_t>(T - 1U - a) * D;
                 for (uint32_t cp = 0; cp < half_D0; ++cp) {
@@ -3633,7 +3765,7 @@ std::pair<ZeroCheckProof, ZeroCheckOutput> prove_attn_qk_tri_contracted(
                 }
             }
             for (uint32_t b = 0; b < T; ++b) {
-                const size_t dst = (static_cast<size_t>(h) * T + b) * half_D0;
+                const size_t dst = (static_cast<size_t>(h) * T + b) * str_D;
                 const int32_t* k_p = ka_h + static_cast<size_t>(b) * D;
                 const int32_t* kr_p = ka_h + static_cast<size_t>(T - 1U - b) * D;
                 for (uint32_t cp = 0; cp < half_D0; ++cp) {
@@ -3647,15 +3779,14 @@ std::pair<ZeroCheckProof, ZeroCheckOutput> prove_attn_qk_tri_contracted(
             }
         }
 
-        // Rounds r = 1 .. l_D - 1 on folded ExtField arrays
+        // Rounds r = 1 .. l_D - 1 on folded ExtField arrays (unit-stride inner loop + zero-alloc in-place fold!)
         uint32_t cur_D = half_D0;
         for (uint32_t r = 1U; r < l_D; ++r) {
             const uint32_t next_D = cur_D >> 1U;
-            const size_t n_tasks = static_cast<size_t>(H) * next_D;
             std::array<ExtField, 4> f_ev = {ExtField::zero(), ExtField::zero(), ExtField::zero(), ExtField::zero()};
             const int n_threads =
 #if defined(_OPENMP)
-                (n_tasks >= 64ULL) ? omp_get_max_threads() : 1;
+                (H >= 4U && static_cast<size_t>(H) * T * next_D >= 2048ULL) ? omp_get_max_threads() : 1;
 #else
                 1;
 #endif
@@ -3671,55 +3802,80 @@ std::pair<ZeroCheckProof, ZeroCheckOutput> prove_attn_qk_tri_contracted(
 #else
                     0;
 #endif
+                std::vector<ExtField> plo0(next_D), plo1(next_D), suf0(next_D), suf1(next_D);
                 ExtField loc0 = ExtField::zero(), loc1 = ExtField::zero(), loc2 = ExtField::zero();
 #if defined(_OPENMP)
 #pragma omp for schedule(static)
 #endif
-                for (int64_t ti = 0; ti < static_cast<int64_t>(n_tasks); ++ti) {
-                    const uint32_t h = static_cast<uint32_t>(static_cast<size_t>(ti) / next_D);
-                    const uint32_t cp = static_cast<uint32_t>(static_cast<size_t>(ti) - static_cast<size_t>(h) * next_D);
-                    const uint32_t c0 = 2U * cp;
-                    const uint32_t c1 = c0 + 1U;
-                    const ExtField* ql_h = Qlo.data() + static_cast<size_t>(h) * Th * cur_D;
-                    const ExtField* qh_h = Qhi.data() + static_cast<size_t>(h) * Th * cur_D;
-                    const ExtField* k_h = K_cur.data() + static_cast<size_t>(h) * T * cur_D;
-                    const ExtField* kr_h = Krev.data() + static_cast<size_t>(h) * T * cur_D;
+                for (int64_t h_i = 0; h_i < static_cast<int64_t>(H); ++h_i) {
+                    const uint32_t h = static_cast<uint32_t>(h_i);
+                    const ExtField* ql_h = Qlo.data() + static_cast<size_t>(h) * Th * str_D;
+                    const ExtField* qh_h = Qhi.data() + static_cast<size_t>(h) * Th * str_D;
+                    const ExtField* k_h = K_cur.data() + static_cast<size_t>(h) * T * str_D;
+                    const ExtField* kr_h = Krev.data() + static_cast<size_t>(h) * T * str_D;
 
+                    std::fill(plo0.begin(), plo0.end(), ExtField::zero());
+                    std::fill(plo1.begin(), plo1.end(), ExtField::zero());
                     ExtField a0 = ExtField::zero(), a1 = ExtField::zero(), a2 = ExtField::zero();
-                    ExtField plo0 = ExtField::zero(), plo1 = ExtField::zero();
                     for (uint32_t a = 0; a < Th; ++a) {
                         const ExtField wb = eq_b[a];
-                        plo0 += wb * k_h[static_cast<size_t>(a) * cur_D + c0];
-                        plo1 += wb * k_h[static_cast<size_t>(a) * cur_D + c1];
-                        const ExtField ql0 = ql_h[static_cast<size_t>(a) * cur_D + c0];
-                        const ExtField ql1 = ql_h[static_cast<size_t>(a) * cur_D + c1];
-                        const ExtField ql2 = ql1 + (ql1 - ql0);
-                        const ExtField plo2 = plo1 + (plo1 - plo0);
                         const ExtField wa = eq_a[a];
-                        a0 += wa * (plo0 * ql0);
-                        a1 += wa * (plo1 * ql1);
-                        a2 += wa * (plo2 * ql2);
+                        const ExtField* k_a = k_h + static_cast<size_t>(a) * str_D;
+                        const ExtField* ql_a = ql_h + static_cast<size_t>(a) * str_D;
+                        ExtField s0 = ExtField::zero(), s1 = ExtField::zero(), s2 = ExtField::zero();
+                        for (uint32_t cp = 0; cp < next_D; ++cp) {
+                            plo0[cp] += wb * k_a[2U * cp];
+                            plo1[cp] += wb * k_a[2U * cp + 1U];
+                            const ExtField ql0 = ql_a[2U * cp];
+                            const ExtField ql1 = ql_a[2U * cp + 1U];
+                            const ExtField ql2 = ql1 + (ql1 - ql0);
+                            const ExtField p0 = plo0[cp];
+                            const ExtField p1 = plo1[cp];
+                            const ExtField p2 = p1 + (p1 - p0);
+                            s0 += p0 * ql0;
+                            s1 += p1 * ql1;
+                            s2 += p2 * ql2;
+                        }
+                        a0 += wa * s0;
+                        a1 += wa * s1;
+                        a2 += wa * s2;
                     }
-                    ExtField suf0 = ExtField::zero(), suf1 = ExtField::zero();
+                    std::fill(suf0.begin(), suf0.end(), ExtField::zero());
+                    std::fill(suf1.begin(), suf1.end(), ExtField::zero());
                     for (uint32_t b = Th; b < T; ++b) {
                         const ExtField wb = eq_b[b];
-                        suf0 += wb * kr_h[static_cast<size_t>(b) * cur_D + c0];
-                        suf1 += wb * kr_h[static_cast<size_t>(b) * cur_D + c1];
+                        const ExtField* kr_b = kr_h + static_cast<size_t>(b) * str_D;
+                        for (uint32_t cp = 0; cp < next_D; ++cp) {
+                            suf0[cp] += wb * kr_b[2U * cp];
+                            suf1[cp] += wb * kr_b[2U * cp + 1U];
+                        }
                     }
                     for (int32_t a_s = static_cast<int32_t>(Th) - 1; a_s >= 0; --a_s) {
                         const uint32_t a = static_cast<uint32_t>(a_s);
-                        const ExtField qh0 = qh_h[static_cast<size_t>(a) * cur_D + c0];
-                        const ExtField qh1 = qh_h[static_cast<size_t>(a) * cur_D + c1];
-                        const ExtField qh2 = qh1 + (qh1 - qh0);
-                        const ExtField suf2 = suf1 + (suf1 - suf0);
                         const ExtField wa = eq_a[a];
-                        a0 += wa * (suf0 * qh0);
-                        a1 += wa * (suf1 * qh1);
-                        a2 += wa * (suf2 * qh2);
+                        const ExtField* qh_a = qh_h + static_cast<size_t>(a) * str_D;
+                        ExtField s0 = ExtField::zero(), s1 = ExtField::zero(), s2 = ExtField::zero();
+                        for (uint32_t cp = 0; cp < next_D; ++cp) {
+                            const ExtField qh0 = qh_a[2U * cp];
+                            const ExtField qh1 = qh_a[2U * cp + 1U];
+                            const ExtField qh2 = qh1 + (qh1 - qh0);
+                            const ExtField p0 = suf0[cp];
+                            const ExtField p1 = suf1[cp];
+                            const ExtField p2 = p1 + (p1 - p0);
+                            s0 += p0 * qh0;
+                            s1 += p1 * qh1;
+                            s2 += p2 * qh2;
+                        }
+                        a0 += wa * s0;
+                        a1 += wa * s1;
+                        a2 += wa * s2;
                         if (a > 0U) {
                             const ExtField wb = eq_b[a];
-                            suf0 += wb * kr_h[static_cast<size_t>(a) * cur_D + c0];
-                            suf1 += wb * kr_h[static_cast<size_t>(a) * cur_D + c1];
+                            const ExtField* kr_a = kr_h + static_cast<size_t>(a) * str_D;
+                            for (uint32_t cp = 0; cp < next_D; ++cp) {
+                                suf0[cp] += wb * kr_a[2U * cp];
+                                suf1[cp] += wb * kr_a[2U * cp + 1U];
+                            }
                         }
                     }
                     const ExtField wh = eq_h[h];
@@ -3737,28 +3893,38 @@ std::pair<ZeroCheckProof, ZeroCheckOutput> prove_attn_qk_tri_contracted(
             f_ev[3] = f_ev[2] * fp_3 - f_ev[1] * fp_3 + f_ev[0];
             const ExtField gr = commit_plain_round(r, f_ev);
 
-            auto fold_last_axis = [&](std::vector<ExtField>& v, size_t rows) {
-                std::vector<ExtField> nxt(rows * next_D);
+            // In-place per-row fold (zero allocations, zero page faults, cp <= 2*cp!)
+            auto fold_last_axis_inplace = [&](std::vector<ExtField>& v, size_t rows) {
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) if (rows * next_D >= 8192ULL)
 #endif
                 for (int64_t row_i = 0; row_i < static_cast<int64_t>(rows); ++row_i) {
-                    const ExtField* src_r = v.data() + static_cast<size_t>(row_i) * cur_D;
-                    ExtField* dst_r = nxt.data() + static_cast<size_t>(row_i) * next_D;
+                    ExtField* row_p = v.data() + static_cast<size_t>(row_i) * str_D;
                     for (uint32_t cp = 0; cp < next_D; ++cp) {
-                        const ExtField v0 = src_r[2U * cp];
-                        dst_r[cp] = v0 + gr * (src_r[2U * cp + 1U] - v0);
+                        const ExtField v0 = row_p[2U * cp];
+                        row_p[cp] = v0 + gr * (row_p[2U * cp + 1U] - v0);
                     }
                 }
-                v = std::move(nxt);
             };
-            fold_last_axis(Qlo, static_cast<size_t>(H) * Th);
-            fold_last_axis(Qhi, static_cast<size_t>(H) * Th);
-            fold_last_axis(K_cur, static_cast<size_t>(H) * T);
-            fold_last_axis(Krev, static_cast<size_t>(H) * T);
+            fold_last_axis_inplace(Qlo, static_cast<size_t>(H) * Th);
+            fold_last_axis_inplace(Qhi, static_cast<size_t>(H) * Th);
+            fold_last_axis_inplace(K_cur, static_cast<size_t>(H) * T);
+            fold_last_axis_inplace(Krev, static_cast<size_t>(H) * T);
             cur_D = next_D;
         }
         ARCHZKP_CHECK(cur_D == 1U);
+        if (str_D > 1ULL) {
+            auto compact_stride = [&](std::vector<ExtField>& v, size_t rows) {
+                for (size_t i = 0; i < rows; ++i) {
+                    v[i] = v[i * str_D];
+                }
+                v.resize(rows);
+            };
+            compact_stride(Qlo, static_cast<size_t>(H) * Th);
+            compact_stride(Qhi, static_cast<size_t>(H) * Th);
+            compact_stride(K_cur, static_cast<size_t>(H) * T);
+            compact_stride(Krev, static_cast<size_t>(H) * T);
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -4268,7 +4434,12 @@ void run_online_constraints(const TierConfig& tier,
                             Transcript& tr,
                             OnlinePoolsProof& proof_inout,
                             const JointMasterTree* tree2_opt,
-                            const BatchWitnessBus* bus_opt) {
+                            const BatchWitnessBus* bus_opt
+#if defined(ARCHZKP_CUDA_ENABLED)
+                            ,
+                            cuda::ScopedGpuFpSpanCache* gpu_t1_cache_opt = nullptr
+#endif
+                            ) {
     const uint32_t D = tier.D;
     const uint32_t Dh = D / 2U;
     const uint32_t T = sdims.T;
@@ -6111,7 +6282,16 @@ void run_online_constraints(const TierConfig& tier,
     // II.3 Public-Shape Jagged PCS Reduction for Tree 1 (collapses ALL Tree 1 claims into 1 dense claim!)
     if constexpr (IsProver) {
         proof_inout.tree1_jagged_proof = prove_jagged_reduction("onl/tree1_jagged", t1_sink, pcs, tr);
+#if defined(ARCHZKP_CUDA_ENABLED)
+        // Release Tree 1 HBM3 cache immediately before PCS finalization so PCS gets full GPU VRAM!
+        if (gpu_t1_cache_opt != nullptr) {
+            gpu_t1_cache_opt->release();
+        }
+#endif
     } else {
+#if defined(ARCHZKP_CUDA_ENABLED)
+        (void)gpu_t1_cache_opt;
+#endif
         verify_jagged_reduction("onl/tree1_jagged", t1_sink, proof_inout.tree1_jagged_proof, pcs, tr);
     }
 
@@ -6193,6 +6373,14 @@ OnlinePoolsProof prove_online_pools(const StaticModelBundle& model,
     JaggedTreeClaimSink t1_sink = JaggedTreeClaimSink::create(1U, plan.jagged_t1, &t1_out.tree1);
     const Tree1JaggedAliases t1_aliases = configure_tree1_jagged_sink(t1_sink, tok_dims, sdims, plan);
 
+#if defined(ARCHZKP_CUDA_ENABLED)
+    // Upload Tree 1's contiguous data_fp() ONCE into HBM3 for zero-H2D reuse across all ZC/LU/LogUp*/Jagged!
+    std::optional<cuda::ScopedGpuFpSpanCache> gpu_t1_cache;
+    if (prefer_cuda && is_cuda_available()) {
+        gpu_t1_cache.emplace(t1_out.tree1.data_fp());
+    }
+#endif
+
     // Run pre-Tree-2 ZeroChecks (ZC[12], ZC[13], ZC[15], ZC[16]) to fix LogUp* evaluation endpoints BEFORE Tree 2!
     const auto fn_targets = run_pre_tree2_fn_zcs<true>(
         model.tier, sdims, plan, pcs, t1_sink, tr, prf, &bus);
@@ -6212,7 +6400,12 @@ OnlinePoolsProof prove_online_pools(const StaticModelBundle& model,
 
     run_online_constraints<true>(
         model.tier, tok, sdims, plan, ch, prompt, response, pcs, t1_sink, t1_aliases, fn_targets,
-        tr, prf, &t23_out.tree2, &bus);
+        tr, prf, &t23_out.tree2, &bus
+#if defined(ARCHZKP_CUDA_ENABLED)
+        ,
+        gpu_t1_cache ? &(*gpu_t1_cache) : nullptr
+#endif
+    );
 
     return prf;
 }
