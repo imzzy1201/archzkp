@@ -14,7 +14,7 @@ Record repository maintenance, architectural decisions, C++20/CUDA implementatio
 ## Date Index
 
 - [2026-12-13](2026-12-13.md): Built & independently audited M0–M4 to `PASS` (`7.8ms` PoW, `97.3ms` `2^26` NTT, `111.1 tok/s` `IMMA`, `1.00x` G8, `0.52 GiB` PCS, `1.24 MiB` setup, `0.97 MiB` link); M5–M6 benchmarks & red-team audit active.
-- [2026-12-14](2026-12-14.md): Completed M5–M6, H200 `9/9` CTests (`1B` `3.22 MiB`/`193ms`, `8B` `26.8 GiB` VRAM & `70.6 tok/s` `IMMA`), and 4 whole-repo zero-history audit rounds ending at `0/0/0/0 VERDICT: PASS` (`51/51` `0B`-spill kernels).
+- [2026-12-14](2026-12-14.md): Completed M5–M6, H200 `9/9` CTests (`52/52` `0B`-spill kernels, `1B` `3.22 MiB`, `8B` `26.8 GiB` VRAM), and 3 external `Codex` `gpt-6.2-sol` (`max`) audit/remediation rounds to `0 CRITICAL / 0 HIGH`.
 
 ## Template for a New Date
 

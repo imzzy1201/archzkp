@@ -2427,7 +2427,7 @@ def _parse_shuffle_seed(raw: Optional[str]) -> Optional[int]:
 
 
 def _normalize_cli_path(raw: str) -> Path:
-    return Path(os.path.abspath(raw)).resolve(strict=False)
+    return Path(raw).resolve(strict=False)
 
 
 def _cli_paths_alias(a: Path, b: Path) -> bool:
