@@ -10,6 +10,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -313,6 +314,9 @@ private:
     std::vector<ExtField> periodic_mask_cw_;  // n_zk_code if has_periodic_mask
 
     std::vector<Digest256> tree_nodes_;       // 2 * n_code 1-indexed binary Merkle heap
+#if defined(ARCHZKP_CUDA_ENABLED)
+    std::shared_ptr<void> gpu_tree_nodes_;    // Optional 2 * n_code GPU-resident Merkle heap (zero host RSS!)
+#endif
 };
 
 // ============================================================================
@@ -832,6 +836,196 @@ public:
 private:
     ExtField* d_accum_ = nullptr;
     size_t k_msg_ = 0;
+};
+
+// ============================================================================
+// Wave-2 Zero-Bounce In-VRAM Commit, Factored Kronecker RowDots & GPU CodeSwitch
+// ============================================================================
+
+struct GpuCommitResult {
+    Digest256 root{};
+    std::vector<Digest256> host_tree_nodes;  // Populated iff gpu_tree_nodes == nullptr
+    std::shared_ptr<void> gpu_tree_nodes;    // Non-null iff 2*n_code Merkle heap kept in GPU VRAM
+};
+
+std::vector<Digest256> cuda_extract_cap_layer_from_gpu_tree(const void* d_tree_nodes,
+                                                            uint64_t n_code,
+                                                            uint32_t requested_cap_depth);
+
+CapMerkleOpening cuda_extract_cap_merkle_opening_from_gpu_tree(const void* d_tree_nodes,
+                                                               uint64_t n_code,
+                                                               uint32_t requested_cap_depth,
+                                                               std::span<const uint64_t> col_indices,
+                                                               std::span<const Salt128> col_salts);
+
+// 100% in-VRAM zero-bounce Master Tree commit (uploads only compact data_fp/data_ext once via pinned staging,
+// fills keyed-BLAKE3 blinders/zeros on GPU, runs coset-batched device RS encode, hashes BLAKE3-256 leaves with
+// on-the-fly salts, and builds the fused 5-level BLAKE3 Merkle tree directly in GPU VRAM).
+// Returns false if free VRAM is too low or leaf depth exceeds SMEM CV-stack cap (caller falls back cleanly).
+bool cuda_commit_master_tree_fp(const JointMatrixLayout& layout,
+                                const Seed256& prf_seed,
+                                std::span<const Fp> data_fp_row_major,
+                                std::span<const ExtField> periodic_mask_cw,
+                                std::span<Fp> coeffs_out_optional,
+                                std::span<Fp> cw_out_optional,
+                                bool allow_gpu_resident_tree,
+                                GpuCommitResult& result_out);
+
+bool cuda_commit_master_tree_ext(const JointMatrixLayout& layout,
+                                 const Seed256& prf_seed,
+                                 std::span<const ExtField> data_ext_row_major,
+                                 std::span<const ExtField> periodic_mask_cw,
+                                 std::span<ExtField> coeffs_out_optional,
+                                 std::span<ExtField> cw_out_optional,
+                                 bool allow_gpu_resident_tree,
+                                 GpuCommitResult& result_out);
+
+// Zero-bounce in-VRAM AuxExtTree commit (accepts host h_coeffs OR device d_coeffs_opt).
+bool cuda_commit_aux_tree_ext(uint32_t tree_tag,
+                              uint32_t num_rows,
+                              uint64_t k_msg,
+                              uint32_t rate_inv,
+                              const Seed256& prf_seed,
+                              std::span<const ExtField> h_coeffs,
+                              const ExtField* d_coeffs_opt,
+                              std::span<ExtField> cw_out_optional,
+                              bool allow_gpu_resident_tree,
+                              GpuCommitResult& result_out);
+
+bool cuda_commit_aux_b0_b1_ext(uint32_t tree_tag,
+                               uint64_t k_msg,
+                               uint64_t k_zk,
+                               uint32_t rate_inv,
+                               const Seed256& prf_seed,
+                               std::span<const ExtField> h_b0_coeffs,
+                               const ExtField* d_b0_coeffs_opt,
+                               std::span<const ExtField> h_b1_cw,
+                               std::span<ExtField> cw_out_optional,
+                               bool allow_gpu_resident_tree,
+                               GpuCommitResult& result_out);
+
+// Evaluate device-resident ExtField rows [num_rows, k_len] at q base-field points eval_xs -> cols_out[k*num_rows + r].
+void cuda_eval_rows_ext_device(const ExtField* d_coeffs,
+                               uint64_t num_rows,
+                               uint64_t k_len,
+                               std::span<const Fp> eval_xs,
+                               std::span<ExtField> cols_out);
+
+// Factored Kronecker equality query: <A[r, col_offset .. col_offset + 2^active_bits), eq(active_pt)>.
+// Zero 805 MiB host eq_vals allocation and single-pass PCIe matrix upload!
+struct TensorDotQuery {
+    size_t col_offset = 0;
+    uint32_t active_bits = 0;
+    std::span<const ExtField> active_pt;  // length == active_bits
+    std::span<ExtField> out_dots;         // length >= m_rows
+};
+
+void cuda_matrix_row_dots_tensor_batch_fp(std::span<const Fp> data_row_major,
+                                          size_t m_rows,
+                                          size_t row_stride,
+                                          std::span<const TensorDotQuery> queries);
+
+void cuda_matrix_row_dots_tensor_batch_ext(std::span<const ExtField> data_row_major,
+                                           size_t m_rows,
+                                           size_t row_stride,
+                                           std::span<const TensorDotQuery> queries);
+
+struct FoldedTensorTerm {
+    size_t col_offset = 0;
+    uint32_t active_bits = 0;
+    std::span<const ExtField> active_pt;  // length == active_bits
+    ExtField eff_scale = ExtField::zero();
+};
+
+// GPU-resident recursive Code-Switch, Masked OOD Pinning & B_0 workspace for a single tree
+// (eliminates host u_cur/q_cur/mat bounces across all 3 regimes: johnson, ca, d3!).
+class CudaCodeSwitchWorkspace {
+public:
+    CudaCodeSwitchWorkspace() = default;
+    ~CudaCodeSwitchWorkspace();
+    CudaCodeSwitchWorkspace(const CudaCodeSwitchWorkspace&) = delete;
+    CudaCodeSwitchWorkspace& operator=(const CudaCodeSwitchWorkspace&) = delete;
+    CudaCodeSwitchWorkspace(CudaCodeSwitchWorkspace&& other) noexcept;
+    CudaCodeSwitchWorkspace& operator=(CudaCodeSwitchWorkspace&& other) noexcept;
+
+    bool init_tree_b0_and_q(const JointMatrixLayout& layout,
+                            const Seed256& hedged_session_seed,
+                            uint32_t b0_stream,
+                            uint32_t b0_tree_tag,
+                            std::span<const ExtField> b1_cw,
+                            std::span<const FoldedTensorTerm> tensor_terms,
+                            std::span<const std::pair<ExtField, std::span<const ExtField>>> dense_terms,
+                            bool allow_gpu_resident_tree,
+                            GpuCommitResult& b0_commit_out,
+                            ExtField& b0_dot_q_out);
+
+    ExtField form_u0_fp(const Seed256& tree_prf_seed,
+                        uint32_t tree_id,
+                        std::span<const Fp> data_fp_row_major,
+                        uint64_t m_rows,
+                        uint64_t k_data,
+                        uint64_t b_tail,
+                        std::span<const ExtField> w_row,
+                        ExtField lambda_init);
+
+    ExtField form_u0_ext(const Seed256& tree_prf_seed,
+                         uint32_t tree_id,
+                         std::span<const ExtField> data_ext_row_major,
+                         uint64_t m_rows,
+                         uint64_t k_data,
+                         uint64_t b_tail,
+                         std::span<const ExtField> w_row,
+                         ExtField lambda_init);
+
+    // Masked OOD Pinning (II.1, --regime=johnson) directly in HBM3:
+    //   eval_u0_ood(z_ood): evaluates y_ood = sum_{c=0}^{k_msg-1} d_u_cur_[c] * z_ood^c on GPU.
+    //   add_ood_pin(alpha_ood, z_ood): updates d_q_cur_[c] += alpha_ood * z_ood^c for c in [0..k_msg) on GPU.
+    ExtField eval_u0_ood(ExtField z_ood) const;
+    void add_ood_pin(ExtField alpha_ood, ExtField z_ood);
+
+    bool begin_fold_round(uint32_t fold_factor,
+                          uint64_t k_next,
+                          uint32_t rate_inv,
+                          const Seed256& hedged_session_seed,
+                          uint32_t br_stream,
+                          uint32_t fold_tree_tag,
+                          bool allow_gpu_resident_tree,
+                          GpuCommitResult& fold_commit_out,
+                          std::shared_ptr<void>& gpu_fold_coeffs_out,
+                          std::vector<ExtField>& host_fold_coeffs_out);
+
+    void fold_sc_evals(uint32_t cur_rows, uint64_t k_next,
+                       ExtField& h0_out, ExtField& h1_out, ExtField& h2_out);
+
+    void fold_sc_step(uint32_t cur_rows, uint64_t k_next, ExtField gb);
+
+    ExtField compute_tau_r(uint32_t fold_factor, uint64_t k_next);
+
+    void finish_fold_round(uint32_t fold_factor, uint64_t k_next, ExtField lam_r);
+
+    void extract_base(uint64_t k_base, std::vector<ExtField>& base_poly_out, std::vector<ExtField>& q_base_out);
+
+    void open_b0_columns(std::span<const Fp> eval_xs, std::span<ExtField> out_evals) const;
+
+    void release_fold_buffers() noexcept;
+    void release_all() noexcept;
+
+    bool active() const noexcept { return active_; }
+
+private:
+    bool active_ = false;
+    uint64_t k_msg_ = 0;
+    uint64_t k_data_ = 0;
+    ExtField* d_b0_ = nullptr;
+    ExtField* d_u_cur_ = nullptr;
+    ExtField* d_q_cur_ = nullptr;
+    ExtField* d_mat_ = nullptr;
+    ExtField* d_u_alt_ = nullptr;
+    ExtField* d_q_alt_ = nullptr;
+    size_t mat_cap_ = 0;
+    size_t alt_cap_ = 0;
+    bool u_in_alt_ = false;
+    bool q_in_alt_ = false;
 };
 
 }  // namespace cuda

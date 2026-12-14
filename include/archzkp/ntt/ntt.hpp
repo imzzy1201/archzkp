@@ -64,6 +64,49 @@ void cuda_rs_encode_rows_ext(std::span<const ExtField> coeffs_row_major,
                              size_t k_msg,
                              uint32_t rate_inv,
                              std::span<ExtField> codewords_row_major_out);
+
+// Device-pointer Reed-Solomon row encoders (reuses cached device twiddles and optional
+// caller-owned scratch buffer of size >= num_rows * k_msg * rate_inv elements).
+void cuda_rs_encode_rows_device_fp(const Fp* d_coeffs,
+                                   size_t num_rows,
+                                   size_t k_msg,
+                                   uint32_t rate_inv,
+                                   Fp* d_cw,
+                                   Fp* d_scratch = nullptr,
+                                   void* cuda_stream = nullptr);
+
+void cuda_rs_encode_rows_device_ext(const ExtField* d_coeffs,
+                                    size_t num_rows,
+                                    size_t k_msg,
+                                    uint32_t rate_inv,
+                                    ExtField* d_cw,
+                                    ExtField* d_scratch = nullptr,
+                                    void* cuda_stream = nullptr);
+
+// Device-pointer coset-batched RS encoder for cosets [coset_start .. coset_start + coset_count).
+// Output layout in d_coset_cw is [num_rows, coset_count, k_msg] where
+//   d_coset_cw[(row * coset_count + gc) * k_msg + q]
+//       == eval_univariate(coeffs_row[row], omega_{k_msg * rate_inv}^(q * rate_inv + coset_start + gc)).
+// Optional d_scratch must hold at least num_rows * coset_count * k_msg elements when provided.
+void cuda_rs_encode_cosets_device_fp(const Fp* d_coeffs,
+                                     size_t num_rows,
+                                     size_t k_msg,
+                                     uint32_t rate_inv,
+                                     uint32_t coset_start,
+                                     uint32_t coset_count,
+                                     Fp* d_coset_cw,
+                                     Fp* d_scratch = nullptr,
+                                     void* cuda_stream = nullptr);
+
+void cuda_rs_encode_cosets_device_ext(const ExtField* d_coeffs,
+                                      size_t num_rows,
+                                      size_t k_msg,
+                                      uint32_t rate_inv,
+                                      uint32_t coset_start,
+                                      uint32_t coset_count,
+                                      ExtField* d_coset_cw,
+                                      ExtField* d_scratch = nullptr,
+                                      void* cuda_stream = nullptr);
 }  // namespace cuda
 #endif
 

@@ -1524,6 +1524,166 @@ void test_johnson_ood_zero_round_base_case() {
     std::cout << "  [OK] Johnson OOD 0-round base-case prove/verify & OOD tamper rejection (" << bw.size() << " B)\n";
 }
 
+void test_wave2_gpu_engines_parity() {
+#if defined(ARCHZKP_CUDA_ENABLED)
+    if (!is_cuda_available()) return;
+
+    // 1. Hopper IMMA.16832 INT8 limb-sliced Vandermonde open_columns_fp bit-exact parity:
+    //    Non-multiple-of-16 rows (m=33), extreme Goldilocks values (0, 1, P-1, 0x7F..7F, 0x80..00),
+    //    both aligned (b_tail=384) and odd unaligned (b_tail=257) tails, across q in {17, 75, 128, 214}!
+    {
+        const uint64_t m_rows = 33ULL;
+        const uint64_t k_data = 8192ULL;
+        std::vector<Fp> data = make_random_fp(777, static_cast<size_t>(m_rows * k_data));
+        data[0] = Fp::zero();
+        data[1] = Fp::one();
+        data[2] = Fp::from_raw_unchecked(GOLDILOCKS_P - 1ULL);
+        data[3] = Fp::from_raw_unchecked(0x7F7F7F7F7F7F7F7FULL);
+        data[4] = Fp::from_raw_unchecked(0x8000000000000000ULL);
+        data[5] = Fp::from_raw_unchecked(0x7F7F7F7F7F7F7F80ULL);
+        data[k_data - 1] = Fp::from_raw_unchecked(GOLDILOCKS_P - 1ULL);
+        data[(m_rows - 1) * k_data + k_data - 1] = Fp::from_raw_unchecked(GOLDILOCKS_P - 2ULL);
+
+        const Seed256 seed = make_seed(177);
+        const PrfDeriver prf(seed);
+        for (uint64_t b_tail : {384ULL, 257ULL}) {
+            for (uint32_t q : {17U, 75U, 128U, 214U}) {
+                const uint64_t n_code = 65536ULL;
+                std::vector<Fp> xs(q);
+                for (uint32_t k = 0; k < q; ++k) {
+                    xs[k] = ntt_domain_point(n_code, (static_cast<uint64_t>(k) * 251ULL + 13ULL) % n_code);
+                }
+                std::vector<Fp> gpu_cols(static_cast<size_t>(q) * static_cast<size_t>(m_rows));
+                cuda::cuda_open_columns_fp(seed, 42U, data, m_rows, k_data, b_tail, xs, gpu_cols);
+
+                // Direct CPU Horner reference on every (row, query)
+                for (uint64_t r = 0; r < m_rows; ++r) {
+                    std::vector<Fp> full_row(static_cast<size_t>(k_data + b_tail));
+                    std::memcpy(full_row.data(), data.data() + static_cast<size_t>(r * k_data),
+                                static_cast<size_t>(k_data) * sizeof(Fp));
+                    for (uint64_t j = 0; j < b_tail; ++j) {
+                        full_row[static_cast<size_t>(k_data + j)] = prf.derive_fp_blinder(42U, r, j);
+                    }
+                    for (uint32_t k = 0; k < q; ++k) {
+                        Fp acc = Fp::zero();
+                        const Fp x = xs[k];
+                        for (int64_t i = static_cast<int64_t>(full_row.size()) - 1; i >= 0; --i) {
+                            acc = acc * x + full_row[static_cast<size_t>(i)];
+                        }
+                        ARCHZKP_CHECK(gpu_cols[static_cast<size_t>(k) * static_cast<size_t>(m_rows) +
+                                               static_cast<size_t>(r)] == acc);
+                    }
+                }
+            }
+        }
+        std::cout << "  [OK] Hopper IMMA.16832 open_columns_fp (m=33, b_tail=384/257, q=17/75/128/214) == CPU bit-exact!\n";
+    }
+
+    // 2. Full Wave-2 4-engine end-to-end CPU == CUDA 100% bit-exact proof parity across ALL 3 regimes
+    //    (JOHNSON_OOD with GPU eval_u0_ood + add_ood_pin, CA_D2, STRICT_D3):
+    //    - Tree 0: Fp uncached multi-chunk >1024B BLAKE3 CV-stack (m=129, k_data=65536, b_tail=384, k_msg=131072) ->
+    //      exercises Zero-Bounce BLAKE3 commit (<6,128>) + Factored TensorRowDots + IMMA.16832 + GPU CodeSwitch + OOD!
+    //    - Tree 1: ExtField periodic-mask (m=16, k_data=8192, b_tail=384, k_msg=16384) -> exercises
+    //      Zero-Bounce Ext BLAKE3 commit + Factored Ext TensorRowDots + GPU CodeSwitch + B0/B1 + GPU OOD!
+    for (SecurityRegime rk : {SecurityRegime::JOHNSON_OOD, SecurityRegime::CA_D2, SecurityRegime::STRICT_D3}) {
+        const auto reg = RegimeParams::make_fast_test(rk);
+        const std::vector<TableRegistration> fp_regs = {
+            TableRegistration::make("W_big128", {128U, 65536U}),
+            TableRegistration::make("W_tail1", {65536U}),
+        };
+        const std::vector<TableRegistration> ext_regs = {
+            TableRegistration::make("E_big16", {16U, 8192U}),
+        };
+        const auto fp_lay = JointMatrixLayout::build(10, false, fp_regs, 65536ULL, 384ULL, reg, false);
+        const auto ext_lay = JointMatrixLayout::build(11, true, ext_regs, 8192ULL, 384ULL, reg, true, 128ULL);
+        ARCHZKP_CHECK(fp_lay.m_rows == 129ULL && fp_lay.k_msg == 131072ULL);
+        ARCHZKP_CHECK(ext_lay.m_rows == 16ULL && ext_lay.k_msg == 16384ULL);
+
+        const auto fp_d0 = make_random_fp(901, 128ULL * 65536ULL);
+        const auto fp_d1 = make_random_fp(902, 65536ULL);
+        const std::array<std::span<const Fp>, 2> fp_sp = {fp_d0, fp_d1};
+        std::vector<ExtField> ext_d0(16ULL * 8192ULL);
+        for (size_t i = 0; i < ext_d0.size(); ++i) {
+            ext_d0[i] = ExtField(Fp::from_raw_unchecked((i * 1315423911ULL + 7ULL) % GOLDILOCKS_P),
+                                 Fp::from_raw_unchecked((i * 2654435761ULL + 11ULL) % GOLDILOCKS_P),
+                                 Fp::from_raw_unchecked((i * 97531ULL + 19ULL) % GOLDILOCKS_P));
+        }
+        const std::array<std::span<const ExtField>, 1> ext_sp = {ext_d0};
+
+        auto run_wave2 = [&](bool prefer_cuda) {
+            const auto t0_tree = JointMasterTree::commit_fp(fp_lay, make_seed(141), fp_sp, prefer_cuda);
+            const auto t1_tree = JointMasterTree::commit_ext(ext_lay, make_seed(142), ext_sp, prefer_cuda);
+            ARCHZKP_CHECK(t0_tree.coeffs_fp().empty());
+            Transcript tr(std::string("WAVE2_PARITY_") + regime_to_string(rk));
+            ProverPcsSession pcs(reg, make_seed(143), prefer_cuda);
+            const uint32_t tid0 = pcs.register_tree(&t0_tree, &tr);
+            const uint32_t tid1 = pcs.register_tree(&t1_tree, &tr);
+
+            const auto p0 = tr.squeeze_ext_vec("p0", fp_lay.tables[0].log2_elems);
+            const auto p1 = tr.squeeze_ext_vec("p1", fp_lay.tables[1].log2_elems);
+            const auto pe = tr.squeeze_ext_vec("pe", ext_lay.tables[0].log2_elems);
+            const ExtField v0 = t0_tree.eval_table_mle(0, p0);
+            const ExtField v1 = t0_tree.eval_table_mle(1, p1);
+            const ExtField ve = t1_tree.eval_table_mle(0, pe);
+
+            const ExtField combo = v0 + v1 * Fp::from_raw_unchecked(5ULL) + ve * Fp::from_raw_unchecked(7ULL);
+            const auto hr = pcs.mask_scalar(combo, ExtField::one());
+            tr.absorb_ext("combo_shown", hr.shown);
+
+            LinearForm cl;
+            cl.add_table_eval(tid0, 0, p0, ExtField::one());
+            cl.add_table_eval(tid0, 1, p1, ExtField(Fp::from_raw_unchecked(5ULL)));
+            cl.add_table_eval(tid1, 0, pe, ExtField(Fp::from_raw_unchecked(7ULL)));
+            cl.add_hidden(hr, -ExtField::one());
+            pcs.add_claim(std::move(cl));
+
+            const auto prf = pcs.finalize_and_prove(tr);
+            BinaryWriter bw;
+            prf.serialize(bw);
+            return std::make_tuple(t0_tree.commitment(), t1_tree.commitment(), hr.shown, bw.data(), tr.state());
+        };
+
+        const auto [c0_cpu, c1_cpu, shown_cpu, bytes_cpu, state_cpu] = run_wave2(false);
+        const auto [c0_gpu, c1_gpu, shown_gpu, bytes_gpu, state_gpu] = run_wave2(true);
+
+        ARCHZKP_CHECK(c0_cpu.root == c0_gpu.root);
+        ARCHZKP_CHECK(c1_cpu.root == c1_gpu.root);
+        ARCHZKP_CHECK(shown_cpu == shown_gpu);
+        ARCHZKP_CHECK(bytes_cpu == bytes_gpu);
+        ARCHZKP_CHECK(state_cpu == state_gpu);
+
+        const std::array<JointMatrixLayout, 2> lays = {fp_lay, ext_lay};
+        BinaryReader br(bytes_gpu);
+        const auto parsed = BatSigmaPcsProof::deserialize(br, lays, reg);
+        ARCHZKP_CHECK(br.eof());
+
+        Transcript tr_v(std::string("WAVE2_PARITY_") + regime_to_string(rk));
+        VerifierPcsSession pcs_v(reg);
+        const uint32_t vt0 = pcs_v.register_tree(c0_gpu, &tr_v);
+        const uint32_t vt1 = pcs_v.register_tree(c1_gpu, &tr_v);
+        const auto vp0 = tr_v.squeeze_ext_vec("p0", fp_lay.tables[0].log2_elems);
+        const auto vp1 = tr_v.squeeze_ext_vec("p1", fp_lay.tables[1].log2_elems);
+        const auto vpe = tr_v.squeeze_ext_vec("pe", ext_lay.tables[0].log2_elems);
+        const uint32_t vslot = pcs_v.alloc_mask_slots(1);
+        tr_v.absorb_ext("combo_shown", shown_gpu);
+
+        LinearForm vcl;
+        vcl.add_table_eval(vt0, 0, vp0, ExtField::one());
+        vcl.add_table_eval(vt0, 1, vp1, ExtField(Fp::from_raw_unchecked(5ULL)));
+        vcl.add_table_eval(vt1, 0, vpe, ExtField(Fp::from_raw_unchecked(7ULL)));
+        vcl.add_hidden(HiddenScalarRef{vslot, shown_gpu, ExtField::one()}, -ExtField::one());
+        pcs_v.add_claim(std::move(vcl));
+        pcs_v.finalize_and_verify(parsed, tr_v);
+        ARCHZKP_CHECK(tr_v.state() == state_gpu);
+
+        std::cout << "  [OK] Wave-2 4-engine full proof CPU == CUDA 100% bit-exact ("
+                  << regime_to_string(rk) << ", ood=" << reg.num_ood_samples
+                  << ", " << bytes_gpu.size() << " B)\n"
+                  << std::flush;
+    }
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -1549,6 +1709,7 @@ int main() {
     test_recursive_codeswitch_and_tamper(SecurityRegime::JOHNSON_OOD, prod_pow, 32768, 1, true);
 
     test_multi_tree_and_cpu_cuda_parity();
+    test_wave2_gpu_engines_parity();
     test_vandermonde_blinding_rank_audit();
     test_model_vault_atomic_quota_and_sealing();
     test_audit_regressions_m2();

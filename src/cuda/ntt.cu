@@ -2,9 +2,12 @@
 
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <array>
 #include <cstdint>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -221,30 +224,50 @@ __global__ void batched_transpose_kernel(const T* __restrict__ in,
     }
 }
 
-// Coset scaling kernel: out[(row * rate_inv + c) * k_msg + i] = in[row * k_msg + i] * omega_{n_code}^(c * i)
+// Trivial k_msg == 1 replicator: out[row * coset_count + gc] = coeffs[row].
 template <typename T>
-__global__ void coset_scale_kernel(const T* __restrict__ coeffs,
-                                   T* __restrict__ out,
-                                   const Fp* __restrict__ tw_lo,
-                                   const Fp* __restrict__ tw_hi,
-                                   uint32_t tw_lo_bits,
-                                   Fp omega_n,
-                                   size_t num_rows,
-                                   size_t k_msg,
-                                   uint32_t rate_inv) {
-    const size_t total = num_rows * static_cast<size_t>(rate_inv) * k_msg;
+__global__ void replicate_k1_kernel(const T* __restrict__ coeffs,
+                                    T* __restrict__ out,
+                                    size_t num_rows,
+                                    uint32_t coset_count) {
+    const size_t total = num_rows * static_cast<size_t>(coset_count);
+    for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += static_cast<size_t>(gridDim.x) * blockDim.x) {
+        const size_t row = idx / static_cast<size_t>(coset_count);
+        out[idx] = coeffs[row];
+    }
+}
+
+// Coset scaling kernel for a slice of cosets [coset_start .. coset_start + coset_count):
+//   out[(row * coset_count + gc) * k_msg + i] = coeffs[row * k_msg + i] * omega_{n_code}^((coset_start + gc) * i)
+template <typename T>
+__global__ void coset_scale_slice_kernel(const T* __restrict__ coeffs,
+                                         T* __restrict__ out,
+                                         const Fp* __restrict__ tw_lo,
+                                         const Fp* __restrict__ tw_hi,
+                                         uint32_t tw_lo_bits,
+                                         Fp omega_n,
+                                         size_t num_rows,
+                                         uint32_t log_k_msg,
+                                         uint32_t coset_start,
+                                         uint32_t coset_count) {
+    const size_t k_msg = size_t(1) << log_k_msg;
+    const size_t k_mask = k_msg - 1ULL;
+    const size_t total = num_rows * static_cast<size_t>(coset_count) * k_msg;
     const uint64_t lo_mask = (1ULL << tw_lo_bits) - 1ULL;
     const uint64_t max_table_exp = 1ULL << (2U * tw_lo_bits);
 
     for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          idx < total;
          idx += static_cast<size_t>(gridDim.x) * blockDim.x) {
-        const size_t i = idx % k_msg;
-        const size_t job = idx / k_msg;
-        const uint32_t c = static_cast<uint32_t>(job % rate_inv);
-        const size_t row = job / rate_inv;
+        const size_t i = idx & k_mask;
+        const size_t job = idx >> log_k_msg;
+        const size_t row = job / static_cast<size_t>(coset_count);
+        const uint32_t gc = static_cast<uint32_t>(job - row * static_cast<size_t>(coset_count));
+        const uint32_t c = coset_start + gc;
 
-        T val = coeffs[row * k_msg + i];
+        T val = coeffs[(row << log_k_msg) + i];
         if (c != 0U && i != 0U) {
             const uint64_t e = static_cast<uint64_t>(c) * static_cast<uint64_t>(i);
             const Fp w = (e < max_table_exp)
@@ -253,6 +276,47 @@ __global__ void coset_scale_kernel(const T* __restrict__ coeffs,
             val = dev_mul_fp(val, w);
         }
         out[idx] = val;
+    }
+}
+
+// Coalesced SMEM-tiled coset interleave: [num_rows, rate_inv, k_msg] -> [num_rows, k_msg, rate_inv].
+// Requires rate_inv <= kMaxRateInv (power of 2) and k_msg >= 32 (power of 2).
+template <typename T, uint32_t kMaxRateInv>
+__global__ void interleave_cosets_kernel(const T* __restrict__ in,
+                                         T* __restrict__ out,
+                                         size_t num_rows,
+                                         uint32_t log_k_msg,
+                                         uint32_t log_rate_inv) {
+    __shared__ T smem[kMaxRateInv][33];
+
+    const size_t k_msg = size_t(1) << log_k_msg;
+    const uint32_t rate_inv = 1U << log_rate_inv;
+    const uint32_t rate_mask = rate_inv - 1U;
+    const size_t n_code = k_msg << log_rate_inv;
+    const size_t tiles_per_row = k_msg >> 5U;
+    const size_t total_tiles = num_rows * tiles_per_row;
+    const uint32_t total_tile_elems = rate_inv << 5U;
+
+    for (size_t blk = blockIdx.x; blk < total_tiles; blk += gridDim.x) {
+        const size_t row = blk / tiles_per_row;
+        const size_t k_tile = blk - row * tiles_per_row;
+        const size_t k_base = k_tile << 5U;
+        const T* row_in = in + row * n_code;
+        T* row_out = out + row * n_code + (k_base << log_rate_inv);
+
+        for (uint32_t idx = threadIdx.x; idx < total_tile_elems; idx += blockDim.x) {
+            const uint32_t c = idx >> 5U;
+            const uint32_t kl = idx & 31U;
+            smem[c][kl] = row_in[(static_cast<size_t>(c) << log_k_msg) + k_base + kl];
+        }
+        __syncthreads();
+
+        for (uint32_t idx = threadIdx.x; idx < total_tile_elems; idx += blockDim.x) {
+            const uint32_t kl = idx >> log_rate_inv;
+            const uint32_t c = idx & rate_mask;
+            row_out[idx] = smem[c][kl];
+        }
+        __syncthreads();
     }
 }
 
@@ -306,8 +370,76 @@ std::vector<Fp> build_stage_twiddles_host(uint32_t n, bool inverse) {
     return tbl;
 }
 
-// Build compact two-table (lo, hi) power decomposition of omega^e for e < 2^(2 * lo_bits).
-void build_two_table_pows_device(Fp omega, uint32_t lo_bits, DeviceBuf<Fp>& d_lo, DeviceBuf<Fp>& d_hi) {
+// Persistent per-device twiddle table cache (< 4 MiB total across all log_n; eliminates
+// per-chunk cudaMalloc/H2D/cudaDeviceSynchronize/cudaFree overhead in Four-Step NTT & RS encode).
+struct TwoTableDeviceEntry {
+    const Fp* d_lo = nullptr;
+    const Fp* d_hi = nullptr;
+    uint32_t lo_bits = 0;
+};
+
+struct NttTwiddleCache {
+    std::mutex mu;
+    std::unordered_map<uint64_t, const Fp*> stage_tw;
+    std::unordered_map<uint64_t, TwoTableDeviceEntry> two_tbl;
+};
+
+NttTwiddleCache& ntt_twiddle_cache() {
+    // Intentionally immortal (process-lifetime device pointers, never cudaFree'd during static teardown).
+    static NttTwiddleCache* inst = new NttTwiddleCache();
+    return *inst;
+}
+
+int current_cuda_device_id() {
+    int dev = 0;
+    (void)cudaGetDevice(&dev);
+    return dev;
+}
+
+const Fp* get_cached_stage_twiddles_device(uint32_t n, uint32_t log_n, bool inverse) {
+    const int dev = current_cuda_device_id();
+    const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(dev)) << 16) |
+                         (static_cast<uint64_t>(log_n) << 1) |
+                         (inverse ? 1ULL : 0ULL);
+    auto& cache = ntt_twiddle_cache();
+    {
+        std::lock_guard<std::mutex> lk(cache.mu);
+        const auto it = cache.stage_tw.find(key);
+        if (it != cache.stage_tw.end()) {
+            return it->second;
+        }
+    }
+    const auto h_tw = build_stage_twiddles_host(n, inverse);
+    Fp* d_ptr = nullptr;
+    check_cuda(cudaMalloc(&d_ptr, h_tw.size() * sizeof(Fp)), "cudaMalloc cached stage_twiddles");
+    check_cuda(cudaMemcpy(d_ptr, h_tw.data(), h_tw.size() * sizeof(Fp), cudaMemcpyHostToDevice),
+               "H2D cached stage_twiddles");
+    std::lock_guard<std::mutex> lk(cache.mu);
+    const auto [it, inserted] = cache.stage_tw.emplace(key, d_ptr);
+    if (!inserted) {
+        (void)cudaFree(d_ptr);
+    }
+    return it->second;
+}
+
+TwoTableDeviceEntry get_cached_two_table_pows_device(uint32_t log_n, bool inverse) {
+    const int dev = current_cuda_device_id();
+    const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(dev)) << 16) |
+                         (static_cast<uint64_t>(log_n) << 1) |
+                         (inverse ? 1ULL : 0ULL);
+    auto& cache = ntt_twiddle_cache();
+    {
+        std::lock_guard<std::mutex> lk(cache.mu);
+        const auto it = cache.two_tbl.find(key);
+        if (it != cache.two_tbl.end()) {
+            return it->second;
+        }
+    }
+    Fp omega = primitive_root_of_unity(log_n);
+    if (inverse) {
+        omega = omega.inv();
+    }
+    const uint32_t lo_bits = std::min<uint32_t>((log_n + 1U) / 2U, 14U);
     const size_t sz = 1ULL << lo_bits;
     std::vector<Fp> h_lo(sz);
     std::vector<Fp> h_hi(sz);
@@ -324,28 +456,38 @@ void build_two_table_pows_device(Fp omega, uint32_t lo_bits, DeviceBuf<Fp>& d_lo
         cur *= hi_step;
     }
 
-    d_lo = DeviceBuf<Fp>(sz, "cudaMalloc tw_lo");
-    d_hi = DeviceBuf<Fp>(sz, "cudaMalloc tw_hi");
-    check_cuda(cudaMemcpy(d_lo.ptr, h_lo.data(), sz * sizeof(Fp), cudaMemcpyHostToDevice), "H2D tw_lo");
-    check_cuda(cudaMemcpy(d_hi.ptr, h_hi.data(), sz * sizeof(Fp), cudaMemcpyHostToDevice), "H2D tw_hi");
+    Fp* d_lo = nullptr;
+    Fp* d_hi = nullptr;
+    check_cuda(cudaMalloc(&d_lo, sz * sizeof(Fp)), "cudaMalloc cached tw_lo");
+    const cudaError_t err_hi = cudaMalloc(&d_hi, sz * sizeof(Fp));
+    if (err_hi != cudaSuccess) {
+        (void)cudaFree(d_lo);
+        check_cuda(err_hi, "cudaMalloc cached tw_hi");
+    }
+    check_cuda(cudaMemcpy(d_lo, h_lo.data(), sz * sizeof(Fp), cudaMemcpyHostToDevice), "H2D cached tw_lo");
+    check_cuda(cudaMemcpy(d_hi, h_hi.data(), sz * sizeof(Fp), cudaMemcpyHostToDevice), "H2D cached tw_hi");
+
+    const TwoTableDeviceEntry entry{d_lo, d_hi, lo_bits};
+    std::lock_guard<std::mutex> lk(cache.mu);
+    const auto [it, inserted] = cache.two_tbl.emplace(key, entry);
+    if (!inserted) {
+        (void)cudaFree(d_lo);
+        (void)cudaFree(d_hi);
+    }
+    return it->second;
 }
 
 template <typename T>
-void launch_smem_ntt_batch(T* d_data, size_t batch, uint32_t n, bool inverse, bool apply_scale, Fp inv_n) {
+void launch_smem_ntt_batch(T* d_data, size_t batch, uint32_t n, bool inverse,
+                           bool apply_scale, Fp inv_n, cudaStream_t stream) {
     if (n <= 1U || batch == 0) {
         return;
     }
     const uint32_t log_n = log2_exact_u64(n);
     const size_t smem_bytes = static_cast<size_t>(n) * sizeof(T);
 
-    // Prepare stage twiddles if log_n > 6 (stages 0..5 use register shift-twiddles!)
-    DeviceBuf<Fp> d_tw;
-    if (log_n > 6U) {
-        const auto h_tw = build_stage_twiddles_host(n, inverse);
-        d_tw = DeviceBuf<Fp>(h_tw.size(), "cudaMalloc stage_twiddles");
-        check_cuda(cudaMemcpy(d_tw.ptr, h_tw.data(), h_tw.size() * sizeof(Fp), cudaMemcpyHostToDevice),
-                   "H2D stage_twiddles");
-    }
+    // Prepare cached stage twiddles if log_n > 6 (stages 0..5 use register shift-twiddles!)
+    const Fp* d_tw = (log_n > 6U) ? get_cached_stage_twiddles_device(n, log_n, inverse) : nullptr;
 
     if (smem_bytes > 49152) {
         check_cuda(cudaFuncSetAttribute(smem_ntt_batch_kernel<T>,
@@ -356,37 +498,69 @@ void launch_smem_ntt_batch(T* d_data, size_t batch, uint32_t n, bool inverse, bo
 
     const uint32_t threads = std::min(std::max(n / 2U, 32U), 512U);
     const uint32_t grid = static_cast<uint32_t>(std::min<size_t>(batch, 1ULL << 20));
-    smem_ntt_batch_kernel<T><<<grid, threads, smem_bytes>>>(
-        d_data, d_tw.ptr, batch, n, log_n, inverse, apply_scale, inv_n);
+    smem_ntt_batch_kernel<T><<<grid, threads, smem_bytes, stream>>>(
+        d_data, d_tw, batch, n, log_n, inverse, apply_scale, inv_n);
     check_cuda(cudaGetLastError(), "smem_ntt_batch_kernel launch");
-
-    if (d_tw.ptr != nullptr) {
-        check_cuda(cudaDeviceSynchronize(), "sync before free stage_twiddles");
-    }
 }
 
 template <typename T>
 void launch_transpose(const T* d_in, T* d_out, size_t batch, size_t rows, size_t cols,
                       bool apply_twiddle, const Fp* d_tw_lo, const Fp* d_tw_hi,
                       uint32_t tw_lo_bits, Fp omega_fallback,
-                      bool apply_scale, Fp scale_val) {
+                      bool apply_scale, Fp scale_val, cudaStream_t stream) {
     const size_t tiles_x = (cols + kTileDim - 1) / kTileDim;
     const size_t tiles_y = (rows + kTileDim - 1) / kTileDim;
     const size_t total_tiles = batch * tiles_x * tiles_y;
     const uint32_t grid = static_cast<uint32_t>(std::min<size_t>(total_tiles, 1ULL << 20));
     const dim3 block(kTileDim, kBlockRows);
-    batched_transpose_kernel<T><<<grid, block>>>(
+    batched_transpose_kernel<T><<<grid, block, 0, stream>>>(
         d_in, d_out, batch, rows, cols,
         apply_twiddle, d_tw_lo, d_tw_hi, tw_lo_bits, omega_fallback,
         apply_scale, scale_val);
     check_cuda(cudaGetLastError(), "batched_transpose_kernel launch");
 }
 
+template <typename T>
+void launch_interleave_cosets(const T* d_in, T* d_out, size_t num_rows,
+                              size_t k_msg, uint32_t rate_inv, cudaStream_t stream) {
+    if (rate_inv <= 8U && k_msg >= 32) {
+        const uint32_t log_k = log2_exact_u64(static_cast<uint64_t>(k_msg));
+        const uint32_t log_r = log2_exact_u64(static_cast<uint64_t>(rate_inv));
+        const size_t total_tiles = num_rows * (k_msg >> 5U);
+        const uint32_t grid = static_cast<uint32_t>(std::min<size_t>(total_tiles, 1ULL << 20));
+        interleave_cosets_kernel<T, 8U><<<grid, 256, 0, stream>>>(d_in, d_out, num_rows, log_k, log_r);
+        check_cuda(cudaGetLastError(), "interleave_cosets_kernel<8> launch");
+        return;
+    }
+    if (rate_inv <= 32U && k_msg >= 32) {
+        const uint32_t log_k = log2_exact_u64(static_cast<uint64_t>(k_msg));
+        const uint32_t log_r = log2_exact_u64(static_cast<uint64_t>(rate_inv));
+        const size_t total_tiles = num_rows * (k_msg >> 5U);
+        const uint32_t grid = static_cast<uint32_t>(std::min<size_t>(total_tiles, 1ULL << 20));
+        interleave_cosets_kernel<T, 32U><<<grid, 256, 0, stream>>>(d_in, d_out, num_rows, log_k, log_r);
+        check_cuda(cudaGetLastError(), "interleave_cosets_kernel<32> launch");
+        return;
+    }
+    launch_transpose<T>(d_in, d_out, num_rows, static_cast<size_t>(rate_inv), k_msg,
+                        false, nullptr, nullptr, 0U, Fp::one(),
+                        false, Fp::one(), stream);
+}
+
+uint32_t count_four_step_swaps(uint32_t log_n, uint32_t smem_log) noexcept {
+    uint32_t swaps = 0U;
+    while (log_n > smem_log) {
+        const uint32_t log_n1 = std::min(smem_log, log_n / 2U);
+        log_n -= log_n1;
+        ++swaps;
+    }
+    return swaps;
+}
+
 // Recursive Four-Step CUDA NTT on device buffers `d_buf` (input/output) and `d_tmp` (scratch).
 // Invariant: on return, the transformed result is ALWAYS in `d_buf` (swapping pointers to avoid memcpy).
 template <typename T>
 void four_step_ntt_device(T*& d_buf, T*& d_tmp, size_t batch, size_t n,
-                          bool inverse, bool apply_scale) {
+                          bool inverse, bool apply_scale, cudaStream_t stream) {
     if (n <= 1 || batch == 0) {
         return;
     }
@@ -395,7 +569,7 @@ void four_step_ntt_device(T*& d_buf, T*& d_tmp, size_t batch, size_t n,
 
     if (log_n <= smem_log) {
         const Fp inv_n = apply_scale ? Fp(static_cast<uint64_t>(n)).inv() : Fp::one();
-        launch_smem_ntt_batch<T>(d_buf, batch, static_cast<uint32_t>(n), inverse, apply_scale, inv_n);
+        launch_smem_ntt_batch<T>(d_buf, batch, static_cast<uint32_t>(n), inverse, apply_scale, inv_n, stream);
         return;
     }
 
@@ -407,35 +581,29 @@ void four_step_ntt_device(T*& d_buf, T*& d_tmp, size_t batch, size_t n,
     // Step 1: Transpose [batch, N1, N2] -> [batch, N2, N1] (d_buf -> d_tmp)
     launch_transpose<T>(d_buf, d_tmp, batch, n1, n2,
                         false, nullptr, nullptr, 0U, Fp::one(),
-                        false, Fp::one());
+                        false, Fp::one(), stream);
 
     // Step 2: Batch of (batch * N2) length-N1 NTTs in shared memory on d_tmp
-    launch_smem_ntt_batch<T>(d_tmp, batch * n2, static_cast<uint32_t>(n1), inverse, false, Fp::one());
+    launch_smem_ntt_batch<T>(d_tmp, batch * n2, static_cast<uint32_t>(n1), inverse, false, Fp::one(), stream);
 
     // Step 3: Fused twiddle multiplication omega_N^(i2 * j1) + transpose [batch, N2, N1] -> [batch, N1, N2]
     Fp omega_n = primitive_root_of_unity(log_n);
     if (inverse) {
         omega_n = omega_n.inv();
     }
-    const uint32_t lo_bits = std::min<uint32_t>((log_n + 1U) / 2U, 14U);
-    {
-        DeviceBuf<Fp> d_tw_lo, d_tw_hi;
-        build_two_table_pows_device(omega_n, lo_bits, d_tw_lo, d_tw_hi);
-
-        launch_transpose<T>(d_tmp, d_buf, batch, n2, n1,
-                            true, d_tw_lo.ptr, d_tw_hi.ptr, lo_bits, omega_n,
-                            false, Fp::one());
-        check_cuda(cudaDeviceSynchronize(), "sync before free Four-Step twiddles");
-    }
+    const TwoTableDeviceEntry tw = get_cached_two_table_pows_device(log_n, inverse);
+    launch_transpose<T>(d_tmp, d_buf, batch, n2, n1,
+                        true, tw.d_lo, tw.d_hi, tw.lo_bits, omega_n,
+                        false, Fp::one(), stream);
 
     // Step 4: Batch of (batch * N1) length-N2 NTTs on d_buf (recursive if N2 > 2^smem_log)
-    four_step_ntt_device<T>(d_buf, d_tmp, batch * n1, n2, inverse, /*apply_scale=*/false);
+    four_step_ntt_device<T>(d_buf, d_tmp, batch * n1, n2, inverse, /*apply_scale=*/false, stream);
 
     // Step 5: Final transpose [batch, N1, N2] -> [batch, N2, N1] (+ fused 1/N scale if inverse)
     const Fp inv_n = apply_scale ? Fp(static_cast<uint64_t>(n)).inv() : Fp::one();
     launch_transpose<T>(d_buf, d_tmp, batch, n1, n2,
                         false, nullptr, nullptr, 0U, Fp::one(),
-                        apply_scale, inv_n);
+                        apply_scale, inv_n, stream);
     std::swap(d_buf, d_tmp);
 }
 
@@ -461,9 +629,157 @@ void cuda_ntt_impl(std::span<T> data, bool inverse) {
     T* d_tmp = tmp_owner.ptr;
 
     check_cuda(cudaMemcpy(d_buf, data.data(), bytes, cudaMemcpyHostToDevice), "H2D ntt input");
-    four_step_ntt_device<T>(d_buf, d_tmp, /*batch=*/1, n, inverse, /*apply_scale=*/inverse);
+    four_step_ntt_device<T>(d_buf, d_tmp, /*batch=*/1, n, inverse, /*apply_scale=*/inverse, nullptr);
     check_cuda(cudaDeviceSynchronize(), "sync ntt");
     check_cuda(cudaMemcpy(data.data(), d_buf, bytes, cudaMemcpyDeviceToHost), "D2H ntt output");
+}
+
+template <typename T>
+void cuda_rs_encode_cosets_device_impl(const T* d_coeffs,
+                                       size_t num_rows,
+                                       size_t k_msg,
+                                       uint32_t rate_inv,
+                                       uint32_t coset_start,
+                                       uint32_t coset_count,
+                                       T* d_coset_cw,
+                                       T* d_scratch,
+                                       cudaStream_t stream) {
+    if (k_msg == 0 || rate_inv == 0 ||
+        !is_pow2_u64(static_cast<uint64_t>(k_msg)) ||
+        !is_pow2_u64(static_cast<uint64_t>(rate_inv))) {
+        throw std::invalid_argument("cuda_rs_encode_cosets_device: k_msg and rate_inv must be powers of 2");
+    }
+    if (coset_count == 0U || coset_start > rate_inv || coset_count > (rate_inv - coset_start)) {
+        throw std::invalid_argument("cuda_rs_encode_cosets_device: invalid coset slice");
+    }
+    constexpr uint64_t kMaxDomain = 1ULL << GOLDILOCKS_TWO_ADICITY;
+    const uint64_t k_msg_u64 = static_cast<uint64_t>(k_msg);
+    const uint64_t rate_u64 = static_cast<uint64_t>(rate_inv);
+    if (k_msg_u64 > kMaxDomain || rate_u64 > (kMaxDomain / k_msg_u64)) {
+        throw std::invalid_argument("cuda_rs_encode_cosets_device: k_msg * rate_inv exceeds 2^32");
+    }
+    if (num_rows == 0) {
+        return;
+    }
+    ARCHZKP_CHECK(d_coeffs != nullptr && d_coset_cw != nullptr);
+
+    const size_t total_elems = num_rows * static_cast<size_t>(coset_count) * k_msg;
+    if (k_msg == 1) {
+        constexpr int kBlock = 256;
+        const int grid = static_cast<int>(std::min<size_t>((total_elems + kBlock - 1) / kBlock, 1ULL << 20));
+        replicate_k1_kernel<T><<<grid, kBlock, 0, stream>>>(d_coeffs, d_coset_cw, num_rows, coset_count);
+        check_cuda(cudaGetLastError(), "replicate_k1_kernel launch");
+        return;
+    }
+
+    const uint32_t log_k = log2_exact_u64(k_msg_u64);
+    const uint32_t log_n_code = log2_exact_u64(k_msg_u64 * rate_u64);
+    const uint32_t smem_log = max_smem_log_n<T>();
+    const uint32_t swaps = count_four_step_swaps(log_k, smem_log);
+    const bool needs_scratch = (swaps > 0U);
+
+    DeviceBuf<T> local_scratch;
+    T* work_scratch = d_scratch;
+    if (needs_scratch && work_scratch == nullptr) {
+        local_scratch = DeviceBuf<T>(total_elems, "cudaMalloc local_rs_coset_scratch");
+        work_scratch = local_scratch.ptr;
+    }
+
+    // Choose starting (d_buf, d_tmp) so that after `swaps` pointer swaps in four_step_ntt_device,
+    // the transformed result lands DIRECTLY in d_coset_cw with zero D2D copy!
+    T* d_buf = ((swaps & 1U) == 0U) ? d_coset_cw : work_scratch;
+    T* d_tmp = ((swaps & 1U) == 0U) ? work_scratch : d_coset_cw;
+
+    const Fp omega_n = primitive_root_of_unity(log_n_code);
+    const TwoTableDeviceEntry tw = get_cached_two_table_pows_device(log_n_code, /*inverse=*/false);
+    constexpr int kBlock = 256;
+    const int grid = static_cast<int>(std::min<size_t>((total_elems + kBlock - 1) / kBlock, 1ULL << 20));
+    coset_scale_slice_kernel<T><<<grid, kBlock, 0, stream>>>(
+        d_coeffs, d_buf, tw.d_lo, tw.d_hi, tw.lo_bits, omega_n, num_rows, log_k, coset_start, coset_count);
+    check_cuda(cudaGetLastError(), "coset_scale_slice_kernel launch");
+
+    four_step_ntt_device<T>(d_buf, d_tmp, num_rows * static_cast<size_t>(coset_count), k_msg,
+                            /*inverse=*/false, /*apply_scale=*/false, stream);
+    ARCHZKP_CHECK(d_buf == d_coset_cw);
+
+    if (local_scratch.ptr != nullptr) {
+        check_cuda(cudaStreamSynchronize(stream), "sync before free local_rs_coset_scratch");
+    }
+}
+
+template <typename T>
+void cuda_rs_encode_rows_device_impl(const T* d_coeffs,
+                                     size_t num_rows,
+                                     size_t k_msg,
+                                     uint32_t rate_inv,
+                                     T* d_cw,
+                                     T* d_scratch,
+                                     cudaStream_t stream) {
+    if (k_msg == 0 || rate_inv == 0 ||
+        !is_pow2_u64(static_cast<uint64_t>(k_msg)) ||
+        !is_pow2_u64(static_cast<uint64_t>(rate_inv))) {
+        throw std::invalid_argument("cuda_rs_encode_rows_device: k_msg and rate_inv must be powers of 2");
+    }
+    constexpr uint64_t kMaxDomain = 1ULL << GOLDILOCKS_TWO_ADICITY;
+    const uint64_t k_msg_u64 = static_cast<uint64_t>(k_msg);
+    const uint64_t rate_u64 = static_cast<uint64_t>(rate_inv);
+    if (k_msg_u64 > kMaxDomain || rate_u64 > (kMaxDomain / k_msg_u64)) {
+        throw std::invalid_argument("cuda_rs_encode_rows_device: k_msg * rate_inv exceeds 2^32");
+    }
+    if (num_rows == 0) {
+        return;
+    }
+    ARCHZKP_CHECK(d_coeffs != nullptr && d_cw != nullptr);
+
+    const size_t n_code = static_cast<size_t>(k_msg_u64 * rate_u64);
+    const size_t total_elems = num_rows * n_code;
+
+    if (k_msg == 1) {
+        constexpr int kBlock = 256;
+        const int grid = static_cast<int>(std::min<size_t>((total_elems + kBlock - 1) / kBlock, 1ULL << 20));
+        replicate_k1_kernel<T><<<grid, kBlock, 0, stream>>>(d_coeffs, d_cw, num_rows, rate_inv);
+        check_cuda(cudaGetLastError(), "replicate_k1_kernel launch");
+        return;
+    }
+
+    if (rate_inv == 1U) {
+        cuda_rs_encode_cosets_device_impl<T>(d_coeffs, num_rows, k_msg, 1U, 0U, 1U, d_cw, d_scratch, stream);
+        return;
+    }
+
+    const uint32_t log_k = log2_exact_u64(k_msg_u64);
+    const uint32_t log_n_code = log2_exact_u64(k_msg_u64 * rate_u64);
+    const uint32_t smem_log = max_smem_log_n<T>();
+    const uint32_t swaps = count_four_step_swaps(log_k, smem_log);
+
+    DeviceBuf<T> local_scratch;
+    T* work_scratch = d_scratch;
+    if (work_scratch == nullptr) {
+        local_scratch = DeviceBuf<T>(total_elems, "cudaMalloc local_rs_rows_scratch");
+        work_scratch = local_scratch.ptr;
+    }
+
+    // Arrange starting buffers so NTT finishes in work_scratch, then interleave writes DIRECTLY to d_cw!
+    T* d_buf = ((swaps & 1U) == 0U) ? work_scratch : d_cw;
+    T* d_tmp = ((swaps & 1U) == 0U) ? d_cw : work_scratch;
+
+    const Fp omega_n = primitive_root_of_unity(log_n_code);
+    const TwoTableDeviceEntry tw = get_cached_two_table_pows_device(log_n_code, /*inverse=*/false);
+    constexpr int kBlock = 256;
+    const int grid = static_cast<int>(std::min<size_t>((total_elems + kBlock - 1) / kBlock, 1ULL << 20));
+    coset_scale_slice_kernel<T><<<grid, kBlock, 0, stream>>>(
+        d_coeffs, d_buf, tw.d_lo, tw.d_hi, tw.lo_bits, omega_n, num_rows, log_k, 0U, rate_inv);
+    check_cuda(cudaGetLastError(), "coset_scale_slice_kernel launch");
+
+    four_step_ntt_device<T>(d_buf, d_tmp, num_rows * static_cast<size_t>(rate_inv), k_msg,
+                            /*inverse=*/false, /*apply_scale=*/false, stream);
+    ARCHZKP_CHECK(d_buf == work_scratch);
+
+    launch_interleave_cosets<T>(work_scratch, d_cw, num_rows, k_msg, rate_inv, stream);
+
+    if (local_scratch.ptr != nullptr) {
+        check_cuda(cudaStreamSynchronize(stream), "sync before free local_rs_rows_scratch");
+    }
 }
 
 template <typename T>
@@ -511,21 +827,13 @@ void cuda_rs_encode_rows_impl(std::span<const T> coeffs_row_major,
     const size_t max_chunk_rows = std::max<size_t>(1, kMaxWorkspaceBytes / std::max<size_t>(1, bytes_per_row_workspace));
     const size_t chunk_cap = std::min(num_rows, max_chunk_rows);
 
-    const uint32_t log_n_code = log2_exact_u64(n_code_u64);
-    const Fp omega_n = primitive_root_of_unity(log_n_code);
-    const uint32_t lo_bits = std::min<uint32_t>((log_n_code + 1U) / 2U, 14U);
-    DeviceBuf<Fp> d_tw_lo, d_tw_hi;
-    build_two_table_pows_device(omega_n, lo_bits, d_tw_lo, d_tw_hi);
-
     DeviceBuf<T> coeffs_owner(chunk_cap * k_msg, "cudaMalloc d_coeffs");
-    DeviceBuf<T> buf_owner(chunk_cap * n_code, "cudaMalloc d_buf");
-    DeviceBuf<T> tmp_owner(chunk_cap * n_code, "cudaMalloc d_tmp");
+    DeviceBuf<T> cw_owner(chunk_cap * n_code, "cudaMalloc d_cw");
+    DeviceBuf<T> scratch_owner(chunk_cap * n_code, "cudaMalloc d_scratch");
 
     for (size_t row_off = 0; row_off < num_rows; row_off += chunk_cap) {
         const size_t rows = std::min(chunk_cap, num_rows - row_off);
         const size_t total_elems = rows * n_code;
-        T* d_buf = buf_owner.ptr;
-        T* d_tmp = tmp_owner.ptr;
 
         check_cuda(cudaMemcpy(coeffs_owner.ptr,
                               coeffs_row_major.data() + row_off * k_msg,
@@ -533,38 +841,15 @@ void cuda_rs_encode_rows_impl(std::span<const T> coeffs_row_major,
                               cudaMemcpyHostToDevice),
                    "H2D rs coeffs");
 
-        // 1. Coset-scale coefficients into [rows * rate_inv, k_msg]
-        constexpr int kBlock = 256;
-        const int grid = static_cast<int>(std::min<size_t>((total_elems + kBlock - 1) / kBlock, 1ULL << 20));
-        coset_scale_kernel<T><<<grid, kBlock>>>(
-            coeffs_owner.ptr, d_buf, d_tw_lo.ptr, d_tw_hi.ptr, lo_bits, omega_n, rows, k_msg, rate_inv);
-        check_cuda(cudaGetLastError(), "coset_scale_kernel launch");
+        cuda_rs_encode_rows_device_impl<T>(
+            coeffs_owner.ptr, rows, k_msg, rate_inv, cw_owner.ptr, scratch_owner.ptr, nullptr);
 
-        // 2. Batched compact length-k_msg forward NTTs on d_buf (batch = rows * rate_inv)
-        four_step_ntt_device<T>(d_buf, d_tmp, rows * static_cast<size_t>(rate_inv), k_msg,
-                                /*inverse=*/false, /*apply_scale=*/false);
-
-        // 3. Interleave cosets into canonical domain order:
-        //    d_buf has shape [rows, rate_inv, k_msg] -> transpose each row to [k_msg, rate_inv]
-        //    so output[row * n_code + q * rate_inv + c] = Y^(c)[q] = P_row(omega_{n_code}^(q * rate_inv + c)).
-        if (rate_inv == 1U) {
-            check_cuda(cudaDeviceSynchronize(), "sync rs_encode rate_inv=1");
-            check_cuda(cudaMemcpy(codewords_row_major_out.data() + row_off * n_code,
-                                  d_buf,
-                                  total_elems * sizeof(T),
-                                  cudaMemcpyDeviceToHost),
-                       "D2H rs codewords rate_inv=1");
-        } else {
-            launch_transpose<T>(d_buf, d_tmp, rows, static_cast<size_t>(rate_inv), k_msg,
-                                false, nullptr, nullptr, 0U, Fp::one(),
-                                false, Fp::one());
-            check_cuda(cudaDeviceSynchronize(), "sync rs_encode interleave");
-            check_cuda(cudaMemcpy(codewords_row_major_out.data() + row_off * n_code,
-                                  d_tmp,
-                                  total_elems * sizeof(T),
-                                  cudaMemcpyDeviceToHost),
-                       "D2H rs codewords");
-        }
+        check_cuda(cudaDeviceSynchronize(), "sync rs_encode chunk");
+        check_cuda(cudaMemcpy(codewords_row_major_out.data() + row_off * n_code,
+                              cw_owner.ptr,
+                              total_elems * sizeof(T),
+                              cudaMemcpyDeviceToHost),
+                   "D2H rs codewords");
     }
 }
 
@@ -592,6 +877,56 @@ void cuda_rs_encode_rows_ext(std::span<const ExtField> coeffs_row_major,
                              uint32_t rate_inv,
                              std::span<ExtField> codewords_row_major_out) {
     cuda_rs_encode_rows_impl<ExtField>(coeffs_row_major, num_rows, k_msg, rate_inv, codewords_row_major_out);
+}
+
+void cuda_rs_encode_rows_device_fp(const Fp* d_coeffs,
+                                   size_t num_rows,
+                                   size_t k_msg,
+                                   uint32_t rate_inv,
+                                   Fp* d_cw,
+                                   Fp* d_scratch,
+                                   void* cuda_stream) {
+    cuda_rs_encode_rows_device_impl<Fp>(
+        d_coeffs, num_rows, k_msg, rate_inv, d_cw, d_scratch, static_cast<cudaStream_t>(cuda_stream));
+}
+
+void cuda_rs_encode_rows_device_ext(const ExtField* d_coeffs,
+                                    size_t num_rows,
+                                    size_t k_msg,
+                                    uint32_t rate_inv,
+                                    ExtField* d_cw,
+                                    ExtField* d_scratch,
+                                    void* cuda_stream) {
+    cuda_rs_encode_rows_device_impl<ExtField>(
+        d_coeffs, num_rows, k_msg, rate_inv, d_cw, d_scratch, static_cast<cudaStream_t>(cuda_stream));
+}
+
+void cuda_rs_encode_cosets_device_fp(const Fp* d_coeffs,
+                                     size_t num_rows,
+                                     size_t k_msg,
+                                     uint32_t rate_inv,
+                                     uint32_t coset_start,
+                                     uint32_t coset_count,
+                                     Fp* d_coset_cw,
+                                     Fp* d_scratch,
+                                     void* cuda_stream) {
+    cuda_rs_encode_cosets_device_impl<Fp>(
+        d_coeffs, num_rows, k_msg, rate_inv, coset_start, coset_count,
+        d_coset_cw, d_scratch, static_cast<cudaStream_t>(cuda_stream));
+}
+
+void cuda_rs_encode_cosets_device_ext(const ExtField* d_coeffs,
+                                      size_t num_rows,
+                                      size_t k_msg,
+                                      uint32_t rate_inv,
+                                      uint32_t coset_start,
+                                      uint32_t coset_count,
+                                      ExtField* d_coset_cw,
+                                      ExtField* d_scratch,
+                                      void* cuda_stream) {
+    cuda_rs_encode_cosets_device_impl<ExtField>(
+        d_coeffs, num_rows, k_msg, rate_inv, coset_start, coset_count,
+        d_coset_cw, d_scratch, static_cast<cudaStream_t>(cuda_stream));
 }
 
 }  // namespace archzkp::cuda
