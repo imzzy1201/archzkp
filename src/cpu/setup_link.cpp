@@ -2139,47 +2139,92 @@ JointMasterTree commit_static_master_tree(const StaticModelBundle& model,
     const auto schema = build_static_table_schema(model.tier);
     ARCHZKP_CHECK(schema.size() == NUM_STATIC_TABLES);
 
-    std::vector<std::vector<Fp>> tables(NUM_STATIC_TABLES);
+    const size_t k_data = static_cast<size_t>(layout.k_data);
+    const size_t total_elems = static_cast<size_t>(layout.m_rows) * k_data;
+    AlignedFpBuffer packed_fp(total_elems, /*zero_init_parallel=*/false);
+    Fp* base_ptr = packed_fp.data();
+
+    // Zero all regions outside ST_W in parallel (avoids touching the 16 GiB ST_W region twice!).
+    const auto& ew = layout.tables[ST_W];
+    const size_t w_begin = static_cast<size_t>(ew.row_start) * k_data + static_cast<size_t>(ew.col_start);
+    const size_t w_end = w_begin + static_cast<size_t>(ew.num_elems);
+    ARCHZKP_CHECK(w_end <= total_elems);
+    auto zero_range = [&](size_t from, size_t to) {
+        if (to <= from) return;
+        const size_t bytes = (to - from) * sizeof(Fp);
+        auto* dst = reinterpret_cast<uint8_t*>(base_ptr + from);
+#if defined(_OPENMP)
+        if (bytes >= (1ULL << 20)) {
+            constexpr size_t kChunk = 2ULL << 20;
+            const size_t nchunks = (bytes + kChunk - 1ULL) / kChunk;
+#pragma omp parallel for schedule(static)
+            for (int64_t ci = 0; ci < static_cast<int64_t>(nchunks); ++ci) {
+                const size_t off = static_cast<size_t>(ci) * kChunk;
+                const size_t len = std::min(kChunk, bytes - off);
+                std::memset(dst + off, 0, len);
+            }
+            return;
+        }
+#endif
+        std::memset(dst, 0, bytes);
+    };
+    zero_range(0ULL, w_begin);
+    zero_range(w_end, total_elems);
+
+    auto table_dst = [&](StaticTableIdx idx) -> Fp* {
+        const auto& e = layout.tables[idx];
+        ARCHZKP_CHECK(e.num_elems == schema[idx].num_elems);
+        const size_t off = static_cast<size_t>(e.row_start) * k_data + static_cast<size_t>(e.col_start);
+        ARCHZKP_CHECK(off + static_cast<size_t>(e.num_elems) <= total_elems);
+        return base_ptr + off;
+    };
 
     auto copy_u32 = [&](StaticTableIdx idx, const std::vector<uint32_t>& src) {
         ARCHZKP_CHECK(src.size() == schema[idx].num_elems);
-        auto& dst = tables[idx];
-        dst.resize(src.size());
-        for (size_t i = 0; i < src.size(); ++i) {
-            dst[i] = Fp::from_raw_unchecked(static_cast<uint64_t>(src[i]));
+        Fp* dst = table_dst(idx);
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (src.size() >= 16384)
+#endif
+        for (int64_t i = 0; i < static_cast<int64_t>(src.size()); ++i) {
+            dst[static_cast<size_t>(i)] = Fp::from_raw_unchecked(static_cast<uint64_t>(src[static_cast<size_t>(i)]));
         }
     };
     auto copy_i32 = [&](StaticTableIdx idx, const std::vector<int32_t>& src) {
         ARCHZKP_CHECK(src.size() == schema[idx].num_elems);
-        auto& dst = tables[idx];
-        dst.resize(src.size());
-        for (size_t i = 0; i < src.size(); ++i) {
-            dst[i] = Fp::from_signed(static_cast<int64_t>(src[i]));
+        Fp* dst = table_dst(idx);
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (src.size() >= 16384)
+#endif
+        for (int64_t i = 0; i < static_cast<int64_t>(src.size()); ++i) {
+            dst[static_cast<size_t>(i)] = Fp::from_signed(static_cast<int64_t>(src[static_cast<size_t>(i)]));
         }
     };
     auto copy_u64 = [&](StaticTableIdx idx, const std::vector<uint64_t>& src) {
         ARCHZKP_CHECK(src.size() == schema[idx].num_elems);
-        auto& dst = tables[idx];
-        dst.resize(src.size());
-        for (size_t i = 0; i < src.size(); ++i) {
-            ARCHZKP_CHECK(src[i] < GOLDILOCKS_P);
-            dst[i] = Fp::from_raw_unchecked(src[i]);
+        Fp* dst = table_dst(idx);
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (src.size() >= 16384)
+#endif
+        for (int64_t i = 0; i < static_cast<int64_t>(src.size()); ++i) {
+            const uint64_t v = src[static_cast<size_t>(i)];
+            ARCHZKP_CHECK(v < GOLDILOCKS_P);
+            dst[static_cast<size_t>(i)] = Fp::from_raw_unchecked(v);
         }
     };
 
     copy_u32(ST_ACTIVE_DRAWER, model.active_drawer);
 
-    // Table 1: W [R_cap, D, D] flattened from 3-byte signed LE via Fp::from_signed
+    // Table 1: W [R_cap, D, D] unpacked from 3-byte signed LE directly into packed_fp (zero intermediate 16 GiB buffer!)
     {
         const uint64_t n_w = schema[ST_W].num_elems;
         ARCHZKP_CHECK(model.W_packed.size() == static_cast<size_t>(n_w) * 3ULL);
-        auto& dst = tables[ST_W];
-        dst.resize(static_cast<size_t>(n_w));
+        Fp* dst = base_ptr + w_begin;
+        const uint8_t* src = model.W_packed.data();
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) if (n_w >= 8192)
 #endif
         for (int64_t i = 0; i < static_cast<int64_t>(n_w); ++i) {
-            const int32_t wv = unpack_i24_3bytes(model.W_packed.data() + static_cast<size_t>(i) * 3ULL);
+            const int32_t wv = unpack_i24_3bytes(src + static_cast<size_t>(i) * 3ULL);
             dst[static_cast<size_t>(i)] = Fp::from_signed(static_cast<int64_t>(wv));
         }
     }
@@ -2234,11 +2279,7 @@ JointMasterTree commit_static_master_tree(const StaticModelBundle& model,
     copy_u32(ST_Q_SCALE, model.q_scale);
     copy_u32(ST_W_SWA, model.W_swa);
 
-    std::vector<std::span<const Fp>> spans(NUM_STATIC_TABLES);
-    for (size_t i = 0; i < NUM_STATIC_TABLES; ++i) {
-        spans[i] = tables[i];
-    }
-    return JointMasterTree::commit_fp(layout, prf_seed, spans, prefer_cuda);
+    return JointMasterTree::commit_fp_owned(layout, prf_seed, std::move(packed_fp), prefer_cuda);
 }
 
 size_t PublicStaticCommitment::exact_wire_bytes(const TierConfig& tier, SecurityRegime regime) {

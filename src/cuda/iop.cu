@@ -173,18 +173,25 @@ struct ActiveGpuFpCache {
     const Fp* dev_base = nullptr;
 };
 
-thread_local ActiveGpuFpCache g_active_fp_cache{};
+constexpr int kMaxActiveGpuFpCaches = 4;
+thread_local ActiveGpuFpCache g_active_fp_caches[kMaxActiveGpuFpCaches]{};
 
 inline const Fp* lookup_cached_gpu_fp(std::span<const Fp> s) noexcept {
-    if (s.empty() || g_active_fp_cache.dev_base == nullptr) return nullptr;
+    if (s.empty()) return nullptr;
     const uintptr_t p = reinterpret_cast<uintptr_t>(s.data());
-    const uintptr_t base = reinterpret_cast<uintptr_t>(g_active_fp_cache.host_base);
-    const uintptr_t total_b = g_active_fp_cache.len * sizeof(Fp);
     const uintptr_t s_b = s.size() * sizeof(Fp);
-    if (p < base) return nullptr;
-    const uintptr_t diff = p - base;
-    if (diff > total_b || s_b > total_b - diff || (diff % sizeof(Fp)) != 0U) return nullptr;
-    return g_active_fp_cache.dev_base + (diff / sizeof(Fp));
+    for (int i = 0; i < kMaxActiveGpuFpCaches; ++i) {
+        const auto& c = g_active_fp_caches[i];
+        if (c.dev_base == nullptr) continue;
+        const uintptr_t base = reinterpret_cast<uintptr_t>(c.host_base);
+        const uintptr_t total_b = c.len * sizeof(Fp);
+        if (p < base) continue;
+        const uintptr_t diff = p - base;
+        if (diff <= total_b && s_b <= total_b - diff && (diff % sizeof(Fp)) == 0U) {
+            return c.dev_base + (diff / sizeof(Fp));
+        }
+    }
+    return nullptr;
 }
 
 inline bool is_prog_fp_horner_compatible(std::span<const GpuPolyInst> prog) noexcept {
@@ -1089,6 +1096,7 @@ struct GpuLogUpColDev {
     ExtField pair_ext_scale0 = ExtField::zero();
     ExtField pair_ext_scale1 = ExtField::zero();
     uint64_t half_mask = 0ULL;
+    uint64_t valid_len = ~0ULL;    // Jagged resident Fp length (< logical_sub_sz => implicit zero padding!)
     size_t strip_take = 0ULL;
     uint8_t is_fp = 1U;
     uint8_t is_strip_contig = 0U;  // 0=resident, 1=full-streamed(2*take), 2=half-streamed(1*take)
@@ -1122,7 +1130,8 @@ __device__ __forceinline__ ExtField dev_eval_logup_col(const GpuLogUpColDev& c,
         const bool hi = (c.has_msb_pair == 1U) && ((row_idx & c.half_mask) != 0ULL);
         const Fp sc = hi ? c.pair_scale : c.scale;
         const Fp sh = hi ? c.pair_shift : c.shift;
-        return ExtField(c.fp_ptr[idx] * sc + sh);
+        const Fp raw = (idx < c.valid_len) ? c.fp_ptr[idx] : Fp::zero();
+        return ExtField(raw * sc + sh);
     }
     if (c.has_msb_pair == 2U) {
         const bool hi = ((row_idx & c.half_mask) != 0ULL);
@@ -1147,7 +1156,8 @@ __device__ __forceinline__ Fp dev_eval_logup_col_fp(const GpuLogUpColDev& c,
     const bool hi = (c.has_msb_pair == 1U) && ((row_idx & c.half_mask) != 0ULL);
     const Fp sc = hi ? c.pair_scale : c.scale;
     const Fp sh = hi ? c.pair_shift : c.shift;
-    return c.fp_ptr[idx] * sc + sh;
+    const Fp raw = (idx < c.valid_len) ? c.fp_ptr[idx] : Fp::zero();
+    return raw * sc + sh;
 }
 
 // Fused bottom-layer Round-0 eval kernel for unit-numerator Fp trees (LU[9] T_u16!):
@@ -1467,7 +1477,7 @@ struct DeviceLogUpColHolder {
             return;
         }
         cached_fp_ptr = nullptr;
-        if (s.is_fp && s.fp_data.size() == static_cast<size_t>(logical_sub_sz)) {
+        if (s.is_fp && s.fp_data.size() <= static_cast<size_t>(logical_sub_sz)) {
             const Fp* cp = lookup_cached_gpu_fp(s.fp_data);
             if (cp != nullptr) {
                 cached_fp_ptr = cp;
@@ -1563,6 +1573,7 @@ struct DeviceLogUpColHolder {
             dev.is_strip_contig = 0U;
             dev.desc = make_bit_run_desc(host_src.bit_dep_mask, ell);
             dev.fp_ptr = (cached_fp_ptr != nullptr) ? cached_fp_ptr : d_fp.get();
+            dev.valid_len = (cached_fp_ptr != nullptr) ? static_cast<uint64_t>(host_src.fp_data.size()) : ~0ULL;
             dev.ext_ptr = d_ext.get();
         }
         return dev;
@@ -1610,7 +1621,7 @@ struct DeviceLogUpSourceBundle {
             }
             if (c.col_mode == 2U) return 0ULL;
             const uint64_t logical_sz = 1ULL << host_popcount_u64(c.bit_dep_mask);
-            if (c.is_fp && c.fp_data.size() == static_cast<size_t>(logical_sz) &&
+            if (c.is_fp && c.fp_data.size() <= static_cast<size_t>(logical_sz) &&
                 lookup_cached_gpu_fp(c.fp_data) != nullptr) {
                 return 0ULL;
             }
@@ -2362,9 +2373,18 @@ struct CudaLogUpGkrTree::Impl {
     const ExtField* slab_p1 = nullptr;
     const ExtField* slab_q1 = nullptr;
 
-    // Resident folded buffers (ping-pong for rounds r >= 1)
+    // Resident folded buffers (allocated ONLY during Phase B bottom layer k == ell - 1 after slab is freed;
+    // Phase A k < ell - 1 aliases cur_*_ptr / nxt_*_ptr directly into the dead [0 .. 3*half/2) slab prefix!)
     DeviceBuf<ExtField> d_cur_p0, d_cur_q0, d_cur_p1, d_cur_q1;
     DeviceBuf<ExtField> d_nxt_p0, d_nxt_q0, d_nxt_p1, d_nxt_q1;
+    ExtField* cur_p0_ptr = nullptr;
+    ExtField* cur_q0_ptr = nullptr;
+    ExtField* cur_p1_ptr = nullptr;
+    ExtField* cur_q1_ptr = nullptr;
+    ExtField* nxt_p0_ptr = nullptr;
+    ExtField* nxt_q0_ptr = nullptr;
+    ExtField* nxt_p1_ptr = nullptr;
+    ExtField* nxt_q1_ptr = nullptr;
 
     // Temporary strip buffers for bottom layer k == ell - 1 Round 0
     DeviceBuf<ExtField> d_strip_p0, d_strip_q0, d_strip_p1, d_strip_q1;
@@ -2389,10 +2409,10 @@ struct CudaLogUpGkrTree::Impl {
         h_q0.resize(cur_len);
         h_p1.resize(cur_len);
         h_q1.resize(cur_len);
-        check_cuda(cudaMemcpy(h_p0.data(), d_cur_p0.get(), cur_len * sizeof(ExtField), cudaMemcpyDeviceToHost), "d2h gkr tail p0");
-        check_cuda(cudaMemcpy(h_q0.data(), d_cur_q0.get(), cur_len * sizeof(ExtField), cudaMemcpyDeviceToHost), "d2h gkr tail q0");
-        check_cuda(cudaMemcpy(h_p1.data(), d_cur_p1.get(), cur_len * sizeof(ExtField), cudaMemcpyDeviceToHost), "d2h gkr tail p1");
-        check_cuda(cudaMemcpy(h_q1.data(), d_cur_q1.get(), cur_len * sizeof(ExtField), cudaMemcpyDeviceToHost), "d2h gkr tail q1");
+        check_cuda(cudaMemcpy(h_p0.data(), cur_p0_ptr, cur_len * sizeof(ExtField), cudaMemcpyDeviceToHost), "d2h gkr tail p0");
+        check_cuda(cudaMemcpy(h_q0.data(), cur_q0_ptr, cur_len * sizeof(ExtField), cudaMemcpyDeviceToHost), "d2h gkr tail q0");
+        check_cuda(cudaMemcpy(h_p1.data(), cur_p1_ptr, cur_len * sizeof(ExtField), cudaMemcpyDeviceToHost), "d2h gkr tail p1");
+        check_cuda(cudaMemcpy(h_q1.data(), cur_q1_ptr, cur_len * sizeof(ExtField), cudaMemcpyDeviceToHost), "d2h gkr tail q1");
         cpu_tail_active = true;
     }
 };
@@ -2401,8 +2421,8 @@ uint64_t CudaLogUpGkrTree::estimate_vram_bytes(uint32_t ell) noexcept {
     if (ell == 0U || ell > 40U) return ~0ULL;
     const uint64_t n = 1ULL << ell;
     const uint64_t half = n >> 1;
-    // Phase A (k < ell - 1): slab (48*N) + cur/nxt up to layer ell-2 (18*N)
-    const uint64_t phase_a = 66ULL * n;
+    // Phase A (k < ell - 1): slab (48*N) ONLY — cur/nxt alias dead [0 .. 2^(k+1)) prefix (0 extra bytes!)
+    const uint64_t phase_a = 48ULL * n;
     // Phase B (k == ell - 1, slab freed): cur (24*N) + nxt (12*N) + bottom strip (<= 384 MiB)
     const uint64_t strip_bytes = 96ULL * std::min<uint64_t>(half, Impl::kBottomStripElems);
     const uint64_t phase_b = 36ULL * n + strip_bytes;
@@ -2410,7 +2430,9 @@ uint64_t CudaLogUpGkrTree::estimate_vram_bytes(uint32_t ell) noexcept {
     return std::max(phase_a, phase_b) + (1280ULL << 20);
 }
 
-CudaLogUpGkrTree::CudaLogUpGkrTree(const GpuLogUpSegmentSource& src, std::string_view stmt_id)
+CudaLogUpGkrTree::CudaLogUpGkrTree(const GpuLogUpSegmentSource& src,
+                                   std::string_view stmt_id,
+                                   uint64_t min_reserve_vram)
     : impl_(new Impl()) {
     ARCHZKP_CHECK(src.num_rows >= 2ULL && is_pow2_u64(src.num_rows));
     impl_->num_rows = src.num_rows;
@@ -2418,7 +2440,8 @@ CudaLogUpGkrTree::CudaLogUpGkrTree(const GpuLogUpSegmentSource& src, std::string
     const uint64_t half = src.num_rows >> 1;
 
     const size_t strip_cap = static_cast<size_t>(std::min<uint64_t>(half, Impl::kBottomStripElems));
-    impl_->src_bundle.init(src, /*allow_full_resident=*/true, strip_cap, estimate_vram_bytes(impl_->ell));
+    const uint64_t reserve_b = std::max(estimate_vram_bytes(impl_->ell), min_reserve_vram);
+    impl_->src_bundle.init(src, /*allow_full_resident=*/true, strip_cap, reserve_b);
 
     // Allocate 1-indexed slab of size 2 * half = N for p and q
     impl_->d_slab_p.alloc(static_cast<size_t>(src.num_rows), "malloc gkr_tree d_slab_p");
@@ -2509,11 +2532,31 @@ void CudaLogUpGkrTree::begin_layer(uint32_t k) {
         impl_->slab_q0 = impl_->d_slab_q.get() + base;
         impl_->slab_p1 = impl_->d_slab_p.get() + base + half;
         impl_->slab_q1 = impl_->d_slab_q.get() + base + half;
+        // In-Slab Phase-A Reuse: alias cur (len <= half/2) into [0..half) and nxt (len <= half/4)
+        // into [half..3*half/2) of the already-dead [0..2*half) slab prefix (0 extra VRAM!).
+        impl_->cur_p0_ptr = impl_->d_slab_p.get();
+        impl_->cur_p1_ptr = impl_->d_slab_p.get() + (half >> 1);
+        impl_->cur_q0_ptr = impl_->d_slab_q.get();
+        impl_->cur_q1_ptr = impl_->d_slab_q.get() + (half >> 1);
+        impl_->nxt_p0_ptr = impl_->d_slab_p.get() + half;
+        impl_->nxt_p1_ptr = impl_->d_slab_p.get() + half + (half >> 2);
+        impl_->nxt_q0_ptr = impl_->d_slab_q.get() + half;
+        impl_->nxt_q1_ptr = impl_->d_slab_q.get() + half + (half >> 2);
     } else {
-        // Bottom layer k == ell - 1: release the entire upper slab first to maximize free HBM3!
+        // Bottom layer k == ell - 1: release the entire upper slab & stale ping-pong buffers first to maximize free HBM3!
         impl_->d_slab_p.reset();
         impl_->d_slab_q.reset();
+        impl_->d_cur_p0.reset();
+        impl_->d_cur_q0.reset();
+        impl_->d_cur_p1.reset();
+        impl_->d_cur_q1.reset();
+        impl_->d_nxt_p0.reset();
+        impl_->d_nxt_q0.reset();
+        impl_->d_nxt_p1.reset();
+        impl_->d_nxt_q1.reset();
         impl_->slab_p0 = impl_->slab_q0 = impl_->slab_p1 = impl_->slab_q1 = nullptr;
+        impl_->cur_p0_ptr = impl_->cur_q0_ptr = impl_->cur_p1_ptr = impl_->cur_q1_ptr = nullptr;
+        impl_->nxt_p0_ptr = impl_->nxt_q0_ptr = impl_->nxt_p1_ptr = impl_->nxt_q1_ptr = nullptr;
         impl_->active_is_bottom = true;
 
         if (impl_->src_bundle.is_unit_fp_fast) {
@@ -2700,10 +2743,10 @@ void CudaLogUpGkrTree::eval_layer_round(uint32_t r,
             q1_ptr = impl_->slab_q1;
         }
     } else {
-        p0_ptr = impl_->d_cur_p0.get();
-        q0_ptr = impl_->d_cur_q0.get();
-        p1_ptr = impl_->d_cur_p1.get();
-        q1_ptr = impl_->d_cur_q1.get();
+        p0_ptr = impl_->cur_p0_ptr;
+        q0_ptr = impl_->cur_q0_ptr;
+        p1_ptr = impl_->cur_p1_ptr;
+        q1_ptr = impl_->cur_q1_ptr;
     }
 
     impl_->d_eq_hi.ensure(n_hi, "ensure gkr_tree d_eq_hi");
@@ -2755,25 +2798,31 @@ void CudaLogUpGkrTree::fold_layer_round(uint32_t r, ExtField gamma_r) {
     }
 
     if (r == 0U) {
-        impl_->d_cur_p0.ensure(nh, "ensure gkr_tree d_cur_p0");
-        impl_->d_cur_q0.ensure(nh, "ensure gkr_tree d_cur_q0");
-        impl_->d_cur_p1.ensure(nh, "ensure gkr_tree d_cur_p1");
-        impl_->d_cur_q1.ensure(nh, "ensure gkr_tree d_cur_q1");
+        if (impl_->active_is_bottom) {
+            impl_->d_cur_p0.ensure(nh, "ensure gkr_tree d_cur_p0");
+            impl_->d_cur_q0.ensure(nh, "ensure gkr_tree d_cur_q0");
+            impl_->d_cur_p1.ensure(nh, "ensure gkr_tree d_cur_p1");
+            impl_->d_cur_q1.ensure(nh, "ensure gkr_tree d_cur_q1");
+            impl_->cur_p0_ptr = impl_->d_cur_p0.get();
+            impl_->cur_q0_ptr = impl_->d_cur_q0.get();
+            impl_->cur_p1_ptr = impl_->d_cur_p1.get();
+            impl_->cur_q1_ptr = impl_->d_cur_q1.get();
+        }
 
         if (impl_->active_is_bottom && impl_->src_bundle.is_unit_fp_fast) {
             if (impl_->src_bundle.all_cols_resident) {
                 impl_->src_bundle.launch_bottom_r0_fold_unit_fp(
                     0ULL, nh, gamma_r,
-                    impl_->d_cur_p0.get(), impl_->d_cur_q0.get(),
-                    impl_->d_cur_p1.get(), impl_->d_cur_q1.get());
+                    impl_->cur_p0_ptr, impl_->cur_q0_ptr,
+                    impl_->cur_p1_ptr, impl_->cur_q1_ptr);
             } else {
                 const size_t pair_cap = Impl::kBottomStripElems >> 1;
                 for (size_t pair_off = 0; pair_off < nh; pair_off += pair_cap) {
                     const size_t pair_take = std::min(pair_cap, nh - pair_off);
                     impl_->src_bundle.launch_bottom_r0_fold_unit_fp(
                         static_cast<uint64_t>(pair_off), pair_take, gamma_r,
-                        impl_->d_cur_p0.get() + pair_off, impl_->d_cur_q0.get() + pair_off,
-                        impl_->d_cur_p1.get() + pair_off, impl_->d_cur_q1.get() + pair_off);
+                        impl_->cur_p0_ptr + pair_off, impl_->cur_q0_ptr + pair_off,
+                        impl_->cur_p1_ptr + pair_off, impl_->cur_q1_ptr + pair_off);
                 }
             }
             // Source Fp columns are no longer needed after bottom-layer Round 0 fold!
@@ -2803,8 +2852,8 @@ void CudaLogUpGkrTree::fold_layer_round(uint32_t r, ExtField gamma_r) {
                 logup_gkr_fold4_kernel<<<blocks, 256>>>(
                     impl_->d_strip_p0.get(), impl_->d_strip_q0.get(), impl_->d_strip_p1.get(), impl_->d_strip_q1.get(),
                     pair_take, gamma_r,
-                    impl_->d_cur_p0.get() + pair_off, impl_->d_cur_q0.get() + pair_off,
-                    impl_->d_cur_p1.get() + pair_off, impl_->d_cur_q1.get() + pair_off);
+                    impl_->cur_p0_ptr + pair_off, impl_->cur_q0_ptr + pair_off,
+                    impl_->cur_p1_ptr + pair_off, impl_->cur_q1_ptr + pair_off);
                 check_cuda(cudaGetLastError(), "gkr_tree stream fold4_kernel");
             }
             impl_->d_strip_p0.reset();
@@ -2820,7 +2869,7 @@ void CudaLogUpGkrTree::fold_layer_round(uint32_t r, ExtField gamma_r) {
             const unsigned blocks = static_cast<unsigned>(std::min<size_t>((nh + 255ULL) / 256ULL, 65535ULL));
             logup_gkr_fold4_kernel<<<blocks, 256>>>(
                 p0_ptr, q0_ptr, p1_ptr, q1_ptr, nh, gamma_r,
-                impl_->d_cur_p0.get(), impl_->d_cur_q0.get(), impl_->d_cur_p1.get(), impl_->d_cur_q1.get());
+                impl_->cur_p0_ptr, impl_->cur_q0_ptr, impl_->cur_p1_ptr, impl_->cur_q1_ptr);
             check_cuda(cudaGetLastError(), "gkr_tree r0 fold4_kernel");
 
             if (impl_->active_is_bottom) {
@@ -2835,23 +2884,35 @@ void CudaLogUpGkrTree::fold_layer_round(uint32_t r, ExtField gamma_r) {
         return;
     }
 
-    // Rounds r >= 1: ping-pong fold in HBM3!
-    impl_->d_nxt_p0.ensure(nh, "ensure gkr_tree d_nxt_p0");
-    impl_->d_nxt_q0.ensure(nh, "ensure gkr_tree d_nxt_q0");
-    impl_->d_nxt_p1.ensure(nh, "ensure gkr_tree d_nxt_p1");
-    impl_->d_nxt_q1.ensure(nh, "ensure gkr_tree d_nxt_q1");
+    // Rounds r >= 1: ping-pong fold in HBM3 (in-slab aliased during Phase A; DeviceBuf during Phase B)!
+    if (impl_->active_is_bottom) {
+        impl_->d_nxt_p0.ensure(nh, "ensure gkr_tree d_nxt_p0");
+        impl_->d_nxt_q0.ensure(nh, "ensure gkr_tree d_nxt_q0");
+        impl_->d_nxt_p1.ensure(nh, "ensure gkr_tree d_nxt_p1");
+        impl_->d_nxt_q1.ensure(nh, "ensure gkr_tree d_nxt_q1");
+        impl_->nxt_p0_ptr = impl_->d_nxt_p0.get();
+        impl_->nxt_q0_ptr = impl_->d_nxt_q0.get();
+        impl_->nxt_p1_ptr = impl_->d_nxt_p1.get();
+        impl_->nxt_q1_ptr = impl_->d_nxt_q1.get();
+    }
 
     const unsigned blocks = static_cast<unsigned>(std::min<size_t>((nh + 255ULL) / 256ULL, 65535ULL));
     logup_gkr_fold4_kernel<<<blocks, 256>>>(
-        impl_->d_cur_p0.get(), impl_->d_cur_q0.get(), impl_->d_cur_p1.get(), impl_->d_cur_q1.get(),
+        impl_->cur_p0_ptr, impl_->cur_q0_ptr, impl_->cur_p1_ptr, impl_->cur_q1_ptr,
         nh, gamma_r,
-        impl_->d_nxt_p0.get(), impl_->d_nxt_q0.get(), impl_->d_nxt_p1.get(), impl_->d_nxt_q1.get());
+        impl_->nxt_p0_ptr, impl_->nxt_q0_ptr, impl_->nxt_p1_ptr, impl_->nxt_q1_ptr);
     check_cuda(cudaGetLastError(), "gkr_tree fold4_kernel");
 
-    std::swap(impl_->d_cur_p0, impl_->d_nxt_p0);
-    std::swap(impl_->d_cur_q0, impl_->d_nxt_q0);
-    std::swap(impl_->d_cur_p1, impl_->d_nxt_p1);
-    std::swap(impl_->d_cur_q1, impl_->d_nxt_q1);
+    if (impl_->active_is_bottom) {
+        std::swap(impl_->d_cur_p0, impl_->d_nxt_p0);
+        std::swap(impl_->d_cur_q0, impl_->d_nxt_q0);
+        std::swap(impl_->d_cur_p1, impl_->d_nxt_p1);
+        std::swap(impl_->d_cur_q1, impl_->d_nxt_q1);
+    }
+    std::swap(impl_->cur_p0_ptr, impl_->nxt_p0_ptr);
+    std::swap(impl_->cur_q0_ptr, impl_->nxt_q0_ptr);
+    std::swap(impl_->cur_p1_ptr, impl_->nxt_p1_ptr);
+    std::swap(impl_->cur_q1_ptr, impl_->nxt_q1_ptr);
     impl_->cur_len = nh;
     impl_->maybe_enter_cpu_tail();
 }
@@ -2862,10 +2923,10 @@ std::array<ExtField, 4> CudaLogUpGkrTree::finish_layer() {
         return {impl_->h_p0[0], impl_->h_q0[0], impl_->h_p1[0], impl_->h_q1[0]};
     }
     std::array<ExtField, 4> out{};
-    check_cuda(cudaMemcpy(&out[0], impl_->d_cur_p0.get(), sizeof(ExtField), cudaMemcpyDeviceToHost), "memcpy fin p0");
-    check_cuda(cudaMemcpy(&out[1], impl_->d_cur_q0.get(), sizeof(ExtField), cudaMemcpyDeviceToHost), "memcpy fin q0");
-    check_cuda(cudaMemcpy(&out[2], impl_->d_cur_p1.get(), sizeof(ExtField), cudaMemcpyDeviceToHost), "memcpy fin p1");
-    check_cuda(cudaMemcpy(&out[3], impl_->d_cur_q1.get(), sizeof(ExtField), cudaMemcpyDeviceToHost), "memcpy fin q1");
+    check_cuda(cudaMemcpy(&out[0], impl_->cur_p0_ptr, sizeof(ExtField), cudaMemcpyDeviceToHost), "memcpy fin p0");
+    check_cuda(cudaMemcpy(&out[1], impl_->cur_q0_ptr, sizeof(ExtField), cudaMemcpyDeviceToHost), "memcpy fin q0");
+    check_cuda(cudaMemcpy(&out[2], impl_->cur_p1_ptr, sizeof(ExtField), cudaMemcpyDeviceToHost), "memcpy fin p1");
+    check_cuda(cudaMemcpy(&out[3], impl_->cur_q1_ptr, sizeof(ExtField), cudaMemcpyDeviceToHost), "memcpy fin q1");
     return out;
 }
 
@@ -4243,31 +4304,46 @@ std::pair<ExtField, ExtField> CudaJaggedReductionSession::fetch_endpoints() {
     return {d_end, w_end};
 }
 
-ScopedGpuFpSpanCache::ScopedGpuFpSpanCache(std::span<const Fp> host_fp) {
-    if (host_fp.size() < (1ULL << 20)) return;
-    const uint64_t bytes = static_cast<uint64_t>(host_fp.size()) * sizeof(Fp);
-    const uint64_t headroom = (bytes >= (1ULL << 30)) ? (32ULL << 30) : (2ULL << 30);
-    if (query_free_vram_local() < bytes + headroom) return;
+ScopedGpuFpSpanCache::ScopedGpuFpSpanCache(std::span<const Fp> host_fp, const Fp* existing_dev_ptr) {
+    if (host_fp.empty()) return;
 
-    void* ptr = nullptr;
-    if (cudaMalloc(&ptr, static_cast<size_t>(bytes)) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return;
+    int free_slot = -1;
+    for (int i = 0; i < kMaxActiveGpuFpCaches; ++i) {
+        if (g_active_fp_caches[i].dev_base == nullptr) {
+            free_slot = i;
+            break;
+        }
     }
-    owned_dev_ = static_cast<Fp*>(ptr);
-    try {
-        h2d_fast(owned_dev_, host_fp.data(), static_cast<size_t>(bytes), "h2d ScopedGpuFpSpanCache");
-    } catch (...) {
-        (void)cudaFree(owned_dev_);
-        owned_dev_ = nullptr;
-        throw;
+    if (free_slot < 0) return;
+
+    const Fp* dev_ptr = existing_dev_ptr;
+    if (dev_ptr == nullptr) {
+        if (host_fp.size() < (1ULL << 20)) return;
+        const uint64_t bytes = static_cast<uint64_t>(host_fp.size()) * sizeof(Fp);
+        const uint64_t headroom =
+            (bytes >= (32ULL << 30)) ? (54ULL << 30) : ((bytes >= (1ULL << 30)) ? (32ULL << 30) : (2ULL << 30));
+        if (query_free_vram_local() < bytes + headroom) return;
+
+        void* ptr = nullptr;
+        if (cudaMalloc(&ptr, static_cast<size_t>(bytes)) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return;
+        }
+        owned_dev_ = static_cast<Fp*>(ptr);
+        try {
+            h2d_fast(owned_dev_, host_fp.data(), static_cast<size_t>(bytes), "h2d ScopedGpuFpSpanCache");
+        } catch (...) {
+            (void)cudaFree(owned_dev_);
+            owned_dev_ = nullptr;
+            throw;
+        }
+        dev_ptr = owned_dev_;
     }
-    prev_host_base_ = g_active_fp_cache.host_base;
-    prev_len_ = g_active_fp_cache.len;
-    prev_dev_base_ = g_active_fp_cache.dev_base;
-    g_active_fp_cache.host_base = host_fp.data();
-    g_active_fp_cache.len = host_fp.size();
-    g_active_fp_cache.dev_base = owned_dev_;
+
+    g_active_fp_caches[free_slot].host_base = host_fp.data();
+    g_active_fp_caches[free_slot].len = host_fp.size();
+    g_active_fp_caches[free_slot].dev_base = dev_ptr;
+    slot_idx_ = free_slot;
     active_ = true;
 }
 
@@ -4277,9 +4353,10 @@ ScopedGpuFpSpanCache::~ScopedGpuFpSpanCache() {
 
 void ScopedGpuFpSpanCache::release() noexcept {
     if (!active_) return;
-    g_active_fp_cache.host_base = prev_host_base_;
-    g_active_fp_cache.len = prev_len_;
-    g_active_fp_cache.dev_base = prev_dev_base_;
+    if (slot_idx_ >= 0 && slot_idx_ < kMaxActiveGpuFpCaches) {
+        g_active_fp_caches[slot_idx_] = ActiveGpuFpCache{};
+    }
+    slot_idx_ = -1;
     if (owned_dev_ != nullptr) {
         (void)cudaFree(owned_dev_);
         owned_dev_ = nullptr;

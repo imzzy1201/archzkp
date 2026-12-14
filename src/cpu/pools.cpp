@@ -161,51 +161,6 @@ inline void trim_host_heap() noexcept {
 #endif
 }
 
-struct AlignedFpBuffer {
-    Fp* ptr = nullptr;
-    size_t count = 0ULL;
-
-    AlignedFpBuffer() = default;
-    explicit AlignedFpBuffer(size_t n) : count(n) {
-        if (n == 0ULL) return;
-        const size_t raw_bytes = n * sizeof(Fp);
-        const size_t align = (raw_bytes >= (2ULL << 20)) ? (2ULL << 20) : 64ULL;
-        const size_t alloc_bytes = ((raw_bytes + align - 1ULL) / align) * align;
-#if defined(_WIN32)
-        ptr = static_cast<Fp*>(_aligned_malloc(alloc_bytes, align));
-#else
-        if (posix_memalign(reinterpret_cast<void**>(&ptr), align, alloc_bytes) != 0) {
-            ptr = nullptr;
-        }
-#if defined(__linux__) && defined(MADV_HUGEPAGE)
-        if (ptr != nullptr && align == (2ULL << 20)) {
-            (void)madvise(ptr, alloc_bytes, MADV_HUGEPAGE);
-        }
-#endif
-#endif
-        if (ptr == nullptr) {
-            throw std::bad_alloc();
-        }
-    }
-    AlignedFpBuffer(const AlignedFpBuffer&) = delete;
-    AlignedFpBuffer& operator=(const AlignedFpBuffer&) = delete;
-    ~AlignedFpBuffer() { reset(); }
-
-    void reset() noexcept {
-        if (ptr != nullptr) {
-#if defined(_WIN32)
-            _aligned_free(ptr);
-#else
-            std::free(ptr);
-#endif
-            ptr = nullptr;
-            count = 0ULL;
-        }
-    }
-    Fp* data() noexcept { return ptr; }
-    const Fp* data() const noexcept { return ptr; }
-};
-
 template <size_t N>
 inline ExtField horner_batch_ext(const std::array<ExtField, N>& rels, ExtField eta) noexcept {
     ExtField acc = rels[N - 1];
@@ -1462,16 +1417,7 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
     trim_host_heap();
     const size_t t1_total_cells =
         static_cast<size_t>(plan.jagged_t1.m_rows_packed) * static_cast<size_t>(plan.jagged_t1.k_data);
-    AlignedFpBuffer dense_fp(t1_total_cells);
-    {
-        Fp* dp = dense_fp.data();
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (t1_total_cells >= 65536ULL)
-#endif
-        for (int64_t i = 0; i < static_cast<int64_t>(t1_total_cells); ++i) {
-            dp[static_cast<size_t>(i)] = Fp::zero();
-        }
-    }
+    AlignedFpBuffer dense_fp(t1_total_cells, /*zero_init_parallel=*/true);
 
     auto tbl_span = [&](uint32_t tid) -> std::span<Fp> {
         const auto& sl = plan.jagged_t1.slices[tid];
@@ -2340,20 +2286,8 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
         }
     }
 
-    // Slice dense_fp directly into the descending power-of-2 row-blocks of plan.tree1_layout (ZERO extra copy!)
-    const size_t n_blks = plan.tree1_layout.tables.size();
-    std::vector<std::span<const Fp>> spans(n_blks);
-    const uint64_t k_data = plan.jagged_t1.k_data;
-    for (size_t b = 0; b < n_blks; ++b) {
-        const auto& ent = plan.tree1_layout.tables[b];
-        spans[b] = std::span<const Fp>(
-            dense_fp.data() + static_cast<size_t>(ent.row_start * k_data),
-            static_cast<size_t>(ent.num_elems));
-    }
-
-    out.tree1 = JointMasterTree::commit_fp(plan.tree1_layout, online_prf_seed, spans, prefer_cuda);
-    release_vec(spans);
-    dense_fp.reset();
+    // Move dense_fp directly into Tree 1 (ZERO duplicate 13.1 GiB host buffer, ZERO memcpy!)
+    out.tree1 = JointMasterTree::commit_fp_owned(plan.tree1_layout, online_prf_seed, std::move(dense_fp), prefer_cuda);
     trim_host_heap();
     return out;
 }
@@ -6374,10 +6308,15 @@ OnlinePoolsProof prove_online_pools(const StaticModelBundle& model,
     const Tree1JaggedAliases t1_aliases = configure_tree1_jagged_sink(t1_sink, tok_dims, sdims, plan);
 
 #if defined(ARCHZKP_CUDA_ENABLED)
-    // Upload Tree 1's contiguous data_fp() ONCE into HBM3 for zero-H2D reuse across all ZC/LU/LogUp*/Jagged!
+    // Expose HBM3-resident Tree 0 & Tree 1 data_fp() for zero-H2D reuse across all ZC/LU/LogUp*/Jagged!
+    // When Tree 1 is already resident in HBM3 (device_data_fp() != nullptr), zero malloc & zero H2D!
+    std::optional<cuda::ScopedGpuFpSpanCache> gpu_t0_cache;
     std::optional<cuda::ScopedGpuFpSpanCache> gpu_t1_cache;
     if (prefer_cuda && is_cuda_available()) {
-        gpu_t1_cache.emplace(t1_out.tree1.data_fp());
+        if (static_tree.device_data_fp() != nullptr) {
+            gpu_t0_cache.emplace(static_tree.data_fp(), static_tree.device_data_fp());
+        }
+        gpu_t1_cache.emplace(t1_out.tree1.data_fp(), t1_out.tree1.device_data_fp());
     }
 #endif
 

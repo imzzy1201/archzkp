@@ -915,7 +915,9 @@ public:
 
     // Build layers 0..ell-1 directly on GPU from raw source columns.
     // Throws LogUpPoleAbortError if any denominator pole is detected.
-    CudaLogUpGkrTree(const GpuLogUpSegmentSource& src, std::string_view stmt_id);
+    CudaLogUpGkrTree(const GpuLogUpSegmentSource& src,
+                     std::string_view stmt_id,
+                     uint64_t min_reserve_vram = 0ULL);
     CudaLogUpGkrTree(const CudaLogUpGkrTree&) = delete;
     CudaLogUpGkrTree& operator=(const CudaLogUpGkrTree&) = delete;
     ~CudaLogUpGkrTree();
@@ -1093,12 +1095,14 @@ void cuda_auth_fold_w_packed_1axis_pair(std::span<const uint8_t> w_packed,
                                         std::span<ExtField> out_rd0,
                                         std::span<ExtField> out_rd1);
 
-// Scoped HBM3 cache for a contiguous read-only host Fp span (e.g., Tree 1 data_fp()).
+// Scoped HBM3 cache for a contiguous read-only host Fp span (e.g., Tree 0 / Tree 1 data_fp()).
 // Any sub-span inside [host_ptr, host_ptr + len) resolves in O(1) to a zero-copy GPU pointer
 // across CudaZeroCheckSession, CudaLogUpGkrTree, CudaJaggedReductionSession, and LogUp* pushforward.
+// Supports multiple simultaneously active scopes (e.g., Tree 0 + Tree 1) and zero-copy borrowing of
+// an already-resident GPU pointer (`existing_dev_ptr != nullptr`, 0 malloc / 0 H2D!).
 class ScopedGpuFpSpanCache {
 public:
-    explicit ScopedGpuFpSpanCache(std::span<const Fp> host_fp);
+    explicit ScopedGpuFpSpanCache(std::span<const Fp> host_fp, const Fp* existing_dev_ptr = nullptr);
     ScopedGpuFpSpanCache(const ScopedGpuFpSpanCache&) = delete;
     ScopedGpuFpSpanCache& operator=(const ScopedGpuFpSpanCache&) = delete;
     ~ScopedGpuFpSpanCache();
@@ -1108,9 +1112,7 @@ public:
 
 private:
     bool active_ = false;
-    const Fp* prev_host_base_ = nullptr;
-    size_t prev_len_ = 0ULL;
-    const Fp* prev_dev_base_ = nullptr;
+    int slot_idx_ = -1;
     Fp* owned_dev_ = nullptr;
 };
 

@@ -1762,9 +1762,11 @@ std::pair<ZeroCheckProof, ZeroCheckOutput> prove_gruen_zerocheck(
             if (pcs.prefer_cuda() && lay.m_rows * lay.k_data >= 65536ULL && is_cuda_available() &&
                 cuda::cuda_query_free_vram_bytes() >= (768ULL << 20)) {
                 if (!lay.is_ext) {
-                    cuda::cuda_matrix_row_dots_fp(tree.data_fp(), lay.m_rows, lay.k_data, 0ULL, bm.q_col, row_dots);
+                    cuda::cuda_matrix_row_dots_fp(tree.data_fp(), lay.m_rows, lay.k_data, 0ULL, bm.q_col, row_dots,
+                                                  tree.device_data_fp());
                 } else {
-                    cuda::cuda_matrix_row_dots_ext(tree.data_ext(), lay.m_rows, lay.k_data, 0ULL, bm.q_col, row_dots);
+                    cuda::cuda_matrix_row_dots_ext(tree.data_ext(), lay.m_rows, lay.k_data, 0ULL, bm.q_col, row_dots,
+                                                   tree.device_data_ext());
                 }
                 used_cuda_dots = true;
             }
@@ -3812,6 +3814,15 @@ LogUpGkrProof prove_logup_gkr(std::string_view stmt_id,
     std::vector<std::unique_ptr<cuda::CudaLogUpGkrTree>> cached_q_trees(K);
     std::unique_ptr<OwnedGpuLogUpSegment> cached_t_seg;
     std::unique_ptr<cuda::CudaLogUpGkrTree> cached_t_tree;
+    // With In-Slab Phase-A Reuse (48*N peak; Phase B frees 48*N before allocating 36*N + <=384 MiB strip),
+    // Pass-2 working delta over the Pass-1 slab is strictly bounded by 1.25 GiB!
+    uint64_t max_pass2_work_bytes = 0ULL;
+    auto logup_slab_bytes = [](uint32_t ell) noexcept -> uint64_t {
+        return (ell == 0U || ell > 40U) ? ~0ULL : (48ULL << ell);
+    };
+    auto logup_pass2_work_bytes = [](uint32_t ell) noexcept -> uint64_t {
+        return (ell == 0U || ell > 40U) ? ~0ULL : (1280ULL << 20);
+    };
 #endif
     for (size_t s = 0; s < K; ++s) {
         ExtField ra = ExtField::zero();
@@ -3821,11 +3832,16 @@ LogUpGkrProof prove_logup_gkr(std::string_view stmt_id,
         const uint32_t q_ell = queries[s].log2_rows();
         if (pcs.prefer_cuda() && queries[s].num_rows() >= 4096ULL && d_col <= 8U && is_cuda_available()) {
             const uint64_t free_b = cuda::cuda_query_free_vram_bytes();
-            const uint64_t tree_b = cuda::CudaLogUpGkrTree::estimate_vram_bytes(q_ell);
-            if (q_ell >= 12U && free_b >= tree_b && (free_b - tree_b) >= (4ULL << 30)) {
+            const uint64_t slab_b = logup_slab_bytes(q_ell);
+            const uint64_t work_b = logup_pass2_work_bytes(q_ell);
+            const uint64_t req_work = std::max(max_pass2_work_bytes, work_b);
+            const uint64_t min_res =
+                (slab_b <= (~0ULL >> 2) && req_work <= (~0ULL >> 2)) ? (slab_b + req_work + (4ULL << 30)) : ~0ULL;
+            if (q_ell >= 12U && free_b >= min_res) {
                 cached_q_segs[s] = std::make_unique<OwnedGpuLogUpSegment>(
                     build_gpu_query_segment(queries[s], alphas, gamma, pcs, jagged_sink));
-                cached_q_trees[s] = std::make_unique<cuda::CudaLogUpGkrTree>(cached_q_segs[s]->src, sid);
+                cached_q_trees[s] = std::make_unique<cuda::CudaLogUpGkrTree>(cached_q_segs[s]->src, sid, min_res);
+                max_pass2_work_bytes = req_work;
                 std::tie(ra, rb) = cached_q_trees[s]->root_values();
                 used_gpu_root = true;
             } else if (free_b >= (1024ULL << 20)) {
@@ -3861,11 +3877,16 @@ LogUpGkrProof prove_logup_gkr(std::string_view stmt_id,
         const uint32_t t_ell = table.log2_rows();
         if (pcs.prefer_cuda() && table.num_rows() >= 4096ULL && d_col <= 8U && is_cuda_available()) {
             const uint64_t free_b = cuda::cuda_query_free_vram_bytes();
-            const uint64_t tree_b = cuda::CudaLogUpGkrTree::estimate_vram_bytes(t_ell);
-            if (t_ell >= 12U && free_b >= tree_b && (free_b - tree_b) >= (4ULL << 30)) {
+            const uint64_t slab_b = logup_slab_bytes(t_ell);
+            const uint64_t work_b = logup_pass2_work_bytes(t_ell);
+            const uint64_t req_work = std::max(max_pass2_work_bytes, work_b);
+            const uint64_t min_res =
+                (slab_b <= (~0ULL >> 2) && req_work <= (~0ULL >> 2)) ? (slab_b + req_work + (4ULL << 30)) : ~0ULL;
+            if (t_ell >= 12U && free_b >= min_res) {
                 cached_t_seg = std::make_unique<OwnedGpuLogUpSegment>(
                     build_gpu_table_segment(table, alphas, gamma, pcs, jagged_sink));
-                cached_t_tree = std::make_unique<cuda::CudaLogUpGkrTree>(cached_t_seg->src, sid);
+                cached_t_tree = std::make_unique<cuda::CudaLogUpGkrTree>(cached_t_seg->src, sid, min_res);
+                max_pass2_work_bytes = req_work;
                 std::tie(ta, tb) = cached_t_tree->root_values();
                 used_gpu_root = true;
             } else if (free_b >= (1024ULL << 20)) {

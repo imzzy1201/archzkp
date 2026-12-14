@@ -1982,6 +1982,240 @@ void test_wave2_gpu_engines_parity() {
 #endif
 }
 
+void test_wave4_hbm_pcs_parity() {
+    // 1. Move-in commit_fp_owned / commit_ext_owned (std::vector&& and AlignedBuffer&&)
+    //    + HBM3-resident device_data_{fp,ext}() + Static OOD anchor CPU == CUDA bit-exact parity.
+    const auto reg = RegimeParams::make_fast_test(SecurityRegime::JOHNSON_OOD);
+    const std::vector<TableRegistration> fp_regs = {
+        TableRegistration::make("W_owned_main", {32U, 4096U}),
+        TableRegistration::make("W_owned_tail", {4096U}),
+    };
+    const auto fp_lay = JointMatrixLayout::build(20, false, fp_regs, 4096ULL, 128ULL, reg, false, 0ULL,
+                                                 /*has_static_ood_anchor=*/true);
+    ARCHZKP_CHECK(fp_lay.m_rows == 33ULL && fp_lay.k_data == 4096ULL && fp_lay.k_msg == 8192ULL);
+
+    const auto fp_d0 = make_random_fp(411, 32ULL * 4096ULL);
+    const auto fp_d1 = make_random_fp(412, 4096ULL);
+    const std::array<std::span<const Fp>, 2> fp_sp = {fp_d0, fp_d1};
+
+    std::vector<Fp> packed_vec(static_cast<size_t>(fp_lay.m_rows * fp_lay.k_data), Fp::zero());
+    std::memcpy(packed_vec.data(), fp_d0.data(), fp_d0.size() * sizeof(Fp));
+    std::memcpy(packed_vec.data() + 32ULL * 4096ULL, fp_d1.data(), fp_d1.size() * sizeof(Fp));
+    AlignedFpBuffer packed_aligned(packed_vec.size(), /*zero_init=*/false);
+    std::memcpy(packed_aligned.data(), packed_vec.data(), packed_vec.size() * sizeof(Fp));
+
+    const Seed256 seed_fp = make_seed(151);
+    const auto t_ref_cpu = JointMasterTree::commit_fp(fp_lay, seed_fp, fp_sp, false);
+    auto packed_vec_cpu = packed_vec;
+    const auto t_own_vec_cpu = JointMasterTree::commit_fp_owned(fp_lay, seed_fp, std::move(packed_vec_cpu), false);
+    AlignedFpBuffer packed_al_cpu(packed_vec.size(), false);
+    std::memcpy(packed_al_cpu.data(), packed_vec.data(), packed_vec.size() * sizeof(Fp));
+    const auto t_own_al_cpu = JointMasterTree::commit_fp_owned(fp_lay, seed_fp, std::move(packed_al_cpu), false);
+
+    ARCHZKP_CHECK(t_ref_cpu.root() == t_own_vec_cpu.root());
+    ARCHZKP_CHECK(t_ref_cpu.root() == t_own_al_cpu.root());
+    ARCHZKP_CHECK(!t_ref_cpu.static_ood_evals().empty());
+    ARCHZKP_CHECK(t_ref_cpu.static_ood_evals() == t_own_vec_cpu.static_ood_evals());
+    ARCHZKP_CHECK(t_ref_cpu.static_ood_evals() == t_own_al_cpu.static_ood_evals());
+
+    // ExtField commit_ext_owned parity
+    const std::vector<TableRegistration> ext_regs = {TableRegistration::make("E_owned", {16U, 2048U})};
+    const auto ext_lay = JointMatrixLayout::build(21, true, ext_regs, 2048ULL, 128ULL, reg, true, 128ULL);
+    std::vector<ExtField> ext_packed(static_cast<size_t>(ext_lay.m_rows * ext_lay.k_data));
+    for (size_t i = 0; i < ext_packed.size(); ++i) {
+        ext_packed[i] = ExtField(Fp::from_raw_unchecked((i * 11400714819323198485ULL + 3ULL) % GOLDILOCKS_P),
+                                 Fp::from_raw_unchecked((i * 2654435761ULL + 17ULL) % GOLDILOCKS_P),
+                                 Fp::from_raw_unchecked((i * 65537ULL + 29ULL) % GOLDILOCKS_P));
+    }
+    const std::array<std::span<const ExtField>, 1> ext_sp = {ext_packed};
+    const Seed256 seed_ext = make_seed(152);
+    const auto te_ref_cpu = JointMasterTree::commit_ext(ext_lay, seed_ext, ext_sp, false);
+    AlignedExtBuffer ext_al_cpu(ext_packed.size(), false);
+    std::memcpy(ext_al_cpu.data(), ext_packed.data(), ext_packed.size() * sizeof(ExtField));
+    const auto te_own_cpu = JointMasterTree::commit_ext_owned(ext_lay, seed_ext, std::move(ext_al_cpu), false);
+    ARCHZKP_CHECK(te_ref_cpu.root() == te_own_cpu.root());
+
+#if defined(ARCHZKP_CUDA_ENABLED)
+    if (is_cuda_available()) {
+        auto packed_vec_gpu = packed_vec;
+        auto t_own_vec_gpu = JointMasterTree::commit_fp_owned(fp_lay, seed_fp, std::move(packed_vec_gpu), true);
+        auto t_own_al_gpu = JointMasterTree::commit_fp_owned(fp_lay, seed_fp, std::move(packed_aligned), true);
+        AlignedExtBuffer ext_al_gpu(ext_packed.size(), false);
+        std::memcpy(ext_al_gpu.data(), ext_packed.data(), ext_packed.size() * sizeof(ExtField));
+        auto te_own_gpu = JointMasterTree::commit_ext_owned(ext_lay, seed_ext, std::move(ext_al_gpu), true);
+
+        ARCHZKP_CHECK(t_own_vec_gpu.root() == t_ref_cpu.root());
+        ARCHZKP_CHECK(t_own_al_gpu.root() == t_ref_cpu.root());
+        ARCHZKP_CHECK(te_own_gpu.root() == te_ref_cpu.root());
+        ARCHZKP_CHECK(t_own_al_gpu.device_data_fp() != nullptr);
+        ARCHZKP_CHECK(te_own_gpu.device_data_ext() != nullptr);
+        ARCHZKP_CHECK(t_own_al_gpu.static_ood_evals() == t_ref_cpu.static_ood_evals());
+
+        // Multi-query batched tensor_row_dots_fp (<4>, <2>, <1> groups + mixed offsets, host AND device ptr!)
+        {
+            Transcript tr_q("WAVE4_BATCH_ROWDOTS");
+            std::vector<std::vector<ExtField>> r_cols;
+            std::vector<size_t> col_offsets;
+            std::vector<uint32_t> active_bits;
+            // 7 queries sharing (col_offset=0, active_bits=12) -> exercises <4> + <2> + <1>
+            for (int q = 0; q < 7; ++q) {
+                col_offsets.push_back(0ULL);
+                active_bits.push_back(12U);
+                r_cols.push_back(tr_q.squeeze_ext_vec("q0_" + std::to_string(q), 12U));
+            }
+            // 3 queries sharing (col_offset=1024, active_bits=10) -> exercises <2> + <1>
+            for (int q = 0; q < 3; ++q) {
+                col_offsets.push_back(1024ULL);
+                active_bits.push_back(10U);
+                r_cols.push_back(tr_q.squeeze_ext_vec("q1_" + std::to_string(q), 10U));
+            }
+            const size_t nq = r_cols.size();
+            std::vector<ExtField> out_host_path(nq * static_cast<size_t>(fp_lay.m_rows), ExtField::zero());
+            std::vector<ExtField> out_dev_path(nq * static_cast<size_t>(fp_lay.m_rows), ExtField::zero());
+            std::vector<cuda::TensorDotQuery> q_host(nq);
+            std::vector<cuda::TensorDotQuery> q_dev(nq);
+            for (size_t qi = 0; qi < nq; ++qi) {
+                q_host[qi] = cuda::TensorDotQuery{
+                    col_offsets[qi], active_bits[qi], r_cols[qi],
+                    std::span<ExtField>(out_host_path.data() + qi * static_cast<size_t>(fp_lay.m_rows),
+                                        static_cast<size_t>(fp_lay.m_rows))};
+                q_dev[qi] = cuda::TensorDotQuery{
+                    col_offsets[qi], active_bits[qi], r_cols[qi],
+                    std::span<ExtField>(out_dev_path.data() + qi * static_cast<size_t>(fp_lay.m_rows),
+                                        static_cast<size_t>(fp_lay.m_rows))};
+            }
+            cuda::cuda_matrix_row_dots_tensor_batch_fp(t_own_al_gpu.data_fp(), fp_lay.m_rows, fp_lay.k_data, q_host,
+                                                       nullptr);
+            cuda::cuda_matrix_row_dots_tensor_batch_fp(t_own_al_gpu.data_fp(), fp_lay.m_rows, fp_lay.k_data, q_dev,
+                                                       t_own_al_gpu.device_data_fp());
+            ARCHZKP_CHECK(out_host_path == out_dev_path);
+            for (size_t qi = 0; qi < nq; ++qi) {
+                std::vector<ExtField> w(1ULL << active_bits[qi], ExtField::zero());
+                w[0] = ExtField::one();
+                for (uint32_t b = 0; b < active_bits[qi]; ++b) {
+                    const size_t half = 1ULL << b;
+                    const ExtField rb = r_cols[qi][b];
+                    const ExtField omrb = ExtField::one() - rb;
+                    for (size_t i = 0; i < half; ++i) {
+                        const ExtField prev = w[i];
+                        w[i] = prev * omrb;
+                        w[i + half] = prev * rb;
+                    }
+                }
+                for (uint64_t r = 0; r < fp_lay.m_rows; ++r) {
+                    ExtField ref = ExtField::zero();
+                    const Fp* rowp = t_ref_cpu.data_fp().data() + r * fp_lay.k_data + col_offsets[qi];
+                    for (size_t c = 0; c < w.size(); ++c) {
+                        ref += w[c] * rowp[c];
+                    }
+                    ARCHZKP_CHECK(out_dev_path[qi * static_cast<size_t>(fp_lay.m_rows) + static_cast<size_t>(r)] == ref);
+                }
+            }
+        }
+
+        // Fused RS-encode coset kernel (skip_final_transpose=true & false, zero-tail active_len < k_msg) vs CPU
+        // across BOTH single-level SMEM NTT (k_msg=4096) AND Four-Step transposed output (k_msg=65536)!
+        for (size_t k_msg : {size_t{4096}, size_t{65536}}) {
+            const size_t nrows = (k_msg == 4096) ? 5 : 2;
+            const size_t active_len = (k_msg / 2) + 79;
+            const uint32_t rate_inv = 8;
+            const size_t n_code = k_msg * rate_inv;
+            std::vector<Fp> msg_fp(nrows * k_msg, Fp::zero());
+            const auto rnd = make_random_fp(419 + k_msg, nrows * active_len);
+            for (size_t r = 0; r < nrows; ++r) {
+                std::memcpy(msg_fp.data() + r * k_msg, rnd.data() + r * active_len, active_len * sizeof(Fp));
+            }
+            std::vector<Fp> cw_cpu(nrows * n_code);
+            rs_encode_rows_fp(msg_fp, nrows, k_msg, rate_inv, cw_cpu, false);
+
+            Fp* d_msg = nullptr;
+            Fp* d_out = nullptr;
+            Fp* d_tmp = nullptr;
+            ARCHZKP_CHECK(cudaMalloc(&d_msg, msg_fp.size() * sizeof(Fp)) == cudaSuccess);
+            ARCHZKP_CHECK(cudaMalloc(&d_out, nrows * k_msg * sizeof(Fp)) == cudaSuccess);
+            ARCHZKP_CHECK(cudaMalloc(&d_tmp, nrows * k_msg * sizeof(Fp)) == cudaSuccess);
+            ARCHZKP_CHECK(cudaMemcpy(d_msg, msg_fp.data(), msg_fp.size() * sizeof(Fp), cudaMemcpyHostToDevice) ==
+                          cudaSuccess);
+
+            std::vector<Fp> h_coset(nrows * k_msg);
+            for (bool skip_tr : {false, true}) {
+                for (uint32_t c = 0; c < rate_inv; ++c) {
+                    uint32_t log_n1 = 0U;
+                    uint32_t log_n2 = 0U;
+                    cuda::cuda_rs_encode_cosets_device_fused_fp(d_msg, nrows, active_len, k_msg, rate_inv, c, 1U, d_out,
+                                                                d_tmp, skip_tr, log_n1, log_n2, nullptr);
+                    ARCHZKP_CHECK(cudaMemcpy(h_coset.data(), d_out, h_coset.size() * sizeof(Fp),
+                                             cudaMemcpyDeviceToHost) == cudaSuccess);
+                    if (skip_tr && k_msg == 65536) {
+                        ARCHZKP_CHECK(log_n1 > 0U && log_n2 > 0U);
+                    }
+                    const uint64_t n1 = 1ULL << log_n1;
+                    const uint64_t n2 = 1ULL << log_n2;
+                    ARCHZKP_CHECK(n1 * n2 == k_msg);
+                    for (size_t r = 0; r < nrows; ++r) {
+                        for (uint64_t idx = 0; idx < k_msg; ++idx) {
+                            const uint64_t q =
+                                (log_n1 > 0U) ? (((idx & (n2 - 1ULL)) << log_n1) | (idx >> log_n2)) : idx;
+                            const uint64_t col = q * static_cast<uint64_t>(rate_inv) + c;
+                            ARCHZKP_CHECK(h_coset[r * k_msg + idx] == cw_cpu[r * n_code + col]);
+                        }
+                    }
+                }
+            }
+            cudaFree(d_msg);
+            cudaFree(d_out);
+            cudaFree(d_tmp);
+        }
+
+        // Full end-to-end proof parity with HBM3-resident trees AND after release_device_data()!
+        auto prove_with_trees = [&](const JointMasterTree& t0, const JointMasterTree& t1, bool prefer_cuda) {
+            Transcript tr("WAVE4_END2END_HBM");
+            ProverPcsSession pcs(reg, make_seed(153), prefer_cuda);
+            const uint32_t id0 = pcs.register_tree(&t0, &tr);
+            const uint32_t id1 = pcs.register_tree(&t1, &tr);
+            const auto p0 = tr.squeeze_ext_vec("p0", fp_lay.tables[0].log2_elems);
+            const auto p1 = tr.squeeze_ext_vec("p1", fp_lay.tables[1].log2_elems);
+            const auto pe = tr.squeeze_ext_vec("pe", ext_lay.tables[0].log2_elems);
+            const ExtField v0 = t0.eval_table_mle(0, p0);
+            const ExtField v1 = t0.eval_table_mle(1, p1);
+            const ExtField ve = t1.eval_table_mle(0, pe);
+            const auto hr = pcs.mask_scalar(v0 + v1 + ve, ExtField::one());
+            tr.absorb_ext("shown", hr.shown);
+            LinearForm cl;
+            cl.add_table_eval(id0, 0, p0, ExtField::one());
+            cl.add_table_eval(id0, 1, p1, ExtField::one());
+            cl.add_table_eval(id1, 0, pe, ExtField::one());
+            cl.add_hidden(hr, -ExtField::one());
+            pcs.add_claim(std::move(cl));
+            const auto prf = pcs.finalize_and_prove(tr);
+            BinaryWriter bw;
+            prf.serialize(bw);
+            return std::make_pair(bw.data(), tr.state());
+        };
+
+        const auto [bytes_cpu, state_cpu] = prove_with_trees(t_ref_cpu, te_ref_cpu, false);
+        const auto [bytes_hbm, state_hbm] = prove_with_trees(t_own_al_gpu, te_own_gpu, true);
+        ARCHZKP_CHECK(bytes_cpu == bytes_hbm);
+        ARCHZKP_CHECK(state_cpu == state_hbm);
+
+        t_own_al_gpu.release_device_data();
+        te_own_gpu.release_device_data();
+        ARCHZKP_CHECK(t_own_al_gpu.device_data_fp() == nullptr);
+        ARCHZKP_CHECK(te_own_gpu.device_data_ext() == nullptr);
+        const auto [bytes_rel, state_rel] = prove_with_trees(t_own_al_gpu, te_own_gpu, true);
+        ARCHZKP_CHECK(bytes_cpu == bytes_rel);
+        ARCHZKP_CHECK(state_cpu == state_rel);
+
+        std::cout << "  [OK] Wave-4 HBM-resident PCS (commit_*_owned, static OOD, batched RowDots <4>/<2>/<1>, "
+                     "fused RS-encode, release fallback) CPU == CUDA bit-exact!\n"
+                  << std::flush;
+    } else
+#endif
+    {
+        std::cout << "  [OK] Wave-4 commit_*_owned CPU parity verified\n" << std::flush;
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2009,6 +2243,7 @@ int main() {
 
     test_multi_tree_and_cpu_cuda_parity();
     test_wave2_gpu_engines_parity();
+    test_wave4_hbm_pcs_parity();
     test_vandermonde_blinding_rank_audit();
     test_model_vault_atomic_quota_and_sealing();
     test_audit_regressions_m2();

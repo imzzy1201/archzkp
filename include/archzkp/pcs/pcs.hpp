@@ -10,15 +10,68 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
+#include <new>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 namespace archzkp {
+
+// ============================================================================
+// THP-Aligned Contiguous Host Buffer (Zero Single-Threaded Page-Fault Storms)
+// ============================================================================
+
+template <typename T>
+class AlignedBuffer {
+    static_assert(std::is_trivially_copyable_v<T>, "AlignedBuffer<T> requires trivially copyable T");
+
+public:
+    AlignedBuffer() = default;
+    explicit AlignedBuffer(size_t count, bool zero_init_parallel = false);
+    AlignedBuffer(const AlignedBuffer&) = delete;
+    AlignedBuffer& operator=(const AlignedBuffer&) = delete;
+    AlignedBuffer(AlignedBuffer&& other) noexcept : ptr_(other.ptr_), count_(other.count_) {
+        other.ptr_ = nullptr;
+        other.count_ = 0ULL;
+    }
+    AlignedBuffer& operator=(AlignedBuffer&& other) noexcept {
+        if (this != &other) {
+            reset();
+            ptr_ = other.ptr_;
+            count_ = other.count_;
+            other.ptr_ = nullptr;
+            other.count_ = 0ULL;
+        }
+        return *this;
+    }
+    ~AlignedBuffer() { reset(); }
+
+    void reset() noexcept;
+    void zero_parallel() noexcept;
+
+    T* data() noexcept { return ptr_; }
+    const T* data() const noexcept { return ptr_; }
+    size_t size() const noexcept { return count_; }
+    bool empty() const noexcept { return count_ == 0ULL; }
+    std::span<T> span() noexcept { return {ptr_, count_}; }
+    std::span<const T> span() const noexcept { return {ptr_, count_}; }
+    T& operator[](size_t i) noexcept { return ptr_[i]; }
+    const T& operator[](size_t i) const noexcept { return ptr_[i]; }
+
+private:
+    T* ptr_ = nullptr;
+    size_t count_ = 0ULL;
+};
+
+using AlignedFpBuffer = AlignedBuffer<Fp>;
+using AlignedExtBuffer = AlignedBuffer<ExtField>;
+using AlignedDigestBuffer = AlignedBuffer<Digest256>;
 
 // ============================================================================
 // Canonical Field & Digest Binary Serialization Helpers
@@ -256,11 +309,33 @@ public:
                                      std::span<const std::span<const Fp>> table_datas,
                                      bool prefer_cuda = true);
 
+    // Zero-copy move-in commit overloads for caller-packed m_rows * k_data matrices
+    // (eliminates duplicate 13-17 GiB host buffers and single-threaded memcpy!).
+    static JointMasterTree commit_fp_owned(const JointMatrixLayout& layout,
+                                           const Seed256& prf_seed,
+                                           std::vector<Fp>&& packed_data_fp,
+                                           bool prefer_cuda = true);
+
+    static JointMasterTree commit_fp_owned(const JointMatrixLayout& layout,
+                                           const Seed256& prf_seed,
+                                           AlignedFpBuffer&& packed_data_fp,
+                                           bool prefer_cuda = true);
+
     // Commit heterogeneous extension-field (ExtField) tables packed into one Joint Master Matrix.
     static JointMasterTree commit_ext(const JointMatrixLayout& layout,
                                       const Seed256& prf_seed,
                                       std::span<const std::span<const ExtField>> table_datas,
                                       bool prefer_cuda = true);
+
+    static JointMasterTree commit_ext_owned(const JointMatrixLayout& layout,
+                                            const Seed256& prf_seed,
+                                            std::vector<ExtField>&& packed_data_ext,
+                                            bool prefer_cuda = true);
+
+    static JointMasterTree commit_ext_owned(const JointMatrixLayout& layout,
+                                            const Seed256& prf_seed,
+                                            AlignedExtBuffer&& packed_data_ext,
+                                            bool prefer_cuda = true);
 
     const JointMatrixLayout& layout() const noexcept { return layout_; }
     const Digest256& root() const noexcept { return root_; }
@@ -275,14 +350,34 @@ public:
     std::vector<Digest256> cap_layer(uint32_t requested_cap_depth) const;
 
     // Access packed data slice (row-major: m_rows x k_data; always populated).
-    std::span<const Fp> data_fp() const noexcept { return data_fp_; }
-    std::span<const ExtField> data_ext() const noexcept { return data_ext_; }
+    std::span<const Fp> data_fp() const noexcept {
+        if (data_fp_aligned_) return data_fp_aligned_->span();
+        return data_fp_;
+    }
+    std::span<const ExtField> data_ext() const noexcept {
+        if (data_ext_aligned_) return data_ext_aligned_->span();
+        return data_ext_;
+    }
+
+#if defined(ARCHZKP_CUDA_ENABLED)
+    // Optional HBM3-resident packed data slice (populated once during commit when VRAM headroom allows).
+    const Fp* device_data_fp() const noexcept {
+        return layout_.is_ext ? nullptr : static_cast<const Fp*>(gpu_data_.get());
+    }
+    const ExtField* device_data_ext() const noexcept {
+        return layout_.is_ext ? static_cast<const ExtField*>(gpu_data_.get()) : nullptr;
+    }
+    void release_device_data() noexcept { gpu_data_.reset(); }
+#endif
 
     // Access full polynomial coefficients (row-major: m_rows x k_msg; populated for small/medium trees <= 16M elems).
     std::span<const Fp> coeffs_fp() const noexcept { return coeffs_fp_; }
     std::span<const ExtField> coeffs_ext() const noexcept { return coeffs_ext_; }
     std::span<const ExtField> periodic_mask_coeffs() const noexcept { return periodic_mask_coeffs_; }
-    std::span<const Digest256> tree_nodes() const noexcept { return tree_nodes_; }
+    std::span<const Digest256> tree_nodes() const noexcept {
+        if (tree_nodes_aligned_) return tree_nodes_aligned_->span();
+        return tree_nodes_;
+    }
 
     // Materialize a single full row [0..k_msg) (data + deterministic PRF blinding tail + zero pad).
     void materialize_row_fp(uint64_t row_idx, std::span<Fp> out_k_msg) const;
@@ -309,14 +404,19 @@ public:
     std::vector<ExtField> combine_rows(std::span<const ExtField> w_row, bool prefer_cuda = true) const;
 
 private:
+    void finish_commit_fp();
+    void finish_commit_ext();
+
     JointMatrixLayout layout_{};
     Seed256 prf_seed_{};
     Digest256 root_{};
     std::vector<ExtField> static_ood_evals_;  // Length m_rows iff layout_.has_static_ood_anchor
     bool prefer_cuda_ = true;
 
-    std::vector<Fp> data_fp_;                 // m_rows * k_data if !is_ext (always populated)
-    std::vector<ExtField> data_ext_;          // m_rows * k_data if is_ext (always populated)
+    std::vector<Fp> data_fp_;                          // m_rows * k_data if !is_ext (or empty if data_fp_aligned_ used)
+    std::shared_ptr<AlignedFpBuffer> data_fp_aligned_; // THP-aligned zero-copy storage for large Fp trees
+    std::vector<ExtField> data_ext_;                   // m_rows * k_data if is_ext (or empty if data_ext_aligned_ used)
+    std::shared_ptr<AlignedExtBuffer> data_ext_aligned_;
     std::vector<Fp> coeffs_fp_;               // m_rows * k_msg (cached only for small/medium trees)
     std::vector<ExtField> coeffs_ext_;        // m_rows * k_msg (cached only for small/medium trees)
     std::vector<ExtField> periodic_mask_coeffs_;  // k_zk if has_periodic_mask
@@ -326,9 +426,11 @@ private:
     std::vector<ExtField> codeword_ext_;      // m_rows * n_code (or empty if evicted)
     std::vector<ExtField> periodic_mask_cw_;  // n_zk_code if has_periodic_mask
 
-    std::vector<Digest256> tree_nodes_;       // 2 * n_code 1-indexed binary Merkle heap
+    std::vector<Digest256> tree_nodes_;                  // 2 * n_code 1-indexed binary Merkle heap
+    std::shared_ptr<AlignedDigestBuffer> tree_nodes_aligned_;  // THP-aligned zero-fault storage for huge host heaps
 #if defined(ARCHZKP_CUDA_ENABLED)
     std::shared_ptr<void> gpu_tree_nodes_;    // Optional 2 * n_code GPU-resident Merkle heap (zero host RSS!)
+    std::shared_ptr<void> gpu_data_;          // Optional m_rows * k_data HBM3-resident packed matrix!
 #endif
 };
 
@@ -726,7 +828,8 @@ void cuda_open_columns_fp(const Seed256& prf_seed,
                           uint64_t k_data,
                           uint64_t b_tail,
                           std::span<const Fp> eval_xs,
-                          std::span<Fp> fp_cols_out);
+                          std::span<Fp> fp_cols_out,
+                          const Fp* d_data_opt = nullptr);
 
 void cuda_open_columns_ext(const Seed256& prf_seed,
                            uint32_t tree_id,
@@ -735,7 +838,8 @@ void cuda_open_columns_ext(const Seed256& prf_seed,
                            uint64_t k_data,
                            uint64_t b_tail,
                            std::span<const Fp> eval_xs,
-                           std::span<ExtField> ext_cols_out);
+                           std::span<ExtField> ext_cols_out,
+                           const ExtField* d_data_opt = nullptr);
 
 // Streaming GPU row evaluation at a single extension-field point z in F_{P^3} (with on-GPU PRF blinders)
 // for commitment-time static OOD anchoring: out_evals[r] = sum_{c<k_data+b_tail} row[r, c] * z^c.
@@ -746,7 +850,8 @@ void cuda_eval_rows_fp_at_ext(const Seed256& prf_seed,
                               uint64_t k_data,
                               uint64_t b_tail,
                               ExtField z,
-                              std::span<ExtField> out_evals);
+                              std::span<ExtField> out_evals,
+                              const Fp* d_data_opt = nullptr);
 
 void cuda_eval_rows_ext_at_ext(const Seed256& prf_seed,
                                uint32_t tree_id,
@@ -755,7 +860,8 @@ void cuda_eval_rows_ext_at_ext(const Seed256& prf_seed,
                                uint64_t k_data,
                                uint64_t b_tail,
                                ExtField z,
-                               std::span<ExtField> out_evals);
+                               std::span<ExtField> out_evals,
+                               const ExtField* d_data_opt = nullptr);
 
 // Streaming GPU combine_rows uploading only [0..k_data) and generating/accumulating [k_data..k_data+b_tail) on GPU.
 void cuda_combine_rows_with_blinders_fp(const Seed256& prf_seed,
@@ -766,7 +872,8 @@ void cuda_combine_rows_with_blinders_fp(const Seed256& prf_seed,
                                         uint64_t b_tail,
                                         uint64_t k_msg,
                                         std::span<const ExtField> w_row,
-                                        std::span<ExtField> out_row);
+                                        std::span<ExtField> out_row,
+                                        const Fp* d_data_opt = nullptr);
 
 void cuda_combine_rows_with_blinders_ext(const Seed256& prf_seed,
                                          uint32_t tree_id,
@@ -776,7 +883,8 @@ void cuda_combine_rows_with_blinders_ext(const Seed256& prf_seed,
                                          uint64_t b_tail,
                                          uint64_t k_msg,
                                          std::span<const ExtField> w_row,
-                                         std::span<ExtField> out_row);
+                                         std::span<ExtField> out_row,
+                                         const ExtField* d_data_opt = nullptr);
 
 // Multi-query batched GPU streaming matrix-vector row projections:
 //   out_dots[r] = sum_{c=0}^{q_col.size()-1} q_col[c] * data[r * row_stride + col_offset + c].
@@ -791,24 +899,28 @@ void cuda_matrix_row_dots_fp(std::span<const Fp> data_row_major,
                              size_t row_stride,
                              size_t col_offset,
                              std::span<const ExtField> q_col,
-                             std::span<ExtField> out_dots);
+                             std::span<ExtField> out_dots,
+                             const Fp* d_data_opt = nullptr);
 
 void cuda_matrix_row_dots_ext(std::span<const ExtField> data_row_major,
                               size_t m_rows,
                               size_t row_stride,
                               size_t col_offset,
                               std::span<const ExtField> q_col,
-                              std::span<ExtField> out_dots);
+                              std::span<ExtField> out_dots,
+                              const ExtField* d_data_opt = nullptr);
 
 void cuda_matrix_row_dots_batch_fp(std::span<const Fp> data_row_major,
                                    size_t m_rows,
                                    size_t row_stride,
-                                   std::span<const RowDotQuery> queries);
+                                   std::span<const RowDotQuery> queries,
+                                   const Fp* d_data_opt = nullptr);
 
 void cuda_matrix_row_dots_batch_ext(std::span<const ExtField> data_row_major,
                                     size_t m_rows,
                                     size_t row_stride,
-                                    std::span<const RowDotQuery> queries);
+                                    std::span<const RowDotQuery> queries,
+                                    const ExtField* d_data_opt = nullptr);
 
 // Row-chunked & column-striped streaming Master Tree BLAKE3-256 leaf hasher (< 2 GiB GPU VRAM even at n_code = 2^31).
 class CudaMasterLeafHasher {
@@ -878,8 +990,10 @@ private:
 
 struct GpuCommitResult {
     Digest256 root{};
-    std::vector<Digest256> host_tree_nodes;  // Populated iff gpu_tree_nodes == nullptr
-    std::shared_ptr<void> gpu_tree_nodes;    // Non-null iff 2*n_code Merkle heap kept in GPU VRAM
+    std::vector<Digest256> host_tree_nodes;          // Populated iff gpu_tree_nodes == nullptr && host_tree_nodes_aligned empty
+    AlignedDigestBuffer host_tree_nodes_aligned;     // THP-aligned storage for large host Merkle heaps (>= 16 MiB)
+    std::shared_ptr<void> gpu_tree_nodes;            // Non-null iff 2*n_code Merkle heap kept in GPU VRAM
+    std::shared_ptr<void> gpu_data;                  // Non-null iff m_rows*k_data packed matrix kept in HBM3
 };
 
 std::vector<Digest256> cuda_extract_cap_layer_from_gpu_tree(const void* d_tree_nodes,
@@ -903,7 +1017,8 @@ bool cuda_commit_master_tree_fp(const JointMatrixLayout& layout,
                                 std::span<Fp> coeffs_out_optional,
                                 std::span<Fp> cw_out_optional,
                                 bool allow_gpu_resident_tree,
-                                GpuCommitResult& result_out);
+                                GpuCommitResult& result_out,
+                                bool allow_gpu_resident_data = true);
 
 bool cuda_commit_master_tree_ext(const JointMatrixLayout& layout,
                                  const Seed256& prf_seed,
@@ -912,7 +1027,8 @@ bool cuda_commit_master_tree_ext(const JointMatrixLayout& layout,
                                  std::span<ExtField> coeffs_out_optional,
                                  std::span<ExtField> cw_out_optional,
                                  bool allow_gpu_resident_tree,
-                                 GpuCommitResult& result_out);
+                                 GpuCommitResult& result_out,
+                                 bool allow_gpu_resident_data = true);
 
 // Zero-bounce in-VRAM AuxExtTree commit (accepts host h_coeffs OR device d_coeffs_opt).
 bool cuda_commit_aux_tree_ext(uint32_t tree_tag,
@@ -957,12 +1073,14 @@ struct TensorDotQuery {
 void cuda_matrix_row_dots_tensor_batch_fp(std::span<const Fp> data_row_major,
                                           size_t m_rows,
                                           size_t row_stride,
-                                          std::span<const TensorDotQuery> queries);
+                                          std::span<const TensorDotQuery> queries,
+                                          const Fp* d_data_opt = nullptr);
 
 void cuda_matrix_row_dots_tensor_batch_ext(std::span<const ExtField> data_row_major,
                                            size_t m_rows,
                                            size_t row_stride,
-                                           std::span<const TensorDotQuery> queries);
+                                           std::span<const TensorDotQuery> queries,
+                                           const ExtField* d_data_opt = nullptr);
 
 struct FoldedTensorTerm {
     size_t col_offset = 0;
@@ -1000,7 +1118,8 @@ public:
                         uint64_t k_data,
                         uint64_t b_tail,
                         std::span<const ExtField> w_row,
-                        ExtField lambda_init);
+                        ExtField lambda_init,
+                        const Fp* d_data_opt = nullptr);
 
     ExtField form_u0_ext(const Seed256& tree_prf_seed,
                          uint32_t tree_id,
@@ -1009,7 +1128,8 @@ public:
                          uint64_t k_data,
                          uint64_t b_tail,
                          std::span<const ExtField> w_row,
-                         ExtField lambda_init);
+                         ExtField lambda_init,
+                         const ExtField* d_data_opt = nullptr);
 
     // Masked & Static OOD Pinning (II.1, --regime=johnson) directly in HBM3:
     //   eval_b0_ood(z_static): evaluates B_{0,t}(z_static) = sum_c d_b0_[c] * z_static^c on GPU (Step 2).

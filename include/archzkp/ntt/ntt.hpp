@@ -107,6 +107,40 @@ void cuda_rs_encode_cosets_device_ext(const ExtField* d_coeffs,
                                       ExtField* d_coset_cw,
                                       ExtField* d_scratch = nullptr,
                                       void* cuda_stream = nullptr);
+
+// Fused device-pointer coset-batched RS encoder for 2-level Four-Step NTTs:
+// - Fuses coset-scaling directly into Step 1 transpose while skipping zero tail [active_len..k_msg).
+// - When skip_final_transpose == true and k_msg uses a single Four-Step split (N1 * N2 = k_msg),
+//   omits Step 5 final transpose and outputs out_log_n1 > 0, out_log_n2 > 0 such that frequency
+//   q = (k2 << out_log_n1) | k1 sits at linear slot (k1 << out_log_n2) | k2 in d_coset_cw!
+// - Otherwise produces standard linear order with out_log_n1 = 0, out_log_n2 = log2(k_msg).
+void cuda_rs_encode_cosets_device_fused_fp(const Fp* d_coeffs,
+                                           size_t num_rows,
+                                           size_t active_len,
+                                           size_t k_msg,
+                                           uint32_t rate_inv,
+                                           uint32_t coset_start,
+                                           uint32_t coset_count,
+                                           Fp* d_coset_cw,
+                                           Fp* d_scratch,
+                                           bool skip_final_transpose,
+                                           uint32_t& out_log_n1,
+                                           uint32_t& out_log_n2,
+                                           void* cuda_stream = nullptr);
+
+void cuda_rs_encode_cosets_device_fused_ext(const ExtField* d_coeffs,
+                                            size_t num_rows,
+                                            size_t active_len,
+                                            size_t k_msg,
+                                            uint32_t rate_inv,
+                                            uint32_t coset_start,
+                                            uint32_t coset_count,
+                                            ExtField* d_coset_cw,
+                                            ExtField* d_scratch,
+                                            bool skip_final_transpose,
+                                            uint32_t& out_log_n1,
+                                            uint32_t& out_log_n2,
+                                            void* cuda_stream = nullptr);
 }  // namespace cuda
 #endif
 
