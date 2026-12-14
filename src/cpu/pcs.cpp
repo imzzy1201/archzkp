@@ -658,16 +658,41 @@ struct DenseMatrixTerm {
 };
 
 // Internal auxiliary Merkle tree over (num_rows) ExtField rows of length k_msg (encoded to n_code = rate_inv * k_msg).
+// Wave-2 RSS-free design: never stores O(n_code) column salts, skips caching huge codewords, and optionally keeps
+// the binary Merkle heap and/or polynomial coefficients GPU-resident until Step 4 openings.
 struct AuxExtTree {
     uint32_t tree_tag = 0;
     uint32_t num_rows = 0;
     uint64_t k_msg = 0;
     uint64_t n_code = 0;
     uint32_t rate_inv = 8;
+    bool has_b1 = false;
+    uint64_t n_zk_code = 0;
+    Seed256 prf_seed{};
     Digest256 root{};
-    std::vector<ExtField> codeword;  // num_rows * n_code (row-major)
-    std::vector<Salt128> salts;      // n_code
-    std::vector<Digest256> tree_nodes;  // 2 * n_code
+    std::vector<ExtField> codeword;     // num_rows * n_code (cached only for tiny trees <= 4M elems or CPU fallback)
+    std::vector<ExtField> coeffs;       // fallback coefficients when codeword omitted and gpu_coeffs is null
+    std::vector<ExtField> b1_cw;        // periodic B_1 codeword (length n_zk_code) when has_b1
+    std::vector<Digest256> tree_nodes;  // 2 * n_code (empty when gpu_tree_nodes != nullptr)
+#if defined(ARCHZKP_CUDA_ENABLED)
+    std::shared_ptr<void> gpu_tree_nodes;
+    std::shared_ptr<void> gpu_coeffs;
+#endif
+
+    void release() noexcept {
+        codeword.clear();
+        codeword.shrink_to_fit();
+        coeffs.clear();
+        coeffs.shrink_to_fit();
+        b1_cw.clear();
+        b1_cw.shrink_to_fit();
+        tree_nodes.clear();
+        tree_nodes.shrink_to_fit();
+#if defined(ARCHZKP_CUDA_ENABLED)
+        gpu_tree_nodes.reset();
+        gpu_coeffs.reset();
+#endif
+    }
 
     static AuxExtTree commit(uint32_t tree_tag,
                              std::span<const ExtField> coeffs_row_major,
@@ -682,32 +707,52 @@ struct AuxExtTree {
         t.k_msg = k_msg;
         t.rate_inv = rate_inv;
         t.n_code = k_msg * static_cast<uint64_t>(rate_inv);
+        t.prf_seed = prf.seed();
         ARCHZKP_CHECK(coeffs_row_major.size() == static_cast<size_t>(num_rows) * static_cast<size_t>(k_msg));
+
+#if defined(ARCHZKP_CUDA_ENABLED)
+        if (prefer_cuda && t.k_msg >= 2ULL && t.n_code >= 16ULL && is_cuda_available()) {
+            const bool cache_cw = (static_cast<uint64_t>(num_rows) * t.n_code <= (1ULL << 22));
+            if (cache_cw) {
+                t.codeword.resize(static_cast<size_t>(num_rows) * static_cast<size_t>(t.n_code));
+            }
+            cuda::GpuCommitResult gpu_res;
+            if (cuda::cuda_commit_aux_tree_ext(
+                    tree_tag, num_rows, k_msg, rate_inv, prf.seed(), coeffs_row_major, nullptr,
+                    cache_cw ? std::span<ExtField>(t.codeword) : std::span<ExtField>{},
+                    /*allow_gpu_resident_tree=*/true, gpu_res)) {
+                t.root = gpu_res.root;
+                t.tree_nodes = std::move(gpu_res.host_tree_nodes);
+                t.gpu_tree_nodes = std::move(gpu_res.gpu_tree_nodes);
+                if (!cache_cw) {
+                    t.coeffs.assign(coeffs_row_major.begin(), coeffs_row_major.end());
+                }
+                return t;
+            }
+            t.codeword.clear();
+            t.codeword.shrink_to_fit();
+        }
+#endif
 
         t.codeword.resize(static_cast<size_t>(num_rows) * static_cast<size_t>(t.n_code));
         rs_encode_rows_ext_vram_safe(coeffs_row_major, num_rows, static_cast<size_t>(k_msg), rate_inv,
                                      t.codeword, prefer_cuda);
 
-        t.salts.resize(static_cast<size_t>(t.n_code));
-#if defined(ARCHZKP_CUDA_ENABLED)
-        if (prefer_cuda && t.n_code >= 4096ULL && is_cuda_available() &&
-            cuda::cuda_query_free_vram_bytes() >= (512ULL << 20)) {
-            cuda::cuda_fill_column_salts(prf.seed(), tree_tag, 0ULL, t.salts);
-        } else
-#endif
-        {
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (t.n_code >= 1024)
-#endif
-            for (int64_t col = 0; col < static_cast<int64_t>(t.n_code); ++col) {
-                t.salts[static_cast<size_t>(col)] = prf.derive_column_salt(tree_tag, static_cast<uint64_t>(col));
-            }
-        }
-
         std::vector<Digest256> leaves(static_cast<size_t>(t.n_code));
 #if defined(ARCHZKP_CUDA_ENABLED)
         if (prefer_cuda && t.n_code >= 256 && is_cuda_available() && can_use_cuda_aux_leaf_hash(num_rows, t.n_code)) {
-            cuda::cuda_hash_aux_tree_leaves_ext(tree_tag, num_rows, t.n_code, t.codeword, t.salts, leaves);
+            std::vector<Salt128> salts(static_cast<size_t>(t.n_code));
+            if (t.n_code >= 4096ULL && cuda::cuda_query_free_vram_bytes() >= (512ULL << 20)) {
+                cuda::cuda_fill_column_salts(prf.seed(), tree_tag, 0ULL, salts);
+            } else {
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (t.n_code >= 1024)
+#endif
+                for (int64_t col = 0; col < static_cast<int64_t>(t.n_code); ++col) {
+                    salts[static_cast<size_t>(col)] = prf.derive_column_salt(tree_tag, static_cast<uint64_t>(col));
+                }
+            }
+            cuda::cuda_hash_aux_tree_leaves_ext(tree_tag, num_rows, t.n_code, t.codeword, salts, leaves);
         } else
 #endif
         {
@@ -715,14 +760,14 @@ struct AuxExtTree {
 #pragma omp parallel for schedule(static) if (t.n_code >= 512)
 #endif
             for (int64_t col = 0; col < static_cast<int64_t>(t.n_code); ++col) {
+                const Salt128 salt = prf.derive_column_salt(tree_tag, static_cast<uint64_t>(col));
                 std::vector<ExtField> col_vals(num_rows);
                 for (uint32_t r = 0; r < num_rows; ++r) {
                     col_vals[r] = t.codeword[static_cast<size_t>(r) * static_cast<size_t>(t.n_code) +
                                              static_cast<size_t>(col)];
                 }
                 leaves[static_cast<size_t>(col)] = hash_aux_tree_leaf_ext(
-                    tree_tag, num_rows, t.n_code, static_cast<uint64_t>(col),
-                    t.salts[static_cast<size_t>(col)], col_vals);
+                    tree_tag, num_rows, t.n_code, static_cast<uint64_t>(col), salt, col_vals);
             }
         }
 
@@ -747,6 +792,38 @@ struct AuxExtTree {
         t.k_msg = k_msg;
         t.rate_inv = rate_inv;
         t.n_code = k_msg * static_cast<uint64_t>(rate_inv);
+        t.has_b1 = has_b1;
+        t.n_zk_code = has_b1 ? (k_zk * static_cast<uint64_t>(rate_inv)) : 0ULL;
+        t.prf_seed = prf.seed();
+
+        if (has_b1) {
+            t.b1_cw.resize(static_cast<size_t>(t.n_zk_code));
+            rs_encode_rows_ext_vram_safe(b1_coeffs, 1, static_cast<size_t>(k_zk), rate_inv, t.b1_cw, prefer_cuda);
+        }
+
+#if defined(ARCHZKP_CUDA_ENABLED)
+        if (prefer_cuda && t.k_msg >= 2ULL && t.n_code >= 256ULL && is_cuda_available()) {
+            const bool cache_cw = (static_cast<uint64_t>(t.num_rows) * t.n_code <= (1ULL << 22));
+            if (cache_cw) {
+                t.codeword.resize(static_cast<size_t>(t.num_rows) * static_cast<size_t>(t.n_code));
+            }
+            cuda::GpuCommitResult gpu_res;
+            if (cuda::cuda_commit_aux_b0_b1_ext(
+                    tree_tag, k_msg, k_zk, rate_inv, prf.seed(), b0_coeffs, nullptr, t.b1_cw,
+                    cache_cw ? std::span<ExtField>(t.codeword) : std::span<ExtField>{},
+                    /*allow_gpu_resident_tree=*/true, gpu_res)) {
+                t.root = gpu_res.root;
+                t.tree_nodes = std::move(gpu_res.host_tree_nodes);
+                t.gpu_tree_nodes = std::move(gpu_res.gpu_tree_nodes);
+                if (!cache_cw) {
+                    t.coeffs.assign(b0_coeffs.begin(), b0_coeffs.end());
+                }
+                return t;
+            }
+            t.codeword.clear();
+            t.codeword.shrink_to_fit();
+        }
+#endif
 
         t.codeword.resize(static_cast<size_t>(t.num_rows) * static_cast<size_t>(t.n_code));
         rs_encode_rows_ext_vram_safe(b0_coeffs, 1, static_cast<size_t>(k_msg), rate_inv,
@@ -754,32 +831,13 @@ struct AuxExtTree {
                                      prefer_cuda);
 
         if (has_b1) {
-            const uint64_t n_zk_code = k_zk * static_cast<uint64_t>(rate_inv);
-            std::vector<ExtField> b1_cw(static_cast<size_t>(n_zk_code));
-            rs_encode_rows_ext_vram_safe(b1_coeffs, 1, static_cast<size_t>(k_zk), rate_inv, b1_cw, prefer_cuda);
             ExtField* dst = t.codeword.data() + t.n_code;
-            const uint64_t mask = n_zk_code - 1ULL;
+            const uint64_t mask = t.n_zk_code - 1ULL;
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) if (t.n_code >= 2048)
 #endif
             for (int64_t col = 0; col < static_cast<int64_t>(t.n_code); ++col) {
-                dst[static_cast<size_t>(col)] = b1_cw[static_cast<size_t>(static_cast<uint64_t>(col) & mask)];
-            }
-        }
-
-        t.salts.resize(static_cast<size_t>(t.n_code));
-#if defined(ARCHZKP_CUDA_ENABLED)
-        if (prefer_cuda && t.n_code >= 4096ULL && is_cuda_available() &&
-            cuda::cuda_query_free_vram_bytes() >= (512ULL << 20)) {
-            cuda::cuda_fill_column_salts(prf.seed(), tree_tag, 0ULL, t.salts);
-        } else
-#endif
-        {
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (t.n_code >= 1024)
-#endif
-            for (int64_t col = 0; col < static_cast<int64_t>(t.n_code); ++col) {
-                t.salts[static_cast<size_t>(col)] = prf.derive_column_salt(tree_tag, static_cast<uint64_t>(col));
+                dst[static_cast<size_t>(col)] = t.b1_cw[static_cast<size_t>(static_cast<uint64_t>(col) & mask)];
             }
         }
 
@@ -787,7 +845,18 @@ struct AuxExtTree {
 #if defined(ARCHZKP_CUDA_ENABLED)
         if (prefer_cuda && t.n_code >= 256 && is_cuda_available() &&
             can_use_cuda_aux_leaf_hash(t.num_rows, t.n_code)) {
-            cuda::cuda_hash_aux_tree_leaves_ext(tree_tag, t.num_rows, t.n_code, t.codeword, t.salts, leaves);
+            std::vector<Salt128> salts(static_cast<size_t>(t.n_code));
+            if (t.n_code >= 4096ULL && cuda::cuda_query_free_vram_bytes() >= (512ULL << 20)) {
+                cuda::cuda_fill_column_salts(prf.seed(), tree_tag, 0ULL, salts);
+            } else {
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (t.n_code >= 1024)
+#endif
+                for (int64_t col = 0; col < static_cast<int64_t>(t.n_code); ++col) {
+                    salts[static_cast<size_t>(col)] = prf.derive_column_salt(tree_tag, static_cast<uint64_t>(col));
+                }
+            }
+            cuda::cuda_hash_aux_tree_leaves_ext(tree_tag, t.num_rows, t.n_code, t.codeword, salts, leaves);
         } else
 #endif
         {
@@ -795,14 +864,14 @@ struct AuxExtTree {
 #pragma omp parallel for schedule(static) if (t.n_code >= 512)
 #endif
             for (int64_t col = 0; col < static_cast<int64_t>(t.n_code); ++col) {
+                const Salt128 salt = prf.derive_column_salt(tree_tag, static_cast<uint64_t>(col));
                 ExtField col_vals[2];
                 col_vals[0] = t.codeword[static_cast<size_t>(col)];
                 if (has_b1) {
                     col_vals[1] = t.codeword[static_cast<size_t>(t.n_code) + static_cast<size_t>(col)];
                 }
                 leaves[static_cast<size_t>(col)] = hash_aux_tree_leaf_ext(
-                    tree_tag, t.num_rows, t.n_code, static_cast<uint64_t>(col),
-                    t.salts[static_cast<size_t>(col)],
+                    tree_tag, t.num_rows, t.n_code, static_cast<uint64_t>(col), salt,
                     std::span<const ExtField>(col_vals, t.num_rows));
             }
         }
@@ -815,31 +884,129 @@ struct AuxExtTree {
     void open_columns(std::span<const uint64_t> col_indices,
                       uint32_t cap_depth,
                       CapMerkleOpening& merkle_out,
-                      std::vector<ExtField>& cols_out) const {
+                      std::vector<ExtField>& cols_out,
+                      bool prefer_cuda = false) const {
         const size_t q = col_indices.size();
+        const PrfDeriver prf(prf_seed);
         std::vector<Salt128> opened_salts(q);
-        cols_out.resize(q * static_cast<size_t>(num_rows));
         for (size_t k = 0; k < q; ++k) {
             const uint64_t pos = col_indices[k];
             ARCHZKP_CHECK(pos < n_code);
-            opened_salts[k] = salts[static_cast<size_t>(pos)];
+            opened_salts[k] = prf.derive_column_salt(tree_tag, pos);
+        }
+
+#if defined(ARCHZKP_CUDA_ENABLED)
+        if (gpu_tree_nodes != nullptr) {
+            merkle_out = cuda::cuda_extract_cap_merkle_opening_from_gpu_tree(
+                gpu_tree_nodes.get(), n_code, cap_depth, col_indices, opened_salts);
+        } else
+#endif
+        {
+            merkle_out = extract_cap_merkle_opening(tree_nodes, n_code, cap_depth, col_indices, opened_salts);
+        }
+
+        cols_out.resize(q * static_cast<size_t>(num_rows));
+        if (!codeword.empty()) {
+            for (size_t k = 0; k < q; ++k) {
+                const uint64_t pos = col_indices[k];
+                for (uint32_t r = 0; r < num_rows; ++r) {
+                    cols_out[k * static_cast<size_t>(num_rows) + r] =
+                        codeword[static_cast<size_t>(r) * static_cast<size_t>(n_code) + static_cast<size_t>(pos)];
+                }
+            }
+            return;
+        }
+
+        std::vector<Fp> xs(q);
+        for (size_t k = 0; k < q; ++k) {
+            xs[k] = ntt_domain_point(n_code, col_indices[k]);
+        }
+
+        if (has_b1 && num_rows == 2U && coeffs.size() == static_cast<size_t>(k_msg)) {
+            std::vector<ExtField> b0_evals(q);
+#if defined(ARCHZKP_CUDA_ENABLED)
+            if (prefer_cuda && k_msg >= 4096ULL && is_cuda_available() &&
+                cuda::cuda_query_free_vram_bytes() >= (512ULL << 20)) {
+                cuda::cuda_open_columns_ext(Seed256{}, 0U, coeffs, 1ULL, k_msg, 0ULL, xs, b0_evals);
+            } else
+#else
+            (void)prefer_cuda;
+#endif
+            {
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (q >= 4 && k_msg >= 2048)
+#endif
+                for (int64_t k = 0; k < static_cast<int64_t>(q); ++k) {
+                    b0_evals[static_cast<size_t>(k)] = eval_univariate_ext_at_fp(coeffs, xs[static_cast<size_t>(k)]);
+                }
+            }
+            const uint64_t zk_mask = n_zk_code - 1ULL;
+            for (size_t k = 0; k < q; ++k) {
+                cols_out[2 * k] = b0_evals[k];
+                cols_out[2 * k + 1] = b1_cw[static_cast<size_t>(col_indices[k] & zk_mask)];
+            }
+            return;
+        }
+
+#if defined(ARCHZKP_CUDA_ENABLED)
+        if (gpu_coeffs != nullptr) {
+            cuda::cuda_eval_rows_ext_device(
+                static_cast<const ExtField*>(gpu_coeffs.get()), num_rows, k_msg, xs, cols_out);
+            return;
+        }
+#endif
+
+        ARCHZKP_CHECK(coeffs.size() == static_cast<size_t>(num_rows) * static_cast<size_t>(k_msg));
+#if defined(ARCHZKP_CUDA_ENABLED)
+        if (prefer_cuda && static_cast<uint64_t>(num_rows) * k_msg >= 16384ULL && is_cuda_available() &&
+            cuda::cuda_query_free_vram_bytes() >= (512ULL << 20)) {
+            cuda::cuda_open_columns_ext(Seed256{}, 0U, coeffs, num_rows, k_msg, 0ULL, xs, cols_out);
+            return;
+        }
+#endif
+        if (num_rows >= 4U) {
+#if defined(_OPENMP)
+#pragma omp parallel
+#endif
+            {
+                std::vector<ExtField> row_evals(q);
+#if defined(_OPENMP)
+#pragma omp for schedule(static)
+#endif
+                for (int64_t r = 0; r < static_cast<int64_t>(num_rows); ++r) {
+                    const auto row_sp = std::span<const ExtField>(
+                        coeffs.data() + static_cast<size_t>(r) * static_cast<size_t>(k_msg),
+                        static_cast<size_t>(k_msg));
+                    eval_univariate_ext_at_fp_batch(row_sp, xs, row_evals);
+                    for (size_t k = 0; k < q; ++k) {
+                        cols_out[k * static_cast<size_t>(num_rows) + static_cast<size_t>(r)] = row_evals[k];
+                    }
+                }
+            }
+        } else {
             for (uint32_t r = 0; r < num_rows; ++r) {
-                cols_out[k * static_cast<size_t>(num_rows) + r] =
-                    codeword[static_cast<size_t>(r) * static_cast<size_t>(n_code) + static_cast<size_t>(pos)];
+                const auto row_sp = std::span<const ExtField>(
+                    coeffs.data() + static_cast<size_t>(r) * static_cast<size_t>(k_msg),
+                    static_cast<size_t>(k_msg));
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (q >= 4 && k_msg >= 2048)
+#endif
+                for (int64_t k = 0; k < static_cast<int64_t>(q); ++k) {
+                    cols_out[static_cast<size_t>(k) * static_cast<size_t>(num_rows) + r] =
+                        eval_univariate_ext_at_fp(row_sp, xs[static_cast<size_t>(k)]);
+                }
             }
         }
-        merkle_out = extract_cap_merkle_opening(tree_nodes, n_code, cap_depth, col_indices, opened_salts);
     }
 };
 
-// Compact sparse eq table on [0..k_data): peels exact 0/1 high bits to avoid O(k_data) zero allocation
-// for small tables packed inside a wide row!
-struct SparseEqCol {
+// Compact factored eq metadata on [0..k_data): peels exact 0/1 high bits WITHOUT allocating O(k_data) eq_vals!
+struct FactoredEqColMeta {
     size_t col_offset = 0;
-    std::vector<ExtField> eq_vals;  // length = 1 << active_bits <= k_data
+    uint32_t active_bits = 0;
 };
 
-SparseEqCol build_sparse_eq_col(std::span<const ExtField> full_col_point, uint32_t log2_k_data) {
+inline FactoredEqColMeta analyze_sparse_eq_col(std::span<const ExtField> full_col_point, uint32_t log2_k_data) {
     uint32_t active_bits = log2_k_data;
     size_t col_offset = 0;
     while (active_bits > 0U) {
@@ -853,10 +1020,7 @@ SparseEqCol build_sparse_eq_col(std::span<const ExtField> full_col_point, uint32
             break;
         }
     }
-    SparseEqCol out;
-    out.col_offset = col_offset;
-    out.eq_vals = build_eq_table(full_col_point.first(active_bits));
-    return out;
+    return FactoredEqColMeta{col_offset, active_bits};
 }
 
 struct CompactClaim {
@@ -865,10 +1029,12 @@ struct CompactClaim {
 };
 
 // Deduplicated per-tree claim cache shared across Step 1 (s_t + RowMerge) and Step 2 (materialize_folded_q_col).
+// Stores ONLY O(log k_data) coordinate points per TensorGroup (zero O(k_data) eq_vals host RAM!).
 struct TreeClaimCache {
     struct TensorGroup {
         std::vector<ExtField> col_pt_data;  // length log2_k_data
-        SparseEqCol sp_eq;
+        size_t col_offset = 0;
+        uint32_t active_bits = 0;
         std::vector<ExtField> q_row_orig;   // length m_pow2
     };
     std::vector<TensorGroup> tensor_groups;
@@ -900,9 +1066,11 @@ TreeClaimCache build_tree_claim_cache(const JointMasterTree& tree,
             }
         }
         if (found == cache.tensor_groups.size()) {
+            const auto meta = analyze_sparse_eq_col(pt_data, log2_kd);
             TreeClaimCache::TensorGroup tg;
             tg.col_pt_data.assign(pt_data.begin(), pt_data.end());
-            tg.sp_eq = build_sparse_eq_col(pt_data, log2_kd);
+            tg.col_offset = meta.col_offset;
+            tg.active_bits = meta.active_bits;
             tg.q_row_orig.assign(m_pow2, ExtField::zero());
             cache.tensor_groups.push_back(std::move(tg));
         }
@@ -931,6 +1099,117 @@ TreeClaimCache build_tree_claim_cache(const JointMasterTree& tree,
         }
         cc.a_proj.assign(m_pow2, ExtField::zero());
     }
+
+    // Kronecker-factored CPU tensor row dots: O(2^(L/2)) L1-resident RAM instead of O(2^L) 805 MiB eq_vals!
+    auto compute_cpu_tensor_row_dots = [&](size_t col_offset,
+                                           std::span<const ExtField> active_pt,
+                                           std::span<ExtField> out_dots) {
+        const uint32_t abits = static_cast<uint32_t>(active_pt.size());
+        const uint32_t log_lo = std::min<uint32_t>(abits, 10U);
+        const uint32_t log_hi = abits - log_lo;
+        const size_t n_lo = size_t(1) << log_lo;
+        const size_t n_hi = size_t(1) << log_hi;
+        const auto eq_lo = build_eq_table(active_pt.first(log_lo));
+        const auto eq_hi = build_eq_table(active_pt.subspan(log_lo, log_hi));
+
+        if (!layout.is_ext) {
+            const auto dfp = tree.data_fp();
+            if (m_act >= 4) {
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (m_act * (n_hi * n_lo) >= 16384)
+#endif
+                for (int64_t r = 0; r < static_cast<int64_t>(m_act); ++r) {
+                    const Fp* row_ptr = dfp.data() + static_cast<size_t>(r) * k_data + col_offset;
+                    ExtField acc = ExtField::zero();
+                    for (size_t hi = 0; hi < n_hi; ++hi) {
+                        const ExtField inner = dot_ext_fp(eq_lo, std::span<const Fp>(row_ptr + (hi << log_lo), n_lo));
+                        acc += eq_hi[hi] * inner;
+                    }
+                    out_dots[static_cast<size_t>(r)] = acc;
+                }
+            } else {
+                for (size_t r = 0; r < m_act; ++r) {
+                    const Fp* row_ptr = dfp.data() + r * k_data + col_offset;
+                    if (n_hi >= 16) {
+                        constexpr size_t kHiBlk = 16;
+                        const size_t nb = (n_hi + kHiBlk - 1) / kHiBlk;
+                        std::vector<ExtField> parts(nb, ExtField::zero());
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static)
+#endif
+                        for (int64_t b = 0; b < static_cast<int64_t>(nb); ++b) {
+                            const size_t h0 = static_cast<size_t>(b) * kHiBlk;
+                            const size_t h1 = std::min(h0 + kHiBlk, n_hi);
+                            ExtField local = ExtField::zero();
+                            for (size_t hi = h0; hi < h1; ++hi) {
+                                local += eq_hi[hi] *
+                                         dot_ext_fp(eq_lo, std::span<const Fp>(row_ptr + (hi << log_lo), n_lo));
+                            }
+                            parts[static_cast<size_t>(b)] = local;
+                        }
+                        ExtField acc = ExtField::zero();
+                        for (const auto& p : parts) acc += p;
+                        out_dots[r] = acc;
+                    } else {
+                        ExtField acc = ExtField::zero();
+                        for (size_t hi = 0; hi < n_hi; ++hi) {
+                            acc += eq_hi[hi] * dot_ext_fp(eq_lo, std::span<const Fp>(row_ptr + (hi << log_lo), n_lo));
+                        }
+                        out_dots[r] = acc;
+                    }
+                }
+            }
+        } else {
+            const auto dext = tree.data_ext();
+            if (m_act >= 4) {
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (m_act * (n_hi * n_lo) >= 16384)
+#endif
+                for (int64_t r = 0; r < static_cast<int64_t>(m_act); ++r) {
+                    const ExtField* row_ptr = dext.data() + static_cast<size_t>(r) * k_data + col_offset;
+                    ExtField acc = ExtField::zero();
+                    for (size_t hi = 0; hi < n_hi; ++hi) {
+                        const ExtField inner =
+                            ExtField::dot_n(eq_lo, std::span<const ExtField>(row_ptr + (hi << log_lo), n_lo));
+                        acc += eq_hi[hi] * inner;
+                    }
+                    out_dots[static_cast<size_t>(r)] = acc;
+                }
+            } else {
+                for (size_t r = 0; r < m_act; ++r) {
+                    const ExtField* row_ptr = dext.data() + r * k_data + col_offset;
+                    if (n_hi >= 16) {
+                        constexpr size_t kHiBlk = 16;
+                        const size_t nb = (n_hi + kHiBlk - 1) / kHiBlk;
+                        std::vector<ExtField> parts(nb, ExtField::zero());
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static)
+#endif
+                        for (int64_t b = 0; b < static_cast<int64_t>(nb); ++b) {
+                            const size_t h0 = static_cast<size_t>(b) * kHiBlk;
+                            const size_t h1 = std::min(h0 + kHiBlk, n_hi);
+                            ExtField local = ExtField::zero();
+                            for (size_t hi = h0; hi < h1; ++hi) {
+                                local += eq_hi[hi] *
+                                         ExtField::dot_n(eq_lo, std::span<const ExtField>(row_ptr + (hi << log_lo), n_lo));
+                            }
+                            parts[static_cast<size_t>(b)] = local;
+                        }
+                        ExtField acc = ExtField::zero();
+                        for (const auto& p : parts) acc += p;
+                        out_dots[r] = acc;
+                    } else {
+                        ExtField acc = ExtField::zero();
+                        for (size_t hi = 0; hi < n_hi; ++hi) {
+                            acc += eq_hi[hi] *
+                                   ExtField::dot_n(eq_lo, std::span<const ExtField>(row_ptr + (hi << log_lo), n_lo));
+                        }
+                        out_dots[r] = acc;
+                    }
+                }
+            }
+        }
+    };
 
     auto compute_cpu_row_dots = [&](size_t col_offset,
                                     std::span<const ExtField> q_vec,
@@ -1012,31 +1291,35 @@ TreeClaimCache build_tree_claim_cache(const JointMasterTree& tree,
 #if defined(ARCHZKP_CUDA_ENABLED)
     const bool allow_gpu_dots =
         prefer_cuda && is_cuda_available() && (cuda::cuda_query_free_vram_bytes() >= (768ULL << 20));
-    std::vector<cuda::RowDotQuery> gpu_queries;
+    std::vector<cuda::TensorDotQuery> gpu_tensor_queries;
+    std::vector<cuda::RowDotQuery> gpu_dense_queries;
     if (allow_gpu_dots) {
-        gpu_queries.reserve(num_tg + num_dm);
+        gpu_tensor_queries.reserve(num_tg);
+        gpu_dense_queries.reserve(num_dm);
     }
 #else
     (void)prefer_cuda;
 #endif
 
     for (size_t g = 0; g < num_tg; ++g) {
-        const auto& sp = cache.tensor_groups[g].sp_eq;
+        const auto& tg = cache.tensor_groups[g];
+        const size_t span_len = size_t(1) << tg.active_bits;
+        const auto active_pt = std::span<const ExtField>(tg.col_pt_data).first(tg.active_bits);
         const auto out_sp = std::span<ExtField>(cache.cclaims[g].a_proj.data(), m_act);
 #if defined(ARCHZKP_CUDA_ENABLED)
-        if (allow_gpu_dots && m_act * sp.eq_vals.size() >= 65536ULL) {
-            gpu_queries.push_back(cuda::RowDotQuery{sp.col_offset, sp.eq_vals, out_sp});
+        if (allow_gpu_dots && m_act * span_len >= 65536ULL) {
+            gpu_tensor_queries.push_back(cuda::TensorDotQuery{tg.col_offset, tg.active_bits, active_pt, out_sp});
             continue;
         }
 #endif
-        compute_cpu_row_dots(sp.col_offset, sp.eq_vals, out_sp);
+        compute_cpu_tensor_row_dots(tg.col_offset, active_pt, out_sp);
     }
 
     for (size_t d = 0; d < num_dm; ++d) {
         const auto out_sp = std::span<ExtField>(cache.cclaims[num_tg + d].a_proj.data(), m_act);
 #if defined(ARCHZKP_CUDA_ENABLED)
         if (allow_gpu_dots && m_act * dense_terms[d].q_col.size() >= 65536ULL) {
-            gpu_queries.push_back(cuda::RowDotQuery{0ULL, dense_terms[d].q_col, out_sp});
+            gpu_dense_queries.push_back(cuda::RowDotQuery{0ULL, dense_terms[d].q_col, out_sp});
             continue;
         }
 #endif
@@ -1044,11 +1327,18 @@ TreeClaimCache build_tree_claim_cache(const JointMasterTree& tree,
     }
 
 #if defined(ARCHZKP_CUDA_ENABLED)
-    if (!gpu_queries.empty()) {
+    if (!gpu_tensor_queries.empty()) {
         if (!layout.is_ext) {
-            cuda::cuda_matrix_row_dots_batch_fp(tree.data_fp(), m_act, k_data, gpu_queries);
+            cuda::cuda_matrix_row_dots_tensor_batch_fp(tree.data_fp(), m_act, k_data, gpu_tensor_queries);
         } else {
-            cuda::cuda_matrix_row_dots_batch_ext(tree.data_ext(), m_act, k_data, gpu_queries);
+            cuda::cuda_matrix_row_dots_tensor_batch_ext(tree.data_ext(), m_act, k_data, gpu_tensor_queries);
+        }
+    }
+    if (!gpu_dense_queries.empty()) {
+        if (!layout.is_ext) {
+            cuda::cuda_matrix_row_dots_batch_fp(tree.data_fp(), m_act, k_data, gpu_dense_queries);
+        } else {
+            cuda::cuda_matrix_row_dots_batch_ext(tree.data_ext(), m_act, k_data, gpu_dense_queries);
         }
     }
 #endif
@@ -1057,7 +1347,7 @@ TreeClaimCache build_tree_claim_cache(const JointMasterTree& tree,
 }
 
 // Materialize full column weight vector q_col (length k_msg) on Prover from deduplicated TreeClaimCache
-// and DenseMatrixTerms given folded row weights w_row (length m_rows).
+// and DenseMatrixTerms given folded row weights w_row (length m_rows) via Kronecker factoring (zero 805 MiB eq_vals!).
 std::vector<ExtField> materialize_folded_q_col_from_cache(const JointMatrixLayout& layout,
                                                           const TreeClaimCache& cache,
                                                           std::span<const DenseMatrixTerm> dense_terms,
@@ -1070,13 +1360,25 @@ std::vector<ExtField> materialize_folded_q_col_from_cache(const JointMatrixLayou
             ExtField::dot_n(w_row, std::span<const ExtField>(tg.q_row_orig.data(), m_act));
         const ExtField eff = tree_scale * row_dot;
         if (eff.is_zero()) continue;
-        const size_t off = tg.sp_eq.col_offset;
-        const size_t len = tg.sp_eq.eq_vals.size();
+        const size_t off = tg.col_offset;
+        const uint32_t abits = tg.active_bits;
+        const uint32_t log_lo = std::min<uint32_t>(abits, 10U);
+        const uint32_t log_hi = abits - log_lo;
+        const size_t n_lo = size_t(1) << log_lo;
+        const size_t n_hi = size_t(1) << log_hi;
+        const auto active_pt = std::span<const ExtField>(tg.col_pt_data).first(abits);
+        const auto eq_lo = build_eq_table(active_pt.first(log_lo));
+        auto eq_hi = build_eq_table(active_pt.subspan(log_lo, log_hi));
+        for (auto& v : eq_hi) v *= eff;
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (len >= 16384)
+#pragma omp parallel for schedule(static) if (n_hi * n_lo >= 16384)
 #endif
-        for (int64_t c = 0; c < static_cast<int64_t>(len); ++c) {
-            q_col[off + static_cast<size_t>(c)] += eff * tg.sp_eq.eq_vals[static_cast<size_t>(c)];
+        for (int64_t hi = 0; hi < static_cast<int64_t>(n_hi); ++hi) {
+            const ExtField eh = eq_hi[static_cast<size_t>(hi)];
+            ExtField* dst = q_col.data() + off + (static_cast<size_t>(hi) << log_lo);
+            for (size_t lo = 0; lo < n_lo; ++lo) {
+                dst[lo] += eh * eq_lo[lo];
+            }
         }
     }
     for (const auto& dm : dense_terms) {
@@ -2180,7 +2482,34 @@ JointMasterTree JointMasterTree::commit_fp(const JointMatrixLayout& layout,
                                      tree.periodic_mask_cw_, prefer_cuda);
     }
 
-    // Derive column salts (GPU BLAKE2b when available!)
+    // Cache full coeffs_fp_ ONLY for small/medium trees (<= 16M elems)
+    const bool cache_coeffs = (static_cast<uint64_t>(m_rows) * static_cast<uint64_t>(k_msg) <= kMaxCachedCoeffsElems);
+    if (cache_coeffs) {
+        tree.coeffs_fp_.resize(m_rows * k_msg);
+    }
+    const bool cache_cw = (static_cast<uint64_t>(m_rows) * static_cast<uint64_t>(n_code) <= kMaxCachedCodewordElems);
+    if (cache_cw) {
+        tree.codeword_fp_.resize(m_rows * n_code);
+    }
+
+    // Wave-2 100% in-VRAM zero-bounce GPU commit fast path (zero host salts/chunk_coeffs/chunk_cw/leaves bounce!)
+#if defined(ARCHZKP_CUDA_ENABLED)
+    if (prefer_cuda && n_code >= 256 && k_msg >= 2 && is_cuda_available()) {
+        cuda::GpuCommitResult gpu_res;
+        if (cuda::cuda_commit_master_tree_fp(
+                layout, prf_seed, tree.data_fp_, tree.periodic_mask_cw_,
+                cache_coeffs ? std::span<Fp>(tree.coeffs_fp_) : std::span<Fp>{},
+                cache_cw ? std::span<Fp>(tree.codeword_fp_) : std::span<Fp>{},
+                /*allow_gpu_resident_tree=*/true, gpu_res)) {
+            tree.root_ = gpu_res.root;
+            tree.tree_nodes_ = std::move(gpu_res.host_tree_nodes);
+            tree.gpu_tree_nodes_ = std::move(gpu_res.gpu_tree_nodes);
+            return tree;
+        }
+    }
+#endif
+
+    // Derive column salts (CPU / fallback path)
     std::vector<Salt128> salts(n_code);
 #if defined(ARCHZKP_CUDA_ENABLED)
     if (prefer_cuda && n_code >= 4096 && is_cuda_available() &&
@@ -2195,16 +2524,6 @@ JointMasterTree JointMasterTree::commit_fp(const JointMatrixLayout& layout,
         for (int64_t col = 0; col < static_cast<int64_t>(n_code); ++col) {
             salts[static_cast<size_t>(col)] = prf.derive_column_salt(layout.tree_id, static_cast<uint64_t>(col));
         }
-    }
-
-    // Cache full coeffs_fp_ ONLY for small/medium trees (<= 16M elems)
-    const bool cache_coeffs = (static_cast<uint64_t>(m_rows) * static_cast<uint64_t>(k_msg) <= kMaxCachedCoeffsElems);
-    if (cache_coeffs) {
-        tree.coeffs_fp_.resize(m_rows * k_msg);
-    }
-    const bool cache_cw = (static_cast<uint64_t>(m_rows) * static_cast<uint64_t>(n_code) <= kMaxCachedCodewordElems);
-    if (cache_cw) {
-        tree.codeword_fp_.resize(m_rows * n_code);
     }
 
     // Row-chunked streaming RS-encode + per-column BLAKE2b hashing (<= 1 GiB transient chunk buffer!)
@@ -2404,6 +2723,32 @@ JointMasterTree JointMasterTree::commit_ext(const JointMatrixLayout& layout,
                                      tree.periodic_mask_cw_, prefer_cuda);
     }
 
+    const bool cache_coeffs = (static_cast<uint64_t>(m_rows) * static_cast<uint64_t>(k_msg) * 3ULL <= kMaxCachedCoeffsElems);
+    if (cache_coeffs) {
+        tree.coeffs_ext_.resize(m_rows * k_msg);
+    }
+    const bool cache_cw = (static_cast<uint64_t>(m_rows) * static_cast<uint64_t>(n_code) * 3ULL <= kMaxCachedCodewordElems);
+    if (cache_cw) {
+        tree.codeword_ext_.resize(m_rows * n_code);
+    }
+
+    // Wave-2 100% in-VRAM zero-bounce GPU commit fast path
+#if defined(ARCHZKP_CUDA_ENABLED)
+    if (prefer_cuda && n_code >= 256 && k_msg >= 2 && is_cuda_available()) {
+        cuda::GpuCommitResult gpu_res;
+        if (cuda::cuda_commit_master_tree_ext(
+                layout, prf_seed, tree.data_ext_, tree.periodic_mask_cw_,
+                cache_coeffs ? std::span<ExtField>(tree.coeffs_ext_) : std::span<ExtField>{},
+                cache_cw ? std::span<ExtField>(tree.codeword_ext_) : std::span<ExtField>{},
+                /*allow_gpu_resident_tree=*/true, gpu_res)) {
+            tree.root_ = gpu_res.root;
+            tree.tree_nodes_ = std::move(gpu_res.host_tree_nodes);
+            tree.gpu_tree_nodes_ = std::move(gpu_res.gpu_tree_nodes);
+            return tree;
+        }
+    }
+#endif
+
     std::vector<Salt128> salts(n_code);
 #if defined(ARCHZKP_CUDA_ENABLED)
     if (prefer_cuda && n_code >= 4096 && is_cuda_available() &&
@@ -2418,15 +2763,6 @@ JointMasterTree JointMasterTree::commit_ext(const JointMatrixLayout& layout,
         for (int64_t col = 0; col < static_cast<int64_t>(n_code); ++col) {
             salts[static_cast<size_t>(col)] = prf.derive_column_salt(layout.tree_id, static_cast<uint64_t>(col));
         }
-    }
-
-    const bool cache_coeffs = (static_cast<uint64_t>(m_rows) * static_cast<uint64_t>(k_msg) * 3ULL <= kMaxCachedCoeffsElems);
-    if (cache_coeffs) {
-        tree.coeffs_ext_.resize(m_rows * k_msg);
-    }
-    const bool cache_cw = (static_cast<uint64_t>(m_rows) * static_cast<uint64_t>(n_code) * 3ULL <= kMaxCachedCodewordElems);
-    if (cache_cw) {
-        tree.codeword_ext_.resize(m_rows * n_code);
     }
 
     const auto chunks = compute_stream_chunks(layout.m_rows, layout.n_code, /*is_ext=*/true, layout.has_periodic_mask);
@@ -2565,6 +2901,12 @@ JointMasterTree JointMasterTree::commit_ext(const JointMatrixLayout& layout,
 }
 
 std::vector<Digest256> JointMasterTree::cap_layer(uint32_t requested_cap_depth) const {
+#if defined(ARCHZKP_CUDA_ENABLED)
+    if (gpu_tree_nodes_ != nullptr) {
+        return cuda::cuda_extract_cap_layer_from_gpu_tree(
+            gpu_tree_nodes_.get(), layout_.n_code, requested_cap_depth);
+    }
+#endif
     const uint32_t h = CapMerkleOpening::effective_cap_depth(layout_.tree_depth, requested_cap_depth);
     const size_t cap_start = size_t(1) << h;
     return std::vector<Digest256>(tree_nodes_.begin() + static_cast<ptrdiff_t>(cap_start),
@@ -2639,7 +2981,15 @@ void JointMasterTree::open_columns(std::span<const uint64_t> col_indices,
         ARCHZKP_CHECK(col_indices[k] < layout_.n_code);
         salts[k] = prf.derive_column_salt(layout_.tree_id, col_indices[k]);
     }
-    merkle_out = extract_cap_merkle_opening(tree_nodes_, layout_.n_code, requested_cap_depth, col_indices, salts);
+#if defined(ARCHZKP_CUDA_ENABLED)
+    if (gpu_tree_nodes_ != nullptr) {
+        merkle_out = cuda::cuda_extract_cap_merkle_opening_from_gpu_tree(
+            gpu_tree_nodes_.get(), layout_.n_code, requested_cap_depth, col_indices, salts);
+    } else
+#endif
+    {
+        merkle_out = extract_cap_merkle_opening(tree_nodes_, layout_.n_code, requested_cap_depth, col_indices, salts);
+    }
 
     fp_cols_out.clear();
     ext_cols_out.clear();
@@ -3507,27 +3857,17 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
     std::vector<ExtField> b1_poly;
     std::vector<AuxExtTree> b0_trees(num_trees);
     std::vector<std::vector<ExtField>> q_col_trees(num_trees);
+#if defined(ARCHZKP_CUDA_ENABLED)
+    std::vector<cuda::CudaCodeSwitchWorkspace> cs_ws(num_trees);
+#endif
 
     proof.tau_init = ExtField::zero();
     for (size_t t = 0; t < num_trees; ++t) {
         const auto& lay = trees_[t]->layout();
         const size_t k_msg = static_cast<size_t>(lay.k_msg);
-        b0_polys[t].resize(k_msg);
+        const size_t m_act = static_cast<size_t>(lay.m_rows);
         const uint32_t b0_stream = 0x10000000U | static_cast<uint32_t>(t);
-#if defined(ARCHZKP_CUDA_ENABLED)
-        if (prefer_cuda_ && k_msg >= 4096 && is_cuda_available() &&
-            cuda::cuda_query_free_vram_bytes() >= (512ULL << 20)) {
-            cuda::cuda_fill_ext_stream_blinders(hedged_session_seed, b0_stream, 0ULL, b0_polys[t]);
-        } else
-#endif
-        {
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (k_msg >= 512)
-#endif
-            for (int64_t i = 0; i < static_cast<int64_t>(k_msg); ++i) {
-                b0_polys[t][static_cast<size_t>(i)] = sess_prf.derive_ext_blinder(b0_stream, static_cast<uint64_t>(i));
-            }
-        }
+        const uint32_t b0_tree_tag = 0x20000000U | static_cast<uint32_t>(t);
 
         std::span<const ExtField> b1_span;
         if (lay.has_periodic_mask) {
@@ -3550,7 +3890,78 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
             b1_span = b1_poly;
         }
 
-        const uint32_t b0_tree_tag = 0x20000000U | static_cast<uint32_t>(t);
+#if defined(ARCHZKP_CUDA_ENABLED)
+        if (prefer_cuda_ && lay.k_msg >= 2048ULL && is_cuda_available()) {
+            std::vector<ExtField> b1_cw;
+            if (lay.has_periodic_mask) {
+                b1_cw.resize(static_cast<size_t>(lay.n_zk_code));
+                rs_encode_rows_ext_vram_safe(b1_poly, 1, k_zk, lay.rate_inv, b1_cw, true);
+            }
+            std::vector<cuda::FoldedTensorTerm> ft_terms;
+            ft_terms.reserve(tree_caches[t].tensor_groups.size());
+            for (const auto& tg : tree_caches[t].tensor_groups) {
+                const ExtField row_dot =
+                    ExtField::dot_n(rm_outcomes[t].w_row, std::span<const ExtField>(tg.q_row_orig.data(), m_act));
+                const ExtField eff = tree_scales[t] * row_dot;
+                if (!eff.is_zero()) {
+                    ft_terms.push_back(cuda::FoldedTensorTerm{
+                        tg.col_offset, tg.active_bits,
+                        std::span<const ExtField>(tg.col_pt_data).first(tg.active_bits), eff});
+                }
+            }
+            std::vector<std::pair<ExtField, std::span<const ExtField>>> fd_terms;
+            fd_terms.reserve(tree_denses[t].size());
+            for (const auto& dm : tree_denses[t]) {
+                const ExtField row_dot = ExtField::dot_n(rm_outcomes[t].w_row, dm.q_row);
+                const ExtField eff = tree_scales[t] * dm.scale * row_dot;
+                if (!eff.is_zero()) {
+                    fd_terms.emplace_back(eff, std::span<const ExtField>(dm.q_col));
+                }
+            }
+            cuda::GpuCommitResult b0_res;
+            ExtField b0_dot_q = ExtField::zero();
+            if (cs_ws[t].init_tree_b0_and_q(
+                    lay, hedged_session_seed, b0_stream, b0_tree_tag, b1_cw,
+                    ft_terms, fd_terms, /*allow_gpu_resident_tree=*/true, b0_res, b0_dot_q)) {
+                auto& bt = b0_trees[t];
+                bt.tree_tag = b0_tree_tag;
+                bt.num_rows = lay.has_periodic_mask ? 2U : 1U;
+                bt.k_msg = lay.k_msg;
+                bt.rate_inv = lay.rate_inv;
+                bt.n_code = lay.n_code;
+                bt.has_b1 = lay.has_periodic_mask;
+                bt.n_zk_code = lay.has_periodic_mask ? lay.n_zk_code : 0ULL;
+                bt.prf_seed = hedged_session_seed;
+                bt.root = b0_res.root;
+                bt.b1_cw = std::move(b1_cw);
+                bt.tree_nodes = std::move(b0_res.host_tree_nodes);
+                bt.gpu_tree_nodes = std::move(b0_res.gpu_tree_nodes);
+                proof.tree_proofs[t].b0_root = bt.root;
+                tr.absorb_digest("pcs/t" + std::to_string(t) + "/b0_root", bt.root);
+                tree_caches[t].tensor_groups.clear();
+                tree_caches[t].tensor_groups.shrink_to_fit();
+                proof.tau_init += b0_dot_q;
+                continue;
+            }
+        }
+#endif
+
+        b0_polys[t].resize(k_msg);
+#if defined(ARCHZKP_CUDA_ENABLED)
+        if (prefer_cuda_ && k_msg >= 4096 && is_cuda_available() &&
+            cuda::cuda_query_free_vram_bytes() >= (512ULL << 20)) {
+            cuda::cuda_fill_ext_stream_blinders(hedged_session_seed, b0_stream, 0ULL, b0_polys[t]);
+        } else
+#endif
+        {
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (k_msg >= 512)
+#endif
+            for (int64_t i = 0; i < static_cast<int64_t>(k_msg); ++i) {
+                b0_polys[t][static_cast<size_t>(i)] = sess_prf.derive_ext_blinder(b0_stream, static_cast<uint64_t>(i));
+            }
+        }
+
         b0_trees[t] = AuxExtTree::commit_b0_b1(
             b0_tree_tag, b0_polys[t], b1_span, lay.k_msg, lay.k_zk, lay.rate_inv, sess_prf, prefer_cuda_);
         proof.tree_proofs[t].b0_root = b0_trees[t].root;
@@ -3587,34 +3998,145 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
     for (size_t t = 0; t < num_trees; ++t) {
         const auto& lay = trees_[t]->layout();
         auto& tp = proof.tree_proofs[t];
-
-        // Form u^(0) = B_{0, t} + lambda_init * (w_R^T * A_t)
-        const auto row_comb = trees_[t]->combine_rows(rm_outcomes[t].w_row, prefer_cuda_);
-        std::vector<ExtField> u_cur(static_cast<size_t>(lay.k_msg));
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (u_cur.size() >= 16384)
-#endif
-        for (int64_t i = 0; i < static_cast<int64_t>(u_cur.size()); ++i) {
-            const size_t ui = static_cast<size_t>(i);
-            u_cur[ui] = b0_polys[t][ui] + lambda_init * row_comb[ui];
-        }
-        std::vector<ExtField> q_cur = std::move(q_col_trees[t]);
-
-        ExtField v_cur = ExtField::dot_n(u_cur, q_cur);
-        if (tp.has_explicit_v0) {
-            tp.v0_claim = v_cur;
-            v0_sum_prev += v_cur;
-            tr.absorb_ext("pcs/t" + std::to_string(t) + "/v0_claim", v_cur);
-        } else {
-            const ExtField v_expected = proof.tau_init + lambda_init * tg_final - m_blind_dot_mc - v0_sum_prev;
-            ARCHZKP_CHECK(v_cur == v_expected);
-        }
-
         const auto sched = compute_code_switch_schedule(lay.k_msg, regime_);
         tp.rounds.resize(sched.size());
         fold_trees[t].resize(sched.size());
 
-        for (size_t r = 0; r < sched.size(); ++r) {
+        std::vector<ExtField> u_cur;
+        std::vector<ExtField> q_cur;
+        ExtField v_cur = ExtField::zero();
+        size_t cpu_start_round = 0;
+        bool resumed_from_gpu = false;
+
+#if defined(ARCHZKP_CUDA_ENABLED)
+        if (cs_ws[t].active()) {
+            if (!lay.is_ext) {
+                v_cur = cs_ws[t].form_u0_fp(
+                    trees_[t]->prf_seed(), lay.tree_id, trees_[t]->data_fp(),
+                    lay.m_rows, lay.k_data, lay.b_tail, rm_outcomes[t].w_row, lambda_init);
+            } else {
+                v_cur = cs_ws[t].form_u0_ext(
+                    trees_[t]->prf_seed(), lay.tree_id, trees_[t]->data_ext(),
+                    lay.m_rows, lay.k_data, lay.b_tail, rm_outcomes[t].w_row, lambda_init);
+            }
+            if (tp.has_explicit_v0) {
+                tp.v0_claim = v_cur;
+                v0_sum_prev += v_cur;
+                tr.absorb_ext("pcs/t" + std::to_string(t) + "/v0_claim", v_cur);
+            } else {
+                const ExtField v_expected = proof.tau_init + lambda_init * tg_final - m_blind_dot_mc - v0_sum_prev;
+                ARCHZKP_CHECK(v_cur == v_expected);
+            }
+
+            for (size_t r = 0; r < sched.size(); ++r) {
+                const uint32_t F = sched[r].fold_factor;
+                const uint32_t logF = log2_exact_u64(F);
+                const uint64_t k_next = sched[r].k_next;
+                auto& rp = tp.rounds[r];
+                rp.fold_factor = F;
+                rp.log2_fold = logF;
+                rp.k_next = k_next;
+                rp.n_next = sched[r].n_next;
+
+                const uint32_t br_stream = 0x30000000U | (static_cast<uint32_t>(t) << 8) | static_cast<uint32_t>(r);
+                const uint32_t fold_tree_tag = 0x50000000U | (static_cast<uint32_t>(t) << 8) | static_cast<uint32_t>(r);
+                cuda::GpuCommitResult fold_res;
+                std::shared_ptr<void> gpu_fold_coeffs;
+                std::vector<ExtField> host_fold_coeffs;
+                const bool ok = cs_ws[t].begin_fold_round(
+                    F, k_next, lay.rate_inv, hedged_session_seed, br_stream, fold_tree_tag,
+                    /*allow_gpu_resident_tree=*/true, fold_res, gpu_fold_coeffs, host_fold_coeffs);
+                if (!ok) {
+                    // Graceful mid-session host fallback if VRAM tightened between Step 2 and Step 3:
+                    // download current (u_cur, q_cur) from GPU, release fold buffers (keeping d_b0_
+                    // intact for Step 4 column openings), and resume on CPU from round r.
+                    const uint64_t k_cur = static_cast<uint64_t>(F) * k_next;
+                    cs_ws[t].extract_base(k_cur, u_cur, q_cur);
+                    cs_ws[t].release_fold_buffers();
+                    cpu_start_round = r;
+                    resumed_from_gpu = true;
+                    break;
+                }
+
+                auto& ft = fold_trees[t][r];
+                ft.tree_tag = fold_tree_tag;
+                ft.num_rows = F + 1U;
+                ft.k_msg = k_next;
+                ft.rate_inv = lay.rate_inv;
+                ft.n_code = sched[r].n_next;
+                ft.prf_seed = hedged_session_seed;
+                ft.root = fold_res.root;
+                ft.tree_nodes = std::move(fold_res.host_tree_nodes);
+                ft.gpu_tree_nodes = std::move(fold_res.gpu_tree_nodes);
+                ft.gpu_coeffs = std::move(gpu_fold_coeffs);
+                ft.coeffs = std::move(host_fold_coeffs);
+
+                rp.root = ft.root;
+                const std::string rpref = "pcs/t" + std::to_string(t) + "/cs" + std::to_string(r);
+                tr.absorb_digest(rpref + "/root", rp.root);
+
+                rp.fold_sc_evals.resize(logF);
+                ExtField cur_sc = v_cur;
+                uint32_t cur_rows = F;
+                for (uint32_t b = 0; b < logF; ++b) {
+                    ExtField h0 = ExtField::zero(), h1 = ExtField::zero(), h2 = ExtField::zero();
+                    cs_ws[t].fold_sc_evals(cur_rows, k_next, h0, h1, h2);
+                    ARCHZKP_CHECK(h0 + h1 == cur_sc);
+                    rp.fold_sc_evals[b] = {h0, h2};
+                    tr.absorb_ext(rpref + "/sc" + std::to_string(b) + "_h0", h0);
+                    tr.absorb_ext(rpref + "/sc" + std::to_string(b) + "_h2", h2);
+                    const ExtField gb = tr.squeeze_ext(rpref + "/sc" + std::to_string(b) + "_g");
+                    cur_sc = eval_quad_012(h0, cur_sc - h0, h2, gb);
+                    cs_ws[t].fold_sc_step(cur_rows, k_next, gb);
+                    cur_rows >>= 1U;
+                }
+
+                rp.tau_r = cs_ws[t].compute_tau_r(F, k_next);
+                tr.absorb_ext(rpref + "/tau_r", rp.tau_r);
+                const ExtField lam_r = squeeze_ext_nonzero(tr, rpref + "/lam_r");
+                cs_ws[t].finish_fold_round(F, k_next, lam_r);
+                v_cur = rp.tau_r + lam_r * cur_sc;
+            }
+
+            if (!resumed_from_gpu) {
+                const uint64_t k_base = sched.empty() ? lay.k_msg : sched.back().k_next;
+                std::vector<ExtField> q_base;
+                cs_ws[t].extract_base(k_base, tp.base_poly, q_base);
+                ARCHZKP_CHECK(ExtField::dot_n(tp.base_poly, q_base) == v_cur);
+                tr.absorb_ext_vec("pcs/t" + std::to_string(t) + "/base_poly", tp.base_poly);
+                cs_ws[t].release_fold_buffers();
+                continue;
+            }
+        }
+#endif
+
+        if (!resumed_from_gpu) {
+            // Form u^(0) = B_{0, t} + lambda_init * (w_R^T * A_t)
+            const auto row_comb = trees_[t]->combine_rows(rm_outcomes[t].w_row, prefer_cuda_);
+            u_cur.resize(static_cast<size_t>(lay.k_msg));
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (u_cur.size() >= 16384)
+#endif
+            for (int64_t i = 0; i < static_cast<int64_t>(u_cur.size()); ++i) {
+                const size_t ui = static_cast<size_t>(i);
+                u_cur[ui] = b0_polys[t][ui] + lambda_init * row_comb[ui];
+            }
+            b0_polys[t].clear();
+            b0_polys[t].shrink_to_fit();
+            q_cur = std::move(q_col_trees[t]);
+
+            v_cur = ExtField::dot_n(u_cur, q_cur);
+            if (tp.has_explicit_v0) {
+                tp.v0_claim = v_cur;
+                v0_sum_prev += v_cur;
+                tr.absorb_ext("pcs/t" + std::to_string(t) + "/v0_claim", v_cur);
+            } else {
+                const ExtField v_expected = proof.tau_init + lambda_init * tg_final - m_blind_dot_mc - v0_sum_prev;
+                ARCHZKP_CHECK(v_cur == v_expected);
+            }
+        }
+
+        for (size_t r = cpu_start_round; r < sched.size(); ++r) {
             const uint32_t F = sched[r].fold_factor;
             const uint32_t logF = log2_exact_u64(F);
             const size_t k_next = static_cast<size_t>(sched[r].k_next);
@@ -3812,18 +4334,49 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
                                 tp.master_opened_fp, tp.master_opened_ext, tp.master_opened_periodic,
                                 prefer_cuda_ ? 1 : 0);
 
-        std::vector<ExtField> b0_all_cols;
-        b0_trees[t].open_columns(col0, regime_.cap_depth, tp.b0_merkle, b0_all_cols);
-        tp.b0_opened.resize(regime_.q_pcs);
-        if (lay.has_periodic_mask) {
-            tp.b1_opened.resize(regime_.q_pcs);
+#if defined(ARCHZKP_CUDA_ENABLED)
+        if (cs_ws[t].active()) {
+            const auto& bt = b0_trees[t];
+            std::vector<Salt128> opened_salts(regime_.q_pcs);
+            std::vector<Fp> xs(regime_.q_pcs);
             for (uint32_t k = 0; k < regime_.q_pcs; ++k) {
-                tp.b0_opened[k] = b0_all_cols[2 * k];
-                tp.b1_opened[k] = b0_all_cols[2 * k + 1];
+                opened_salts[k] = sess_prf.derive_column_salt(bt.tree_tag, col0[k]);
+                xs[k] = ntt_domain_point(lay.n_code, col0[k]);
             }
-        } else {
-            tp.b0_opened = std::move(b0_all_cols);
+            if (bt.gpu_tree_nodes != nullptr) {
+                tp.b0_merkle = cuda::cuda_extract_cap_merkle_opening_from_gpu_tree(
+                    bt.gpu_tree_nodes.get(), lay.n_code, regime_.cap_depth, col0, opened_salts);
+            } else {
+                tp.b0_merkle = extract_cap_merkle_opening(
+                    bt.tree_nodes, lay.n_code, regime_.cap_depth, col0, opened_salts);
+            }
+            tp.b0_opened.resize(regime_.q_pcs);
+            cs_ws[t].open_b0_columns(xs, tp.b0_opened);
+            if (lay.has_periodic_mask) {
+                tp.b1_opened.resize(regime_.q_pcs);
+                const uint64_t zk_mask = lay.n_zk_code - 1ULL;
+                for (uint32_t k = 0; k < regime_.q_pcs; ++k) {
+                    tp.b1_opened[k] = bt.b1_cw[static_cast<size_t>(col0[k] & zk_mask)];
+                }
+            }
+            cs_ws[t].release_all();
+        } else
+#endif
+        {
+            std::vector<ExtField> b0_all_cols;
+            b0_trees[t].open_columns(col0, regime_.cap_depth, tp.b0_merkle, b0_all_cols, prefer_cuda_);
+            tp.b0_opened.resize(regime_.q_pcs);
+            if (lay.has_periodic_mask) {
+                tp.b1_opened.resize(regime_.q_pcs);
+                for (uint32_t k = 0; k < regime_.q_pcs; ++k) {
+                    tp.b0_opened[k] = b0_all_cols[2 * k];
+                    tp.b1_opened[k] = b0_all_cols[2 * k + 1];
+                }
+            } else {
+                tp.b0_opened = std::move(b0_all_cols);
+            }
         }
+        b0_trees[t].release();
 
         for (size_t r = 0; r < sched.size(); ++r) {
             const uint64_t n_next = sched[r].n_next;
@@ -3831,7 +4384,9 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
             for (uint32_t k = 0; k < regime_.q_pcs; ++k) {
                 col_r[k] = col0[k] & (n_next - 1ULL);
             }
-            fold_trees[t][r].open_columns(col_r, regime_.cap_depth, tp.rounds[r].merkle, tp.rounds[r].opened_cols);
+            fold_trees[t][r].open_columns(
+                col_r, regime_.cap_depth, tp.rounds[r].merkle, tp.rounds[r].opened_cols, prefer_cuda_);
+            fold_trees[t][r].release();
         }
     }
 

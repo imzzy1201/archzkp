@@ -3,11 +3,14 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -15,11 +18,46 @@
 #include <malloc.h>
 #endif
 
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
+
 #if defined(_OPENMP)
 #include <omp.h>
 #endif
 
 namespace archzkp {
+
+#if defined(ARCHZKP_CUDA_ENABLED)
+namespace cuda {
+void pools_host_parallel_memcpy(void* dst, const void* src, size_t bytes) noexcept {
+    if (bytes == 0ULL) return;
+#if defined(_OPENMP)
+    if (bytes >= (512ULL << 10)) {
+        auto* d = static_cast<uint8_t*>(dst);
+        const auto* s = static_cast<const uint8_t*>(src);
+        const int nt = omp_get_max_threads();
+        if (nt > 1) {
+#pragma omp parallel num_threads(nt)
+            {
+                const int tid = omp_get_thread_num();
+                const int n = omp_get_num_threads();
+                const size_t lo = ((bytes * static_cast<size_t>(tid)) / static_cast<size_t>(n)) & ~63ULL;
+                const size_t hi = (tid + 1 == n)
+                                      ? bytes
+                                      : (((bytes * static_cast<size_t>(tid + 1)) / static_cast<size_t>(n)) & ~63ULL);
+                if (hi > lo) {
+                    std::memcpy(d + lo, s + lo, hi - lo);
+                }
+            }
+            return;
+        }
+    }
+#endif
+    std::memcpy(dst, src, bytes);
+}
+}  // namespace cuda
+#endif
 
 // ============================================================================
 // 1. FlatSlicePlacement & FlatPackPlan
@@ -121,6 +159,102 @@ inline void trim_host_heap() noexcept {
     (void)malloc_trim(0);
 #endif
 }
+
+// Demand-zeroed buffer backed by anonymous mmap + MADV_HUGEPAGE (>= 2 MiB on Linux) or calloc.
+// Eliminates multi-second eager zero-fills, reduces TLB/page-fault overhead 512x, and keeps
+// untouched power-of-2 padded chunk tails on the kernel zero page (0 physical RSS!).
+template <typename T>
+class ZeroInitBuf {
+public:
+    static_assert(std::is_trivially_copyable_v<T>, "ZeroInitBuf requires trivially copyable type");
+
+    ZeroInitBuf() = default;
+    explicit ZeroInitBuf(size_t count) { reset(count); }
+    ZeroInitBuf(const ZeroInitBuf&) = delete;
+    ZeroInitBuf& operator=(const ZeroInitBuf&) = delete;
+    ZeroInitBuf(ZeroInitBuf&& o) noexcept
+        : ptr_(o.ptr_), count_(o.count_), bytes_(o.bytes_), used_mmap_(o.used_mmap_) {
+        o.ptr_ = nullptr;
+        o.count_ = 0ULL;
+        o.bytes_ = 0ULL;
+        o.used_mmap_ = false;
+    }
+    ZeroInitBuf& operator=(ZeroInitBuf&& o) noexcept {
+        if (this != &o) {
+            release();
+            ptr_ = o.ptr_;
+            count_ = o.count_;
+            bytes_ = o.bytes_;
+            used_mmap_ = o.used_mmap_;
+            o.ptr_ = nullptr;
+            o.count_ = 0ULL;
+            o.bytes_ = 0ULL;
+            o.used_mmap_ = false;
+        }
+        return *this;
+    }
+    ~ZeroInitBuf() { release(); }
+
+    void reset(size_t count) {
+        release();
+        if (count == 0ULL) return;
+        const size_t bytes = count * sizeof(T);
+#if defined(__linux__)
+        if (bytes >= (2ULL << 20)) {
+            void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (p != MAP_FAILED) {
+#if defined(MADV_HUGEPAGE)
+                (void)madvise(p, bytes, MADV_HUGEPAGE);
+#endif
+                ptr_ = static_cast<T*>(p);
+                count_ = count;
+                bytes_ = bytes;
+                used_mmap_ = true;
+                return;
+            }
+        }
+#endif
+        void* p = std::calloc(count, sizeof(T));
+        if (p == nullptr) throw std::bad_alloc();
+        ptr_ = static_cast<T*>(p);
+        count_ = count;
+        bytes_ = bytes;
+        used_mmap_ = false;
+    }
+
+    void release() noexcept {
+        if (ptr_ != nullptr) {
+#if defined(__linux__)
+            if (used_mmap_) {
+                (void)munmap(ptr_, bytes_);
+            } else {
+                std::free(ptr_);
+            }
+#else
+            std::free(ptr_);
+#endif
+            ptr_ = nullptr;
+            count_ = 0ULL;
+            bytes_ = 0ULL;
+            used_mmap_ = false;
+        }
+    }
+
+    T* data() noexcept { return ptr_; }
+    const T* data() const noexcept { return ptr_; }
+    size_t size() const noexcept { return count_; }
+    bool empty() const noexcept { return count_ == 0ULL; }
+    T& operator[](size_t i) noexcept { return ptr_[i]; }
+    const T& operator[](size_t i) const noexcept { return ptr_[i]; }
+    std::span<T> span() noexcept { return {ptr_, count_}; }
+    std::span<const T> span() const noexcept { return {ptr_, count_}; }
+
+private:
+    T* ptr_ = nullptr;
+    size_t count_ = 0ULL;
+    size_t bytes_ = 0ULL;
+    bool used_mmap_ = false;
+};
 
 template <size_t N>
 inline ExtField horner_batch_ext(const std::array<ExtField, N>& rels, ExtField eta) noexcept {
@@ -373,7 +507,7 @@ inline PcsColRef mk_virt_ref(std::string lbl,
 // 3. CPU / CUDA Folding & Witness Split Helpers
 // ============================================================================
 
-std::vector<ExtField> fold_w_packed_1axis(const StaticModelBundle& model,
+[[maybe_unused]] std::vector<ExtField> fold_w_packed_1axis(const StaticModelBundle& model,
                                           std::span<const ExtField> alpha_c,
                                           bool prefer_cuda) {
     const uint32_t R = model.tier.R_cap;
@@ -412,7 +546,7 @@ std::vector<ExtField> fold_w_packed_1axis(const StaticModelBundle& model,
     return out;
 }
 
-std::vector<ExtField> fold_w_packed_2axis(const StaticModelBundle& model,
+[[maybe_unused]] std::vector<ExtField> fold_w_packed_2axis(const StaticModelBundle& model,
                                           std::span<const ExtField> alpha_k,
                                           std::span<const ExtField> alpha_c,
                                           bool prefer_cuda) {
@@ -534,7 +668,7 @@ std::vector<ExtField> fold_i64_bc(std::span<const int64_t> src,
     return out;
 }
 
-std::vector<ExtField> fold_i32_b(std::span<const int32_t> src,
+[[maybe_unused]] std::vector<ExtField> fold_i32_b(std::span<const int32_t> src,
                                  uint32_t A,
                                  uint32_t B,
                                  uint32_t C,
@@ -657,7 +791,7 @@ std::vector<ExtField> fold_u64_b(std::span<const uint64_t> src,
     return out;
 }
 
-std::vector<ExtField> fold_ext_b(std::span<const ExtField> src,
+[[maybe_unused]] std::vector<ExtField> fold_ext_b(std::span<const ExtField> src,
                                  uint32_t A,
                                  uint32_t B,
                                  std::span<const ExtField> eq_b,
@@ -753,7 +887,7 @@ inline void clamp_int24_elem(int64_t z,
     d1 = Fp::from_raw_unchecked((d >> 16) & 0xFFFFULL);
 }
 
-void accumulate_hist_fp(std::span<const Fp> values,
+[[maybe_unused]] void accumulate_hist_fp(std::span<const Fp> values,
                         uint32_t num_bins,
                         std::span<uint64_t> counts,
                         bool prefer_cuda) {
@@ -1380,30 +1514,14 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
         out.r_tok_fp[t] = Fp::from_raw_unchecked(bus.r_tok[t]);
     }
 
-    // Allocate flat table storage for Tree 1 in parallel (largest tables first to overlap page faults)
-    std::vector<std::vector<Fp>> tables(plan.t1_total_tables);
-    {
-        std::vector<uint32_t> alloc_order(plan.t1_total_tables);
-        std::iota(alloc_order.begin(), alloc_order.end(), 0U);
-        std::sort(alloc_order.begin(), alloc_order.end(), [&](uint32_t a, uint32_t b) {
-            return plan.tree1_layout.tables[a].num_elems > plan.tree1_layout.tables[b].num_elems;
-        });
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(dynamic, 1) if (plan.t1_total_tables >= 4U)
-#endif
-        for (int64_t idx = 0; idx < static_cast<int64_t>(plan.t1_total_tables); ++idx) {
-            const uint32_t id = alloc_order[static_cast<size_t>(idx)];
-            tables[id].assign(static_cast<size_t>(plan.tree1_layout.tables[id].num_elems), Fp::zero());
-        }
-    }
+    static_assert(Fp::zero().v == 0ULL && sizeof(Fp) == sizeof(uint64_t), "Fp zero representation");
 
-    const bool use_cuda =
-#if defined(ARCHZKP_CUDA_ENABLED)
-        prefer_cuda && is_cuda_available();
-#else
-        false;
-#endif
-    (void)use_cuda;
+    // Demand-zeroed mmap (+MADV_HUGEPAGE on Linux) buffers: instant allocation, 512x fewer page faults,
+    // and untouched power-of-2 chunk tails stay on the kernel zero page (0 physical RSS!).
+    std::vector<ZeroInitBuf<Fp>> tables(plan.t1_total_tables);
+    for (uint32_t id = 0U; id < plan.t1_total_tables; ++id) {
+        tables[id].reset(static_cast<size_t>(plan.tree1_layout.tables[id].num_elems));
+    }
 
     auto u16_ptr = [&](U16SliceId sid) -> Fp* {
         const auto& pl = plan.u16_plan.slice(sid);
@@ -1426,60 +1544,80 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
         return tables[plan.t1_fn_val_base + pl.chunk_idx].data() + pl.offset;
     };
 
-    auto copy_i32_to_fp = [&](const std::vector<int32_t>& src, std::vector<Fp>& dst) {
+    auto copy_i32_to_fp = [&](const std::vector<int32_t>& src, ZeroInitBuf<Fp>& dst) {
         ARCHZKP_CHECK(src.size() == dst.size());
-#if defined(ARCHZKP_CUDA_ENABLED)
-        if (use_cuda && src.size() >= (1ULL << 20) && cuda::cuda_convert_i32_to_fp(src, dst)) {
-            return;
-        }
-#endif
+        const size_t n = src.size();
+        const int32_t* sp = src.data();
+        Fp* dp = dst.data();
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (src.size() >= 16384)
+#pragma omp parallel for schedule(static) if (n >= 16384ULL)
 #endif
-        for (int64_t i = 0; i < static_cast<int64_t>(src.size()); ++i) {
-            dst[static_cast<size_t>(i)] = Fp::from_signed(src[static_cast<size_t>(i)]);
+        for (int64_t i = 0; i < static_cast<int64_t>(n); ++i) {
+            dp[static_cast<size_t>(i)] = Fp::from_signed(sp[static_cast<size_t>(i)]);
         }
     };
-    auto copy_i64_to_fp = [&](const std::vector<int64_t>& src, std::vector<Fp>& dst) {
+    auto copy_i64_to_fp = [&](const std::vector<int64_t>& src, ZeroInitBuf<Fp>& dst) {
         ARCHZKP_CHECK(src.size() == dst.size());
-#if defined(ARCHZKP_CUDA_ENABLED)
-        if (use_cuda && src.size() >= (1ULL << 20) && cuda::cuda_convert_i64_to_fp(src, dst)) {
-            return;
-        }
-#endif
+        const size_t n = src.size();
+        const int64_t* sp = src.data();
+        Fp* dp = dst.data();
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (src.size() >= 16384)
+#pragma omp parallel for schedule(static) if (n >= 16384ULL)
 #endif
-        for (int64_t i = 0; i < static_cast<int64_t>(src.size()); ++i) {
-            dst[static_cast<size_t>(i)] = Fp::from_signed(src[static_cast<size_t>(i)]);
+        for (int64_t i = 0; i < static_cast<int64_t>(n); ++i) {
+            dp[static_cast<size_t>(i)] = Fp::from_signed(sp[static_cast<size_t>(i)]);
         }
     };
-    auto copy_u32_to_fp = [&](const std::vector<uint32_t>& src, std::vector<Fp>& dst) {
+    auto copy_u32_to_fp = [&](const std::vector<uint32_t>& src, ZeroInitBuf<Fp>& dst) {
         ARCHZKP_CHECK(src.size() == dst.size());
-#if defined(ARCHZKP_CUDA_ENABLED)
-        if (use_cuda && src.size() >= (1ULL << 20) && cuda::cuda_convert_u32_to_fp(src, dst)) {
-            return;
-        }
-#endif
+        const size_t n = src.size();
+        const uint32_t* sp = src.data();
+        Fp* dp = dst.data();
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (src.size() >= 16384)
+#pragma omp parallel for schedule(static) if (n >= 16384ULL)
 #endif
-        for (int64_t i = 0; i < static_cast<int64_t>(src.size()); ++i) {
-            dst[static_cast<size_t>(i)] = Fp::from_raw_unchecked(src[static_cast<size_t>(i)]);
+        for (int64_t i = 0; i < static_cast<int64_t>(n); ++i) {
+            dp[static_cast<size_t>(i)] = Fp::from_raw_unchecked(sp[static_cast<size_t>(i)]);
         }
     };
-    auto copy_u64_to_fp = [&](const std::vector<uint64_t>& src, std::vector<Fp>& dst) {
+    auto copy_u64_to_fp = [&](const std::vector<uint64_t>& src, ZeroInitBuf<Fp>& dst) {
         ARCHZKP_CHECK(src.size() == dst.size());
-#if defined(ARCHZKP_CUDA_ENABLED)
-        if (use_cuda && src.size() >= (1ULL << 20) && cuda::cuda_convert_u64_to_fp(src, dst)) {
-            return;
-        }
-#endif
+        const size_t n = src.size();
+        const uint64_t* sp = src.data();
+        Fp* dp = dst.data();
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (src.size() >= 16384)
+#pragma omp parallel for schedule(static) if (n >= 16384ULL)
 #endif
-        for (int64_t i = 0; i < static_cast<int64_t>(src.size()); ++i) {
-            dst[static_cast<size_t>(i)] = Fp(src[static_cast<size_t>(i)]);
+        for (int64_t i = 0; i < static_cast<int64_t>(n); ++i) {
+            dp[static_cast<size_t>(i)] = Fp(sp[static_cast<size_t>(i)]);
+        }
+    };
+
+    // Fused range/LUT histograms accumulated directly in-register during witness generation!
+    // Eliminates the separate 13.1 GiB histogram re-read & PCIe H2D upload pass completely.
+    std::vector<uint64_t> hist_u16(T_U16_SIZE, 0ULL);
+    std::vector<uint64_t> hist_u12(T_U12_SIZE, 0ULL);
+    std::vector<uint64_t> hist_u8(256U, 0ULL);
+    std::vector<uint64_t> hist_fn(T_FN_TOTAL_SIZE, 0ULL);
+
+    // Account for untouched zero-padded power-of-2 tails of every packed chunk.
+    for (size_t c = 0; c < plan.u16_plan.num_chunks(); ++c) {
+        hist_u16[0] += plan.u16_plan.chunk_lens[c] - plan.u16_plan.chunk_used[c];
+    }
+    for (size_t c = 0; c < plan.u12_plan.num_chunks(); ++c) {
+        hist_u12[0] += plan.u12_plan.chunk_lens[c] - plan.u12_plan.chunk_used[c];
+    }
+    for (size_t c = 0; c < plan.u8_plan.num_chunks(); ++c) {
+        hist_u8[0] += plan.u8_plan.chunk_lens[c] - plan.u8_plan.chunk_used[c];
+    }
+    for (size_t c = 0; c < plan.fn_plan.num_chunks(); ++c) {
+        hist_fn[0] += plan.fn_plan.chunk_lens[c] - plan.fn_plan.chunk_used[c];
+    }
+
+    auto merge_hist = [](std::vector<uint64_t>& dst, const std::vector<uint64_t>& src, size_t dst_off = 0ULL) {
+        const size_t n = src.size();
+        for (size_t b = 0; b < n; ++b) {
+            dst[dst_off + b] += src[b];
         }
     };
 
@@ -1497,34 +1635,64 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
             tables[T1_Z_STAR_K][k] = Fp::from_signed(bus.z_star[t_pos]);
         }
         const size_t rv_tot = static_cast<size_t>(R_len) * V_pad;
+        const uint64_t pad_tail = static_cast<uint64_t>(K_pad - R_len) * V_pad;
+        hist_u16[0] += pad_tail;
+        hist_u8[0] += pad_tail;
+
         std::atomic<int> greedy_err{0};
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (rv_tot >= 16384ULL)
+#pragma omp parallel if (rv_tot >= 16384ULL)
 #endif
-        for (int64_t idx = 0; idx < static_cast<int64_t>(rv_tot); ++idx) {
-            const size_t uidx = static_cast<size_t>(idx);
-            const uint32_t k = static_cast<uint32_t>(uidx / V_pad);
-            const uint32_t v = static_cast<uint32_t>(uidx - static_cast<size_t>(k) * V_pad);
-            const size_t src_pos = static_cast<size_t>(P_len - 1U + k) * V_pad + v;
-            const int32_t zv = bus.Z_logit[src_pos];
-            out.z_logit_k_i32[uidx] = zv;
-            tables[T1_Z_LOGIT_K][uidx] = Fp::from_signed(zv);
-            const int64_t dg = bus.delta_greedy[src_pos];
-            if (dg < 0LL || dg >= (1LL << 24)) {
-                greedy_err.store(1, std::memory_order_relaxed);
-            } else {
-                const uint64_t udg = static_cast<uint64_t>(dg);
-                dg_l0_p[uidx] = Fp::from_raw_unchecked(udg & 0xFFFFULL);
-                dg_l1_p[uidx] = Fp::from_raw_unchecked((udg >> 16) & 0xFFULL);
+        {
+            std::vector<uint64_t> loc_u16(T_U16_SIZE, 0ULL);
+            std::vector<uint64_t> loc_u8(256U, 0ULL);
+            uint64_t z_u16 = 0ULL;
+            int loc_err = 0;
+#if defined(_OPENMP)
+#pragma omp for schedule(static) nowait
+#endif
+            for (int64_t idx = 0; idx < static_cast<int64_t>(rv_tot); ++idx) {
+                const size_t uidx = static_cast<size_t>(idx);
+                const uint32_t k = static_cast<uint32_t>(uidx / V_pad);
+                const uint32_t v = static_cast<uint32_t>(uidx - static_cast<size_t>(k) * V_pad);
+                const size_t src_pos = static_cast<size_t>(P_len - 1U + k) * V_pad + v;
+                const int32_t zv = bus.Z_logit[src_pos];
+                out.z_logit_k_i32[uidx] = zv;
+                tables[T1_Z_LOGIT_K][uidx] = Fp::from_signed(zv);
+                const int64_t dg = bus.delta_greedy[src_pos];
+                if (dg < 0LL || dg >= (1LL << 24)) {
+                    loc_err = 1;
+                } else {
+                    const uint64_t udg = static_cast<uint64_t>(dg);
+                    const uint64_t l0 = udg & 0xFFFFULL;
+                    const uint64_t l1 = (udg >> 16) & 0xFFULL;
+                    dg_l0_p[uidx] = Fp::from_raw_unchecked(l0);
+                    dg_l1_p[uidx] = Fp::from_raw_unchecked(l1);
+                    if (l0 == 0ULL) ++z_u16;
+                    else ++loc_u16[l0];
+                    ++loc_u8[l1];
+                }
+            }
+            if (loc_err != 0) greedy_err.store(1, std::memory_order_relaxed);
+            loc_u16[0] += z_u16;
+#if defined(_OPENMP)
+#pragma omp critical
+#endif
+            {
+                merge_hist(hist_u16, loc_u16);
+                merge_hist(hist_u8, loc_u8);
             }
         }
         ARCHZKP_CHECK(greedy_err.load(std::memory_order_relaxed) == 0);
     }
 
-    // --- Step 2: LinearPool ---
+    // --- Step 2: LinearPool (Cache-Blocked OpenMP + Fused U16/U12/U8 Histograms) ---
     copy_i32_to_fp(bus.Res_lin, tables[T1_RES_LIN]);
     {
         const size_t n = bus.Acc_lin.size();
+        const int64_t* acc_src = bus.Acc_lin.data();
+        const int64_t* z_src = bus.Z_lin.data();
+        Fp* acc_fp = tables[T1_ACC_LIN].data();
         Fp* q_ylo = u16_ptr(U16_LIN_Q_YLO);
         Fp* q_yhi = u8_ptr(U8_LIN_Q_YHI);
         Fp* q_r = u12_ptr(U12_LIN_Q_R);
@@ -1532,56 +1700,87 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
         Fp* q_d0 = u16_ptr(U16_LIN_Q_D0);
         Fp* q_d1 = u16_ptr(U16_LIN_Q_D1);
         Fp* q_d2 = u16_ptr(U16_LIN_Q_D2);
-        bool did_gpu_srs = false;
-#if defined(ARCHZKP_CUDA_ENABLED)
-        if (use_cuda && n >= 65536ULL) {
-            did_gpu_srs = cuda::cuda_lin_srs12_and_fp_witness(
-                bus.Acc_lin, tables[T1_ACC_LIN],
-                std::span<Fp>(q_ylo, n), std::span<Fp>(q_yhi, n), std::span<Fp>(q_r, n),
-                std::span<Fp>(q_s, n), std::span<Fp>(q_d0, n), std::span<Fp>(q_d1, n),
-                std::span<Fp>(q_d2, n));
-        }
-#endif
-        if (!did_gpu_srs) {
-            Fp* acc_fp = tables[T1_ACC_LIN].data();
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (n >= 16384)
-#endif
-            for (int64_t i = 0; i < static_cast<int64_t>(n); ++i) {
-                const size_t ui = static_cast<size_t>(i);
-                const int64_t acc = bus.Acc_lin[ui];
-                acc_fp[ui] = Fp::from_signed(acc);
-                sat_round_shift12_elem(acc, q_ylo[ui], q_yhi[ui], q_r[ui],
-                                       q_s[ui], q_d0[ui], q_d1[ui], q_d2[ui]);
-            }
-        }
-
         Fp* y_lo = u16_ptr(U16_LIN_Y_LO);
         Fp* y_hi = u8_ptr(U8_LIN_Y_HI);
         Fp* y_s = tables[T1_LIN_Y_S].data();
         Fp* y_d0 = u16_ptr(U16_LIN_Y_D0);
         Fp* y_d1 = u16_ptr(U16_LIN_Y_D1);
-        bool did_gpu_clp = false;
-#if defined(ARCHZKP_CUDA_ENABLED)
-        if (use_cuda && n >= 65536ULL) {
-            did_gpu_clp = cuda::cuda_clamp_int24_witness(
-                bus.Z_lin,
-                std::span<Fp>(y_lo, n), std::span<Fp>(y_hi, n), std::span<Fp>(y_s, n),
-                std::span<Fp>(y_d0, n), std::span<Fp>(y_d1, n));
-        }
-#endif
-        if (!did_gpu_clp) {
+
+        constexpr size_t kBlk = 256ULL;
+        const size_t n_blks = (n + kBlk - 1ULL) / kBlk;
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (n >= 16384)
+#pragma omp parallel if (n >= 16384ULL)
 #endif
-            for (int64_t i = 0; i < static_cast<int64_t>(n); ++i) {
-                const size_t ui = static_cast<size_t>(i);
-                clamp_int24_elem(bus.Z_lin[ui], y_lo[ui], y_hi[ui], y_s[ui], y_d0[ui], y_d1[ui]);
+        {
+            std::vector<uint64_t> loc_u16(T_U16_SIZE, 0ULL);
+            std::vector<uint64_t> loc_u12(T_U12_SIZE, 0ULL);
+            std::vector<uint64_t> loc_u8(256U, 0ULL);
+            uint64_t z_u16 = 0ULL;
+            Fp b_afp[kBlk], b_qylo[kBlk], b_qyhi[kBlk], b_qr[kBlk], b_qs[kBlk];
+            Fp b_qd0[kBlk], b_qd1[kBlk], b_qd2[kBlk];
+            Fp b_ylo[kBlk], b_yhi[kBlk], b_ys[kBlk], b_yd0[kBlk], b_yd1[kBlk];
+
+#if defined(_OPENMP)
+#pragma omp for schedule(static) nowait
+#endif
+            for (int64_t bi = 0; bi < static_cast<int64_t>(n_blks); ++bi) {
+                const size_t base = static_cast<size_t>(bi) * kBlk;
+                const size_t cnt = std::min<size_t>(kBlk, n - base);
+                for (size_t j = 0; j < cnt; ++j) {
+                    const size_t ui = base + j;
+                    const int64_t acc = acc_src[ui];
+                    b_afp[j] = Fp::from_signed(acc);
+                    sat_round_shift12_elem(acc, b_qylo[j], b_qyhi[j], b_qr[j],
+                                           b_qs[j], b_qd0[j], b_qd1[j], b_qd2[j]);
+                    ++loc_u16[b_qylo[j].v];
+                    ++loc_u8[b_qyhi[j].v];
+                    ++loc_u12[b_qr[j].v];
+                    if ((b_qd0[j].v | b_qd1[j].v | b_qd2[j].v) == 0ULL) {
+                        z_u16 += 3ULL;
+                    } else {
+                        ++loc_u16[b_qd0[j].v];
+                        ++loc_u16[b_qd1[j].v];
+                        ++loc_u16[b_qd2[j].v];
+                    }
+
+                    clamp_int24_elem(z_src[ui], b_ylo[j], b_yhi[j], b_ys[j], b_yd0[j], b_yd1[j]);
+                    ++loc_u16[b_ylo[j].v];
+                    ++loc_u8[b_yhi[j].v];
+                    if ((b_yd0[j].v | b_yd1[j].v) == 0ULL) {
+                        z_u16 += 2ULL;
+                    } else {
+                        ++loc_u16[b_yd0[j].v];
+                        ++loc_u16[b_yd1[j].v];
+                    }
+                }
+                const size_t bytes = cnt * sizeof(Fp);
+                std::memcpy(acc_fp + base, b_afp, bytes);
+                std::memcpy(q_ylo + base, b_qylo, bytes);
+                std::memcpy(q_yhi + base, b_qyhi, bytes);
+                std::memcpy(q_r + base, b_qr, bytes);
+                std::memcpy(q_s + base, b_qs, bytes);
+                std::memcpy(q_d0 + base, b_qd0, bytes);
+                std::memcpy(q_d1 + base, b_qd1, bytes);
+                std::memcpy(q_d2 + base, b_qd2, bytes);
+                std::memcpy(y_lo + base, b_ylo, bytes);
+                std::memcpy(y_hi + base, b_yhi, bytes);
+                std::memcpy(y_s + base, b_ys, bytes);
+                std::memcpy(y_d0 + base, b_yd0, bytes);
+                std::memcpy(y_d1 + base, b_yd1, bytes);
+            }
+            loc_u16[0] += z_u16;
+#if defined(_OPENMP)
+#pragma omp critical
+#endif
+            {
+                merge_hist(hist_u16, loc_u16);
+                merge_hist(hist_u12, loc_u12);
+                merge_hist(hist_u8, loc_u8);
             }
         }
     }
 
-    // --- Step 3A: RMSNorm ---
+    // --- Step 3A: RMSNorm (Cache-Blocked OpenMP + Fused Histograms) ---
     copy_i32_to_fp(bus.U_norm, tables[T1_U_NORM]);
     copy_i32_to_fp(bus.U_eff, tables[T1_U_EFF]);
     copy_u64_to_fp(bus.sigma_part, tables[T1_SIGMA_PART]);
@@ -1610,44 +1809,58 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
 
         std::atomic<int> norm2_err{0};
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (g2 >= 4096ULL)
+#pragma omp parallel if (g2 >= 4096ULL)
 #endif
-        for (int64_t ii = 0; ii < static_cast<int64_t>(g2); ++ii) {
-            const size_t i = static_cast<size_t>(ii);
-            const uint64_t Sig = bus.Sigma_grp[i];
-            const uint64_t sg = bus.sigma_grp[i];
-            const uint64_t hh = bus.h_half[i];
-            const uint64_t ri = bus.r_inv[i];
-            const uint64_t rm = bus.rem_inv[i];
-            if (sg < 1ULL || sg >= kShift32) {
-                norm2_err.store(1, std::memory_order_relaxed);
-                continue;
-            }
-            const uint64_t sgm = sg - 1ULL;
-            const uint64_t rs = Sig - sg * sg;
-            const uint64_t gs = 2ULL * sg - rs;
-            if (rm >= sg || ri >= kShift32 || rs >= kShift32 || gs >= kShift32) {
-                norm2_err.store(1, std::memory_order_relaxed);
-                continue;
-            }
-            const uint64_t gi = sg - 1ULL - rm;
+        {
+            std::vector<uint64_t> loc_u16(T_U16_SIZE, 0ULL);
+            int loc_err = 0;
+#if defined(_OPENMP)
+#pragma omp for schedule(static) nowait
+#endif
+            for (int64_t ii = 0; ii < static_cast<int64_t>(g2); ++ii) {
+                const size_t i = static_cast<size_t>(ii);
+                const uint64_t Sig = bus.Sigma_grp[i];
+                const uint64_t sg = bus.sigma_grp[i];
+                const uint64_t hh = bus.h_half[i];
+                const uint64_t ri = bus.r_inv[i];
+                const uint64_t rm = bus.rem_inv[i];
+                if (sg < 1ULL || sg >= kShift32) {
+                    loc_err = 1;
+                    continue;
+                }
+                const uint64_t sgm = sg - 1ULL;
+                const uint64_t rs = Sig - sg * sg;
+                const uint64_t gs = 2ULL * sg - rs;
+                if (rm >= sg || ri >= kShift32 || rs >= kShift32 || gs >= kShift32) {
+                    loc_err = 1;
+                    continue;
+                }
+                const uint64_t gi = sg - 1ULL - rm;
 
-            sg0[i] = Fp::from_raw_unchecked(sg & 0xFFFFULL);
-            sg1[i] = Fp::from_raw_unchecked((sg >> 16) & 0xFFFFULL);
-            sgm0[i] = Fp::from_raw_unchecked(sgm & 0xFFFFULL);
-            sgm1[i] = Fp::from_raw_unchecked((sgm >> 16) & 0xFFFFULL);
-            rs0[i] = Fp::from_raw_unchecked(rs & 0xFFFFULL);
-            rs1[i] = Fp::from_raw_unchecked((rs >> 16) & 0xFFFFULL);
-            gs0[i] = Fp::from_raw_unchecked(gs & 0xFFFFULL);
-            gs1[i] = Fp::from_raw_unchecked((gs >> 16) & 0xFFFFULL);
-            hh0[i] = Fp::from_raw_unchecked(hh & 0xFFFFULL);
-            hh1[i] = Fp::from_raw_unchecked((hh >> 16) & 0xFFFFULL);
-            ri0[i] = Fp::from_raw_unchecked(ri & 0xFFFFULL);
-            ri1[i] = Fp::from_raw_unchecked((ri >> 16) & 0xFFFFULL);
-            rm0[i] = Fp::from_raw_unchecked(rm & 0xFFFFULL);
-            rm1[i] = Fp::from_raw_unchecked((rm >> 16) & 0xFFFFULL);
-            gi0[i] = Fp::from_raw_unchecked(gi & 0xFFFFULL);
-            gi1[i] = Fp::from_raw_unchecked((gi >> 16) & 0xFFFFULL);
+                auto put16 = [&](Fp* p0, Fp* p1, uint64_t v) {
+                    const uint64_t l0 = v & 0xFFFFULL;
+                    const uint64_t l1 = (v >> 16) & 0xFFFFULL;
+                    p0[i] = Fp::from_raw_unchecked(l0);
+                    p1[i] = Fp::from_raw_unchecked(l1);
+                    ++loc_u16[l0];
+                    ++loc_u16[l1];
+                };
+                put16(sg0, sg1, sg);
+                put16(sgm0, sgm1, sgm);
+                put16(rs0, rs1, rs);
+                put16(gs0, gs1, gs);
+                put16(hh0, hh1, hh);
+                put16(ri0, ri1, ri);
+                put16(rm0, rm1, rm);
+                put16(gi0, gi1, gi);
+            }
+            if (loc_err != 0) norm2_err.store(1, std::memory_order_relaxed);
+#if defined(_OPENMP)
+#pragma omp critical
+#endif
+            {
+                merge_hist(hist_u16, loc_u16);
+            }
         }
         ARCHZKP_CHECK(norm2_err.load(std::memory_order_relaxed) == 0);
 
@@ -1666,72 +1879,99 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
         Fp* yn_d0 = u16_ptr(U16_NORM_YN_D0);
         Fp* yn_d1 = u16_ptr(U16_NORM_YN_D1);
 
-        const size_t n3 = static_cast<size_t>(tier.B_norm) * T * D;
-        bool did_gpu_norm3 = false;
-#if defined(ARCHZKP_CUDA_ENABLED)
-        if (use_cuda && n3 >= 65536ULL) {
-            const cuda::NormSlot3OutSpans nout{
-                {nm_ylo, n3}, {nm_yhi, n3}, {nm_r, n3}, {nm_s, n3}, {nm_d0, n3}, {nm_d1, n3}, {nm_d2, n3},
-                {yn_ylo, n3}, {yn_yhi, n3}, {yn_r, n3}, {yn_s, n3}, {yn_d0, n3}, {yn_d1, n3},
-            };
-            did_gpu_norm3 = cuda::cuda_norm_slot3_witness(
-                tier.B_norm, T, D, bus.U_eff, bus.r_slot, bus.N_mid, model.gamma, nout);
-        }
-#endif
-        if (!did_gpu_norm3) {
-            std::atomic<int> norm3_err{0};
+        std::atomic<int> norm3_err{0};
+        constexpr size_t kBlk = 256ULL;
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (tier.B_norm >= 32U)
+#pragma omp parallel if (tier.B_norm >= 16U)
+#endif
+        {
+            std::vector<uint64_t> loc_u16(T_U16_SIZE, 0ULL);
+            std::vector<uint64_t> loc_u12(T_U12_SIZE, 0ULL);
+            std::vector<uint64_t> loc_u8(256U, 0ULL);
+            uint64_t z_u16 = 0ULL;
+            int loc_err = 0;
+            Fp b0[kBlk], b1[kBlk], b2[kBlk], b3[kBlk], b4[kBlk], b5[kBlk], b6[kBlk];
+            Fp b7[kBlk], b8[kBlk], b9[kBlk], b10[kBlk], b11[kBlk], b12[kBlk];
+
+#if defined(_OPENMP)
+#pragma omp for schedule(static) nowait
 #endif
             for (int64_t u_i = 0; u_i < static_cast<int64_t>(tier.B_norm); ++u_i) {
                 const uint32_t u = static_cast<uint32_t>(u_i);
                 const int32_t* gam = model.gamma.data() + static_cast<size_t>(u) * D;
                 for (uint32_t t = 0; t < T; ++t) {
                     const int64_t rsl = static_cast<int64_t>(bus.r_slot[static_cast<size_t>(u) * T + t]);
-                    const size_t base = (static_cast<size_t>(u) * T + t) * D;
-                    for (uint32_t c = 0; c < D; ++c) {
-                        const size_t idx = base + c;
-                        const int64_t acc_nm = static_cast<int64_t>(bus.U_eff[idx]) * rsl;
-                        sat_round_shift12_elem(acc_nm, nm_ylo[idx], nm_yhi[idx], nm_r[idx],
-                                               nm_s[idx], nm_d0[idx], nm_d1[idx], nm_d2[idx]);
+                    const size_t row_base = (static_cast<size_t>(u) * T + t) * D;
+                    for (uint32_t c0 = 0; c0 < D; c0 += static_cast<uint32_t>(kBlk)) {
+                        const uint32_t cnt = std::min<uint32_t>(static_cast<uint32_t>(kBlk), D - c0);
+                        const size_t base = row_base + c0;
+                        for (uint32_t j = 0; j < cnt; ++j) {
+                            const size_t idx = base + j;
+                            const int64_t acc_nm = static_cast<int64_t>(bus.U_eff[idx]) * rsl;
+                            sat_round_shift12_elem(acc_nm, b0[j], b1[j], b2[j], b3[j], b4[j], b5[j], b6[j]);
+                            ++loc_u16[b0[j].v];
+                            ++loc_u8[b1[j].v];
+                            ++loc_u12[b2[j].v];
+                            if ((b4[j].v | b5[j].v | b6[j].v) == 0ULL) {
+                                z_u16 += 3ULL;
+                            } else {
+                                ++loc_u16[b4[j].v];
+                                ++loc_u16[b5[j].v];
+                                ++loc_u16[b6[j].v];
+                            }
 
-                        const int64_t acc_yn = static_cast<int64_t>(bus.N_mid[idx]) * static_cast<int64_t>(gam[c]);
-                        Fp yn_d2_dummy;
-                        sat_round_shift12_elem(acc_yn, yn_ylo[idx], yn_yhi[idx], yn_r[idx],
-                                               yn_s[idx], yn_d0[idx], yn_d1[idx], yn_d2_dummy);
-                        if (!yn_d2_dummy.is_zero()) {
-                            norm3_err.store(1, std::memory_order_relaxed);
+                            const int64_t acc_yn =
+                                static_cast<int64_t>(bus.N_mid[idx]) * static_cast<int64_t>(gam[c0 + j]);
+                            Fp yn_d2_dummy;
+                            sat_round_shift12_elem(acc_yn, b7[j], b8[j], b9[j], b10[j], b11[j], b12[j], yn_d2_dummy);
+                            if (!yn_d2_dummy.is_zero()) loc_err = 1;
+                            ++loc_u16[b7[j].v];
+                            ++loc_u8[b8[j].v];
+                            ++loc_u12[b9[j].v];
+                            if ((b11[j].v | b12[j].v) == 0ULL) {
+                                z_u16 += 2ULL;
+                            } else {
+                                ++loc_u16[b11[j].v];
+                                ++loc_u16[b12[j].v];
+                            }
                         }
+                        const size_t bytes = static_cast<size_t>(cnt) * sizeof(Fp);
+                        std::memcpy(nm_ylo + base, b0, bytes);
+                        std::memcpy(nm_yhi + base, b1, bytes);
+                        std::memcpy(nm_r + base, b2, bytes);
+                        std::memcpy(nm_s + base, b3, bytes);
+                        std::memcpy(nm_d0 + base, b4, bytes);
+                        std::memcpy(nm_d1 + base, b5, bytes);
+                        std::memcpy(nm_d2 + base, b6, bytes);
+                        std::memcpy(yn_ylo + base, b7, bytes);
+                        std::memcpy(yn_yhi + base, b8, bytes);
+                        std::memcpy(yn_r + base, b9, bytes);
+                        std::memcpy(yn_s + base, b10, bytes);
+                        std::memcpy(yn_d0 + base, b11, bytes);
+                        std::memcpy(yn_d1 + base, b12, bytes);
                     }
                 }
             }
-            ARCHZKP_CHECK(norm3_err.load(std::memory_order_relaxed) == 0);
+            if (loc_err != 0) norm3_err.store(1, std::memory_order_relaxed);
+            loc_u16[0] += z_u16;
+#if defined(_OPENMP)
+#pragma omp critical
+#endif
+            {
+                merge_hist(hist_u16, loc_u16);
+                merge_hist(hist_u12, loc_u12);
+                merge_hist(hist_u8, loc_u8);
+            }
         }
+        ARCHZKP_CHECK(norm3_err.load(std::memory_order_relaxed) == 0);
     }
 
-    // --- Step 3B: RoPE (LSB-Parity Optimization #11) ---
+    // --- Step 3B: RoPE (LSB-Parity Optimization #11 + Fused Histograms) ---
     copy_i32_to_fp(bus.U_rope, tables[T1_U_ROPE]);
     {
         Fp* yr_lo = u16_ptr(U16_ROPE_Y_LO);
         Fp* yr_hi = u8_ptr(U8_ROPE_Y_HI);
         const size_t r3 = static_cast<size_t>(tier.B_rope) * T * D;
-        bool did_gpu_ry = false;
-#if defined(ARCHZKP_CUDA_ENABLED)
-        if (use_cuda && r3 >= 65536ULL) {
-            did_gpu_ry = cuda::cuda_rope_y_split_witness(bus.Y_rope, {yr_lo, r3}, {yr_hi, r3});
-        }
-#endif
-        if (!did_gpu_ry) {
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (r3 >= 16384)
-#endif
-            for (int64_t i = 0; i < static_cast<int64_t>(r3); ++i) {
-                const uint64_t y_u24 =
-                    static_cast<uint64_t>(static_cast<int64_t>(bus.Y_rope[static_cast<size_t>(i)]) + INT24_MAX + 1LL);
-                yr_lo[i] = Fp::from_raw_unchecked(y_u24 & 0xFFFFULL);
-                yr_hi[i] = Fp::from_raw_unchecked((y_u24 >> 16) & 0xFFULL);
-            }
-        }
 
         Fp* qrot_lo = u16_ptr(U16_ROPE_QROT_LO);
         Fp* qrot_hi = u8_ptr(U8_ROPE_QROT_HI);
@@ -1756,27 +1996,42 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
         Fp* sin_idx = fn_idx_ptr(FN_ROPE_SIN);
         Fp* sin_val = fn_val_ptr(FN_ROPE_SIN);
 
-        const size_t rh = static_cast<size_t>(tier.B_rope) * T * Dh;
-        bool did_gpu_rh = false;
-#if defined(ARCHZKP_CUDA_ENABLED)
-        if (use_cuda && rh >= 32768ULL) {
-            const cuda::RopeHalfOutSpans rout{
-                {qrot_lo, rh}, {qrot_hi, rh}, {phi_p, rh}, {lo_p, rh},
-                {cr_lo, rh}, {cr_hi, rh}, {sr_lo, rh}, {sr_hi, rh},
-                {r_crot, rh}, {r_srot, rh},
-                {ye_s, rh}, {ye_d0, rh}, {ye_d1, rh}, {r_ye, rh},
-                {yo_s, rh}, {yo_d0, rh}, {yo_d1, rh}, {r_yo, rh},
-                {cos_idx, rh}, {cos_val, rh}, {sin_idx, rh}, {sin_val, rh},
-            };
-            did_gpu_rh = cuda::cuda_rope_half_witness(
-                tier.B_rope, T, D, bus.U_rope, model.rope_amp, bus.q_rot, bus.phi_rot, bus.lo_rot,
-                bus.c_raw, bus.s_raw, bus.c_rot, bus.s_rot, rout);
-        }
-#endif
-        if (!did_gpu_rh) {
-            std::atomic<int> rope_err{0};
+        std::atomic<int> rope_err{0};
+        constexpr size_t kBlk = 128ULL;
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (tier.B_rope >= 16U)
+#pragma omp parallel if (r3 >= 16384ULL)
+#endif
+        {
+            std::vector<uint64_t> loc_u16(T_U16_SIZE, 0ULL);
+            std::vector<uint64_t> loc_u12(T_U12_SIZE, 0ULL);
+            std::vector<uint64_t> loc_u8(256U, 0ULL);
+            std::vector<uint64_t> loc_cos(T_FN_COS_SIZE, 0ULL);
+            std::vector<uint64_t> loc_sin(T_FN_SIN_SIZE, 0ULL);
+            uint64_t z_u16 = 0ULL;
+            int loc_err = 0;
+
+#if defined(_OPENMP)
+#pragma omp for schedule(static) nowait
+#endif
+            for (int64_t i = 0; i < static_cast<int64_t>(r3); ++i) {
+                const uint64_t y_u24 =
+                    static_cast<uint64_t>(static_cast<int64_t>(bus.Y_rope[static_cast<size_t>(i)]) + INT24_MAX + 1LL);
+                const uint64_t lo = y_u24 & 0xFFFFULL;
+                const uint64_t hi = (y_u24 >> 16) & 0xFFULL;
+                yr_lo[i] = Fp::from_raw_unchecked(lo);
+                yr_hi[i] = Fp::from_raw_unchecked(hi);
+                ++loc_u16[lo];
+                ++loc_u8[hi];
+            }
+
+            Fp o_qlo[kBlk], o_qhi[kBlk], o_phi[kBlk], o_lo[kBlk];
+            Fp o_crlo[kBlk], o_crhi[kBlk], o_srlo[kBlk], o_srhi[kBlk];
+            Fp o_rc[kBlk], o_rs[kBlk], o_yes[kBlk], o_yed0[kBlk], o_yed1[kBlk], o_rye[kBlk];
+            Fp o_yos[kBlk], o_yod0[kBlk], o_yod1[kBlk], o_ryo[kBlk];
+            Fp o_ci[kBlk], o_cv[kBlk], o_si[kBlk], o_sv[kBlk];
+
+#if defined(_OPENMP)
+#pragma omp for schedule(static) nowait
 #endif
             for (int64_t u_i = 0; u_i < static_cast<int64_t>(tier.B_rope); ++u_i) {
                 const uint32_t u = static_cast<uint32_t>(u_i);
@@ -1784,63 +2039,125 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
                 for (uint32_t t = 0; t < T; ++t) {
                     const size_t base_h = (static_cast<size_t>(u) * T + t) * Dh;
                     const size_t base_d = (static_cast<size_t>(u) * T + t) * D;
-                    for (uint32_t m = 0; m < Dh; ++m) {
-                        const size_t ih = base_h + m;
-                        const uint32_t qr = bus.q_rot[ih];
-                        const uint32_t pr = bus.phi_rot[ih];
-                        const uint32_t lr = bus.lo_rot[ih];
-                        if (qr >= (1U << 24)) rope_err.store(1, std::memory_order_relaxed);
-                        qrot_lo[ih] = Fp::from_raw_unchecked(qr & 0xFFFFULL);
-                        qrot_hi[ih] = Fp::from_raw_unchecked((qr >> 16) & 0xFFULL);
-                        phi_p[ih] = Fp::from_raw_unchecked(pr);
-                        lo_p[ih] = Fp::from_raw_unchecked(lr);
+                    for (uint32_t m0 = 0; m0 < Dh; m0 += static_cast<uint32_t>(kBlk)) {
+                        const uint32_t cnt = std::min<uint32_t>(static_cast<uint32_t>(kBlk), Dh - m0);
+                        for (uint32_t j = 0; j < cnt; ++j) {
+                            const uint32_t m = m0 + j;
+                            const size_t ih = base_h + m;
+                            const uint32_t qr = bus.q_rot[ih];
+                            const uint32_t pr = bus.phi_rot[ih];
+                            const uint32_t lr = bus.lo_rot[ih];
+                            if (qr >= (1U << 24) || pr >= T_FN_COS_SIZE || lr >= T_U16_SIZE) {
+                                loc_err = 1;
+                                continue;
+                            }
+                            const uint64_t qlo_v = qr & 0xFFFFULL;
+                            const uint64_t qhi_v = (qr >> 16) & 0xFFULL;
+                            o_qlo[j] = Fp::from_raw_unchecked(qlo_v);
+                            o_qhi[j] = Fp::from_raw_unchecked(qhi_v);
+                            o_phi[j] = Fp::from_raw_unchecked(pr);
+                            o_lo[j] = Fp::from_raw_unchecked(lr);
+                            ++loc_u16[qlo_v];
+                            ++loc_u8[qhi_v];
+                            ++loc_u16[pr];
+                            ++loc_u16[lr];
 
-                        cos_idx[ih] = Fp::from_raw_unchecked(T_FN_COS_OFFSET + pr);
-                        cos_val[ih] = Fp::from_signed(bus.c_raw[ih]);
-                        sin_idx[ih] = Fp::from_raw_unchecked(T_FN_SIN_OFFSET + pr);
-                        sin_val[ih] = Fp::from_signed(bus.s_raw[ih]);
+                            o_ci[j] = Fp::from_raw_unchecked(T_FN_COS_OFFSET + pr);
+                            o_cv[j] = Fp::from_signed(bus.c_raw[ih]);
+                            o_si[j] = Fp::from_raw_unchecked(T_FN_SIN_OFFSET + pr);
+                            o_sv[j] = Fp::from_signed(bus.s_raw[ih]);
+                            ++loc_cos[pr];
+                            ++loc_sin[pr];
 
-                        const int64_t acc_c = static_cast<int64_t>(bus.c_raw[ih]) * amp + Q12_HALF;
-                        const int64_t cr = acc_c >> Q12_SHIFT;
-                        const uint64_t rc = static_cast<uint64_t>(acc_c - (cr << Q12_SHIFT));
-                        if (cr != bus.c_rot[ih] || cr < -65536LL || cr > 65535LL) {
-                            rope_err.store(2, std::memory_order_relaxed);
+                            const int64_t acc_c = static_cast<int64_t>(bus.c_raw[ih]) * amp + Q12_HALF;
+                            const int64_t cr = acc_c >> Q12_SHIFT;
+                            const uint64_t rc = static_cast<uint64_t>(acc_c - (cr << Q12_SHIFT));
+                            if (cr != bus.c_rot[ih] || cr < -65536LL || cr > 65535LL) loc_err = 2;
+                            const uint64_t cr_sh = static_cast<uint64_t>(cr + 65536LL);
+                            const uint64_t crlo_v = cr_sh & 0xFFFFULL;
+                            o_crlo[j] = Fp::from_raw_unchecked(crlo_v);
+                            o_crhi[j] = Fp::from_raw_unchecked((cr_sh >> 16) & 1ULL);
+                            o_rc[j] = Fp::from_raw_unchecked(rc);
+                            ++loc_u16[crlo_v];
+                            ++loc_u12[rc];
+
+                            const int64_t acc_s = static_cast<int64_t>(bus.s_raw[ih]) * amp + Q12_HALF;
+                            const int64_t sr = acc_s >> Q12_SHIFT;
+                            const uint64_t rs = static_cast<uint64_t>(acc_s - (sr << Q12_SHIFT));
+                            if (sr != bus.s_rot[ih] || sr < -65536LL || sr > 65535LL) loc_err = 3;
+                            const uint64_t sr_sh = static_cast<uint64_t>(sr + 65536LL);
+                            const uint64_t srlo_v = sr_sh & 0xFFFFULL;
+                            o_srlo[j] = Fp::from_raw_unchecked(srlo_v);
+                            o_srhi[j] = Fp::from_raw_unchecked((sr_sh >> 16) & 1ULL);
+                            o_rs[j] = Fp::from_raw_unchecked(rs);
+                            ++loc_u16[srlo_v];
+                            ++loc_u12[rs];
+
+                            const int64_t ue = static_cast<int64_t>(bus.U_rope[base_d + 2U * m]);
+                            const int64_t uo = static_cast<int64_t>(bus.U_rope[base_d + 2U * m + 1U]);
+                            Fp dum_lo, dum_hi, dum_d2;
+                            sat_round_shift12_elem(ue * cr - uo * sr, dum_lo, dum_hi, o_rye[j],
+                                                   o_yes[j], o_yed0[j], o_yed1[j], dum_d2);
+                            if (!dum_d2.is_zero()) loc_err = 4;
+                            ++loc_u12[o_rye[j].v];
+                            if ((o_yed0[j].v | o_yed1[j].v) == 0ULL) z_u16 += 2ULL;
+                            else { ++loc_u16[o_yed0[j].v]; ++loc_u16[o_yed1[j].v]; }
+
+                            sat_round_shift12_elem(ue * sr + uo * cr, dum_lo, dum_hi, o_ryo[j],
+                                                   o_yos[j], o_yod0[j], o_yod1[j], dum_d2);
+                            if (!dum_d2.is_zero()) loc_err = 5;
+                            ++loc_u12[o_ryo[j].v];
+                            if ((o_yod0[j].v | o_yod1[j].v) == 0ULL) z_u16 += 2ULL;
+                            else { ++loc_u16[o_yod0[j].v]; ++loc_u16[o_yod1[j].v]; }
                         }
-                        const uint64_t cr_sh = static_cast<uint64_t>(cr + 65536LL);
-                        cr_lo[ih] = Fp::from_raw_unchecked(cr_sh & 0xFFFFULL);
-                        cr_hi[ih] = Fp::from_raw_unchecked((cr_sh >> 16) & 1ULL);
-                        r_crot[ih] = Fp::from_raw_unchecked(rc);
-
-                        const int64_t acc_s = static_cast<int64_t>(bus.s_raw[ih]) * amp + Q12_HALF;
-                        const int64_t sr = acc_s >> Q12_SHIFT;
-                        const uint64_t rs = static_cast<uint64_t>(acc_s - (sr << Q12_SHIFT));
-                        if (sr != bus.s_rot[ih] || sr < -65536LL || sr > 65535LL) {
-                            rope_err.store(3, std::memory_order_relaxed);
-                        }
-                        const uint64_t sr_sh = static_cast<uint64_t>(sr + 65536LL);
-                        sr_lo[ih] = Fp::from_raw_unchecked(sr_sh & 0xFFFFULL);
-                        sr_hi[ih] = Fp::from_raw_unchecked((sr_sh >> 16) & 1ULL);
-                        r_srot[ih] = Fp::from_raw_unchecked(rs);
-
-                        const int64_t ue = static_cast<int64_t>(bus.U_rope[base_d + 2U * m]);
-                        const int64_t uo = static_cast<int64_t>(bus.U_rope[base_d + 2U * m + 1U]);
-                        Fp dum_lo, dum_hi, dum_d2;
-                        sat_round_shift12_elem(ue * cr - uo * sr, dum_lo, dum_hi, r_ye[ih],
-                                               ye_s[ih], ye_d0[ih], ye_d1[ih], dum_d2);
-                        if (!dum_d2.is_zero()) rope_err.store(4, std::memory_order_relaxed);
-                        sat_round_shift12_elem(ue * sr + uo * cr, dum_lo, dum_hi, r_yo[ih],
-                                               yo_s[ih], yo_d0[ih], yo_d1[ih], dum_d2);
-                        if (!dum_d2.is_zero()) rope_err.store(5, std::memory_order_relaxed);
+                        const size_t dst_off = base_h + m0;
+                        const size_t bytes = static_cast<size_t>(cnt) * sizeof(Fp);
+                        std::memcpy(qrot_lo + dst_off, o_qlo, bytes);
+                        std::memcpy(qrot_hi + dst_off, o_qhi, bytes);
+                        std::memcpy(phi_p + dst_off, o_phi, bytes);
+                        std::memcpy(lo_p + dst_off, o_lo, bytes);
+                        std::memcpy(cr_lo + dst_off, o_crlo, bytes);
+                        std::memcpy(cr_hi + dst_off, o_crhi, bytes);
+                        std::memcpy(sr_lo + dst_off, o_srlo, bytes);
+                        std::memcpy(sr_hi + dst_off, o_srhi, bytes);
+                        std::memcpy(r_crot + dst_off, o_rc, bytes);
+                        std::memcpy(r_srot + dst_off, o_rs, bytes);
+                        std::memcpy(ye_s + dst_off, o_yes, bytes);
+                        std::memcpy(ye_d0 + dst_off, o_yed0, bytes);
+                        std::memcpy(ye_d1 + dst_off, o_yed1, bytes);
+                        std::memcpy(r_ye + dst_off, o_rye, bytes);
+                        std::memcpy(yo_s + dst_off, o_yos, bytes);
+                        std::memcpy(yo_d0 + dst_off, o_yod0, bytes);
+                        std::memcpy(yo_d1 + dst_off, o_yod1, bytes);
+                        std::memcpy(r_yo + dst_off, o_ryo, bytes);
+                        std::memcpy(cos_idx + dst_off, o_ci, bytes);
+                        std::memcpy(cos_val + dst_off, o_cv, bytes);
+                        std::memcpy(sin_idx + dst_off, o_si, bytes);
+                        std::memcpy(sin_val + dst_off, o_sv, bytes);
                     }
                 }
             }
-            ARCHZKP_CHECK(rope_err.load(std::memory_order_relaxed) == 0);
+            if (loc_err != 0) rope_err.store(loc_err, std::memory_order_relaxed);
+            loc_u16[0] += z_u16;
+#if defined(_OPENMP)
+#pragma omp critical
+#endif
+            {
+                merge_hist(hist_u16, loc_u16);
+                merge_hist(hist_u12, loc_u12);
+                merge_hist(hist_u8, loc_u8);
+                merge_hist(hist_fn, loc_cos, T_FN_COS_OFFSET);
+                merge_hist(hist_fn, loc_sin, T_FN_SIN_OFFSET);
+            }
         }
+        ARCHZKP_CHECK(rope_err.load(std::memory_order_relaxed) == 0);
     }
 
-    // --- Step 3C: SwiGLU ---
+    // --- Step 3C: SwiGLU (Cache-Blocked OpenMP + Fused Histograms) ---
     {
         const size_t n = bus.U_gate.size();
+        Fp* ug_fp = tables[T1_U_GATE].data();
+        Fp* vu_fp = tables[T1_V_UP].data();
         Fp* x_lo = u16_ptr(U16_SWI_X_LO);
         Fp* x_hi = tables[T1_SWI_X_HI].data();
         Fp* s_neg = tables[T1_SWI_S_NEG].data();
@@ -1857,66 +2174,114 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
         Fp* d1 = u16_ptr(U16_SWI_D1);
         Fp* d2 = u8_ptr(U8_SWI_D2);
 
-        bool did_gpu_swi = false;
-#if defined(ARCHZKP_CUDA_ENABLED)
-        if (use_cuda && n >= 65536ULL) {
-            const cuda::SwigluOutSpans sout{
-                tables[T1_U_GATE], tables[T1_V_UP],
-                {x_lo, n}, {x_hi, n}, {s_neg, n}, {s_pos, n}, {sd0, n}, {sd1, n},
-                {f_idx, n}, {f_val, n},
-                {y_lo, n}, {y_hi, n}, {r_p, n}, {y_s, n}, {d0, n}, {d1, n}, {d2, n},
-            };
-            did_gpu_swi = cuda::cuda_swiglu_witness(
-                bus.U_gate, bus.V_up, bus.S_silu,
-                std::span<const int32_t>(luts.t_fn_out.data() + T_FN_SILU_OFFSET, T_FN_SILU_SIZE),
-                sout);
-        }
-#endif
-        if (!did_gpu_swi) {
-            Fp* ug_fp = tables[T1_U_GATE].data();
-            Fp* vu_fp = tables[T1_V_UP].data();
-            std::atomic<int> swi_err{0};
+        std::atomic<int> swi_err{0};
+        constexpr size_t kBlk = 128ULL;
+        const size_t n_blks = (n + kBlk - 1ULL) / kBlk;
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (n >= 16384)
+#pragma omp parallel if (n >= 16384ULL)
 #endif
-            for (int64_t i = 0; i < static_cast<int64_t>(n); ++i) {
-                const size_t ui = static_cast<size_t>(i);
-                const int32_t g = bus.U_gate[ui];
-                const int32_t vu = bus.V_up[ui];
-                ug_fp[ui] = Fp::from_signed(g);
-                vu_fp[ui] = Fp::from_signed(vu);
-                uint32_t xi = 0U;
-                uint32_t sn = 0U;
-                uint32_t sp = 0U;
-                uint64_t ds = 0ULL;
-                if (g < -65536) {
-                    sn = 1U;
-                    xi = 0U;
-                    ds = static_cast<uint64_t>(-65537LL - static_cast<int64_t>(g));
-                } else if (g > 65535) {
-                    sp = 1U;
-                    xi = 131071U;
-                    ds = static_cast<uint64_t>(static_cast<int64_t>(g) - 65536LL);
-                } else {
-                    xi = static_cast<uint32_t>(g + 65536);
-                }
-                x_lo[ui] = Fp::from_raw_unchecked(xi & 0xFFFFU);
-                x_hi[ui] = Fp::from_raw_unchecked((xi >> 16) & 1U);
-                s_neg[ui] = Fp::from_raw_unchecked(sn);
-                s_pos[ui] = Fp::from_raw_unchecked(sp);
-                sd0[ui] = Fp::from_raw_unchecked(ds & 0xFFFFULL);
-                sd1[ui] = Fp::from_raw_unchecked((ds >> 16) & 0xFFFFULL);
-                f_idx[ui] = Fp::from_raw_unchecked(xi);
-                f_val[ui] = Fp::from_signed(luts.t_fn_out[T_FN_SILU_OFFSET + xi]);
+        {
+            std::vector<uint64_t> loc_u16(T_U16_SIZE, 0ULL);
+            std::vector<uint64_t> loc_u12(T_U12_SIZE, 0ULL);
+            std::vector<uint64_t> loc_u8(256U, 0ULL);
+            std::vector<uint64_t> loc_silu(T_FN_SILU_SIZE, 0ULL);
+            uint64_t z_u16 = 0ULL;
+            int loc_err = 0;
 
-                const int64_t prod = static_cast<int64_t>(bus.S_silu[ui]) * static_cast<int64_t>(vu);
-                Fp d2_fp;
-                sat_round_shift12_elem(prod, y_lo[ui], y_hi[ui], r_p[ui], y_s[ui], d0[ui], d1[ui], d2_fp);
-                if (d2_fp.v >= 256ULL) swi_err.store(1, std::memory_order_relaxed);
-                d2[ui] = d2_fp;
+            Fp o_ug[kBlk], o_vu[kBlk], o_xlo[kBlk], o_xhi[kBlk], o_sn[kBlk], o_sp[kBlk];
+            Fp o_sd0[kBlk], o_sd1[kBlk], o_fi[kBlk], o_fv[kBlk];
+            Fp o_ylo[kBlk], o_yhi[kBlk], o_rp[kBlk], o_ys[kBlk], o_d0[kBlk], o_d1[kBlk], o_d2[kBlk];
+
+#if defined(_OPENMP)
+#pragma omp for schedule(static) nowait
+#endif
+            for (int64_t bi = 0; bi < static_cast<int64_t>(n_blks); ++bi) {
+                const size_t base = static_cast<size_t>(bi) * kBlk;
+                const size_t cnt = std::min<size_t>(kBlk, n - base);
+                for (size_t j = 0; j < cnt; ++j) {
+                    const size_t ui = base + j;
+                    const int32_t g = bus.U_gate[ui];
+                    const int32_t vu = bus.V_up[ui];
+                    o_ug[j] = Fp::from_signed(g);
+                    o_vu[j] = Fp::from_signed(vu);
+                    uint32_t xi = 0U;
+                    uint32_t sn = 0U;
+                    uint32_t sp = 0U;
+                    uint64_t ds = 0ULL;
+                    if (g < -65536) {
+                        sn = 1U;
+                        xi = 0U;
+                        ds = static_cast<uint64_t>(-65537LL - static_cast<int64_t>(g));
+                    } else if (g > 65535) {
+                        sp = 1U;
+                        xi = 131071U;
+                        ds = static_cast<uint64_t>(static_cast<int64_t>(g) - 65536LL);
+                    } else {
+                        xi = static_cast<uint32_t>(g + 65536);
+                    }
+                    const uint64_t xlo_v = xi & 0xFFFFU;
+                    o_xlo[j] = Fp::from_raw_unchecked(xlo_v);
+                    o_xhi[j] = Fp::from_raw_unchecked((xi >> 16) & 1U);
+                    o_sn[j] = Fp::from_raw_unchecked(sn);
+                    o_sp[j] = Fp::from_raw_unchecked(sp);
+                    const uint64_t sd0_v = ds & 0xFFFFULL;
+                    const uint64_t sd1_v = (ds >> 16) & 0xFFFFULL;
+                    o_sd0[j] = Fp::from_raw_unchecked(sd0_v);
+                    o_sd1[j] = Fp::from_raw_unchecked(sd1_v);
+                    o_fi[j] = Fp::from_raw_unchecked(xi);
+                    o_fv[j] = Fp::from_signed(luts.t_fn_out[T_FN_SILU_OFFSET + xi]);
+                    ++loc_u16[xlo_v];
+                    if (ds == 0ULL) z_u16 += 2ULL;
+                    else { ++loc_u16[sd0_v]; ++loc_u16[sd1_v]; }
+                    ++loc_silu[xi];
+
+                    const int64_t prod = static_cast<int64_t>(bus.S_silu[ui]) * static_cast<int64_t>(vu);
+                    Fp d2_fp;
+                    sat_round_shift12_elem(prod, o_ylo[j], o_yhi[j], o_rp[j], o_ys[j], o_d0[j], o_d1[j], d2_fp);
+                    if (d2_fp.v >= 256ULL) {
+                        loc_err = 1;
+                    } else {
+                        ++loc_u8[d2_fp.v];
+                    }
+                    o_d2[j] = d2_fp;
+                    ++loc_u16[o_ylo[j].v];
+                    ++loc_u8[o_yhi[j].v];
+                    ++loc_u12[o_rp[j].v];
+                    if ((o_d0[j].v | o_d1[j].v) == 0ULL) z_u16 += 2ULL;
+                    else { ++loc_u16[o_d0[j].v]; ++loc_u16[o_d1[j].v]; }
+                }
+                const size_t bytes = cnt * sizeof(Fp);
+                std::memcpy(ug_fp + base, o_ug, bytes);
+                std::memcpy(vu_fp + base, o_vu, bytes);
+                std::memcpy(x_lo + base, o_xlo, bytes);
+                std::memcpy(x_hi + base, o_xhi, bytes);
+                std::memcpy(s_neg + base, o_sn, bytes);
+                std::memcpy(s_pos + base, o_sp, bytes);
+                std::memcpy(sd0 + base, o_sd0, bytes);
+                std::memcpy(sd1 + base, o_sd1, bytes);
+                std::memcpy(f_idx + base, o_fi, bytes);
+                std::memcpy(f_val + base, o_fv, bytes);
+                std::memcpy(y_lo + base, o_ylo, bytes);
+                std::memcpy(y_hi + base, o_yhi, bytes);
+                std::memcpy(r_p + base, o_rp, bytes);
+                std::memcpy(y_s + base, o_ys, bytes);
+                std::memcpy(d0 + base, o_d0, bytes);
+                std::memcpy(d1 + base, o_d1, bytes);
+                std::memcpy(d2 + base, o_d2, bytes);
             }
-            ARCHZKP_CHECK(swi_err.load(std::memory_order_relaxed) == 0);
+            if (loc_err != 0) swi_err.store(1, std::memory_order_relaxed);
+            loc_u16[0] += z_u16;
+#if defined(_OPENMP)
+#pragma omp critical
+#endif
+            {
+                merge_hist(hist_u16, loc_u16);
+                merge_hist(hist_u12, loc_u12);
+                merge_hist(hist_u8, loc_u8);
+                merge_hist(hist_fn, loc_silu, T_FN_SILU_OFFSET);
+            }
         }
+        ARCHZKP_CHECK(swi_err.load(std::memory_order_relaxed) == 0);
     }
 
     // --- Step 4: Folded Lower-Triangular (T^2/2) + Diagonal (T/2) AttentionPool ---
@@ -1972,226 +2337,288 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
         Fp* dpk0 = u16_ptr(U16_ATTN_DPK_L0);
         Fp* dpk1 = u8_ptr(U8_ATTN_DPK_L1);
 
-        const size_t a3 = static_cast<size_t>(tier.B_attn) * T * D;
-        const size_t atri = static_cast<size_t>(tier.B_attn) * Th * T;
-        const size_t adiag = static_cast<size_t>(tier.B_attn) * Th;
-        const size_t arow = static_cast<size_t>(tier.B_attn) * T;
-
-        bool did_gpu_af3 = false;
-        bool did_gpu_atri = false;
-        bool did_gpu_adiag = false;
-        bool did_gpu_apk = false;
-#if defined(ARCHZKP_CUDA_ENABLED)
-        if (use_cuda && a3 >= 65536ULL) {
-            const cuda::AttnFeat3OutSpans af3{
-                {qh_ylo, a3}, {qh_yhi, a3}, {qh_r, a3}, {qh_s, a3}, {qh_d0, a3}, {qh_d1, a3},
-                {oa_ylo, a3}, {oa_yhi, a3},
-                {ra0, a3}, {ra1, a3}, {ra2, a3}, {rg0, a3}, {rg1, a3}, {rg2, a3},
-            };
-            did_gpu_af3 = cuda::cuda_attn_feat3_witness(
-                tier.B_attn, T, D, bus.Q_attn, model.q_scale, bus.O_attn, bus.rem_attn, bus.Z_attn, af3);
-        }
-        if (use_cuda && atri >= 65536ULL) {
-            const cuda::AttnTriInSpans tin{
-                bus.M_win, bus.d_in, bus.d_out, bus.b_big, bus.u_idx, bus.raw_exp, bus.E_attn,
-                bus.S_qk, bus.u_diff, bus.r_qk, bus.d_big,
-            };
-            const cuda::AttnTriOutSpans tout{
-                tables[T1_ATTN_MWIN], tables[T1_ATTN_SQK], tables[T1_ATTN_UDIFF],
-                tables[T1_ATTN_BBIG], tables[T1_ATTN_E_TRI],
-                {din0, atri}, {din1, atri}, {dout0, atri}, {dout1, atri},
-                {sqk0, atri}, {sqk1, atri}, {sqk2, atri}, {rqk_p, atri},
-                {uidx_p, atri}, {exp_idx, atri}, {exp_val, atri},
-                {db0, atri}, {db1, atri}, {db2, atri},
-            };
-            did_gpu_atri = cuda::cuda_attn_tri_fold_witness(tier.B_attn, T, tin, tout);
-        }
-        if (use_cuda && adiag >= 32768ULL) {
-            const cuda::AttnDiagOutSpans dout{
-                tables[T1_ATTN_SQK_DIAG], tables[T1_ATTN_BBIG_DIAG], tables[T1_ATTN_E_DIAG],
-                {sqkd0, adiag}, {sqkd1, adiag}, {sqkd2, adiag}, {rqkd_p, adiag},
-                {uidxd_p, adiag}, {expd_idx, adiag}, {expd_val, adiag},
-                {dbd0, adiag}, {dbd1, adiag}, {dbd2, adiag},
-            };
-            did_gpu_adiag = cuda::cuda_attn_diag_witness(
-                tier.B_attn, T, bus.S_qk, bus.b_big, bus.E_attn, bus.r_qk, bus.u_idx, bus.raw_exp, bus.d_big, dout);
-        }
-        if (use_cuda && arow >= 32768ULL) {
-            did_gpu_apk = cuda::cuda_attn_peak_route_witness(
-                tier.B_attn, T, bus.j_peak,
-                tables[T1_ATTN_BPK_TRI], tables[T1_ATTN_APK], tables[T1_ATTN_BPK],
-                {dpk0, arow}, {dpk1, arow}, tables[T1_M_ATTN_PEAK]);
-        }
-#endif
-        (void)a3;
-        (void)atri;
-        (void)adiag;
-        (void)arow;
-
-        if (!did_gpu_af3 || !did_gpu_atri || !did_gpu_adiag || !did_gpu_apk) {
-            std::atomic<int> attn_err{0};
+        std::atomic<int> attn_err{0};
+        constexpr size_t kBlk = 128ULL;
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (tier.B_attn >= 8U)
+#pragma omp parallel if (tier.B_attn >= 8U)
+#endif
+        {
+            std::vector<uint64_t> loc_u16(T_U16_SIZE, 0ULL);
+            std::vector<uint64_t> loc_u12(T_U12_SIZE, 0ULL);
+            std::vector<uint64_t> loc_u8(256U, 0ULL);
+            std::vector<uint64_t> loc_exp(T_FN_EXP18_SIZE, 0ULL);
+            uint64_t z_u16 = 0ULL;
+            int loc_err = 0;
+
+            Fp b_qylo[kBlk], b_qyhi[kBlk], b_qr[kBlk], b_qs[kBlk], b_qd0[kBlk], b_qd1[kBlk];
+            Fp b_oalo[kBlk], b_oahi[kBlk], b_ra0[kBlk], b_ra1[kBlk], b_ra2[kBlk];
+            Fp b_rg0[kBlk], b_rg1[kBlk], b_rg2[kBlk];
+
+#if defined(_OPENMP)
+#pragma omp for schedule(static) nowait
 #endif
             for (int64_t h_i = 0; h_i < static_cast<int64_t>(tier.B_attn); ++h_i) {
                 const uint32_t h = static_cast<uint32_t>(h_i);
                 const int64_t qsc = static_cast<int64_t>(model.q_scale[h]);
 
                 // 3D (B_attn, T, D)
-                if (!did_gpu_af3) {
-                    for (uint32_t t = 0; t < T; ++t) {
-                        const uint64_t two_z = static_cast<uint64_t>(2LL * bus.Z_attn[static_cast<size_t>(h) * T + t]);
-                        if (two_z < 1ULL) attn_err.store(1, std::memory_order_relaxed);
-                        const size_t base = (static_cast<size_t>(h) * T + t) * D;
-                        for (uint32_t c = 0; c < D; ++c) {
-                            const size_t idx = base + c;
+                for (uint32_t t = 0; t < T; ++t) {
+                    const uint64_t two_z = static_cast<uint64_t>(2LL * bus.Z_attn[static_cast<size_t>(h) * T + t]);
+                    if (two_z < 1ULL) loc_err = 1;
+                    const size_t row_base = (static_cast<size_t>(h) * T + t) * D;
+                    for (uint32_t c0 = 0; c0 < D; c0 += static_cast<uint32_t>(kBlk)) {
+                        const uint32_t cnt = std::min<uint32_t>(static_cast<uint32_t>(kBlk), D - c0);
+                        const size_t base = row_base + c0;
+                        for (uint32_t j = 0; j < cnt; ++j) {
+                            const size_t idx = base + j;
                             Fp d2_dum;
                             sat_round_shift12_elem(static_cast<int64_t>(bus.Q_attn[idx]) * qsc,
-                                                   qh_ylo[idx], qh_yhi[idx], qh_r[idx], qh_s[idx],
-                                                   qh_d0[idx], qh_d1[idx], d2_dum);
-                            if (!d2_dum.is_zero()) attn_err.store(2, std::memory_order_relaxed);
+                                                   b_qylo[j], b_qyhi[j], b_qr[j], b_qs[j],
+                                                   b_qd0[j], b_qd1[j], d2_dum);
+                            if (!d2_dum.is_zero()) loc_err = 2;
+                            ++loc_u16[b_qylo[j].v];
+                            ++loc_u8[b_qyhi[j].v];
+                            ++loc_u12[b_qr[j].v];
+                            if ((b_qd0[j].v | b_qd1[j].v) == 0ULL) z_u16 += 2ULL;
+                            else { ++loc_u16[b_qd0[j].v]; ++loc_u16[b_qd1[j].v]; }
 
                             const uint64_t o_u24 =
                                 static_cast<uint64_t>(static_cast<int64_t>(bus.O_attn[idx]) + INT24_MAX + 1LL);
-                            oa_ylo[idx] = Fp::from_raw_unchecked(o_u24 & 0xFFFFULL);
-                            oa_yhi[idx] = Fp::from_raw_unchecked((o_u24 >> 16) & 0xFFULL);
+                            const uint64_t olo = o_u24 & 0xFFFFULL;
+                            const uint64_t ohi = (o_u24 >> 16) & 0xFFULL;
+                            b_oalo[j] = Fp::from_raw_unchecked(olo);
+                            b_oahi[j] = Fp::from_raw_unchecked(ohi);
+                            ++loc_u16[olo];
+                            ++loc_u8[ohi];
 
                             const uint64_t rem = bus.rem_attn[idx];
                             if (rem >= two_z || (two_z >> 32) >= 256ULL) {
-                                attn_err.store(3, std::memory_order_relaxed);
+                                loc_err = 3;
                                 continue;
                             }
                             const uint64_t rg = two_z - 1ULL - rem;
-                            ra0[idx] = Fp::from_raw_unchecked(rem & 0xFFFFULL);
-                            ra1[idx] = Fp::from_raw_unchecked((rem >> 16) & 0xFFFFULL);
-                            ra2[idx] = Fp::from_raw_unchecked((rem >> 32) & 0xFFULL);
-                            rg0[idx] = Fp::from_raw_unchecked(rg & 0xFFFFULL);
-                            rg1[idx] = Fp::from_raw_unchecked((rg >> 16) & 0xFFFFULL);
-                            rg2[idx] = Fp::from_raw_unchecked((rg >> 32) & 0xFFULL);
+                            const uint64_t r0v = rem & 0xFFFFULL;
+                            const uint64_t r1v = (rem >> 16) & 0xFFFFULL;
+                            const uint64_t r2v = (rem >> 32) & 0xFFULL;
+                            const uint64_t g0v = rg & 0xFFFFULL;
+                            const uint64_t g1v = (rg >> 16) & 0xFFFFULL;
+                            const uint64_t g2v = (rg >> 32) & 0xFFULL;
+                            b_ra0[j] = Fp::from_raw_unchecked(r0v);
+                            b_ra1[j] = Fp::from_raw_unchecked(r1v);
+                            b_ra2[j] = Fp::from_raw_unchecked(r2v);
+                            b_rg0[j] = Fp::from_raw_unchecked(g0v);
+                            b_rg1[j] = Fp::from_raw_unchecked(g1v);
+                            b_rg2[j] = Fp::from_raw_unchecked(g2v);
+                            ++loc_u16[r0v]; ++loc_u16[r1v]; ++loc_u8[r2v];
+                            ++loc_u16[g0v]; ++loc_u16[g1v]; ++loc_u8[g2v];
                         }
+                        const size_t bytes = static_cast<size_t>(cnt) * sizeof(Fp);
+                        std::memcpy(qh_ylo + base, b_qylo, bytes);
+                        std::memcpy(qh_yhi + base, b_qyhi, bytes);
+                        std::memcpy(qh_r + base, b_qr, bytes);
+                        std::memcpy(qh_s + base, b_qs, bytes);
+                        std::memcpy(qh_d0 + base, b_qd0, bytes);
+                        std::memcpy(qh_d1 + base, b_qd1, bytes);
+                        std::memcpy(oa_ylo + base, b_oalo, bytes);
+                        std::memcpy(oa_yhi + base, b_oahi, bytes);
+                        std::memcpy(ra0 + base, b_ra0, bytes);
+                        std::memcpy(ra1 + base, b_ra1, bytes);
+                        std::memcpy(ra2 + base, b_ra2, bytes);
+                        std::memcpy(rg0 + base, b_rg0, bytes);
+                        std::memcpy(rg1 + base, b_rg1, bytes);
+                        std::memcpy(rg2 + base, b_rg2, bytes);
                     }
                 }
 
                 // Triangle (B_attn, T/2, T)
-                if (!did_gpu_atri) {
-                    for (uint32_t a = 0; a < Th; ++a) {
-                        for (uint32_t b = 0; b < T; ++b) {
-                            const bool is_le = (b <= a);
-                            const uint32_t t_orig = is_le ? a : (T - 1U - a);
-                            const uint32_t j_orig = is_le ? b : (T - 1U - b);
-                            const size_t src_ij = (static_cast<size_t>(h) * T + t_orig) * T + j_orig;
-                            const size_t dst_ab = (static_cast<size_t>(h) * Th + a) * T + b;
+                for (uint32_t a = 0; a < Th; ++a) {
+                    for (uint32_t b = 0; b < T; ++b) {
+                        const bool is_le = (b <= a);
+                        const uint32_t t_orig = is_le ? a : (T - 1U - a);
+                        const uint32_t j_orig = is_le ? b : (T - 1U - b);
+                        const size_t src_ij = (static_cast<size_t>(h) * T + t_orig) * T + j_orig;
+                        const size_t dst_ab = (static_cast<size_t>(h) * Th + a) * T + b;
 
-                            tables[T1_ATTN_MWIN][dst_ab] = Fp::from_raw_unchecked(bus.M_win[src_ij]);
-                            tables[T1_ATTN_SQK][dst_ab] = Fp::from_signed(bus.S_qk[src_ij]);
-                            tables[T1_ATTN_UDIFF][dst_ab] = Fp::from_signed(bus.u_diff[src_ij]);
-                            tables[T1_ATTN_BBIG][dst_ab] = Fp::from_raw_unchecked(bus.b_big[src_ij]);
-                            tables[T1_ATTN_E_TRI][dst_ab] = Fp::from_raw_unchecked(bus.E_attn[src_ij]);
+                        tables[T1_ATTN_MWIN][dst_ab] = Fp::from_raw_unchecked(bus.M_win[src_ij]);
+                        tables[T1_ATTN_SQK][dst_ab] = Fp::from_signed(bus.S_qk[src_ij]);
+                        tables[T1_ATTN_UDIFF][dst_ab] = Fp::from_signed(bus.u_diff[src_ij]);
+                        tables[T1_ATTN_BBIG][dst_ab] = Fp::from_raw_unchecked(bus.b_big[src_ij]);
+                        tables[T1_ATTN_E_TRI][dst_ab] = Fp::from_raw_unchecked(bus.E_attn[src_ij]);
 
-                            const uint32_t di = bus.d_in[src_ij];
-                            const uint32_t do_ = bus.d_out[src_ij];
-                            if (di >= (1U << 24) || do_ >= (1U << 24)) attn_err.store(4, std::memory_order_relaxed);
-                            din0[dst_ab] = Fp::from_raw_unchecked(di & 0xFFFFU);
-                            din1[dst_ab] = Fp::from_raw_unchecked((di >> 16) & 0xFFU);
-                            dout0[dst_ab] = Fp::from_raw_unchecked(do_ & 0xFFFFU);
-                            dout1[dst_ab] = Fp::from_raw_unchecked((do_ >> 16) & 0xFFU);
-
-                            const int64_t sqk_sh_i = bus.S_qk[src_ij] + static_cast<int64_t>(kShift47);
-                            if (sqk_sh_i < 0LL || static_cast<uint64_t>(sqk_sh_i) >= (1ULL << 48)) {
-                                attn_err.store(5, std::memory_order_relaxed);
-                            }
-                            const uint64_t sqk_sh = static_cast<uint64_t>(sqk_sh_i);
-                            sqk0[dst_ab] = Fp::from_raw_unchecked(sqk_sh & 0xFFFFULL);
-                            sqk1[dst_ab] = Fp::from_raw_unchecked((sqk_sh >> 16) & 0xFFFFULL);
-                            sqk2[dst_ab] = Fp::from_raw_unchecked((sqk_sh >> 32) & 0xFFFFULL);
-
-                            if (bus.r_qk[src_ij] < 0LL || bus.r_qk[src_ij] >= 4096LL) {
-                                attn_err.store(6, std::memory_order_relaxed);
-                            }
-                            rqk_p[dst_ab] = Fp::from_raw_unchecked(static_cast<uint64_t>(bus.r_qk[src_ij]));
-
-                            const uint32_t ui = bus.u_idx[src_ij];
-                            uidx_p[dst_ab] = Fp::from_raw_unchecked(ui);
-                            exp_idx[dst_ab] = Fp::from_raw_unchecked(T_FN_EXP18_OFFSET + ui);
-                            exp_val[dst_ab] = Fp::from_raw_unchecked(bus.raw_exp[src_ij]);
-
-                            if (bus.d_big[src_ij] < 0LL || static_cast<uint64_t>(bus.d_big[src_ij]) >= (1ULL << 48)) {
-                                attn_err.store(7, std::memory_order_relaxed);
-                            }
-                            const uint64_t dbg = static_cast<uint64_t>(bus.d_big[src_ij]);
-                            db0[dst_ab] = Fp::from_raw_unchecked(dbg & 0xFFFFULL);
-                            db1[dst_ab] = Fp::from_raw_unchecked((dbg >> 16) & 0xFFFFULL);
-                            db2[dst_ab] = Fp::from_raw_unchecked((dbg >> 32) & 0xFFFFULL);
+                        const uint32_t di = bus.d_in[src_ij];
+                        const uint32_t do_ = bus.d_out[src_ij];
+                        if (di >= (1U << 24) || do_ >= (1U << 24)) {
+                            loc_err = 4;
+                            continue;
                         }
+                        const uint64_t di0 = di & 0xFFFFU;
+                        const uint64_t di1 = (di >> 16) & 0xFFU;
+                        const uint64_t do0 = do_ & 0xFFFFU;
+                        const uint64_t do1 = (do_ >> 16) & 0xFFU;
+                        din0[dst_ab] = Fp::from_raw_unchecked(di0);
+                        din1[dst_ab] = Fp::from_raw_unchecked(di1);
+                        dout0[dst_ab] = Fp::from_raw_unchecked(do0);
+                        dout1[dst_ab] = Fp::from_raw_unchecked(do1);
+                        ++loc_u16[di0]; ++loc_u8[di1];
+                        ++loc_u16[do0]; ++loc_u8[do1];
+
+                        const int64_t sqk_sh_i = bus.S_qk[src_ij] + static_cast<int64_t>(kShift47);
+                        if (sqk_sh_i < 0LL || static_cast<uint64_t>(sqk_sh_i) >= (1ULL << 48)) {
+                            loc_err = 5;
+                            continue;
+                        }
+                        const uint64_t sqk_sh = static_cast<uint64_t>(sqk_sh_i);
+                        const uint64_t s0v = sqk_sh & 0xFFFFULL;
+                        const uint64_t s1v = (sqk_sh >> 16) & 0xFFFFULL;
+                        const uint64_t s2v = (sqk_sh >> 32) & 0xFFFFULL;
+                        sqk0[dst_ab] = Fp::from_raw_unchecked(s0v);
+                        sqk1[dst_ab] = Fp::from_raw_unchecked(s1v);
+                        sqk2[dst_ab] = Fp::from_raw_unchecked(s2v);
+                        ++loc_u16[s0v]; ++loc_u16[s1v]; ++loc_u16[s2v];
+
+                        const int64_t rqk_v = bus.r_qk[src_ij];
+                        if (rqk_v < 0LL || rqk_v >= 4096LL) {
+                            loc_err = 6;
+                            continue;
+                        }
+                        rqk_p[dst_ab] = Fp::from_raw_unchecked(static_cast<uint64_t>(rqk_v));
+                        ++loc_u12[static_cast<size_t>(rqk_v)];
+
+                        const uint32_t ui = bus.u_idx[src_ij];
+                        if (ui >= T_FN_EXP18_SIZE) {
+                            loc_err = 10;
+                            continue;
+                        }
+                        uidx_p[dst_ab] = Fp::from_raw_unchecked(ui);
+                        exp_idx[dst_ab] = Fp::from_raw_unchecked(T_FN_EXP18_OFFSET + ui);
+                        exp_val[dst_ab] = Fp::from_raw_unchecked(bus.raw_exp[src_ij]);
+                        ++loc_u16[ui];
+                        ++loc_exp[ui];
+
+                        const int64_t dbg_i = bus.d_big[src_ij];
+                        if (dbg_i < 0LL || static_cast<uint64_t>(dbg_i) >= (1ULL << 48)) {
+                            loc_err = 7;
+                            continue;
+                        }
+                        const uint64_t dbg = static_cast<uint64_t>(dbg_i);
+                        const uint64_t b0v = dbg & 0xFFFFULL;
+                        const uint64_t b1v = (dbg >> 16) & 0xFFFFULL;
+                        const uint64_t b2v = (dbg >> 32) & 0xFFFFULL;
+                        db0[dst_ab] = Fp::from_raw_unchecked(b0v);
+                        db1[dst_ab] = Fp::from_raw_unchecked(b1v);
+                        db2[dst_ab] = Fp::from_raw_unchecked(b2v);
+                        if (dbg == 0ULL) z_u16 += 3ULL;
+                        else { ++loc_u16[b0v]; ++loc_u16[b1v]; ++loc_u16[b2v]; }
                     }
                 }
 
                 // Upper-half Diagonal (B_attn, T/2): t = T/2 + a, j = T/2 + a
-                if (!did_gpu_adiag) {
-                    for (uint32_t a = 0; a < Th; ++a) {
-                        const uint32_t t_orig = Th + a;
-                        const size_t src_ij = (static_cast<size_t>(h) * T + t_orig) * T + t_orig;
-                        const size_t dst_d = static_cast<size_t>(h) * Th + a;
+                for (uint32_t a = 0; a < Th; ++a) {
+                    const uint32_t t_orig = Th + a;
+                    const size_t src_ij = (static_cast<size_t>(h) * T + t_orig) * T + t_orig;
+                    const size_t dst_d = static_cast<size_t>(h) * Th + a;
 
-                        tables[T1_ATTN_SQK_DIAG][dst_d] = Fp::from_signed(bus.S_qk[src_ij]);
-                        tables[T1_ATTN_BBIG_DIAG][dst_d] = Fp::from_raw_unchecked(bus.b_big[src_ij]);
-                        tables[T1_ATTN_E_DIAG][dst_d] = Fp::from_raw_unchecked(bus.E_attn[src_ij]);
+                    tables[T1_ATTN_SQK_DIAG][dst_d] = Fp::from_signed(bus.S_qk[src_ij]);
+                    tables[T1_ATTN_BBIG_DIAG][dst_d] = Fp::from_raw_unchecked(bus.b_big[src_ij]);
+                    tables[T1_ATTN_E_DIAG][dst_d] = Fp::from_raw_unchecked(bus.E_attn[src_ij]);
 
-                        const int64_t sqk_sh_i = bus.S_qk[src_ij] + static_cast<int64_t>(kShift47);
-                        if (sqk_sh_i < 0LL || static_cast<uint64_t>(sqk_sh_i) >= (1ULL << 48)) {
-                            attn_err.store(8, std::memory_order_relaxed);
-                        }
-                        const uint64_t sqk_sh = static_cast<uint64_t>(sqk_sh_i);
-                        sqkd0[dst_d] = Fp::from_raw_unchecked(sqk_sh & 0xFFFFULL);
-                        sqkd1[dst_d] = Fp::from_raw_unchecked((sqk_sh >> 16) & 0xFFFFULL);
-                        sqkd2[dst_d] = Fp::from_raw_unchecked((sqk_sh >> 32) & 0xFFFFULL);
-
-                        rqkd_p[dst_d] = Fp::from_raw_unchecked(static_cast<uint64_t>(bus.r_qk[src_ij]));
-                        const uint32_t ui = bus.u_idx[src_ij];
-                        uidxd_p[dst_d] = Fp::from_raw_unchecked(ui);
-                        expd_idx[dst_d] = Fp::from_raw_unchecked(T_FN_EXP18_OFFSET + ui);
-                        expd_val[dst_d] = Fp::from_raw_unchecked(bus.raw_exp[src_ij]);
-
-                        const uint64_t dbg = static_cast<uint64_t>(bus.d_big[src_ij]);
-                        dbd0[dst_d] = Fp::from_raw_unchecked(dbg & 0xFFFFULL);
-                        dbd1[dst_d] = Fp::from_raw_unchecked((dbg >> 16) & 0xFFFFULL);
-                        dbd2[dst_d] = Fp::from_raw_unchecked((dbg >> 32) & 0xFFFFULL);
+                    const int64_t sqk_sh_i = bus.S_qk[src_ij] + static_cast<int64_t>(kShift47);
+                    if (sqk_sh_i < 0LL || static_cast<uint64_t>(sqk_sh_i) >= (1ULL << 48)) {
+                        loc_err = 8;
+                        continue;
                     }
+                    const uint64_t sqk_sh = static_cast<uint64_t>(sqk_sh_i);
+                    const uint64_t s0v = sqk_sh & 0xFFFFULL;
+                    const uint64_t s1v = (sqk_sh >> 16) & 0xFFFFULL;
+                    const uint64_t s2v = (sqk_sh >> 32) & 0xFFFFULL;
+                    sqkd0[dst_d] = Fp::from_raw_unchecked(s0v);
+                    sqkd1[dst_d] = Fp::from_raw_unchecked(s1v);
+                    sqkd2[dst_d] = Fp::from_raw_unchecked(s2v);
+                    ++loc_u16[s0v]; ++loc_u16[s1v]; ++loc_u16[s2v];
+
+                    const int64_t rqk_v = bus.r_qk[src_ij];
+                    if (rqk_v < 0LL || rqk_v >= 4096LL) {
+                        loc_err = 11;
+                        continue;
+                    }
+                    rqkd_p[dst_d] = Fp::from_raw_unchecked(static_cast<uint64_t>(rqk_v));
+                    ++loc_u12[static_cast<size_t>(rqk_v)];
+
+                    const uint32_t ui = bus.u_idx[src_ij];
+                    if (ui >= T_FN_EXP18_SIZE) {
+                        loc_err = 10;
+                        continue;
+                    }
+                    uidxd_p[dst_d] = Fp::from_raw_unchecked(ui);
+                    expd_idx[dst_d] = Fp::from_raw_unchecked(T_FN_EXP18_OFFSET + ui);
+                    expd_val[dst_d] = Fp::from_raw_unchecked(bus.raw_exp[src_ij]);
+                    ++loc_u16[ui];
+                    ++loc_exp[ui];
+
+                    const int64_t dbg_i = bus.d_big[src_ij];
+                    if (dbg_i < 0LL || static_cast<uint64_t>(dbg_i) >= (1ULL << 48)) {
+                        loc_err = 12;
+                        continue;
+                    }
+                    const uint64_t dbg = static_cast<uint64_t>(dbg_i);
+                    const uint64_t b0v = dbg & 0xFFFFULL;
+                    const uint64_t b1v = (dbg >> 16) & 0xFFFFULL;
+                    const uint64_t b2v = (dbg >> 32) & 0xFFFFULL;
+                    dbd0[dst_d] = Fp::from_raw_unchecked(b0v);
+                    dbd1[dst_d] = Fp::from_raw_unchecked(b1v);
+                    dbd2[dst_d] = Fp::from_raw_unchecked(b2v);
+                    if (dbg == 0ULL) z_u16 += 3ULL;
+                    else { ++loc_u16[b0v]; ++loc_u16[b1v]; ++loc_u16[b2v]; }
                 }
 
                 // Per-row peak routing (B_attn, T)
-                if (!did_gpu_apk) {
-                    for (uint32_t t = 0; t < T; ++t) {
-                        const size_t ht = static_cast<size_t>(h) * T + t;
-                        const uint32_t jp = bus.j_peak[ht];
-                        const uint32_t b_t_hi = (t >= Th) ? 1U : 0U;
-                        const uint32_t b_tri = (b_t_hi == 1U && jp == t) ? 0U : 1U;
-                        tables[T1_ATTN_BPK_TRI][ht] = Fp::from_raw_unchecked(b_tri);
-                        if (b_tri == 1U) {
-                            const uint32_t apk = (b_t_hi == 0U) ? t : (T - 1U - t);
-                            const uint32_t bpk = (b_t_hi == 0U) ? jp : (T - 1U - jp);
-                            if (t < jp + b_t_hi) {
-                                attn_err.store(9, std::memory_order_relaxed);
-                                continue;
-                            }
-                            const uint32_t dpk = t - jp - b_t_hi;
-                            tables[T1_ATTN_APK][ht] = Fp::from_raw_unchecked(apk);
-                            tables[T1_ATTN_BPK][ht] = Fp::from_raw_unchecked(bpk);
-                            dpk0[ht] = Fp::from_raw_unchecked(dpk & 0xFFFFU);
-                            dpk1[ht] = Fp::from_raw_unchecked((dpk >> 16) & 0xFFU);
-                            const size_t dst_ab = (static_cast<size_t>(h) * Th + apk) * T + bpk;
-                            tables[T1_M_ATTN_PEAK][dst_ab] += Fp::one();
-                        } else {
-                            tables[T1_ATTN_APK][ht] = Fp::zero();
-                            tables[T1_ATTN_BPK][ht] = Fp::zero();
-                            dpk0[ht] = Fp::zero();
-                            dpk1[ht] = Fp::zero();
+                for (uint32_t t = 0; t < T; ++t) {
+                    const size_t ht = static_cast<size_t>(h) * T + t;
+                    const uint32_t jp = bus.j_peak[ht];
+                    const uint32_t b_t_hi = (t >= Th) ? 1U : 0U;
+                    const uint32_t b_tri = (b_t_hi == 1U && jp == t) ? 0U : 1U;
+                    tables[T1_ATTN_BPK_TRI][ht] = Fp::from_raw_unchecked(b_tri);
+                    if (b_tri == 1U) {
+                        const uint32_t apk = (b_t_hi == 0U) ? t : (T - 1U - t);
+                        const uint32_t bpk = (b_t_hi == 0U) ? jp : (T - 1U - jp);
+                        if (t < jp + b_t_hi) {
+                            loc_err = 9;
+                            continue;
                         }
+                        const uint32_t dpk = t - jp - b_t_hi;
+                        tables[T1_ATTN_APK][ht] = Fp::from_raw_unchecked(apk);
+                        tables[T1_ATTN_BPK][ht] = Fp::from_raw_unchecked(bpk);
+                        const uint64_t d0v = dpk & 0xFFFFU;
+                        const uint64_t d1v = (dpk >> 16) & 0xFFU;
+                        dpk0[ht] = Fp::from_raw_unchecked(d0v);
+                        dpk1[ht] = Fp::from_raw_unchecked(d1v);
+                        ++loc_u16[d0v];
+                        ++loc_u8[d1v];
+                        const size_t dst_ab = (static_cast<size_t>(h) * Th + apk) * T + bpk;
+                        tables[T1_M_ATTN_PEAK][dst_ab] += Fp::one();
+                    } else {
+                        tables[T1_ATTN_APK][ht] = Fp::zero();
+                        tables[T1_ATTN_BPK][ht] = Fp::zero();
+                        dpk0[ht] = Fp::zero();
+                        dpk1[ht] = Fp::zero();
+                        ++z_u16;
+                        ++loc_u8[0];
                     }
                 }
             }
-            ARCHZKP_CHECK(attn_err.load(std::memory_order_relaxed) == 0);
+            if (loc_err != 0) attn_err.store(loc_err, std::memory_order_relaxed);
+            loc_u16[0] += z_u16;
+#if defined(_OPENMP)
+#pragma omp critical
+#endif
+            {
+                merge_hist(hist_u16, loc_u16);
+                merge_hist(hist_u12, loc_u12);
+                merge_hist(hist_u8, loc_u8);
+                merge_hist(hist_fn, loc_exp, T_FN_EXP18_OFFSET);
+            }
         }
+        ARCHZKP_CHECK(attn_err.load(std::memory_order_relaxed) == 0);
     }
 
     // --- Pre-Challenge Multiplicity Columns ---
@@ -2223,33 +2650,33 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
         tables[T1_M_BUS_READS][model.src_V[h]] += Fp::one();
     }
 
-    // Batched range/LUT histograms across all packed chunks (including zero-padded tails!)
-    auto build_hist = [&](uint32_t chunk_base, size_t n_chunks, uint32_t n_bins, uint32_t mult_tid) {
-        std::vector<uint64_t> counts(n_bins, 0ULL);
-        for (size_t c = 0; c < n_chunks; ++c) {
-            accumulate_hist_fp(tables[chunk_base + static_cast<uint32_t>(c)], n_bins, counts, prefer_cuda);
-        }
-        for (uint32_t b = 0; b < n_bins; ++b) {
+    // Verify exact fused histogram totals against packed chunk capacities and commit multiplicity tables!
+    auto write_and_verify_hist = [&](const FlatPackPlan& fp_plan, const std::vector<uint64_t>& counts, uint32_t mult_tid) {
+        uint64_t expected_total = 0ULL;
+        for (uint64_t len : fp_plan.chunk_lens) expected_total += len;
+        uint64_t got_total = 0ULL;
+        for (size_t b = 0; b < counts.size(); ++b) {
+            got_total += counts[b];
             tables[mult_tid][b] = Fp(counts[b]);
         }
+        ARCHZKP_CHECK(got_total == expected_total);
     };
-    build_hist(plan.t1_u16_base, plan.u16_plan.num_chunks(), T_U16_SIZE, T1_M_U16);
-    build_hist(plan.t1_u12_base, plan.u12_plan.num_chunks(), T_U12_SIZE, T1_M_U12);
-    build_hist(plan.t1_u8_base, plan.u8_plan.num_chunks(), 256U, T1_M_U8);
-    build_hist(plan.t1_fn_idx_base, plan.fn_plan.num_chunks(), T_FN_TOTAL_SIZE, T1_M_FN);
+    write_and_verify_hist(plan.u16_plan, hist_u16, T1_M_U16);
+    write_and_verify_hist(plan.u12_plan, hist_u12, T1_M_U12);
+    write_and_verify_hist(plan.u8_plan, hist_u8, T1_M_U8);
+    write_and_verify_hist(plan.fn_plan, hist_fn, T1_M_FN);
 
     std::vector<std::span<const Fp>> spans(plan.t1_total_tables);
     for (uint32_t id = 0; id < plan.t1_total_tables; ++id) {
-        spans[id] = tables[id];
+        spans[id] = tables[id].span();
     }
 
     out.tree1 = JointMasterTree::commit_fp(plan.tree1_layout, online_prf_seed, spans, prefer_cuda);
     release_vec(spans);
     for (auto& tbl : tables) {
-        release_vec(tbl);
+        tbl.release();
     }
-    release_vec(tables);
-    trim_host_heap();
+    tables.clear();
     return out;
 }
 
@@ -2342,10 +2769,61 @@ Tree2And3BuildOutput build_and_commit_tree2_and_tree3(const StaticModelBundle& m
     const auto eq_zeta_t = build_eq_table_local(ch.zeta_t);
     const auto eq_zeta_c = build_eq_table_local(ch.zeta_c);
 
-    std::vector<std::vector<ExtField>> t2(NUM_TREE2_TABLES);
+    static_assert(sizeof(ExtField) == 24ULL &&
+                      ExtField::zero().c0.v == 0ULL &&
+                      ExtField::zero().c1.v == 0ULL &&
+                      ExtField::zero().c2.v == 0ULL,
+                  "ExtField zero representation");
 
-    // Step 1 folds
-    t2[T2_W_STAR_EMB] = fold_w_packed_1axis(model, ch.alpha_emb_c, prefer_cuda);
+    std::vector<std::vector<ExtField>> t2(NUM_TREE2_TABLES);
+    ZeroInitBuf<ExtField> t2_w_star_emb(static_cast<size_t>(tier.R_cap) * D);
+    ZeroInitBuf<ExtField> w_bar_tmp(static_cast<size_t>(tier.R_cap) * D);
+    ZeroInitBuf<ExtField> x_bar_tmp(static_cast<size_t>(tier.S_cap) * D);
+    ZeroInitBuf<ExtField> t2_u_bar(static_cast<size_t>(tier.I_mm) * D);
+    ZeroInitBuf<ExtField> t2_w_bar(static_cast<size_t>(tier.I_mm) * D);
+
+#if defined(ARCHZKP_CUDA_ENABLED)
+    const bool use_cuda = prefer_cuda && is_cuda_available() &&
+                          cuda::cuda_pools_free_vram_bytes() >= 64ULL * 1024ULL * 1024ULL;
+    cuda::GpuLinBarCache lin_bar_cache;
+#else
+    const bool use_cuda = false;
+#endif
+
+    // Single-pass dual 1-axis fold of W_packed -> BOTH T2_W_STAR_EMB (eq_emb_c) AND w_bar_tmp (eq_mm_c)!
+    // Eliminates 2 full redundant 6.44 GB reads of W_packed across Tree 2 & Tree 3.
+    if (use_cuda && static_cast<uint64_t>(tier.R_cap) * D >= 4096ULL) {
+#if defined(ARCHZKP_CUDA_ENABLED)
+        cuda::cuda_auth_fold_w_packed_dual_1axis(
+            model.W_packed, tier.R_cap, D, eq_emb_c, eq_mm_c,
+            t2_w_star_emb.span(), w_bar_tmp.span(), &lin_bar_cache);
+#endif
+    } else {
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (tier.R_cap >= 64U)
+#endif
+        for (int64_t r = 0; r < static_cast<int64_t>(tier.R_cap); ++r) {
+            const uint8_t* w_r = model.W_packed.data() + static_cast<size_t>(r) * D * D * 3ULL;
+            ExtField* out_emb = t2_w_star_emb.data() + static_cast<size_t>(r) * D;
+            ExtField* out_mm = w_bar_tmp.data() + static_cast<size_t>(r) * D;
+            for (uint32_t k = 0; k < D; ++k) {
+                const uint8_t* w_rk = w_r + static_cast<size_t>(k) * D * 3ULL;
+                ExtField acc_e = ExtField::zero();
+                ExtField acc_m = ExtField::zero();
+                for (uint32_t c = 0; c < D; ++c) {
+                    const int32_t wv = unpack_i24_3bytes(w_rk + static_cast<size_t>(c) * 3ULL);
+                    if (wv != 0) {
+                        const Fp wf = Fp::from_signed(wv);
+                        acc_e += eq_emb_c[c] * wf;
+                        acc_m += eq_mm_c[c] * wf;
+                    }
+                }
+                out_emb[k] = acc_e;
+                out_mm[k] = acc_m;
+            }
+        }
+    }
+
     t2[T2_Y_STAR_EMB] = fold_i32_c(bus.Y_emb, tier.B_emb_max, T, D, eq_emb_c, prefer_cuda);
     t2[T2_Z_LOGIT_K_FOLD] = fold_i32_bc(z_logit_k_i32, K_pad, tok.B_V, D, eq_bv, eq_lc, prefer_cuda);
 
@@ -2353,66 +2831,105 @@ Tree2And3BuildOutput build_and_commit_tree2_and_tree3(const StaticModelBundle& m
     t2[T2_X_LOGIT_T_FOLD].assign(T, ExtField::zero());
     {
         const uint32_t s_base = tier.S_cap - tok.B_V;
+        const size_t x_sub_off = static_cast<size_t>(s_base) * T * D;
+        const size_t x_sub_len = static_cast<size_t>(tok.B_V) * T * D;
+        if (use_cuda && x_sub_len >= 16384ULL) {
+#if defined(ARCHZKP_CUDA_ENABLED)
+            cuda::cuda_auth_fold_x_logit_t(
+                std::span<const int32_t>(bus.X.data() + x_sub_off, x_sub_len),
+                tok.B_V, T, D, eq_bv, eq_lc, t2[T2_X_LOGIT_T_FOLD]);
+#endif
+        } else {
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) if (T >= 4U)
 #endif
-        for (int64_t t_i = 0; t_i < static_cast<int64_t>(T); ++t_i) {
-            const uint32_t t = static_cast<uint32_t>(t_i);
-            ExtField acc_t = ExtField::zero();
-            for (uint32_t b = 0; b < tok.B_V; ++b) {
-                const int32_t* x_row = bus.X.data() + (static_cast<size_t>(s_base + b) * T + t) * D;
-                ExtField acc_b = ExtField::zero();
-                for (uint32_t c = 0; c < D; ++c) {
-                    if (x_row[c] != 0) acc_b += eq_lc[c] * Fp::from_signed(x_row[c]);
+            for (int64_t t_i = 0; t_i < static_cast<int64_t>(T); ++t_i) {
+                const uint32_t t = static_cast<uint32_t>(t_i);
+                ExtField acc_t = ExtField::zero();
+                for (uint32_t b = 0; b < tok.B_V; ++b) {
+                    const int32_t* x_row = bus.X.data() + (static_cast<size_t>(s_base + b) * T + t) * D;
+                    ExtField acc_b = ExtField::zero();
+                    for (uint32_t c = 0; c < D; ++c) {
+                        if (x_row[c] != 0) acc_b += eq_lc[c] * Fp::from_signed(x_row[c]);
+                    }
+                    acc_t += eq_bv[b] * acc_b;
                 }
-                acc_t += eq_bv[b] * acc_b;
+                t2[T2_X_LOGIT_T_FOLD][t] = acc_t;
             }
-            t2[T2_X_LOGIT_T_FOLD][t] = acc_t;
         }
     }
 
     // Step 2 LinearPool Round-1 tables
     t2[T2_A_ACC] = fold_i64_bc(bus.Acc_lin, tier.N_lin, T, D, eq_mm_t, eq_mm_c, prefer_cuda);
-    {
-        auto x_bar_tmp = fold_i32_b(bus.X, tier.S_cap, T, D, eq_mm_t, prefer_cuda);
-        t2[T2_U_BAR].resize(static_cast<size_t>(tier.I_mm) * D);
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (tier.I_mm >= 1024U)
+    if (use_cuda && bus.X.size() >= 16384ULL) {
+#if defined(ARCHZKP_CUDA_ENABLED)
+        cuda::cuda_auth_fold_x_bar_b(bus.X, tier.S_cap, T, D, eq_mm_t, x_bar_tmp.span(), &lin_bar_cache);
 #endif
-        for (int64_t i = 0; i < static_cast<int64_t>(tier.I_mm); ++i) {
-            const uint32_t sx = model.src_X[static_cast<size_t>(i)];
-            std::memcpy(t2[T2_U_BAR].data() + static_cast<size_t>(i) * D,
-                        x_bar_tmp.data() + static_cast<size_t>(sx) * D,
-                        static_cast<size_t>(D) * sizeof(ExtField));
+    } else {
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (tier.S_cap >= 32U)
+#endif
+        for (int64_t a = 0; a < static_cast<int64_t>(tier.S_cap); ++a) {
+            const int32_t* p_a = bus.X.data() + static_cast<size_t>(a) * T * D;
+            ExtField* out_a = x_bar_tmp.data() + static_cast<size_t>(a) * D;
+            for (uint32_t b = 0; b < T; ++b) {
+                const ExtField wb = eq_mm_t[b];
+                const int32_t* p_ab = p_a + static_cast<size_t>(b) * D;
+                for (uint32_t c = 0; c < D; ++c) {
+                    const int32_t v = p_ab[c];
+                    if (v != 0) out_a[c] += wb * Fp::from_signed(v);
+                }
+            }
         }
     }
-    {
-        auto w_bar_tmp = fold_w_packed_1axis(model, ch.alpha_mm_c, prefer_cuda);
-        t2[T2_W_BAR].resize(static_cast<size_t>(tier.I_mm) * D);
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (tier.I_mm >= 1024U)
-#endif
-        for (int64_t i = 0; i < static_cast<int64_t>(tier.I_mm); ++i) {
-            const uint32_t w = model.wid[static_cast<size_t>(i)];
-            std::memcpy(t2[T2_W_BAR].data() + static_cast<size_t>(i) * D,
-                        w_bar_tmp.data() + static_cast<size_t>(w) * D,
-                        static_cast<size_t>(D) * sizeof(ExtField));
-        }
-    }
-    t2[T2_P_MM].resize(tier.I_mm);
-    t2[T2_G_SLOT].resize(tier.I_mm);
+
+    // Gather T2_U_BAR & T2_W_BAR in parallel (THP-backed ZeroInitBuf avoids single-threaded resize zeroing!)
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) if (tier.I_mm >= 1024U)
 #endif
     for (int64_t i = 0; i < static_cast<int64_t>(tier.I_mm); ++i) {
         const size_t ui = static_cast<size_t>(i);
-        const ExtField* ub = t2[T2_U_BAR].data() + ui * D;
-        const ExtField* wb = t2[T2_W_BAR].data() + ui * D;
-        ExtField dot = ExtField::zero();
-        for (uint32_t k = 0; k < D; ++k) dot += ub[k] * wb[k];
-        t2[T2_P_MM][ui] = dot;
-        t2[T2_G_SLOT][ui] = eq_rho_u[model.acc_slot[ui]];
+        std::memcpy(t2_u_bar.data() + ui * D,
+                    x_bar_tmp.data() + static_cast<size_t>(model.src_X[ui]) * D,
+                    static_cast<size_t>(D) * sizeof(ExtField));
+        std::memcpy(t2_w_bar.data() + ui * D,
+                    w_bar_tmp.data() + static_cast<size_t>(model.wid[ui]) * D,
+                    static_cast<size_t>(D) * sizeof(ExtField));
     }
+
+    t2[T2_P_MM].resize(tier.I_mm);
+    t2[T2_G_SLOT].resize(tier.I_mm);
+    bool did_gpu_pmm = false;
+#if defined(ARCHZKP_CUDA_ENABLED)
+    if (use_cuda && tier.I_mm >= 256U && lin_bar_cache.has_x_bar() && lin_bar_cache.has_w_bar()) {
+        did_gpu_pmm = cuda::cuda_compute_lin_p_mm_from_cache(
+            lin_bar_cache, tier.I_mm, D, model.src_X, model.wid, t2[T2_P_MM]);
+    }
+#endif
+    if (did_gpu_pmm) {
+        for (uint32_t i = 0; i < tier.I_mm; ++i) {
+            t2[T2_G_SLOT][i] = eq_rho_u[model.acc_slot[i]];
+        }
+    } else {
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (tier.I_mm >= 1024U)
+#endif
+        for (int64_t i = 0; i < static_cast<int64_t>(tier.I_mm); ++i) {
+            const size_t ui = static_cast<size_t>(i);
+            const ExtField* ub = t2_u_bar.data() + ui * D;
+            const ExtField* wb = t2_w_bar.data() + ui * D;
+            ExtField dot = ExtField::zero();
+            for (uint32_t k = 0; k < D; ++k) dot += ub[k] * wb[k];
+            t2[T2_P_MM][ui] = dot;
+            t2[T2_G_SLOT][ui] = eq_rho_u[model.acc_slot[ui]];
+        }
+    }
+
+    // Release host x_bar_tmp / w_bar_tmp immediately whenever GPU cache already retains them (-426 MiB host RSS!)
+#if defined(ARCHZKP_CUDA_ENABLED)
+    if (lin_bar_cache.has_x_bar()) x_bar_tmp.release();
+    if (lin_bar_cache.has_w_bar()) w_bar_tmp.release();
+#endif
 
     // Step 3 RMSNorm Round-1 tables
     t2[T2_SP_BAR] = fold_u64_b(bus.sigma_part, tier.B_norm, T, eq_norm_t);
@@ -2448,31 +2965,77 @@ Tree2And3BuildOutput build_and_commit_tree2_and_tree3(const StaticModelBundle& m
     {
         std::vector<std::span<const ExtField>> t2_spans(NUM_TREE2_TABLES);
         for (uint32_t i = 0; i < NUM_TREE2_TABLES; ++i) t2_spans[i] = t2[i];
+        t2_spans[T2_W_STAR_EMB] = t2_w_star_emb.span();
+        t2_spans[T2_U_BAR] = t2_u_bar.span();
+        t2_spans[T2_W_BAR] = t2_w_bar.span();
         out.tree2 = JointMasterTree::commit_ext(plan.tree2_layout, seed2, t2_spans, prefer_cuda);
     }
 
-    // Immediately free all Tree 2 staging vectors except T2_U_BAR & T2_W_BAR (needed for Tree 3)
+    // Immediately free ALL Tree 2 staging buffers (including 1.6 GiB T2_U_BAR & T2_W_BAR!)
+    t2_w_star_emb.release();
+    t2_u_bar.release();
+    t2_w_bar.release();
     for (uint32_t i = 0; i < NUM_TREE2_TABLES; ++i) {
-        if (i != T2_U_BAR && i != T2_W_BAR) {
-            release_vec(t2[i]);
-        }
+        release_vec(t2[i]);
     }
+    release_vec(t2);
 
     // Register & absorb Tree 2 BEFORE squeezing Round-2 challenges (tau_i, alpha_mm_k)!
     const uint32_t tid2 = pcs.register_tree(&out.tree2, &tr);
     ARCHZKP_CHECK(tid2 == 2U);
     ch.squeeze_round2(tier, tr);
 
-    // Build tiny 1D Tree 3 (NO W_bar, NO X_bar: single-pass 2-axis folds directly from X and W!)
+    // Build tiny 1D Tree 3 via exact algebraic contraction from cached x_bar_tmp / w_bar_tmp:
+    //   T3_X_TILDE[s]  == sum_k eq_mm_k[k] * x_bar_tmp[s, k]
+    //   T3_WB_TILDE[r] == sum_k eq_mm_k[k] * w_bar_tmp[r, k]
+    //   T3_U_TILDE[i]  == T3_X_TILDE[src_X[i]]
+    //   T3_W_TILDE[i]  == T3_WB_TILDE[wid[i]]
     const auto eq_mm_k = build_eq_table_local(ch.alpha_mm_k);
     std::vector<std::vector<ExtField>> t3(NUM_TREE3_TABLES);
-    t3[T3_U_TILDE] = fold_ext_b(t2[T2_U_BAR], tier.I_mm, D, eq_mm_k, prefer_cuda);
-    release_vec(t2[T2_U_BAR]);
-    t3[T3_W_TILDE] = fold_ext_b(t2[T2_W_BAR], tier.I_mm, D, eq_mm_k, prefer_cuda);
-    release_vec(t2[T2_W_BAR]);
-    release_vec(t2);
-    t3[T3_X_TILDE] = fold_i32_bc(bus.X, tier.S_cap, T, D, eq_mm_t, eq_mm_k, prefer_cuda);
-    t3[T3_WB_TILDE] = fold_w_packed_2axis(model, ch.alpha_mm_k, ch.alpha_mm_c, prefer_cuda);
+    t3[T3_X_TILDE].resize(tier.S_cap);
+    t3[T3_WB_TILDE].resize(tier.R_cap);
+
+    bool did_gpu_x_tilde = false;
+    bool did_gpu_wb_tilde = false;
+#if defined(ARCHZKP_CUDA_ENABLED)
+    if (use_cuda && lin_bar_cache.has_x_bar()) {
+        did_gpu_x_tilde = cuda::cuda_fold_x_tilde_from_cache(
+            lin_bar_cache, tier.S_cap, D, eq_mm_k, t3[T3_X_TILDE]);
+    }
+    if (use_cuda && lin_bar_cache.has_w_bar()) {
+        did_gpu_wb_tilde = cuda::cuda_fold_wb_tilde_from_cache(
+            lin_bar_cache, tier.R_cap, D, eq_mm_k, t3[T3_WB_TILDE]);
+    }
+    lin_bar_cache.release();
+#endif
+    if (!did_gpu_x_tilde) {
+        if (!x_bar_tmp.empty()) {
+            t3[T3_X_TILDE] = fold_ext_b(x_bar_tmp.span(), tier.S_cap, D, eq_mm_k, prefer_cuda);
+        } else {
+            t3[T3_X_TILDE] = fold_i32_bc(bus.X, tier.S_cap, T, D, eq_mm_t, eq_mm_k, prefer_cuda);
+        }
+    }
+    x_bar_tmp.release();
+
+    if (!did_gpu_wb_tilde) {
+        if (!w_bar_tmp.empty()) {
+            t3[T3_WB_TILDE] = fold_ext_b(w_bar_tmp.span(), tier.R_cap, D, eq_mm_k, prefer_cuda);
+        } else {
+            t3[T3_WB_TILDE] = fold_w_packed_2axis(model, ch.alpha_mm_k, ch.alpha_mm_c, prefer_cuda);
+        }
+    }
+    w_bar_tmp.release();
+
+    t3[T3_U_TILDE].resize(tier.I_mm);
+    t3[T3_W_TILDE].resize(tier.I_mm);
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (tier.I_mm >= 4096U)
+#endif
+    for (int64_t i = 0; i < static_cast<int64_t>(tier.I_mm); ++i) {
+        const size_t ui = static_cast<size_t>(i);
+        t3[T3_U_TILDE][ui] = t3[T3_X_TILDE][model.src_X[ui]];
+        t3[T3_W_TILDE][ui] = t3[T3_WB_TILDE][model.wid[ui]];
+    }
 
     {
         std::vector<std::span<const ExtField>> t3_spans(NUM_TREE3_TABLES);
@@ -2614,35 +3177,32 @@ std::pair<ZeroCheckProof, ZeroCheckOutput> prove_attn_qk_tri_contracted(
             }
             const uint64_t sub_len = 1ULL << rem_bits;
             const Fp* ptr = t1_slice_ptr_fp(tr_obj, tm.table_id, slice_off, sub_len);
-            const auto eq_sub = build_eq_table_local(std::span<const ExtField>(tm.point.data(), rem_bits));
-            const int n_threads =
+            if (rem_bits == 0U) {
+                val = ExtField(ptr[0]);
+            } else {
+                // O(sqrt(L))-memory split-eq evaluation (eliminates 2 x 2^21 full eq_table builds!)
+                const size_t m_lo = rem_bits / 2U;
+                const size_t m_hi = rem_bits - m_lo;
+                const auto eq_lo = build_eq_table_local(std::span<const ExtField>(tm.point.data(), m_lo));
+                const auto eq_hi = build_eq_table_local(std::span<const ExtField>(tm.point.data() + m_lo, m_hi));
+                const size_t n_lo = eq_lo.size();
+                const size_t n_hi = eq_hi.size();
+                std::vector<ExtField> hi_parts(n_hi, ExtField::zero());
 #if defined(_OPENMP)
-                (sub_len >= 16384ULL) ? omp_get_max_threads() : 1;
-#else
-                1;
+#pragma omp parallel for schedule(static) if (sub_len >= 16384ULL && n_hi >= 4)
 #endif
-            std::vector<ExtField> parts(static_cast<size_t>(n_threads), ExtField::zero());
-#if defined(_OPENMP)
-#pragma omp parallel num_threads(n_threads) if (n_threads > 1)
-#endif
-            {
-                const int tid =
-#if defined(_OPENMP)
-                    omp_get_thread_num();
-#else
-                    0;
-#endif
-                ExtField loc = ExtField::zero();
-#if defined(_OPENMP)
-#pragma omp for schedule(static)
-#endif
-                for (int64_t i = 0; i < static_cast<int64_t>(sub_len); ++i) {
-                    const Fp v = ptr[static_cast<size_t>(i)];
-                    if (v.v != 0ULL) loc += eq_sub[static_cast<size_t>(i)] * v;
+                for (int64_t hi_i = 0; hi_i < static_cast<int64_t>(n_hi); ++hi_i) {
+                    const size_t hi = static_cast<size_t>(hi_i);
+                    const Fp* row = ptr + hi * n_lo;
+                    ExtField inner = ExtField::zero();
+                    for (size_t lo = 0; lo < n_lo; ++lo) {
+                        const Fp v = row[lo];
+                        if (v.v != 0ULL) inner += eq_lo[lo] * v;
+                    }
+                    hi_parts[hi] = eq_hi[hi] * inner;
                 }
-                parts[static_cast<size_t>(tid)] = loc;
+                for (size_t hi = 0; hi < n_hi; ++hi) val += hi_parts[hi];
             }
-            for (const auto& p : parts) val += p;
         } else {
             val = tr_obj.eval_table_mle(tm.table_id, tm.point);
         }
@@ -2724,7 +3284,15 @@ std::pair<ZeroCheckProof, ZeroCheckOutput> prove_attn_qk_tri_contracted(
     // Phase 1: c-rounds (r = 0 .. l_D - 1), O(H * T * cur_D) via prefix/suffix scans
     // ------------------------------------------------------------------------
     std::vector<ExtField> Qlo, Qhi, K_cur, Krev;
-    {
+    bool did_gpu_phase1 = false;
+#if defined(ARCHZKP_CUDA_ENABLED)
+    if (pcs.prefer_cuda() && is_cuda_available() && static_cast<size_t>(H) * T * D >= 65536ULL) {
+        did_gpu_phase1 = cuda::cuda_attn_qk_tri_phase1(
+            H, T, D, bus.Q_hat, bus.K_attn, eq_h, eq_a, eq_b, commit_plain_round,
+            Qlo, Qhi, K_cur, Krev);
+    }
+#endif
+    if (!did_gpu_phase1) {
         // Round r = 0 directly from compact int32_t bus.Q_hat & bus.K_attn (0 full-D ExtField copies!)
         const uint32_t half_D0 = D >> 1U;
         const size_t n_tasks0 = static_cast<size_t>(H) * half_D0;
@@ -3664,6 +4232,53 @@ void run_online_constraints(const TierConfig& tier,
             verify_auth_fold(stmt_id, src_ref, folded_ref, full_shape, fold_axes, alpha_fold, pcs, tr);
         }
     };
+
+#if defined(ARCHZKP_CUDA_ENABLED)
+    struct GpuScratchCleanupGuard {
+        bool active = false;
+        ~GpuScratchCleanupGuard() {
+            if (active) {
+                cuda::cuda_iop_release_scratch();
+                cuda::cuda_pools_release_scratch();
+            }
+        }
+    } gpu_scratch_guard;
+    cuda::ScopedGpuTreeDataCache gpu_tree_cache;
+    if constexpr (IsProver) {
+        if (pcs.prefer_cuda() && is_cuda_available()) {
+            gpu_scratch_guard.active = true;
+            uint32_t max_u_ell = 12U;
+            for (uint64_t len : plan.u16_plan.chunk_lens) max_u_ell = std::max(max_u_ell, log2_exact_u64(len));
+            for (uint64_t len : plan.u12_plan.chunk_lens) max_u_ell = std::max(max_u_ell, log2_exact_u64(len));
+            for (uint64_t len : plan.u8_plan.chunk_lens) max_u_ell = std::max(max_u_ell, log2_exact_u64(len));
+            for (uint64_t len : plan.fn_plan.chunk_lens) max_u_ell = std::max(max_u_ell, log2_exact_u64(len));
+            const uint32_t tbl_emb_ell = log2_exact_u64(static_cast<uint64_t>(tier.R_cap) * D);
+            const uint64_t peak_vram =
+                std::max(cuda::CudaLogUpGkrTree::estimate_vram_bytes(max_u_ell, true),
+                         cuda::CudaLogUpGkrTree::estimate_vram_bytes(tbl_emb_ell, false)) +
+                (2ULL << 30);
+            // Cache ONLY the occupied table prefix of Tree 1 (Fp), Tree 2 (Ext), and Tree 3 (Ext) in HBM3e.
+            // Skip Tree 0 (static_tree) because ST_W is unused by online ZeroChecks/LogUps.
+            auto occupied_prefix_len = [](const JointMatrixLayout& lay, size_t total_len) -> size_t {
+                size_t max_end = 0;
+                for (const auto& tb : lay.tables) {
+                    const size_t end = static_cast<size_t>(tb.row_start * lay.k_data + tb.col_start + tb.num_elems);
+                    if (end > max_end) max_end = end;
+                }
+                return std::min(max_end, total_len);
+            };
+            const auto t1_fp = pcs.tree(1U).data_fp();
+            const auto t2_ext = pcs.tree(2U).data_ext();
+            const auto t3_ext = pcs.tree(3U).data_ext();
+            (void)gpu_tree_cache.try_cache_fp(
+                t1_fp.subspan(0, occupied_prefix_len(pcs.tree(1U).layout(), t1_fp.size())), peak_vram);
+            (void)gpu_tree_cache.try_cache_ext(
+                t2_ext.subspan(0, occupied_prefix_len(pcs.tree(2U).layout(), t2_ext.size())), peak_vram);
+            (void)gpu_tree_cache.try_cache_ext(
+                t3_ext.subspan(0, occupied_prefix_len(pcs.tree(3U).layout(), t3_ext.size())), peak_vram);
+        }
+    }
+#endif
 
     // Helper for virtual int24 write-port BusWiring fold claim (0 wire bytes!)
     auto verify_virtual_write_fold = [&](std::string_view lbl,
@@ -5854,6 +6469,13 @@ void run_online_constraints(const TierConfig& tier,
 
     // Finalize unified 4-tree BAT-sigma + Code-Switch PCS!
     if constexpr (IsProver) {
+#if defined(ARCHZKP_CUDA_ENABLED)
+        if (gpu_scratch_guard.active) {
+            gpu_tree_cache.release();
+            cuda::cuda_iop_release_scratch();
+            cuda::cuda_pools_release_scratch();
+        }
+#endif
         proof_inout.pcs_proof = pcs.finalize_and_prove(tr);
     } else {
         pcs.finalize_and_verify(proof_inout.pcs_proof, tr);

@@ -12,6 +12,10 @@
 #include <utility>
 #include <vector>
 
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
+
 #if defined(_OPENMP)
 #include <omp.h>
 #endif
@@ -175,6 +179,18 @@ inline bool is_zero_digest(const Digest256& d) noexcept {
 inline Seed256 derive_sub_seed(const Seed256& base, std::string_view tag) {
     return blake2b_256_keyed(
         base, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(tag.data()), tag.size()));
+}
+
+template <typename VecT>
+inline void release_vec(VecT& v) noexcept {
+    VecT empty;
+    v.swap(empty);
+}
+
+inline void trim_host_heap() noexcept {
+#if defined(__GLIBC__)
+    (void)malloc_trim(0);
+#endif
 }
 
 // ============================================================================
@@ -774,6 +790,7 @@ SetupPwGroupSpec make_pw_group_spec(size_t g_idx, const TierConfig& t, const Tok
 
 PointwisePolyCallback make_pw_group_poly(size_t g_idx, const TierConfig& t, const TokenizerSpec& tok, ExtField eta) {
     static const Fp k1 = Fp::one();
+    static const Fp kNeg1 = -Fp::one();
     static const Fp k2_16 = Fp::from_raw_unchecked(1ULL << 16);
     static const Fp k2_19 = Fp::from_raw_unchecked(1ULL << 19);
     static const Fp k2_23 = Fp::from_raw_unchecked(1ULL << 23);
@@ -809,6 +826,12 @@ PointwisePolyCallback make_pw_group_poly(size_t g_idx, const TierConfig& t, cons
                 };
                 return horner_batch_ext(r, eta);
             };
+            GpuPolyBuilder gb;
+            gb.load_priv(0U).one_minus().store_tmp(0U);
+            gb.load_tmp(0U).load_priv(1U).mul();
+            gb.load_priv(0U).dup().add_fp(kNeg1).mul().horner_step(eta);
+            gb.load_pub(0U).load_priv(0U).add_fp(kNeg1).mul().horner_step(eta);
+            cb.gpu_prog = std::move(gb).build();
             break;
         }
         case 1: {
@@ -818,6 +841,11 @@ PointwisePolyCallback make_pw_group_poly(size_t g_idx, const TierConfig& t, cons
             cb.eval_ext = [](const ExtField* p, const ExtField*) -> ExtField {
                 return (p[0] + e2_19) - p[1] - e2_16 * p[2];
             };
+            GpuPolyBuilder gb;
+            gb.load_priv(0U).add_fp(k2_19)
+                .load_priv(1U).sub()
+                .load_priv(2U).scale_fp(k2_16).sub();
+            cb.gpu_prog = std::move(gb).build();
             break;
         }
         case 2: {
@@ -845,6 +873,17 @@ PointwisePolyCallback make_pw_group_poly(size_t g_idx, const TierConfig& t, cons
                 };
                 return horner_batch_ext(r, eta);
             };
+            GpuPolyBuilder gb;
+            gb.load_priv(0U).one_minus().store_tmp(0U);
+            gb.const_fp(c_max).load_priv(2U).sub()
+                .load_priv(5U).sub()
+                .load_priv(6U).scale_fp(k2_16).sub();
+            gb.load_priv(2U).load_priv(3U).sub()
+                .load_priv(4U).scale_fp(k2_16).sub().horner_step(eta);
+            gb.load_tmp(0U).load_priv(2U).mul().horner_step(eta);
+            gb.load_tmp(0U).load_priv(1U).add_fp(kNeg1).mul().horner_step(eta);
+            gb.load_priv(0U).dup().add_fp(kNeg1).mul().horner_step(eta);
+            cb.gpu_prog = std::move(gb).build();
             break;
         }
         case 3: {
@@ -876,6 +915,19 @@ PointwisePolyCallback make_pw_group_poly(size_t g_idx, const TierConfig& t, cons
                 };
                 return horner_batch_ext(r, eta);
             };
+            GpuPolyBuilder gb;
+            gb.load_priv(0U).one_minus().store_tmp(0U);
+            gb.load_priv(9U).load_priv(4U).load_priv(1U).sub().add_fp(kNeg1).sub();
+            gb.const_fp(c_max).load_priv(3U).sub()
+                .load_priv(7U).sub()
+                .load_priv(8U).scale_fp(k2_16).sub().horner_step(eta);
+            gb.load_priv(3U).load_priv(5U).sub()
+                .load_priv(6U).scale_fp(k2_16).sub().horner_step(eta);
+            gb.load_tmp(0U).load_priv(3U).mul().horner_step(eta);
+            gb.load_tmp(0U).load_priv(2U).mul().horner_step(eta);
+            gb.load_tmp(0U).load_priv(1U).mul().horner_step(eta);
+            gb.load_priv(0U).dup().add_fp(kNeg1).mul().horner_step(eta);
+            cb.gpu_prog = std::move(gb).build();
             break;
         }
         case 4: {
@@ -907,6 +959,17 @@ PointwisePolyCallback make_pw_group_poly(size_t g_idx, const TierConfig& t, cons
                 };
                 return horner_batch_ext(r, eta);
             };
+            GpuPolyBuilder gb;
+            gb.load_priv(0U).one_minus().store_tmp(0U);
+            gb.load_priv(2U).one_minus().store_tmp(1U);
+            gb.load_priv(5U).load_priv(1U).load_priv(3U).sub().add_fp(kNeg1).sub();
+            gb.load_tmp(0U).load_priv(4U).mul().horner_step(eta);
+            gb.load_tmp(1U).load_priv(3U).mul().horner_step(eta);
+            gb.load_tmp(0U).load_priv(2U).mul().horner_step(eta);
+            gb.load_tmp(0U).load_priv(1U).add_fp(kNeg1).mul().horner_step(eta);
+            gb.load_priv(2U).dup().add_fp(kNeg1).mul().horner_step(eta);
+            gb.load_priv(0U).dup().add_fp(kNeg1).mul().horner_step(eta);
+            cb.gpu_prog = std::move(gb).build();
             break;
         }
         case 5: {
@@ -924,6 +987,12 @@ PointwisePolyCallback make_pw_group_poly(size_t g_idx, const TierConfig& t, cons
                 };
                 return horner_batch_ext(r, eta);
             };
+            GpuPolyBuilder gb;
+            gb.load_priv(1U).add_fp(k2_23)
+                .load_priv(2U).sub()
+                .load_priv(3U).scale_fp(k2_16).sub();
+            gb.load_priv(0U).one_minus().load_priv(1U).mul().horner_step(eta);
+            cb.gpu_prog = std::move(gb).build();
             break;
         }
         case 6: {
@@ -951,6 +1020,15 @@ PointwisePolyCallback make_pw_group_poly(size_t g_idx, const TierConfig& t, cons
                 };
                 return horner_batch_ext(r, eta);
             };
+            GpuPolyBuilder gb;
+            gb.load_priv(0U).one_minus().store_tmp(0U);
+            gb.load_priv(6U).load_priv(2U).load_priv(3U).sub().sub();
+            gb.load_priv(5U).load_priv(3U).load_priv(1U).sub().add_fp(kNeg1).sub().horner_step(eta);
+            gb.load_tmp(0U).load_priv(4U).mul().horner_step(eta);
+            gb.load_tmp(0U).load_priv(2U).add_fp(kNeg1).mul().horner_step(eta);
+            gb.load_tmp(0U).load_priv(1U).mul().horner_step(eta);
+            gb.load_priv(0U).dup().add_fp(kNeg1).mul().horner_step(eta);
+            cb.gpu_prog = std::move(gb).build();
             break;
         }
         case 7: {
@@ -972,6 +1050,14 @@ PointwisePolyCallback make_pw_group_poly(size_t g_idx, const TierConfig& t, cons
                 };
                 return horner_batch_ext(r, eta);
             };
+            GpuPolyBuilder gb;
+            gb.load_priv(2U).add_fp(k2_19)
+                .load_priv(3U).sub()
+                .load_priv(4U).scale_fp(k2_16).sub();
+            gb.load_priv(1U).one_minus().load_priv(2U).mul().horner_step(eta);
+            gb.load_priv(0U).one_minus().load_priv(1U).mul().horner_step(eta);
+            gb.load_priv(1U).dup().add_fp(kNeg1).mul().horner_step(eta);
+            cb.gpu_prog = std::move(gb).build();
             break;
         }
         case 8: {
@@ -1001,6 +1087,19 @@ PointwisePolyCallback make_pw_group_poly(size_t g_idx, const TierConfig& t, cons
                 };
                 return horner_batch_ext(r, eta);
             };
+            GpuPolyBuilder gb;
+            gb.load_priv(0U).one_minus().store_tmp(0U);
+            gb.load_priv(5U).add_fp(kNeg1)
+                .load_priv(6U).sub()
+                .load_priv(7U).scale_fp(k2_16).sub()
+                .load_priv(8U).scale_fp(k2_32).sub();
+            gb.load_priv(4U).load_priv(0U).load_priv(3U).mul().sub().horner_step(eta);
+            gb.load_tmp(0U).load_priv(5U).add_fp(kNeg1).mul().horner_step(eta);
+            gb.load_tmp(0U).load_priv(1U).add_fp(kNeg1).mul().horner_step(eta);
+            gb.load_tmp(0U).load_priv(3U).add_fp(kNeg1).mul().horner_step(eta);
+            gb.load_tmp(0U).load_priv(2U).mul().horner_step(eta);
+            gb.load_priv(0U).dup().add_fp(kNeg1).mul().horner_step(eta);
+            cb.gpu_prog = std::move(gb).build();
             break;
         }
         case 9: {
@@ -1026,6 +1125,14 @@ PointwisePolyCallback make_pw_group_poly(size_t g_idx, const TierConfig& t, cons
                 };
                 return horner_batch_ext(r, eta);
             };
+            GpuPolyBuilder gb;
+            gb.load_priv(0U).one_minus().store_tmp(0U);
+            gb.load_priv(4U).load_priv(2U).load_priv(1U).sub().add_fp(kNeg1).sub();
+            gb.load_tmp(0U).load_priv(3U).mul().horner_step(eta);
+            gb.load_tmp(0U).load_priv(2U).add_fp(kNeg1).mul().horner_step(eta);
+            gb.load_tmp(0U).load_priv(1U).mul().horner_step(eta);
+            gb.load_priv(0U).dup().add_fp(kNeg1).mul().horner_step(eta);
+            cb.gpu_prog = std::move(gb).build();
             break;
         }
         case 10: {
@@ -1043,6 +1150,11 @@ PointwisePolyCallback make_pw_group_poly(size_t g_idx, const TierConfig& t, cons
                 };
                 return horner_batch_ext(r, eta);
             };
+            GpuPolyBuilder gb;
+            gb.load_priv(1U).load_priv(2U).sub()
+                .load_priv(3U).scale_fp(k2_16).sub();
+            gb.load_priv(0U).one_minus().load_priv(1U).mul().horner_step(eta);
+            cb.gpu_prog = std::move(gb).build();
             break;
         }
         case 11: {
@@ -1070,6 +1182,15 @@ PointwisePolyCallback make_pw_group_poly(size_t g_idx, const TierConfig& t, cons
                 };
                 return horner_batch_ext(r, eta);
             };
+            GpuPolyBuilder gb;
+            gb.load_priv(0U).one_minus().store_tmp(0U);
+            gb.load_priv(5U).load_priv(3U).load_priv(2U).sub().add_fp(kNeg1).sub();
+            gb.load_priv(4U).load_priv(3U).load_priv(1U).sub().add_fp(kNeg1).sub().horner_step(eta);
+            gb.load_tmp(0U).load_priv(3U).add_fp(kNeg1).mul().horner_step(eta);
+            gb.load_tmp(0U).load_priv(2U).mul().horner_step(eta);
+            gb.load_tmp(0U).load_priv(1U).mul().horner_step(eta);
+            gb.load_priv(0U).dup().add_fp(kNeg1).mul().horner_step(eta);
+            cb.gpu_prog = std::move(gb).build();
             break;
         }
         case 12: {
@@ -1111,11 +1232,35 @@ PointwisePolyCallback make_pw_group_poly(size_t g_idx, const TierConfig& t, cons
                 };
                 return horner_batch_ext(r, eta);
             };
+            GpuPolyBuilder gb;
+            gb.load_priv(0U).one_minus().store_tmp(0U);
+            gb.load_priv(13U).load_priv(4U).load_priv(3U).sub().add_fp(kNeg1).sub();
+            gb.load_priv(12U).load_priv(4U).load_priv(2U).sub().add_fp(kNeg1).sub().horner_step(eta);
+            gb.load_priv(11U).load_priv(4U).load_priv(1U).sub().add_fp(kNeg1).sub().horner_step(eta);
+            gb.const_fp(c_tmax).load_priv(6U).sub()
+                .load_priv(9U).sub()
+                .load_priv(10U).scale_fp(k2_16).sub().horner_step(eta);
+            gb.load_priv(6U).add_fp(kNeg1)
+                .load_priv(7U).sub()
+                .load_priv(8U).scale_fp(k2_16).sub().horner_step(eta);
+            gb.load_tmp(0U).load_priv(6U).add_fp(kNeg1).mul().horner_step(eta);
+            gb.load_tmp(0U).load_priv(5U).mul().horner_step(eta);
+            gb.load_tmp(0U).load_priv(4U).add_fp(kNeg1).mul().horner_step(eta);
+            gb.load_tmp(0U).load_priv(3U).mul().horner_step(eta);
+            gb.load_tmp(0U).load_priv(2U).mul().horner_step(eta);
+            gb.load_tmp(0U).load_priv(1U).mul().horner_step(eta);
+            gb.load_priv(0U).dup().add_fp(kNeg1).mul().horner_step(eta);
+            cb.gpu_prog = std::move(gb).build();
             break;
         }
         default:
             throw std::out_of_range("Invalid Setup PwGroup index");
     }
+    static constexpr std::array<size_t, NUM_SETUP_PW_GROUPS> kPwPrivCounts = {
+        2U, 3U, 7U, 10U, 6U, 4U, 7U, 5U, 9U, 5U, 4U, 6U, 14U};
+    static constexpr std::array<size_t, NUM_SETUP_PW_GROUPS> kPwPubCounts = {
+        1U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U};
+    ARCHZKP_CHECK(validate_gpu_poly_prog(cb.gpu_prog, kPwPrivCounts[g_idx], kPwPubCounts[g_idx]));
     return cb;
 }
 
@@ -1494,55 +1639,141 @@ std::vector<std::vector<Fp>> generate_setup_aux_tables(const StaticModelBundle& 
         cnt_p_norm[g] += 1ULL;
     }
 
-    // W int20 limbs: W + 2^19 in [0, 2^20)
+    // Multiplicity vector for batched T_u16 lookup (all 67 query segments)
+    std::vector<uint64_t> u16_counts(T_U16_SIZE, 0ULL);
+
+    // W int20 limbs: W + 2^19 in [0, 2^20).
+    // For large tiers (>= 2M weights, e.g. 1B/8B), fuse u16 histogram accumulation into the
+    // parallel unpack pass (avoids 3 sequential DRAM passes = 48 GB on 1B, 192 GB on 8B!).
     const size_t n_w = static_cast<size_t>(t.R_cap) * D * D;
     aux[AUX_W_LO].resize(n_w);
     aux[AUX_W_HI].resize(n_w);
     bool w_range_ok = true;
+    const bool fuse_w_hist = (n_w >= (1ULL << 21));
 #if defined(_OPENMP)
-#pragma omp parallel for reduction(&& : w_range_ok) schedule(static) if (n_w >= 8192)
-#endif
-    for (int64_t i = 0; i < static_cast<int64_t>(n_w); ++i) {
-        const int32_t wv = unpack_i24_3bytes(m.W_packed.data() + static_cast<size_t>(i) * 3ULL);
+    if (fuse_w_hist) {
+#pragma omp parallel
+        {
+            std::vector<uint64_t> local_lo(T_U16_SIZE, 0ULL);
+            std::array<uint64_t, 16> local_hi{};
+            bool local_ok = true;
+#pragma omp for schedule(static)
+            for (int64_t i = 0; i < static_cast<int64_t>(n_w); ++i) {
+                const int32_t wv = unpack_i24_3bytes(m.W_packed.data() + static_cast<size_t>(i) * 3ULL);
+                const int64_t shifted = static_cast<int64_t>(wv) + (1LL << 19);
+                if (shifted < 0 || shifted >= (1LL << 20)) {
+                    local_ok = false;
+                } else {
+                    const uint64_t u = static_cast<uint64_t>(shifted);
+                    const uint64_t lo = u & 0xFFFFULL;
+                    const uint64_t hi = u >> 16U;
+                    aux[AUX_W_LO][static_cast<size_t>(i)] = Fp::from_raw_unchecked(lo);
+                    aux[AUX_W_HI][static_cast<size_t>(i)] = Fp::from_raw_unchecked(hi);
+                    local_lo[static_cast<size_t>(lo)] += 1ULL;
+                    local_hi[static_cast<size_t>(hi)] += 1ULL;
+                }
+            }
+#pragma omp critical
+            {
+                if (!local_ok) w_range_ok = false;
+                for (size_t b = 0; b < T_U16_SIZE; ++b) {
+                    u16_counts[b] += local_lo[b];
+                }
+                for (size_t h = 0; h < 16U; ++h) {
+                    u16_counts[h] += local_hi[h];
+                    u16_counts[h * 4096U] += local_hi[h];
+                }
+            }
+        }
+    } else {
+#pragma omp parallel for reduction(&& : w_range_ok) schedule(static) if (n_w >= 16384)
+        for (int64_t i = 0; i < static_cast<int64_t>(n_w); ++i) {
+            const int32_t wv = unpack_i24_3bytes(m.W_packed.data() + static_cast<size_t>(i) * 3ULL);
+            const int64_t shifted = static_cast<int64_t>(wv) + (1LL << 19);
+            if (shifted < 0 || shifted >= (1LL << 20)) {
+                w_range_ok = false;
+            } else {
+                const uint64_t u = static_cast<uint64_t>(shifted);
+                aux[AUX_W_LO][static_cast<size_t>(i)] = Fp::from_raw_unchecked(u & 0xFFFFULL);
+                aux[AUX_W_HI][static_cast<size_t>(i)] = Fp::from_raw_unchecked(u >> 16U);
+            }
+        }
+    }
+#else
+    (void)fuse_w_hist;
+    for (size_t i = 0; i < n_w; ++i) {
+        const int32_t wv = unpack_i24_3bytes(m.W_packed.data() + i * 3ULL);
         const int64_t shifted = static_cast<int64_t>(wv) + (1LL << 19);
         if (shifted < 0 || shifted >= (1LL << 20)) {
             w_range_ok = false;
         } else {
             const uint64_t u = static_cast<uint64_t>(shifted);
-            aux[AUX_W_LO][static_cast<size_t>(i)] = Fp::from_raw_unchecked(u & 0xFFFFULL);
-            aux[AUX_W_HI][static_cast<size_t>(i)] = Fp::from_raw_unchecked(u >> 16U);
+            const uint64_t lo = u & 0xFFFFULL;
+            const uint64_t hi = u >> 16U;
+            aux[AUX_W_LO][i] = Fp::from_raw_unchecked(lo);
+            aux[AUX_W_HI][i] = Fp::from_raw_unchecked(hi);
+            u16_counts[static_cast<size_t>(lo)] += 1ULL;
+            u16_counts[static_cast<size_t>(hi)] += 1ULL;
+            u16_counts[static_cast<size_t>(hi * 4096ULL)] += 1ULL;
         }
     }
+#endif
     ARCHZKP_CHECK(w_range_ok);
 
     // gamma int20 limbs
     const size_t n_gam = static_cast<size_t>(t.B_norm) * D;
     aux[AUX_GAMMA_LO].resize(n_gam);
     aux[AUX_GAMMA_HI].resize(n_gam);
-    for (size_t i = 0; i < n_gam; ++i) {
-        const int64_t sh = static_cast<int64_t>(m.gamma[i]) + (1LL << 19);
-        ARCHZKP_CHECK(sh >= 0 && sh < (1LL << 20));
-        split_2limb(static_cast<uint64_t>(sh), 1ULL << 20, aux[AUX_GAMMA_LO][i], aux[AUX_GAMMA_HI][i], "gamma");
+    bool gam_range_ok = true;
+#if defined(_OPENMP)
+#pragma omp parallel for reduction(&& : gam_range_ok) schedule(static) if (n_gam >= 16384)
+#endif
+    for (int64_t i = 0; i < static_cast<int64_t>(n_gam); ++i) {
+        const size_t ui = static_cast<size_t>(i);
+        const int64_t sh = static_cast<int64_t>(m.gamma[ui]) + (1LL << 19);
+        if (sh < 0 || sh >= (1LL << 20)) {
+            gam_range_ok = false;
+        } else {
+            const uint64_t u = static_cast<uint64_t>(sh);
+            aux[AUX_GAMMA_LO][ui] = Fp::from_raw_unchecked(u & 0xFFFFULL);
+            aux[AUX_GAMMA_HI][ui] = Fp::from_raw_unchecked(u >> 16U);
+        }
     }
+    ARCHZKP_CHECK(gam_range_ok);
 
     // beta int24 limbs
     const size_t n_bet = static_cast<size_t>(t.N_lin) * D;
     aux[AUX_BETA_LO].resize(n_bet);
     aux[AUX_BETA_HI].resize(n_bet);
-    for (size_t i = 0; i < n_bet; ++i) {
-        const int64_t sh = static_cast<int64_t>(m.beta[i]) + (1LL << 23);
-        ARCHZKP_CHECK(sh >= 0 && sh < (1LL << 24));
-        split_2limb(static_cast<uint64_t>(sh), 1ULL << 24, aux[AUX_BETA_LO][i], aux[AUX_BETA_HI][i], "beta");
+    bool bet_range_ok = true;
+#if defined(_OPENMP)
+#pragma omp parallel for reduction(&& : bet_range_ok) schedule(static) if (n_bet >= 16384)
+#endif
+    for (int64_t i = 0; i < static_cast<int64_t>(n_bet); ++i) {
+        const size_t ui = static_cast<size_t>(i);
+        const int64_t sh = static_cast<int64_t>(m.beta[ui]) + (1LL << 23);
+        if (sh < 0 || sh >= (1LL << 24)) {
+            bet_range_ok = false;
+        } else {
+            const uint64_t u = static_cast<uint64_t>(sh);
+            aux[AUX_BETA_LO][ui] = Fp::from_raw_unchecked(u & 0xFFFFULL);
+            aux[AUX_BETA_HI][ui] = Fp::from_raw_unchecked(u >> 16U);
+        }
     }
+    ARCHZKP_CHECK(bet_range_ok);
 
     // Omega u32 limbs
     const size_t n_om = static_cast<size_t>(t.B_rope) * (D / 2U);
     aux[AUX_OMEGA_LO].resize(n_om);
     aux[AUX_OMEGA_HI].resize(n_om);
-    for (size_t i = 0; i < n_om; ++i) {
-        const uint64_t u = static_cast<uint64_t>(m.Omega[i]);
-        aux[AUX_OMEGA_LO][i] = Fp::from_raw_unchecked(u & 0xFFFFULL);
-        aux[AUX_OMEGA_HI][i] = Fp::from_raw_unchecked(u >> 16U);
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (n_om >= 16384)
+#endif
+    for (int64_t i = 0; i < static_cast<int64_t>(n_om); ++i) {
+        const size_t ui = static_cast<size_t>(i);
+        const uint64_t u = static_cast<uint64_t>(m.Omega[ui]);
+        aux[AUX_OMEGA_LO][ui] = Fp::from_raw_unchecked(u & 0xFFFFULL);
+        aux[AUX_OMEGA_HI][ui] = Fp::from_raw_unchecked(u >> 16U);
     }
 
     // wid in [0, R_cap - 1]
@@ -1550,11 +1781,24 @@ std::vector<std::vector<Fp>> generate_setup_aux_tables(const StaticModelBundle& 
     aux[AUX_WID_LO_1].resize(t.I_mm);
     aux[AUX_WID_HI_0].resize(t.I_mm);
     aux[AUX_WID_HI_1].resize(t.I_mm);
-    for (uint32_t i = 0; i < t.I_mm; ++i) {
-        ARCHZKP_CHECK(m.wid[i] < t.R_cap);
-        split_2limb(m.wid[i], 1ULL << 24, aux[AUX_WID_LO_0][i], aux[AUX_WID_LO_1][i], "wid_lo");
-        split_2limb((t.R_cap - 1U) - m.wid[i], 1ULL << 24, aux[AUX_WID_HI_0][i], aux[AUX_WID_HI_1][i], "wid_hi");
+    bool wid_range_ok = true;
+#if defined(_OPENMP)
+#pragma omp parallel for reduction(&& : wid_range_ok) schedule(static) if (t.I_mm >= 16384U)
+#endif
+    for (int64_t i = 0; i < static_cast<int64_t>(t.I_mm); ++i) {
+        const size_t ui = static_cast<size_t>(i);
+        const uint64_t wv = static_cast<uint64_t>(m.wid[ui]);
+        if (wv >= t.R_cap || wv >= (1ULL << 24)) {
+            wid_range_ok = false;
+        } else {
+            const uint64_t hi_v = static_cast<uint64_t>(t.R_cap - 1U) - wv;
+            aux[AUX_WID_LO_0][ui] = Fp::from_raw_unchecked(wv & 0xFFFFULL);
+            aux[AUX_WID_LO_1][ui] = Fp::from_raw_unchecked(wv >> 16U);
+            aux[AUX_WID_HI_0][ui] = Fp::from_raw_unchecked(hi_v & 0xFFFFULL);
+            aux[AUX_WID_HI_1][ui] = Fp::from_raw_unchecked(hi_v >> 16U);
+        }
     }
+    ARCHZKP_CHECK(wid_range_ok);
 
     // emb_base in [0, R_cap - B_tok]
     aux[AUX_EMBB_LO_0].resize(t.B_emb_max);
@@ -1593,11 +1837,20 @@ std::vector<std::vector<Fp>> generate_setup_aux_tables(const StaticModelBundle& 
 
     // 10 topological difference columns
     aux[AUX_DIFF_MM].resize(t.I_mm);
-    for (uint32_t i = 0; i < t.I_mm; ++i) {
-        const uint32_t d = m.dst_lin[m.acc_slot[i]];
-        ARCHZKP_CHECK(d > m.src_X[i]);
-        aux[AUX_DIFF_MM][i] = Fp::from_raw_unchecked(d - m.src_X[i] - 1U);
+    bool diff_mm_ok = true;
+#if defined(_OPENMP)
+#pragma omp parallel for reduction(&& : diff_mm_ok) schedule(static) if (t.I_mm >= 16384U)
+#endif
+    for (int64_t i = 0; i < static_cast<int64_t>(t.I_mm); ++i) {
+        const size_t ui = static_cast<size_t>(i);
+        const uint32_t d = m.dst_lin[m.acc_slot[ui]];
+        if (d <= m.src_X[ui]) {
+            diff_mm_ok = false;
+        } else {
+            aux[AUX_DIFF_MM][ui] = Fp::from_raw_unchecked(d - m.src_X[ui] - 1U);
+        }
     }
+    ARCHZKP_CHECK(diff_mm_ok);
 
     aux[AUX_DIFF_RES].resize(t.N_lin);
     for (uint32_t u = 0; u < t.N_lin; ++u) {
@@ -1638,9 +1891,39 @@ std::vector<std::vector<Fp>> generate_setup_aux_tables(const StaticModelBundle& 
         aux[AUX_DIFF_ATTV][h] = Fp::from_raw_unchecked(m.dst_O[h] - m.src_V[h] - 1U);
     }
 
-    // Multiplicity vector for batched T_u16 lookup (all 67 query segments)
-    std::vector<uint64_t> u16_counts(T_U16_SIZE, 0ULL);
+    // Multiplicity accumulation for remaining batched T_u16 segments
     auto accum_fp = [&](const std::vector<Fp>& vec, uint64_t scale = 1ULL) {
+        const size_t n = vec.size();
+#if defined(_OPENMP)
+        if (n >= (1ULL << 21)) {
+            bool ok = true;
+#pragma omp parallel
+            {
+                std::vector<uint64_t> local(T_U16_SIZE, 0ULL);
+                bool local_ok = true;
+#pragma omp for schedule(static)
+                for (int64_t i = 0; i < static_cast<int64_t>(n); ++i) {
+                    const uint64_t v = vec[static_cast<size_t>(i)].v * scale;
+                    if (v >= T_U16_SIZE) {
+                        local_ok = false;
+                    } else {
+                        local[static_cast<size_t>(v)] += 1ULL;
+                    }
+                }
+#pragma omp critical
+                {
+                    if (!local_ok) ok = false;
+                    for (size_t b = 0; b < T_U16_SIZE; ++b) {
+                        u16_counts[b] += local[b];
+                    }
+                }
+            }
+            if (!ok) {
+                throw std::runtime_error("Setup T_u16 multiplicity value >= 65536");
+            }
+            return;
+        }
+#endif
         for (const Fp& x : vec) {
             const uint64_t v = x.v * scale;
             if (v >= T_U16_SIZE) {
@@ -1650,6 +1933,37 @@ std::vector<std::vector<Fp>> generate_setup_aux_tables(const StaticModelBundle& 
         }
     };
     auto accum_u32_affine = [&](const std::vector<uint32_t>& vec, int64_t scale, int64_t shift) {
+        const size_t n = vec.size();
+#if defined(_OPENMP)
+        if (n >= (1ULL << 21)) {
+            bool ok = true;
+#pragma omp parallel
+            {
+                std::vector<uint64_t> local(T_U16_SIZE, 0ULL);
+                bool local_ok = true;
+#pragma omp for schedule(static)
+                for (int64_t i = 0; i < static_cast<int64_t>(n); ++i) {
+                    const int64_t v = scale * static_cast<int64_t>(vec[static_cast<size_t>(i)]) + shift;
+                    if (v < 0 || v >= static_cast<int64_t>(T_U16_SIZE)) {
+                        local_ok = false;
+                    } else {
+                        local[static_cast<size_t>(v)] += 1ULL;
+                    }
+                }
+#pragma omp critical
+                {
+                    if (!local_ok) ok = false;
+                    for (size_t b = 0; b < T_U16_SIZE; ++b) {
+                        u16_counts[b] += local[b];
+                    }
+                }
+            }
+            if (!ok) {
+                throw std::runtime_error("Setup T_u16 affine query out of [0, 65536)");
+            }
+            return;
+        }
+#endif
         for (uint32_t x : vec) {
             const int64_t v = scale * static_cast<int64_t>(x) + shift;
             if (v < 0 || v >= static_cast<int64_t>(T_U16_SIZE)) {
@@ -1659,10 +1973,13 @@ std::vector<std::vector<Fp>> generate_setup_aux_tables(const StaticModelBundle& 
         }
     };
 
-    // 33 limb segments
-    accum_fp(aux[AUX_W_LO]);
-    accum_fp(aux[AUX_W_HI]);
-    accum_fp(aux[AUX_W_HI], 4096ULL);
+#if defined(_OPENMP)
+    if (!fuse_w_hist) {
+        accum_fp(aux[AUX_W_LO]);
+        accum_fp(aux[AUX_W_HI]);
+        accum_fp(aux[AUX_W_HI], 4096ULL);
+    }
+#endif
     accum_fp(aux[AUX_GAMMA_LO]);
     accum_fp(aux[AUX_GAMMA_HI]);
     accum_fp(aux[AUX_GAMMA_HI], 4096ULL);
@@ -1734,8 +2051,11 @@ std::vector<std::vector<Fp>> generate_setup_aux_tables(const StaticModelBundle& 
     accum_fp(aux[AUX_DIFF_ATTV]);
 
     aux[AUX_MULT_U16].resize(T_U16_SIZE);
-    for (size_t i = 0; i < T_U16_SIZE; ++i) {
-        aux[AUX_MULT_U16][i] = Fp(u16_counts[i]);
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static)
+#endif
+    for (int64_t i = 0; i < static_cast<int64_t>(T_U16_SIZE); ++i) {
+        aux[AUX_MULT_U16][static_cast<size_t>(i)] = Fp(u16_counts[static_cast<size_t>(i)]);
     }
 
     // mult_norm_scale: index d - 1 for d = eff_dim[g] in [1..32768]
@@ -1747,8 +2067,11 @@ std::vector<std::vector<Fp>> generate_setup_aux_tables(const StaticModelBundle& 
         ns_counts[m.eff_dim[g] - 1U] += 1ULL;
     }
     aux[AUX_MULT_NORM_SCALE].resize(T_NORM_SCALE_MAX_DIM);
-    for (size_t i = 0; i < T_NORM_SCALE_MAX_DIM; ++i) {
-        aux[AUX_MULT_NORM_SCALE][i] = Fp(ns_counts[i]);
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static)
+#endif
+    for (int64_t i = 0; i < static_cast<int64_t>(T_NORM_SCALE_MAX_DIM); ++i) {
+        aux[AUX_MULT_NORM_SCALE][static_cast<size_t>(i)] = Fp(ns_counts[static_cast<size_t>(i)]);
     }
 
     // mult_d_mm & mult_p_norm
@@ -2117,27 +2440,47 @@ JointMasterTree commit_static_master_tree(const StaticModelBundle& model,
     auto copy_u32 = [&](StaticTableIdx idx, const std::vector<uint32_t>& src) {
         ARCHZKP_CHECK(src.size() == schema[idx].num_elems);
         auto& dst = tables[idx];
-        dst.resize(src.size());
-        for (size_t i = 0; i < src.size(); ++i) {
-            dst[i] = Fp::from_raw_unchecked(static_cast<uint64_t>(src[i]));
+        const size_t n = src.size();
+        dst.resize(n);
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (n >= 16384)
+#endif
+        for (int64_t i = 0; i < static_cast<int64_t>(n); ++i) {
+            const size_t ui = static_cast<size_t>(i);
+            dst[ui] = Fp::from_raw_unchecked(static_cast<uint64_t>(src[ui]));
         }
     };
     auto copy_i32 = [&](StaticTableIdx idx, const std::vector<int32_t>& src) {
         ARCHZKP_CHECK(src.size() == schema[idx].num_elems);
         auto& dst = tables[idx];
-        dst.resize(src.size());
-        for (size_t i = 0; i < src.size(); ++i) {
-            dst[i] = Fp::from_signed(static_cast<int64_t>(src[i]));
+        const size_t n = src.size();
+        dst.resize(n);
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (n >= 16384)
+#endif
+        for (int64_t i = 0; i < static_cast<int64_t>(n); ++i) {
+            const size_t ui = static_cast<size_t>(i);
+            dst[ui] = Fp::from_signed(static_cast<int64_t>(src[ui]));
         }
     };
     auto copy_u64 = [&](StaticTableIdx idx, const std::vector<uint64_t>& src) {
         ARCHZKP_CHECK(src.size() == schema[idx].num_elems);
         auto& dst = tables[idx];
-        dst.resize(src.size());
-        for (size_t i = 0; i < src.size(); ++i) {
-            ARCHZKP_CHECK(src[i] < GOLDILOCKS_P);
-            dst[i] = Fp::from_raw_unchecked(src[i]);
+        const size_t n = src.size();
+        dst.resize(n);
+        bool ok = true;
+#if defined(_OPENMP)
+#pragma omp parallel for reduction(&& : ok) schedule(static) if (n >= 16384)
+#endif
+        for (int64_t i = 0; i < static_cast<int64_t>(n); ++i) {
+            const size_t ui = static_cast<size_t>(i);
+            if (src[ui] >= GOLDILOCKS_P) {
+                ok = false;
+            } else {
+                dst[ui] = Fp::from_raw_unchecked(src[ui]);
+            }
         }
+        ARCHZKP_CHECK(ok);
     };
 
     copy_u32(ST_ACTIVE_DRAWER, model.active_drawer);
@@ -2211,7 +2554,15 @@ JointMasterTree commit_static_master_tree(const StaticModelBundle& model,
     for (size_t i = 0; i < NUM_STATIC_TABLES; ++i) {
         spans[i] = tables[i];
     }
-    return JointMasterTree::commit_fp(layout, prf_seed, spans, prefer_cuda);
+    JointMasterTree tree = JointMasterTree::commit_fp(layout, prf_seed, spans, prefer_cuda);
+    // Immediately release staged static table copies (16 GB on 1B, 64 GB on 8B)
+    const uint64_t staged_elems = tables[ST_W].size();
+    release_vec(spans);
+    release_vec(tables);
+    if (staged_elems >= (1ULL << 24)) {
+        trim_host_heap();
+    }
+    return tree;
 }
 
 void PublicStaticCommitment::validate() const {
@@ -2547,7 +2898,7 @@ SetupResult prove_setup(const StaticModelBundle& model,
 
     // Generate & commit all 41 Setup Auxiliary Witness tables into Tree 1 (with shared periodic mask row)
     const auto aux_layout = build_setup_aux_layout(tier, regime);
-    const auto aux_tables = generate_setup_aux_tables(model, tok);
+    auto aux_tables = generate_setup_aux_tables(model, tok);
     std::vector<std::span<const Fp>> aux_spans(NUM_SETUP_AUX_TABLES);
     for (size_t i = 0; i < NUM_SETUP_AUX_TABLES; ++i) {
         aux_spans[i] = aux_tables[i];
@@ -2566,6 +2917,13 @@ SetupResult prove_setup(const StaticModelBundle& model,
     }
     const Seed256 aux_prf_seed = derive_sub_seed(eff_setup_session_seed, "AZKP_SETUP_AUX_TREE");
     const JointMasterTree aux_tree = JointMasterTree::commit_fp(aux_layout, aux_prf_seed, aux_spans, prefer_cuda);
+    // Immediately release staged Setup Aux tables (32 GB on 1B, 128 GB on 8B) before ZeroChecks & LogUps!
+    const uint64_t aux_w_elems = aux_tables[AUX_W_LO].size();
+    release_vec(aux_spans);
+    release_vec(aux_tables);
+    if (aux_w_elems >= (1ULL << 24)) {
+        trim_host_heap();
+    }
 
     // Transcript & Joint BAT-sigma PCS Session across [master_tree (0), aux_tree (1)]
     Transcript tr(DOMAIN_SETUP_TRANSCRIPT);

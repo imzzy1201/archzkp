@@ -619,12 +619,46 @@ void cuda_logup_gkr_round_evals(std::span<const ExtField> p0,
                                 ExtField lambda_k,
                                 std::array<ExtField, 3>& evals_out);
 
+// OpenMP-accelerated host memcpy helper (implemented in src/cpu/iop.cpp for pinned staging).
+void iop_host_parallel_memcpy(void* dst, const void* src, size_t bytes) noexcept;
+
+// Release reusable GPU scratch arena & pinned staging held by iop.cu (call before PCS finalize).
+void cuda_iop_release_scratch() noexcept;
+
+// Query currently available VRAM including reusable IOP arena headroom.
+uint64_t cuda_iop_effective_free_vram_bytes() noexcept;
+
+// Scoped zero-copy HBM3e cache for committed JointMasterTree data_fp_ / data_ext_ buffers.
+// Active ranges are automatically matched by host pointer in CudaZeroCheckSession and
+// CudaLogUpGkrTree (zero H2D, zero cudaMalloc across all ZeroChecks & LogUp-GKRs!).
+class ScopedGpuTreeDataCache {
+public:
+    ScopedGpuTreeDataCache() = default;
+    ScopedGpuTreeDataCache(const ScopedGpuTreeDataCache&) = delete;
+    ScopedGpuTreeDataCache& operator=(const ScopedGpuTreeDataCache&) = delete;
+    ~ScopedGpuTreeDataCache();
+
+    // Upload and register a host Fp/ExtField buffer if free VRAM >= bytes + min_headroom_bytes.
+    bool try_cache_fp(std::span<const Fp> host_data, uint64_t min_headroom_bytes);
+    bool try_cache_ext(std::span<const ExtField> host_data, uint64_t min_headroom_bytes);
+
+    // Explicitly release all cached HBM3e allocations (also called automatically by destructor).
+    void release() noexcept;
+
+private:
+    struct Impl;
+    Impl* impl_ = nullptr;
+};
+
 // Host-side descriptor of one ZeroCheck column (Fp or ExtField) for GPU-resident ZeroCheck sessions.
 struct GpuZeroCheckColInput {
     uint64_t bit_dep_mask = 0ULL;
     bool is_fp = false;
     std::span<const Fp> fp_data{};
     std::span<const ExtField> ext_data{};
+    // Optional GPU-generated PublicCol::EQ_POINT (zero CPU build_eq_table, < 1 KB H2D!).
+    bool is_gpu_eq_point = false;
+    std::span<const ExtField> eq_target_point{};
 };
 
 // GPU-resident Gruen ZeroCheck session: keeps all private/public columns in HBM3 across rounds 0..ell-1
@@ -645,7 +679,8 @@ public:
                          bool is_eq_mode,
                          std::span<const GpuZeroCheckColInput> priv_cols,
                          std::span<const GpuZeroCheckColInput> pub_cols,
-                         std::span<const GpuPolyInst> prog);
+                         std::span<const GpuPolyInst> prog,
+                         std::span<const ExtField> tau = {});
     CudaZeroCheckSession(const CudaZeroCheckSession&) = delete;
     CudaZeroCheckSession& operator=(const CudaZeroCheckSession&) = delete;
     ~CudaZeroCheckSession();
@@ -657,8 +692,15 @@ public:
                     std::span<const ExtField> eq_hi,
                     std::array<ExtField, 4>& evals_out);
 
+    // Evaluate round r generating Gruen split eq_lo / eq_hi directly on GPU from constructor `tau`.
+    void eval_round_gpu_eq(uint32_t r, std::array<ExtField, 4>& evals_out);
+
     // Fold all active columns on GPU along round r's challenge gamma_r (lifting Fp -> ExtField on round 0).
     void fold_round(uint32_t r, ExtField gamma_r);
+
+    // Download remaining active columns into host ExtField vectors for fast CPU tail rounds (rem <= 10).
+    void download_state(std::vector<std::vector<ExtField>>& priv_ext_out,
+                        std::vector<std::vector<ExtField>>& pub_ext_out);
 
     // Download the final length-1 scalar endpoint values after all ell rounds complete.
     void fetch_endpoints(std::span<ExtField> priv_end_out,
@@ -700,7 +742,7 @@ std::pair<ExtField, ExtField> cuda_logup_gkr_reduce_root_from_source(const GpuLo
 class CudaLogUpGkrTree {
 public:
     // Estimate peak HBM3 VRAM bytes required for a tree of size 2^ell (including 1 GiB headroom).
-    static uint64_t estimate_vram_bytes(uint32_t ell) noexcept;
+    static uint64_t estimate_vram_bytes(uint32_t ell, bool is_unit_p = false) noexcept;
 
     // Build layers 0..ell-1 directly on GPU from raw source columns.
     // Throws LogUpPoleAbortError if any denominator pole is detected.
@@ -710,6 +752,9 @@ public:
     ~CudaLogUpGkrTree();
 
     uint32_t ell() const noexcept;
+
+    // Read root fraction (A_root, B_root) directly from HBM3 layer 0 (eliminates redundant Pass-1 rebuild!).
+    std::pair<ExtField, ExtField> root_values() const;
 
     // Download a small layer `layer_idx` (e.g. <= 2^12) to host vectors for small-k CPU path.
     void copy_layer_to_host(uint32_t layer_idx,
@@ -721,6 +766,9 @@ public:
     //   - For k == ell - 1: frees upper slab and streams bottom layer from `src` on round 0!
     void begin_layer(uint32_t k);
 
+    // Begin proving layer k and upload `r_cur` (length k) for zero-H2D GPU split-eq generation.
+    void begin_layer_with_tau(uint32_t k, std::span<const ExtField> r_cur);
+
     // Evaluate round r (r in [0 .. k - 1]) of active layer k on GPU.
     void eval_layer_round(uint32_t r,
                           std::span<const ExtField> eq_lo,
@@ -728,8 +776,19 @@ public:
                           ExtField lambda_k,
                           std::array<ExtField, 3>& evals_out);
 
+    // Evaluate round r generating split eq_lo / eq_hi directly on GPU from `begin_layer_with_tau`.
+    void eval_layer_round_gpu_eq(uint32_t r,
+                                 ExtField lambda_k,
+                                 std::array<ExtField, 3>& evals_out);
+
     // Fold active layer k along round r's challenge gamma_r in HBM3 (zero D2H!).
     void fold_layer_round(uint32_t r, ExtField gamma_r);
+
+    // Download current active layer buffers (len = cur_len) to host for fast CPU tail rounds.
+    void download_active_layer(std::vector<ExtField>& p0_out,
+                               std::vector<ExtField>& q0_out,
+                               std::vector<ExtField>& p1_out,
+                               std::vector<ExtField>& q1_out);
 
     // Download the 4 final scalars {p0[0], q0[0], p1[0], q1[0]} after all k rounds complete.
     std::array<ExtField, 4> finish_layer();
