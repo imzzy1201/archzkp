@@ -160,101 +160,8 @@ inline void trim_host_heap() noexcept {
 #endif
 }
 
-// Demand-zeroed buffer backed by anonymous mmap + MADV_HUGEPAGE (>= 2 MiB on Linux) or calloc.
-// Eliminates multi-second eager zero-fills, reduces TLB/page-fault overhead 512x, and keeps
-// untouched power-of-2 padded chunk tails on the kernel zero page (0 physical RSS!).
 template <typename T>
-class ZeroInitBuf {
-public:
-    static_assert(std::is_trivially_copyable_v<T>, "ZeroInitBuf requires trivially copyable type");
-
-    ZeroInitBuf() = default;
-    explicit ZeroInitBuf(size_t count) { reset(count); }
-    ZeroInitBuf(const ZeroInitBuf&) = delete;
-    ZeroInitBuf& operator=(const ZeroInitBuf&) = delete;
-    ZeroInitBuf(ZeroInitBuf&& o) noexcept
-        : ptr_(o.ptr_), count_(o.count_), bytes_(o.bytes_), used_mmap_(o.used_mmap_) {
-        o.ptr_ = nullptr;
-        o.count_ = 0ULL;
-        o.bytes_ = 0ULL;
-        o.used_mmap_ = false;
-    }
-    ZeroInitBuf& operator=(ZeroInitBuf&& o) noexcept {
-        if (this != &o) {
-            release();
-            ptr_ = o.ptr_;
-            count_ = o.count_;
-            bytes_ = o.bytes_;
-            used_mmap_ = o.used_mmap_;
-            o.ptr_ = nullptr;
-            o.count_ = 0ULL;
-            o.bytes_ = 0ULL;
-            o.used_mmap_ = false;
-        }
-        return *this;
-    }
-    ~ZeroInitBuf() { release(); }
-
-    void reset(size_t count) {
-        release();
-        if (count == 0ULL) return;
-        const size_t bytes = count * sizeof(T);
-#if defined(__linux__)
-        if (bytes >= (2ULL << 20)) {
-            void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if (p != MAP_FAILED) {
-#if defined(MADV_HUGEPAGE)
-                (void)madvise(p, bytes, MADV_HUGEPAGE);
-#endif
-                ptr_ = static_cast<T*>(p);
-                count_ = count;
-                bytes_ = bytes;
-                used_mmap_ = true;
-                return;
-            }
-        }
-#endif
-        void* p = std::calloc(count, sizeof(T));
-        if (p == nullptr) throw std::bad_alloc();
-        ptr_ = static_cast<T*>(p);
-        count_ = count;
-        bytes_ = bytes;
-        used_mmap_ = false;
-    }
-
-    void release() noexcept {
-        if (ptr_ != nullptr) {
-#if defined(__linux__)
-            if (used_mmap_) {
-                (void)munmap(ptr_, bytes_);
-            } else {
-                std::free(ptr_);
-            }
-#else
-            std::free(ptr_);
-#endif
-            ptr_ = nullptr;
-            count_ = 0ULL;
-            bytes_ = 0ULL;
-            used_mmap_ = false;
-        }
-    }
-
-    T* data() noexcept { return ptr_; }
-    const T* data() const noexcept { return ptr_; }
-    size_t size() const noexcept { return count_; }
-    bool empty() const noexcept { return count_ == 0ULL; }
-    T& operator[](size_t i) noexcept { return ptr_[i]; }
-    const T& operator[](size_t i) const noexcept { return ptr_[i]; }
-    std::span<T> span() noexcept { return {ptr_, count_}; }
-    std::span<const T> span() const noexcept { return {ptr_, count_}; }
-
-private:
-    T* ptr_ = nullptr;
-    size_t count_ = 0ULL;
-    size_t bytes_ = 0ULL;
-    bool used_mmap_ = false;
-};
+using ZeroInitBuf = HugePageBuffer<T>;
 
 template <size_t N>
 inline ExtField horner_batch_ext(const std::array<ExtField, N>& rels, ExtField eta) noexcept {
@@ -1516,11 +1423,16 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
 
     static_assert(Fp::zero().v == 0ULL && sizeof(Fp) == sizeof(uint64_t), "Fp zero representation");
 
-    // Demand-zeroed mmap (+MADV_HUGEPAGE on Linux) buffers: instant allocation, 512x fewer page faults,
-    // and untouched power-of-2 chunk tails stay on the kernel zero page (0 physical RSS!).
-    std::vector<ZeroInitBuf<Fp>> tables(plan.t1_total_tables);
+    // Allocate ONE demand-zeroed hugepage-backed matrix [m_rows * k_data] directly and point every
+    // logical Tree 1 table straight into its final contiguous slice in `packed`!
+    // Moves `packed` into JointMasterTree::commit_fp_owned with ZERO duplicate 18 GiB allocation or memcpy!
+    const size_t t1_k_data = static_cast<size_t>(plan.tree1_layout.k_data);
+    HugePageBuffer<Fp> packed(static_cast<size_t>(plan.tree1_layout.m_rows) * t1_k_data);
+    std::vector<std::span<Fp>> tables(plan.t1_total_tables);
     for (uint32_t id = 0U; id < plan.t1_total_tables; ++id) {
-        tables[id].reset(static_cast<size_t>(plan.tree1_layout.tables[id].num_elems));
+        const auto& e = plan.tree1_layout.tables[id];
+        const size_t off = static_cast<size_t>(e.row_start) * t1_k_data + static_cast<size_t>(e.col_start);
+        tables[id] = std::span<Fp>(packed.data() + off, static_cast<size_t>(e.num_elems));
     }
 
     auto u16_ptr = [&](U16SliceId sid) -> Fp* {
@@ -1544,7 +1456,7 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
         return tables[plan.t1_fn_val_base + pl.chunk_idx].data() + pl.offset;
     };
 
-    auto copy_i32_to_fp = [&](const std::vector<int32_t>& src, ZeroInitBuf<Fp>& dst) {
+    auto copy_i32_to_fp = [&](const std::vector<int32_t>& src, std::span<Fp> dst) {
         ARCHZKP_CHECK(src.size() == dst.size());
         const size_t n = src.size();
         const int32_t* sp = src.data();
@@ -1556,7 +1468,7 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
             dp[static_cast<size_t>(i)] = Fp::from_signed(sp[static_cast<size_t>(i)]);
         }
     };
-    auto copy_i64_to_fp = [&](const std::vector<int64_t>& src, ZeroInitBuf<Fp>& dst) {
+    auto copy_i64_to_fp = [&](const std::vector<int64_t>& src, std::span<Fp> dst) {
         ARCHZKP_CHECK(src.size() == dst.size());
         const size_t n = src.size();
         const int64_t* sp = src.data();
@@ -1568,7 +1480,7 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
             dp[static_cast<size_t>(i)] = Fp::from_signed(sp[static_cast<size_t>(i)]);
         }
     };
-    auto copy_u32_to_fp = [&](const std::vector<uint32_t>& src, ZeroInitBuf<Fp>& dst) {
+    auto copy_u32_to_fp = [&](const std::vector<uint32_t>& src, std::span<Fp> dst) {
         ARCHZKP_CHECK(src.size() == dst.size());
         const size_t n = src.size();
         const uint32_t* sp = src.data();
@@ -1580,7 +1492,7 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
             dp[static_cast<size_t>(i)] = Fp::from_raw_unchecked(sp[static_cast<size_t>(i)]);
         }
     };
-    auto copy_u64_to_fp = [&](const std::vector<uint64_t>& src, ZeroInitBuf<Fp>& dst) {
+    auto copy_u64_to_fp = [&](const std::vector<uint64_t>& src, std::span<Fp> dst) {
         ARCHZKP_CHECK(src.size() == dst.size());
         const size_t n = src.size();
         const uint64_t* sp = src.data();
@@ -2666,17 +2578,8 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
     write_and_verify_hist(plan.u8_plan, hist_u8, T1_M_U8);
     write_and_verify_hist(plan.fn_plan, hist_fn, T1_M_FN);
 
-    std::vector<std::span<const Fp>> spans(plan.t1_total_tables);
-    for (uint32_t id = 0; id < plan.t1_total_tables; ++id) {
-        spans[id] = tables[id].span();
-    }
-
-    out.tree1 = JointMasterTree::commit_fp(plan.tree1_layout, online_prf_seed, spans, prefer_cuda);
-    release_vec(spans);
-    for (auto& tbl : tables) {
-        tbl.release();
-    }
     tables.clear();
+    out.tree1 = JointMasterTree::commit_fp_owned(plan.tree1_layout, online_prf_seed, std::move(packed), prefer_cuda);
     return out;
 }
 
@@ -2775,12 +2678,22 @@ Tree2And3BuildOutput build_and_commit_tree2_and_tree3(const StaticModelBundle& m
                       ExtField::zero().c2.v == 0ULL,
                   "ExtField zero representation");
 
+    // Pack large Tree 2 tables (W_STAR_EMB, U_BAR, W_BAR) directly into ONE HugePageBuffer<ExtField>
+    // for zero-copy move-in via JointMasterTree::commit_ext_owned!
+    const size_t t2_k_data = static_cast<size_t>(plan.tree2_layout.k_data);
+    HugePageBuffer<ExtField> packed2(static_cast<size_t>(plan.tree2_layout.m_rows) * t2_k_data);
+    auto t2_slot = [&](uint32_t tid) -> std::span<ExtField> {
+        const auto& e = plan.tree2_layout.tables[tid];
+        const size_t off = static_cast<size_t>(e.row_start) * t2_k_data + static_cast<size_t>(e.col_start);
+        return std::span<ExtField>(packed2.data() + off, static_cast<size_t>(e.num_elems));
+    };
+
     std::vector<std::vector<ExtField>> t2(NUM_TREE2_TABLES);
-    ZeroInitBuf<ExtField> t2_w_star_emb(static_cast<size_t>(tier.R_cap) * D);
+    const auto t2_w_star_emb = t2_slot(T2_W_STAR_EMB);
+    const auto t2_u_bar = t2_slot(T2_U_BAR);
+    const auto t2_w_bar = t2_slot(T2_W_BAR);
     ZeroInitBuf<ExtField> w_bar_tmp(static_cast<size_t>(tier.R_cap) * D);
     ZeroInitBuf<ExtField> x_bar_tmp(static_cast<size_t>(tier.S_cap) * D);
-    ZeroInitBuf<ExtField> t2_u_bar(static_cast<size_t>(tier.I_mm) * D);
-    ZeroInitBuf<ExtField> t2_w_bar(static_cast<size_t>(tier.I_mm) * D);
 
 #if defined(ARCHZKP_CUDA_ENABLED)
     const bool use_cuda = prefer_cuda && is_cuda_available() &&
@@ -2796,7 +2709,7 @@ Tree2And3BuildOutput build_and_commit_tree2_and_tree3(const StaticModelBundle& m
 #if defined(ARCHZKP_CUDA_ENABLED)
         cuda::cuda_auth_fold_w_packed_dual_1axis(
             model.W_packed, tier.R_cap, D, eq_emb_c, eq_mm_c,
-            t2_w_star_emb.span(), w_bar_tmp.span(), &lin_bar_cache);
+            t2_w_star_emb, w_bar_tmp.span(), &lin_bar_cache);
 #endif
     } else {
 #if defined(_OPENMP)
@@ -2963,22 +2876,18 @@ Tree2And3BuildOutput build_and_commit_tree2_and_tree3(const StaticModelBundle& m
 
     Tree2And3BuildOutput out;
     {
-        std::vector<std::span<const ExtField>> t2_spans(NUM_TREE2_TABLES);
-        for (uint32_t i = 0; i < NUM_TREE2_TABLES; ++i) t2_spans[i] = t2[i];
-        t2_spans[T2_W_STAR_EMB] = t2_w_star_emb.span();
-        t2_spans[T2_U_BAR] = t2_u_bar.span();
-        t2_spans[T2_W_BAR] = t2_w_bar.span();
-        out.tree2 = JointMasterTree::commit_ext(plan.tree2_layout, seed2, t2_spans, prefer_cuda);
+        for (uint32_t i = 0; i < NUM_TREE2_TABLES; ++i) {
+            if (i == T2_W_STAR_EMB || i == T2_U_BAR || i == T2_W_BAR) continue;
+            auto dst = t2_slot(i);
+            ARCHZKP_CHECK(t2[i].size() == dst.size());
+            if (!t2[i].empty()) {
+                std::memcpy(dst.data(), t2[i].data(), t2[i].size() * sizeof(ExtField));
+            }
+            release_vec(t2[i]);
+        }
+        release_vec(t2);
+        out.tree2 = JointMasterTree::commit_ext_owned(plan.tree2_layout, seed2, std::move(packed2), prefer_cuda);
     }
-
-    // Immediately free ALL Tree 2 staging buffers (including 1.6 GiB T2_U_BAR & T2_W_BAR!)
-    t2_w_star_emb.release();
-    t2_u_bar.release();
-    t2_w_bar.release();
-    for (uint32_t i = 0; i < NUM_TREE2_TABLES; ++i) {
-        release_vec(t2[i]);
-    }
-    release_vec(t2);
 
     // Register & absorb Tree 2 BEFORE squeezing Round-2 challenges (tau_i, alpha_mm_k)!
     const uint32_t tid2 = pcs.register_tree(&out.tree2, &tr);
@@ -4267,15 +4176,32 @@ void run_online_constraints(const TierConfig& tier,
                 }
                 return std::min(max_end, total_len);
             };
+            // Zero-copy register already-HBM3-resident Tree 0/1/2/3 data directly (0 B PCIe, 0 B extra VRAM!),
+            // falling back gracefully to try_cache_{fp,ext} only when a tree was not retained in HBM3.
+            if (pcs.tree(0U).device_data_fp() != nullptr) {
+                gpu_tree_cache.register_external_fp(pcs.tree(0U).data_fp(), pcs.tree(0U).device_data_fp());
+            }
             const auto t1_fp = pcs.tree(1U).data_fp();
             const auto t2_ext = pcs.tree(2U).data_ext();
             const auto t3_ext = pcs.tree(3U).data_ext();
-            (void)gpu_tree_cache.try_cache_fp(
-                t1_fp.subspan(0, occupied_prefix_len(pcs.tree(1U).layout(), t1_fp.size())), peak_vram);
-            (void)gpu_tree_cache.try_cache_ext(
-                t2_ext.subspan(0, occupied_prefix_len(pcs.tree(2U).layout(), t2_ext.size())), peak_vram);
-            (void)gpu_tree_cache.try_cache_ext(
-                t3_ext.subspan(0, occupied_prefix_len(pcs.tree(3U).layout(), t3_ext.size())), peak_vram);
+            if (pcs.tree(1U).device_data_fp() != nullptr) {
+                gpu_tree_cache.register_external_fp(t1_fp, pcs.tree(1U).device_data_fp());
+            } else {
+                (void)gpu_tree_cache.try_cache_fp(
+                    t1_fp.subspan(0, occupied_prefix_len(pcs.tree(1U).layout(), t1_fp.size())), peak_vram);
+            }
+            if (pcs.tree(2U).device_data_ext() != nullptr) {
+                gpu_tree_cache.register_external_ext(t2_ext, pcs.tree(2U).device_data_ext());
+            } else {
+                (void)gpu_tree_cache.try_cache_ext(
+                    t2_ext.subspan(0, occupied_prefix_len(pcs.tree(2U).layout(), t2_ext.size())), peak_vram);
+            }
+            if (pcs.tree(3U).device_data_ext() != nullptr) {
+                gpu_tree_cache.register_external_ext(t3_ext, pcs.tree(3U).device_data_ext());
+            } else {
+                (void)gpu_tree_cache.try_cache_ext(
+                    t3_ext.subspan(0, occupied_prefix_len(pcs.tree(3U).layout(), t3_ext.size())), peak_vram);
+            }
         }
     }
 #endif

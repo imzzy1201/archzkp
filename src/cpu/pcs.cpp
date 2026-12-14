@@ -1289,8 +1289,10 @@ TreeClaimCache build_tree_claim_cache(const JointMasterTree& tree,
     };
 
 #if defined(ARCHZKP_CUDA_ENABLED)
+    const bool has_dev_data = (!layout.is_ext) ? (tree.device_data_fp() != nullptr) : (tree.device_data_ext() != nullptr);
+    const uint64_t min_vram_dots = has_dev_data ? (128ULL << 20) : (768ULL << 20);
     const bool allow_gpu_dots =
-        prefer_cuda && is_cuda_available() && (cuda::cuda_query_free_vram_bytes() >= (768ULL << 20));
+        prefer_cuda && is_cuda_available() && (cuda::cuda_query_free_vram_bytes() >= min_vram_dots);
     std::vector<cuda::TensorDotQuery> gpu_tensor_queries;
     std::vector<cuda::RowDotQuery> gpu_dense_queries;
     if (allow_gpu_dots) {
@@ -1329,16 +1331,20 @@ TreeClaimCache build_tree_claim_cache(const JointMasterTree& tree,
 #if defined(ARCHZKP_CUDA_ENABLED)
     if (!gpu_tensor_queries.empty()) {
         if (!layout.is_ext) {
-            cuda::cuda_matrix_row_dots_tensor_batch_fp(tree.data_fp(), m_act, k_data, gpu_tensor_queries);
+            cuda::cuda_matrix_row_dots_tensor_batch_fp(
+                tree.data_fp(), m_act, k_data, gpu_tensor_queries, tree.device_data_fp());
         } else {
-            cuda::cuda_matrix_row_dots_tensor_batch_ext(tree.data_ext(), m_act, k_data, gpu_tensor_queries);
+            cuda::cuda_matrix_row_dots_tensor_batch_ext(
+                tree.data_ext(), m_act, k_data, gpu_tensor_queries, tree.device_data_ext());
         }
     }
     if (!gpu_dense_queries.empty()) {
         if (!layout.is_ext) {
-            cuda::cuda_matrix_row_dots_batch_fp(tree.data_fp(), m_act, k_data, gpu_dense_queries);
+            cuda::cuda_matrix_row_dots_batch_fp(
+                tree.data_fp(), m_act, k_data, gpu_dense_queries, tree.device_data_fp());
         } else {
-            cuda::cuda_matrix_row_dots_batch_ext(tree.data_ext(), m_act, k_data, gpu_dense_queries);
+            cuda::cuda_matrix_row_dots_batch_ext(
+                tree.data_ext(), m_act, k_data, gpu_dense_queries, tree.device_data_ext());
         }
     }
 #endif
@@ -2393,7 +2399,8 @@ void JointMasterTree::materialize_row_fp(uint64_t row_idx, std::span<Fp> out_k_m
     const size_t k_data = static_cast<size_t>(layout_.k_data);
     const size_t b_tail = static_cast<size_t>(layout_.b_tail);
     const size_t k_msg = static_cast<size_t>(layout_.k_msg);
-    std::memcpy(out_k_msg.data(), data_fp_.data() + static_cast<size_t>(row_idx) * k_data, k_data * sizeof(Fp));
+    const auto dfp = data_fp();
+    std::memcpy(out_k_msg.data(), dfp.data() + static_cast<size_t>(row_idx) * k_data, k_data * sizeof(Fp));
     const PrfDeriver prf(prf_seed_);
     prf.fill_fp_blinders(layout_.tree_id, row_idx, out_k_msg.subspan(k_data, b_tail));
     if (k_data + b_tail < k_msg) {
@@ -2406,7 +2413,8 @@ void JointMasterTree::materialize_row_ext(uint64_t row_idx, std::span<ExtField> 
     const size_t k_data = static_cast<size_t>(layout_.k_data);
     const size_t b_tail = static_cast<size_t>(layout_.b_tail);
     const size_t k_msg = static_cast<size_t>(layout_.k_msg);
-    std::memcpy(out_k_msg.data(), data_ext_.data() + static_cast<size_t>(row_idx) * k_data, k_data * sizeof(ExtField));
+    const auto dext = data_ext();
+    std::memcpy(out_k_msg.data(), dext.data() + static_cast<size_t>(row_idx) * k_data, k_data * sizeof(ExtField));
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) if (b_tail >= 512)
 #endif
@@ -2419,6 +2427,35 @@ void JointMasterTree::materialize_row_ext(uint64_t row_idx, std::span<ExtField> 
     }
 }
 
+namespace {
+inline void parallel_copy_bytes_local(void* dst, const void* src, size_t bytes) noexcept {
+    if (bytes == 0ULL) return;
+#if defined(_OPENMP)
+    if (bytes >= (2ULL << 20)) {
+        auto* d = static_cast<uint8_t*>(dst);
+        const auto* s = static_cast<const uint8_t*>(src);
+        const int nt = omp_get_max_threads();
+        if (nt > 1) {
+#pragma omp parallel num_threads(nt)
+            {
+                const int tid = omp_get_thread_num();
+                const int n = omp_get_num_threads();
+                const size_t lo = ((bytes * static_cast<size_t>(tid)) / static_cast<size_t>(n)) & ~63ULL;
+                const size_t hi = (tid + 1 == n)
+                                      ? bytes
+                                      : (((bytes * static_cast<size_t>(tid + 1)) / static_cast<size_t>(n)) & ~63ULL);
+                if (hi > lo) {
+                    std::memcpy(d + lo, s + lo, hi - lo);
+                }
+            }
+            return;
+        }
+    }
+#endif
+    std::memcpy(dst, src, bytes);
+}
+}  // namespace
+
 JointMasterTree JointMasterTree::commit_fp(const JointMatrixLayout& layout,
                                            const Seed256& prf_seed,
                                            std::span<const std::span<const Fp>> table_datas,
@@ -2426,10 +2463,59 @@ JointMasterTree JointMasterTree::commit_fp(const JointMatrixLayout& layout,
     ARCHZKP_CHECK(!layout.is_ext);
     ARCHZKP_CHECK(table_datas.size() == layout.tables.size());
 
+    const size_t m_rows = static_cast<size_t>(layout.m_rows);
+    const size_t k_data = static_cast<size_t>(layout.k_data);
+
+    // Demand-zeroed hugepage-backed buffer eliminates multi-second single-threaded zero-fill!
+    HugePageBuffer<Fp> packed(m_rows * k_data);
+    for (size_t i = 0; i < layout.tables.size(); ++i) {
+        const auto& e = layout.tables[i];
+        ARCHZKP_CHECK(table_datas[i].size() == e.num_elems);
+        Fp* dst = packed.data() + static_cast<size_t>(e.row_start) * k_data +
+                  static_cast<size_t>(e.col_start);
+        parallel_copy_bytes_local(dst, table_datas[i].data(), static_cast<size_t>(e.num_elems) * sizeof(Fp));
+    }
+    return commit_fp_owned(layout, prf_seed, std::move(packed), prefer_cuda);
+}
+
+JointMasterTree JointMasterTree::commit_fp_owned(const JointMatrixLayout& layout,
+                                                 const Seed256& prf_seed,
+                                                 std::vector<Fp>&& packed_data_fp,
+                                                 bool prefer_cuda) {
+    ARCHZKP_CHECK(!layout.is_ext);
+    const size_t expected = static_cast<size_t>(layout.m_rows) * static_cast<size_t>(layout.k_data);
+    ARCHZKP_CHECK(packed_data_fp.size() == expected);
+
     JointMasterTree tree;
     tree.layout_ = layout;
     tree.prf_seed_ = prf_seed;
     tree.prefer_cuda_ = prefer_cuda;
+    tree.data_fp_ = std::move(packed_data_fp);
+    tree.finish_commit_fp_();
+    return tree;
+}
+
+JointMasterTree JointMasterTree::commit_fp_owned(const JointMatrixLayout& layout,
+                                                 const Seed256& prf_seed,
+                                                 HugePageBuffer<Fp>&& packed_data_fp,
+                                                 bool prefer_cuda) {
+    ARCHZKP_CHECK(!layout.is_ext);
+    const size_t expected = static_cast<size_t>(layout.m_rows) * static_cast<size_t>(layout.k_data);
+    ARCHZKP_CHECK(packed_data_fp.size() == expected);
+
+    JointMasterTree tree;
+    tree.layout_ = layout;
+    tree.prf_seed_ = prf_seed;
+    tree.prefer_cuda_ = prefer_cuda;
+    tree.huge_data_fp_ = std::make_shared<HugePageBuffer<Fp>>(std::move(packed_data_fp));
+    tree.finish_commit_fp_();
+    return tree;
+}
+
+void JointMasterTree::finish_commit_fp_() {
+    const auto& layout = layout_;
+    const auto& prf_seed = prf_seed_;
+    const bool prefer_cuda = prefer_cuda_;
     const PrfDeriver prf(prf_seed);
 
     const size_t m_rows = static_cast<size_t>(layout.m_rows);
@@ -2437,35 +2523,18 @@ JointMasterTree JointMasterTree::commit_fp(const JointMatrixLayout& layout,
     const size_t k_data = static_cast<size_t>(layout.k_data);
     const size_t b_tail = static_cast<size_t>(layout.b_tail);
     const size_t n_code = static_cast<size_t>(layout.n_code);
-
-    // Compact packed data slice (m_rows * k_data; 2x smaller host RAM than m_rows * k_msg!)
-    tree.data_fp_.assign(m_rows * k_data, Fp::zero());
-    for (size_t i = 0; i < layout.tables.size(); ++i) {
-        const auto& e = layout.tables[i];
-        ARCHZKP_CHECK(table_datas[i].size() == e.num_elems);
-        if (e.num_elems <= layout.k_data) {
-            Fp* dst = tree.data_fp_.data() + static_cast<size_t>(e.row_start) * k_data +
-                      static_cast<size_t>(e.col_start);
-            std::memcpy(dst, table_datas[i].data(), static_cast<size_t>(e.num_elems) * sizeof(Fp));
-        } else {
-            for (uint64_t r = 0; r < e.num_rows; ++r) {
-                Fp* dst = tree.data_fp_.data() + static_cast<size_t>(e.row_start + r) * k_data;
-                const Fp* src = table_datas[i].data() + static_cast<size_t>(r * layout.k_data);
-                std::memcpy(dst, src, k_data * sizeof(Fp));
-            }
-        }
-    }
+    const auto dfp = data_fp();
 
     // Optional short periodic extension mask row (x mod n_zk_code)
     if (layout.has_periodic_mask) {
         const size_t k_zk = static_cast<size_t>(layout.k_zk);
         const size_t n_zk = static_cast<size_t>(layout.n_zk_code);
-        tree.periodic_mask_coeffs_.resize(k_zk);
+        periodic_mask_coeffs_.resize(k_zk);
         const uint32_t stream_id = 0x80000000U | layout.tree_id;
 #if defined(ARCHZKP_CUDA_ENABLED)
         if (prefer_cuda && k_zk >= 4096 && is_cuda_available() &&
             cuda::cuda_query_free_vram_bytes() >= (512ULL << 20)) {
-            cuda::cuda_fill_ext_stream_blinders(prf_seed, stream_id, 0ULL, tree.periodic_mask_coeffs_);
+            cuda::cuda_fill_ext_stream_blinders(prf_seed, stream_id, 0ULL, periodic_mask_coeffs_);
         } else
 #endif
         {
@@ -2473,38 +2542,40 @@ JointMasterTree JointMasterTree::commit_fp(const JointMatrixLayout& layout,
 #pragma omp parallel for schedule(static) if (k_zk >= 256)
 #endif
             for (int64_t i = 0; i < static_cast<int64_t>(k_zk); ++i) {
-                tree.periodic_mask_coeffs_[static_cast<size_t>(i)] =
+                periodic_mask_coeffs_[static_cast<size_t>(i)] =
                     prf.derive_ext_blinder(stream_id, static_cast<uint64_t>(i));
             }
         }
-        tree.periodic_mask_cw_.resize(n_zk);
-        rs_encode_rows_ext_vram_safe(tree.periodic_mask_coeffs_, 1, k_zk, layout.rate_inv,
-                                     tree.periodic_mask_cw_, prefer_cuda);
+        periodic_mask_cw_.resize(n_zk);
+        rs_encode_rows_ext_vram_safe(periodic_mask_coeffs_, 1, k_zk, layout.rate_inv,
+                                     periodic_mask_cw_, prefer_cuda);
     }
 
     // Cache full coeffs_fp_ ONLY for small/medium trees (<= 16M elems)
     const bool cache_coeffs = (static_cast<uint64_t>(m_rows) * static_cast<uint64_t>(k_msg) <= kMaxCachedCoeffsElems);
     if (cache_coeffs) {
-        tree.coeffs_fp_.resize(m_rows * k_msg);
+        coeffs_fp_.resize(m_rows * k_msg);
     }
     const bool cache_cw = (static_cast<uint64_t>(m_rows) * static_cast<uint64_t>(n_code) <= kMaxCachedCodewordElems);
     if (cache_cw) {
-        tree.codeword_fp_.resize(m_rows * n_code);
+        codeword_fp_.resize(m_rows * n_code);
     }
 
-    // Wave-2 100% in-VRAM zero-bounce GPU commit fast path (zero host salts/chunk_coeffs/chunk_cw/leaves bounce!)
+    // Wave-4 100% in-VRAM zero-bounce GPU commit fast path (+ HBM3-resident gpu_data_fp_!)
 #if defined(ARCHZKP_CUDA_ENABLED)
     if (prefer_cuda && n_code >= 256 && k_msg >= 2 && is_cuda_available()) {
         cuda::GpuCommitResult gpu_res;
         if (cuda::cuda_commit_master_tree_fp(
-                layout, prf_seed, tree.data_fp_, tree.periodic_mask_cw_,
-                cache_coeffs ? std::span<Fp>(tree.coeffs_fp_) : std::span<Fp>{},
-                cache_cw ? std::span<Fp>(tree.codeword_fp_) : std::span<Fp>{},
-                /*allow_gpu_resident_tree=*/true, gpu_res)) {
-            tree.root_ = gpu_res.root;
-            tree.tree_nodes_ = std::move(gpu_res.host_tree_nodes);
-            tree.gpu_tree_nodes_ = std::move(gpu_res.gpu_tree_nodes);
-            return tree;
+                layout, prf_seed, dfp, periodic_mask_cw_,
+                cache_coeffs ? std::span<Fp>(coeffs_fp_) : std::span<Fp>{},
+                cache_cw ? std::span<Fp>(codeword_fp_) : std::span<Fp>{},
+                /*allow_gpu_resident_tree=*/true, gpu_res,
+                /*allow_gpu_resident_data=*/true)) {
+            root_ = gpu_res.root;
+            tree_nodes_ = std::move(gpu_res.host_tree_nodes);
+            gpu_tree_nodes_ = std::move(gpu_res.gpu_tree_nodes);
+            gpu_data_fp_ = std::move(gpu_res.gpu_data);
+            return;
         }
     }
 #endif
@@ -2567,7 +2638,7 @@ JointMasterTree JointMasterTree::commit_fp(const JointMatrixLayout& layout,
         for (int64_t i = 0; i < static_cast<int64_t>(cr); ++i) {
             const uint64_t r = ch.row_start + static_cast<uint64_t>(i);
             Fp* dst_row = chunk_coeffs.data() + static_cast<size_t>(i) * k_msg;
-            std::memcpy(dst_row, tree.data_fp_.data() + static_cast<size_t>(r) * k_data, k_data * sizeof(Fp));
+            std::memcpy(dst_row, dfp.data() + static_cast<size_t>(r) * k_data, k_data * sizeof(Fp));
             if (k_data + b_tail < k_msg) {
                 std::fill(dst_row + k_data + b_tail, dst_row + k_msg, Fp::zero());
             }
@@ -2598,21 +2669,21 @@ JointMasterTree JointMasterTree::commit_fp(const JointMatrixLayout& layout,
         }
 
         if (cache_coeffs) {
-            std::memcpy(tree.coeffs_fp_.data() + static_cast<size_t>(ch.row_start) * k_msg,
+            std::memcpy(coeffs_fp_.data() + static_cast<size_t>(ch.row_start) * k_msg,
                         chunk_coeffs.data(), chunk_coeffs.size() * sizeof(Fp));
         }
 
         std::span<Fp> chunk_cw(chunk_cw_buf.data(), cr * n_code);
         rs_encode_rows_fp_vram_safe(chunk_coeffs, cr, k_msg, layout.rate_inv, chunk_cw, prefer_cuda);
         if (cache_cw) {
-            std::memcpy(tree.codeword_fp_.data() + static_cast<size_t>(ch.row_start) * n_code,
+            std::memcpy(codeword_fp_.data() + static_cast<size_t>(ch.row_start) * n_code,
                         chunk_cw.data(), chunk_cw.size() * sizeof(Fp));
         }
 
 #if defined(ARCHZKP_CUDA_ENABLED)
         if (use_cuda_hash) {
             cuda_hasher.hash_chunk_fp(layout, ch.chunk_rows, ch.is_first, ch.is_last,
-                                      chunk_cw, tree.periodic_mask_cw_, salts, leaves);
+                                      chunk_cw, periodic_mask_cw_, salts, leaves);
         } else
 #endif
         {
@@ -2636,7 +2707,7 @@ JointMasterTree JointMasterTree::commit_fp(const JointMatrixLayout& layout,
                     st.update_u64_le(static_cast<uint64_t>(col));
                     st.update_bytes(salts[ucol].data(), 16);
                     if (layout.has_periodic_mask) {
-                        const ExtField& pm = tree.periodic_mask_cw_[static_cast<size_t>(static_cast<uint64_t>(col) & zk_mask)];
+                        const ExtField& pm = periodic_mask_cw_[static_cast<size_t>(static_cast<uint64_t>(col) & zk_mask)];
                         st.update_u64_le(pm.c0.v);
                         st.update_u64_le(pm.c1.v);
                         st.update_u64_le(pm.c2.v);
@@ -2657,9 +2728,8 @@ JointMasterTree JointMasterTree::commit_fp(const JointMatrixLayout& layout,
         }
     }
 
-    build_merkle_tree_vram_safe(leaves, tree.tree_nodes_, prefer_cuda);
-    tree.root_ = tree.tree_nodes_[1];
-    return tree;
+    build_merkle_tree_vram_safe(leaves, tree_nodes_, prefer_cuda);
+    root_ = tree_nodes_[1];
 }
 
 JointMasterTree JointMasterTree::commit_ext(const JointMatrixLayout& layout,
@@ -2669,10 +2739,58 @@ JointMasterTree JointMasterTree::commit_ext(const JointMatrixLayout& layout,
     ARCHZKP_CHECK(layout.is_ext);
     ARCHZKP_CHECK(table_datas.size() == layout.tables.size());
 
+    const size_t m_rows = static_cast<size_t>(layout.m_rows);
+    const size_t k_data = static_cast<size_t>(layout.k_data);
+
+    HugePageBuffer<ExtField> packed(m_rows * k_data);
+    for (size_t i = 0; i < layout.tables.size(); ++i) {
+        const auto& e = layout.tables[i];
+        ARCHZKP_CHECK(table_datas[i].size() == e.num_elems);
+        ExtField* dst = packed.data() + static_cast<size_t>(e.row_start) * k_data +
+                        static_cast<size_t>(e.col_start);
+        parallel_copy_bytes_local(dst, table_datas[i].data(), static_cast<size_t>(e.num_elems) * sizeof(ExtField));
+    }
+    return commit_ext_owned(layout, prf_seed, std::move(packed), prefer_cuda);
+}
+
+JointMasterTree JointMasterTree::commit_ext_owned(const JointMatrixLayout& layout,
+                                                  const Seed256& prf_seed,
+                                                  std::vector<ExtField>&& packed_data_ext,
+                                                  bool prefer_cuda) {
+    ARCHZKP_CHECK(layout.is_ext);
+    const size_t expected = static_cast<size_t>(layout.m_rows) * static_cast<size_t>(layout.k_data);
+    ARCHZKP_CHECK(packed_data_ext.size() == expected);
+
     JointMasterTree tree;
     tree.layout_ = layout;
     tree.prf_seed_ = prf_seed;
     tree.prefer_cuda_ = prefer_cuda;
+    tree.data_ext_ = std::move(packed_data_ext);
+    tree.finish_commit_ext_();
+    return tree;
+}
+
+JointMasterTree JointMasterTree::commit_ext_owned(const JointMatrixLayout& layout,
+                                                  const Seed256& prf_seed,
+                                                  HugePageBuffer<ExtField>&& packed_data_ext,
+                                                  bool prefer_cuda) {
+    ARCHZKP_CHECK(layout.is_ext);
+    const size_t expected = static_cast<size_t>(layout.m_rows) * static_cast<size_t>(layout.k_data);
+    ARCHZKP_CHECK(packed_data_ext.size() == expected);
+
+    JointMasterTree tree;
+    tree.layout_ = layout;
+    tree.prf_seed_ = prf_seed;
+    tree.prefer_cuda_ = prefer_cuda;
+    tree.huge_data_ext_ = std::make_shared<HugePageBuffer<ExtField>>(std::move(packed_data_ext));
+    tree.finish_commit_ext_();
+    return tree;
+}
+
+void JointMasterTree::finish_commit_ext_() {
+    const auto& layout = layout_;
+    const auto& prf_seed = prf_seed_;
+    const bool prefer_cuda = prefer_cuda_;
     const PrfDeriver prf(prf_seed);
 
     const size_t m_rows = static_cast<size_t>(layout.m_rows);
@@ -2680,33 +2798,17 @@ JointMasterTree JointMasterTree::commit_ext(const JointMatrixLayout& layout,
     const size_t k_data = static_cast<size_t>(layout.k_data);
     const size_t b_tail = static_cast<size_t>(layout.b_tail);
     const size_t n_code = static_cast<size_t>(layout.n_code);
-
-    tree.data_ext_.assign(m_rows * k_data, ExtField::zero());
-    for (size_t i = 0; i < layout.tables.size(); ++i) {
-        const auto& e = layout.tables[i];
-        ARCHZKP_CHECK(table_datas[i].size() == e.num_elems);
-        if (e.num_elems <= layout.k_data) {
-            ExtField* dst = tree.data_ext_.data() + static_cast<size_t>(e.row_start) * k_data +
-                            static_cast<size_t>(e.col_start);
-            std::memcpy(dst, table_datas[i].data(), static_cast<size_t>(e.num_elems) * sizeof(ExtField));
-        } else {
-            for (uint64_t r = 0; r < e.num_rows; ++r) {
-                ExtField* dst = tree.data_ext_.data() + static_cast<size_t>(e.row_start + r) * k_data;
-                const ExtField* src = table_datas[i].data() + static_cast<size_t>(r * layout.k_data);
-                std::memcpy(dst, src, k_data * sizeof(ExtField));
-            }
-        }
-    }
+    const auto dext = data_ext();
 
     if (layout.has_periodic_mask) {
         const size_t k_zk = static_cast<size_t>(layout.k_zk);
         const size_t n_zk = static_cast<size_t>(layout.n_zk_code);
-        tree.periodic_mask_coeffs_.resize(k_zk);
+        periodic_mask_coeffs_.resize(k_zk);
         const uint32_t stream_id = 0x80000000U | layout.tree_id;
 #if defined(ARCHZKP_CUDA_ENABLED)
         if (prefer_cuda && k_zk >= 4096 && is_cuda_available() &&
             cuda::cuda_query_free_vram_bytes() >= (512ULL << 20)) {
-            cuda::cuda_fill_ext_stream_blinders(prf_seed, stream_id, 0ULL, tree.periodic_mask_coeffs_);
+            cuda::cuda_fill_ext_stream_blinders(prf_seed, stream_id, 0ULL, periodic_mask_coeffs_);
         } else
 #endif
         {
@@ -2714,37 +2816,39 @@ JointMasterTree JointMasterTree::commit_ext(const JointMatrixLayout& layout,
 #pragma omp parallel for schedule(static) if (k_zk >= 256)
 #endif
             for (int64_t i = 0; i < static_cast<int64_t>(k_zk); ++i) {
-                tree.periodic_mask_coeffs_[static_cast<size_t>(i)] =
+                periodic_mask_coeffs_[static_cast<size_t>(i)] =
                     prf.derive_ext_blinder(stream_id, static_cast<uint64_t>(i));
             }
         }
-        tree.periodic_mask_cw_.resize(n_zk);
-        rs_encode_rows_ext_vram_safe(tree.periodic_mask_coeffs_, 1, k_zk, layout.rate_inv,
-                                     tree.periodic_mask_cw_, prefer_cuda);
+        periodic_mask_cw_.resize(n_zk);
+        rs_encode_rows_ext_vram_safe(periodic_mask_coeffs_, 1, k_zk, layout.rate_inv,
+                                     periodic_mask_cw_, prefer_cuda);
     }
 
     const bool cache_coeffs = (static_cast<uint64_t>(m_rows) * static_cast<uint64_t>(k_msg) * 3ULL <= kMaxCachedCoeffsElems);
     if (cache_coeffs) {
-        tree.coeffs_ext_.resize(m_rows * k_msg);
+        coeffs_ext_.resize(m_rows * k_msg);
     }
     const bool cache_cw = (static_cast<uint64_t>(m_rows) * static_cast<uint64_t>(n_code) * 3ULL <= kMaxCachedCodewordElems);
     if (cache_cw) {
-        tree.codeword_ext_.resize(m_rows * n_code);
+        codeword_ext_.resize(m_rows * n_code);
     }
 
-    // Wave-2 100% in-VRAM zero-bounce GPU commit fast path
+    // Wave-4 100% in-VRAM zero-bounce GPU commit fast path (+ HBM3-resident gpu_data_ext_!)
 #if defined(ARCHZKP_CUDA_ENABLED)
     if (prefer_cuda && n_code >= 256 && k_msg >= 2 && is_cuda_available()) {
         cuda::GpuCommitResult gpu_res;
         if (cuda::cuda_commit_master_tree_ext(
-                layout, prf_seed, tree.data_ext_, tree.periodic_mask_cw_,
-                cache_coeffs ? std::span<ExtField>(tree.coeffs_ext_) : std::span<ExtField>{},
-                cache_cw ? std::span<ExtField>(tree.codeword_ext_) : std::span<ExtField>{},
-                /*allow_gpu_resident_tree=*/true, gpu_res)) {
-            tree.root_ = gpu_res.root;
-            tree.tree_nodes_ = std::move(gpu_res.host_tree_nodes);
-            tree.gpu_tree_nodes_ = std::move(gpu_res.gpu_tree_nodes);
-            return tree;
+                layout, prf_seed, dext, periodic_mask_cw_,
+                cache_coeffs ? std::span<ExtField>(coeffs_ext_) : std::span<ExtField>{},
+                cache_cw ? std::span<ExtField>(codeword_ext_) : std::span<ExtField>{},
+                /*allow_gpu_resident_tree=*/true, gpu_res,
+                /*allow_gpu_resident_data=*/true)) {
+            root_ = gpu_res.root;
+            tree_nodes_ = std::move(gpu_res.host_tree_nodes);
+            gpu_tree_nodes_ = std::move(gpu_res.gpu_tree_nodes);
+            gpu_data_ext_ = std::move(gpu_res.gpu_data);
+            return;
         }
     }
 #endif
@@ -2803,7 +2907,7 @@ JointMasterTree JointMasterTree::commit_ext(const JointMatrixLayout& layout,
         for (int64_t i = 0; i < static_cast<int64_t>(cr); ++i) {
             const uint64_t r = ch.row_start + static_cast<uint64_t>(i);
             ExtField* dst_row = chunk_coeffs.data() + static_cast<size_t>(i) * k_msg;
-            std::memcpy(dst_row, tree.data_ext_.data() + static_cast<size_t>(r) * k_data, k_data * sizeof(ExtField));
+            std::memcpy(dst_row, dext.data() + static_cast<size_t>(r) * k_data, k_data * sizeof(ExtField));
             if (k_data + b_tail < k_msg) {
                 std::fill(dst_row + k_data + b_tail, dst_row + k_msg, ExtField::zero());
             }
@@ -2833,21 +2937,21 @@ JointMasterTree JointMasterTree::commit_ext(const JointMatrixLayout& layout,
         }
 
         if (cache_coeffs) {
-            std::memcpy(tree.coeffs_ext_.data() + static_cast<size_t>(ch.row_start) * k_msg,
+            std::memcpy(coeffs_ext_.data() + static_cast<size_t>(ch.row_start) * k_msg,
                         chunk_coeffs.data(), chunk_coeffs.size() * sizeof(ExtField));
         }
 
         std::span<ExtField> chunk_cw(chunk_cw_buf.data(), cr * n_code);
         rs_encode_rows_ext_vram_safe(chunk_coeffs, cr, k_msg, layout.rate_inv, chunk_cw, prefer_cuda);
         if (cache_cw) {
-            std::memcpy(tree.codeword_ext_.data() + static_cast<size_t>(ch.row_start) * n_code,
+            std::memcpy(codeword_ext_.data() + static_cast<size_t>(ch.row_start) * n_code,
                         chunk_cw.data(), chunk_cw.size() * sizeof(ExtField));
         }
 
 #if defined(ARCHZKP_CUDA_ENABLED)
         if (use_cuda_hash) {
             cuda_hasher.hash_chunk_ext(layout, ch.chunk_rows, ch.is_first, ch.is_last,
-                                       chunk_cw, tree.periodic_mask_cw_, salts, leaves);
+                                       chunk_cw, periodic_mask_cw_, salts, leaves);
         } else
 #endif
         {
@@ -2871,7 +2975,7 @@ JointMasterTree JointMasterTree::commit_ext(const JointMatrixLayout& layout,
                     st.update_u64_le(static_cast<uint64_t>(col));
                     st.update_bytes(salts[ucol].data(), 16);
                     if (layout.has_periodic_mask) {
-                        const ExtField& pm = tree.periodic_mask_cw_[static_cast<size_t>(static_cast<uint64_t>(col) & zk_mask)];
+                        const ExtField& pm = periodic_mask_cw_[static_cast<size_t>(static_cast<uint64_t>(col) & zk_mask)];
                         st.update_u64_le(pm.c0.v);
                         st.update_u64_le(pm.c1.v);
                         st.update_u64_le(pm.c2.v);
@@ -2895,9 +2999,8 @@ JointMasterTree JointMasterTree::commit_ext(const JointMatrixLayout& layout,
         }
     }
 
-    build_merkle_tree_vram_safe(leaves, tree.tree_nodes_, prefer_cuda);
-    tree.root_ = tree.tree_nodes_[1];
-    return tree;
+    build_merkle_tree_vram_safe(leaves, tree_nodes_, prefer_cuda);
+    root_ = tree_nodes_[1];
 }
 
 std::vector<Digest256> JointMasterTree::cap_layer(uint32_t requested_cap_depth) const {
@@ -2917,14 +3020,15 @@ std::vector<Fp> JointMasterTree::extract_table_fp(uint32_t table_id) const {
     ARCHZKP_CHECK(!layout_.is_ext && table_id < layout_.tables.size());
     const auto& e = layout_.tables[table_id];
     const size_t k_data = static_cast<size_t>(layout_.k_data);
+    const auto dfp = data_fp();
     std::vector<Fp> out(static_cast<size_t>(e.num_elems));
     if (e.num_elems <= layout_.k_data) {
-        const Fp* src = data_fp_.data() + static_cast<size_t>(e.row_start) * k_data +
+        const Fp* src = dfp.data() + static_cast<size_t>(e.row_start) * k_data +
                         static_cast<size_t>(e.col_start);
         std::memcpy(out.data(), src, out.size() * sizeof(Fp));
     } else {
         for (uint64_t r = 0; r < e.num_rows; ++r) {
-            const Fp* src = data_fp_.data() + static_cast<size_t>(e.row_start + r) * k_data;
+            const Fp* src = dfp.data() + static_cast<size_t>(e.row_start + r) * k_data;
             std::memcpy(out.data() + static_cast<size_t>(r * layout_.k_data), src, k_data * sizeof(Fp));
         }
     }
@@ -2935,14 +3039,15 @@ std::vector<ExtField> JointMasterTree::extract_table_ext(uint32_t table_id) cons
     ARCHZKP_CHECK(layout_.is_ext && table_id < layout_.tables.size());
     const auto& e = layout_.tables[table_id];
     const size_t k_data = static_cast<size_t>(layout_.k_data);
+    const auto dext = data_ext();
     std::vector<ExtField> out(static_cast<size_t>(e.num_elems));
     if (e.num_elems <= layout_.k_data) {
-        const ExtField* src = data_ext_.data() + static_cast<size_t>(e.row_start) * k_data +
+        const ExtField* src = dext.data() + static_cast<size_t>(e.row_start) * k_data +
                               static_cast<size_t>(e.col_start);
         std::memcpy(out.data(), src, out.size() * sizeof(ExtField));
     } else {
         for (uint64_t r = 0; r < e.num_rows; ++r) {
-            const ExtField* src = data_ext_.data() + static_cast<size_t>(e.row_start + r) * k_data;
+            const ExtField* src = dext.data() + static_cast<size_t>(e.row_start + r) * k_data;
             std::memcpy(out.data() + static_cast<size_t>(r * layout_.k_data), src, k_data * sizeof(ExtField));
         }
     }
@@ -2955,9 +3060,11 @@ ExtField JointMasterTree::eval_table_mle(uint32_t table_id, std::span<const ExtF
     const size_t off = static_cast<size_t>(e.row_start) * static_cast<size_t>(layout_.k_data) +
                        static_cast<size_t>(e.col_start);
     if (!layout_.is_ext) {
-        return mle_eval_fp(std::span<const Fp>(data_fp_.data() + off, static_cast<size_t>(e.num_elems)), point);
+        const auto dfp = data_fp();
+        return mle_eval_fp(std::span<const Fp>(dfp.data() + off, static_cast<size_t>(e.num_elems)), point);
     }
-    return mle_eval_ext(std::span<const ExtField>(data_ext_.data() + off, static_cast<size_t>(e.num_elems)), point);
+    const auto dext = data_ext();
+    return mle_eval_ext(std::span<const ExtField>(dext.data() + off, static_cast<size_t>(e.num_elems)), point);
 }
 
 void JointMasterTree::open_columns(std::span<const uint64_t> col_indices,
@@ -2996,6 +3103,7 @@ void JointMasterTree::open_columns(std::span<const uint64_t> col_indices,
     periodic_mask_out.clear();
 
     if (!layout_.is_ext) {
+        const auto dfp = data_fp();
         fp_cols_out.resize(q * m_rows);
         if (!codeword_fp_.empty()) {
             for (size_t k = 0; k < q; ++k) {
@@ -3010,11 +3118,12 @@ void JointMasterTree::open_columns(std::span<const uint64_t> col_indices,
                 xs[k] = ntt_domain_point(layout_.n_code, col_indices[k]);
             }
 #if defined(ARCHZKP_CUDA_ENABLED)
+            const uint64_t min_open_vram = (device_data_fp() != nullptr) ? (64ULL << 20) : (768ULL << 20);
             if (use_cuda && q > 0 && static_cast<uint64_t>(m_rows) * static_cast<uint64_t>(active_len) >= 16384ULL &&
-                is_cuda_available() && cuda::cuda_query_free_vram_bytes() >= (768ULL << 20)) {
-                cuda::cuda_open_columns_fp(prf_seed_, layout_.tree_id, data_fp_,
+                is_cuda_available() && cuda::cuda_query_free_vram_bytes() >= min_open_vram) {
+                cuda::cuda_open_columns_fp(prf_seed_, layout_.tree_id, dfp,
                                            layout_.m_rows, layout_.k_data, layout_.b_tail,
-                                           xs, fp_cols_out);
+                                           xs, fp_cols_out, device_data_fp());
             } else
 #else
             (void)use_cuda;
@@ -3031,7 +3140,7 @@ void JointMasterTree::open_columns(std::span<const uint64_t> col_indices,
 #pragma omp for schedule(static)
 #endif
                         for (int64_t r = 0; r < static_cast<int64_t>(m_rows); ++r) {
-                            std::memcpy(row_buf.data(), data_fp_.data() + static_cast<size_t>(r) * k_data,
+                            std::memcpy(row_buf.data(), dfp.data() + static_cast<size_t>(r) * k_data,
                                         k_data * sizeof(Fp));
                             for (size_t j = 0; j < b_tail; ++j) {
                                 row_buf[k_data + j] = prf.derive_fp_blinder(
@@ -3046,7 +3155,7 @@ void JointMasterTree::open_columns(std::span<const uint64_t> col_indices,
                 } else {
                     std::vector<Fp> row_buf(active_len);
                     for (size_t r = 0; r < m_rows; ++r) {
-                        std::memcpy(row_buf.data(), data_fp_.data() + r * k_data, k_data * sizeof(Fp));
+                        std::memcpy(row_buf.data(), dfp.data() + r * k_data, k_data * sizeof(Fp));
                         prf.fill_fp_blinders(layout_.tree_id, static_cast<uint64_t>(r),
                                              std::span<Fp>(row_buf.data() + k_data, b_tail));
 #if defined(_OPENMP)
@@ -3061,6 +3170,7 @@ void JointMasterTree::open_columns(std::span<const uint64_t> col_indices,
             }
         }
     } else {
+        const auto dext = data_ext();
         ext_cols_out.resize(q * m_rows);
         if (!codeword_ext_.empty()) {
             for (size_t k = 0; k < q; ++k) {
@@ -3075,11 +3185,12 @@ void JointMasterTree::open_columns(std::span<const uint64_t> col_indices,
                 xs[k] = ntt_domain_point(layout_.n_code, col_indices[k]);
             }
 #if defined(ARCHZKP_CUDA_ENABLED)
+            const uint64_t min_open_vram = (device_data_ext() != nullptr) ? (64ULL << 20) : (768ULL << 20);
             if (use_cuda && q > 0 && static_cast<uint64_t>(m_rows) * static_cast<uint64_t>(active_len) >= 16384ULL &&
-                is_cuda_available() && cuda::cuda_query_free_vram_bytes() >= (768ULL << 20)) {
-                cuda::cuda_open_columns_ext(prf_seed_, layout_.tree_id, data_ext_,
+                is_cuda_available() && cuda::cuda_query_free_vram_bytes() >= min_open_vram) {
+                cuda::cuda_open_columns_ext(prf_seed_, layout_.tree_id, dext,
                                             layout_.m_rows, layout_.k_data, layout_.b_tail,
-                                            xs, ext_cols_out);
+                                            xs, ext_cols_out, device_data_ext());
             } else
 #endif
             {
@@ -3094,7 +3205,7 @@ void JointMasterTree::open_columns(std::span<const uint64_t> col_indices,
 #pragma omp for schedule(static)
 #endif
                         for (int64_t r = 0; r < static_cast<int64_t>(m_rows); ++r) {
-                            std::memcpy(row_buf.data(), data_ext_.data() + static_cast<size_t>(r) * k_data,
+                            std::memcpy(row_buf.data(), dext.data() + static_cast<size_t>(r) * k_data,
                                         k_data * sizeof(ExtField));
                             for (size_t j = 0; j < b_tail; ++j) {
                                 row_buf[k_data + j] = derive_ext_row_blinder(
@@ -3109,7 +3220,7 @@ void JointMasterTree::open_columns(std::span<const uint64_t> col_indices,
                 } else {
                     std::vector<ExtField> row_buf(active_len);
                     for (size_t r = 0; r < m_rows; ++r) {
-                        std::memcpy(row_buf.data(), data_ext_.data() + r * k_data, k_data * sizeof(ExtField));
+                        std::memcpy(row_buf.data(), dext.data() + r * k_data, k_data * sizeof(ExtField));
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) if (b_tail >= 512)
 #endif
@@ -3149,19 +3260,22 @@ std::vector<ExtField> JointMasterTree::combine_rows(std::span<const ExtField> w_
 
 #if defined(ARCHZKP_CUDA_ENABLED)
     if (prefer_cuda && m_rows * k_msg >= 4096 && is_cuda_available()) {
+        const bool has_dev = (!layout_.is_ext) ? (device_data_fp() != nullptr) : (device_data_ext() != nullptr);
         const uint64_t req_vram =
             static_cast<uint64_t>(k_data + b_tail) * sizeof(ExtField) +
-            (256ULL * 1024ULL * 1024ULL) + (256ULL * 1024ULL * 1024ULL);
+            (has_dev ? (64ULL << 20) : (512ULL << 20));
         const uint64_t free_vram = static_cast<uint64_t>(cuda::cuda_query_free_vram_bytes());
         if (free_vram >= req_vram) {
             if (!layout_.is_ext) {
                 cuda::cuda_combine_rows_with_blinders_fp(
-                    prf_seed_, layout_.tree_id, data_fp_,
-                    layout_.m_rows, layout_.k_data, layout_.b_tail, layout_.k_msg, w_row, out);
+                    prf_seed_, layout_.tree_id, data_fp(),
+                    layout_.m_rows, layout_.k_data, layout_.b_tail, layout_.k_msg, w_row, out,
+                    device_data_fp());
             } else {
                 cuda::cuda_combine_rows_with_blinders_ext(
-                    prf_seed_, layout_.tree_id, data_ext_,
-                    layout_.m_rows, layout_.k_data, layout_.b_tail, layout_.k_msg, w_row, out);
+                    prf_seed_, layout_.tree_id, data_ext(),
+                    layout_.m_rows, layout_.k_data, layout_.b_tail, layout_.k_msg, w_row, out,
+                    device_data_ext());
             }
             return out;
         }
@@ -3172,14 +3286,15 @@ std::vector<ExtField> JointMasterTree::combine_rows(std::span<const ExtField> w_
 
     const PrfDeriver prf(prf_seed_);
     if (!layout_.is_ext) {
-        // Combine data columns [0..k_data) directly from compact data_fp_
+        const auto dfp = data_fp();
+        // Combine data columns [0..k_data) directly from compact data_fp()
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) if (k_data >= 1024)
 #endif
         for (int64_t c = 0; c < static_cast<int64_t>(k_data); ++c) {
             ExtField acc = ExtField::zero();
             for (size_t r = 0; r < m_rows; ++r) {
-                acc += w_row[r] * data_fp_[r * k_data + static_cast<size_t>(c)];
+                acc += w_row[r] * dfp[r * k_data + static_cast<size_t>(c)];
             }
             out[static_cast<size_t>(c)] = acc;
         }
@@ -3197,13 +3312,14 @@ std::vector<ExtField> JointMasterTree::combine_rows(std::span<const ExtField> w_
             out[k_data + static_cast<size_t>(j)] = acc;
         }
     } else {
+        const auto dext = data_ext();
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) if (k_data >= 1024)
 #endif
         for (int64_t c = 0; c < static_cast<int64_t>(k_data); ++c) {
             ExtField acc = ExtField::zero();
             for (size_t r = 0; r < m_rows; ++r) {
-                acc += w_row[r] * data_ext_[r * k_data + static_cast<size_t>(c)];
+                acc += w_row[r] * dext[r * k_data + static_cast<size_t>(c)];
             }
             out[static_cast<size_t>(c)] = acc;
         }
@@ -4013,11 +4129,13 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
             if (!lay.is_ext) {
                 v_cur = cs_ws[t].form_u0_fp(
                     trees_[t]->prf_seed(), lay.tree_id, trees_[t]->data_fp(),
-                    lay.m_rows, lay.k_data, lay.b_tail, rm_outcomes[t].w_row, lambda_init);
+                    lay.m_rows, lay.k_data, lay.b_tail, rm_outcomes[t].w_row, lambda_init,
+                    trees_[t]->device_data_fp());
             } else {
                 v_cur = cs_ws[t].form_u0_ext(
                     trees_[t]->prf_seed(), lay.tree_id, trees_[t]->data_ext(),
-                    lay.m_rows, lay.k_data, lay.b_tail, rm_outcomes[t].w_row, lambda_init);
+                    lay.m_rows, lay.k_data, lay.b_tail, rm_outcomes[t].w_row, lambda_init,
+                    trees_[t]->device_data_ext());
             }
             if (tp.has_explicit_v0) {
                 tp.v0_claim = v_cur;

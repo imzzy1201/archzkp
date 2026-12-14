@@ -642,6 +642,10 @@ public:
     bool try_cache_fp(std::span<const Fp> host_data, uint64_t min_headroom_bytes);
     bool try_cache_ext(std::span<const ExtField> host_data, uint64_t min_headroom_bytes);
 
+    // Zero-copy register an already HBM3-resident JointMasterTree buffer (non-owning; 0 B PCIe, 0 B extra VRAM!).
+    void register_external_fp(std::span<const Fp> host_data, const Fp* dev_ptr);
+    void register_external_ext(std::span<const ExtField> host_data, const ExtField* dev_ptr);
+
     // Explicitly release all cached HBM3e allocations (also called automatically by destructor).
     void release() noexcept;
 

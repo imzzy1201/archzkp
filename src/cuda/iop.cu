@@ -2403,12 +2403,37 @@ uint64_t cuda_iop_effective_free_vram_bytes() noexcept {
 
 struct ScopedGpuTreeDataCache::Impl {
     std::vector<void*> dev_allocs;
+    std::vector<const void*> external_ptrs;
 };
 
 ScopedGpuTreeDataCache::~ScopedGpuTreeDataCache() {
     release();
     delete impl_;
     impl_ = nullptr;
+}
+
+void ScopedGpuTreeDataCache::register_external_fp(std::span<const Fp> host_data, const Fp* dev_ptr) {
+    if (host_data.empty() || dev_ptr == nullptr) return;
+    auto& ctx = iop_ctx();
+    ctx.ensure_init();
+    const size_t bytes = host_data.size() * sizeof(Fp);
+    if (impl_ == nullptr) impl_ = new Impl();
+    impl_->external_ptrs.push_back(dev_ptr);
+    const uintptr_t h_beg = reinterpret_cast<uintptr_t>(host_data.data());
+    ctx.cached_ranges.push_back(
+        CachedRange{h_beg, h_beg + bytes, reinterpret_cast<uintptr_t>(dev_ptr), sizeof(Fp)});
+}
+
+void ScopedGpuTreeDataCache::register_external_ext(std::span<const ExtField> host_data, const ExtField* dev_ptr) {
+    if (host_data.empty() || dev_ptr == nullptr) return;
+    auto& ctx = iop_ctx();
+    ctx.ensure_init();
+    const size_t bytes = host_data.size() * sizeof(ExtField);
+    if (impl_ == nullptr) impl_ = new Impl();
+    impl_->external_ptrs.push_back(dev_ptr);
+    const uintptr_t h_beg = reinterpret_cast<uintptr_t>(host_data.data());
+    ctx.cached_ranges.push_back(
+        CachedRange{h_beg, h_beg + bytes, reinterpret_cast<uintptr_t>(dev_ptr), sizeof(ExtField)});
 }
 
 bool ScopedGpuTreeDataCache::try_cache_fp(std::span<const Fp> host_data, uint64_t min_headroom_bytes) {
@@ -2501,11 +2526,19 @@ bool ScopedGpuTreeDataCache::try_cache_ext(std::span<const ExtField> host_data, 
 }
 
 void ScopedGpuTreeDataCache::release() noexcept {
-    if (impl_ == nullptr || impl_->dev_allocs.empty()) return;
+    if (impl_ == nullptr || (impl_->dev_allocs.empty() && impl_->external_ptrs.empty())) return;
     auto& ctx = iop_ctx();
     if (ctx.initialized && ctx.stream != nullptr) {
         (void)cudaStreamSynchronize(ctx.stream);
     }
+    for (const void* p : impl_->external_ptrs) {
+        const uintptr_t dev_addr = reinterpret_cast<uintptr_t>(p);
+        ctx.cached_ranges.erase(
+            std::remove_if(ctx.cached_ranges.begin(), ctx.cached_ranges.end(),
+                           [dev_addr](const CachedRange& r) { return r.dev_base == dev_addr; }),
+            ctx.cached_ranges.end());
+    }
+    impl_->external_ptrs.clear();
     for (void* p : impl_->dev_allocs) {
         const uintptr_t dev_addr = reinterpret_cast<uintptr_t>(p);
         ctx.cached_ranges.erase(
@@ -3379,7 +3412,7 @@ struct CudaLogUpGkrTree::Impl {
         iop_ctx().release_arena(borrowed_arena);
     }
 
-    void setup_phase_a_ptrs() noexcept {
+    void setup_phase_a_slab_ptrs() noexcept {
         const size_t n = static_cast<size_t>(num_rows);
         size_t off = 0;
         auto carve = [&](size_t count) -> ExtField* {
@@ -3389,17 +3422,28 @@ struct CudaLogUpGkrTree::Impl {
         };
         d_slab_p = carve(n);
         d_slab_q = carve(n);
-        const size_t cap_cur = std::max<size_t>(1, n >> 3);
-        const size_t cap_nxt = std::max<size_t>(1, n >> 4);
-        d_cur_p0 = carve(cap_cur);
-        d_cur_q0 = carve(cap_cur);
-        d_cur_p1 = carve(cap_cur);
-        d_cur_q1 = carve(cap_cur);
-        d_nxt_p0 = carve(cap_nxt);
-        d_nxt_q0 = carve(cap_nxt);
-        d_nxt_p1 = carve(cap_nxt);
-        d_nxt_q1 = carve(cap_nxt);
+        d_cur_p0 = d_cur_q0 = d_cur_p1 = d_cur_q1 = nullptr;
+        d_nxt_p0 = d_nxt_q0 = d_nxt_p1 = d_nxt_q1 = nullptr;
         d_strip_p0 = d_strip_q0 = d_strip_p1 = d_strip_q1 = nullptr;
+    }
+
+    // At Phase-A layer k (1 <= k < ell - 1), live children live in [2*half .. N) of d_slab_{p,q},
+    // while [0 .. 2*half) of d_slab_{p,q} holds already-proved layers [0 .. k] that are never read again.
+    // Aliasing d_cur_* into d_slab_p[0 .. 2*half) and d_nxt_* into d_slab_q[0 .. 2*half) is 100% disjoint
+    // from [2*half .. N) and cuts Phase-A peak VRAM from 66*N -> 48*N (-18 GiB at ell=30)!
+    void setup_phase_a_layer_ptrs(uint32_t k) noexcept {
+        setup_phase_a_slab_ptrs();
+        const size_t half = size_t(1) << k;
+        const size_t cap_cur = std::max<size_t>(1, half >> 1);
+        const size_t cap_nxt = std::max<size_t>(1, half >> 2);
+        d_cur_p0 = d_slab_p;
+        d_cur_q0 = d_slab_p + cap_cur;
+        d_cur_p1 = d_slab_p + 2 * cap_cur;
+        d_cur_q1 = d_slab_p + 3 * cap_cur;
+        d_nxt_p0 = d_slab_q;
+        d_nxt_q0 = d_slab_q + cap_nxt;
+        d_nxt_p1 = d_slab_q + 2 * cap_nxt;
+        d_nxt_q1 = d_slab_q + 3 * cap_nxt;
     }
 
     void setup_phase_b_ptrs() noexcept {
@@ -3488,8 +3532,8 @@ uint64_t CudaLogUpGkrTree::estimate_vram_bytes(uint32_t ell, bool is_unit_p) noe
     if (ell == 0U || ell > 40U) return ~0ULL;
     const uint64_t n = 1ULL << ell;
     const uint64_t half = n >> 1;
-    // Phase A: slab (48*N) + upper cur/nxt (18*N)
-    const uint64_t phase_a = 66ULL * n + 8192ULL;
+    // Phase A: 1-indexed binary-tree slab (48*N); upper cur/nxt reuse dead [0..2^(k+1)) prefix (0 extra bytes!)
+    const uint64_t phase_a = 48ULL * n + 8192ULL;
     // Phase B: bottom cur/nxt + optional strip (reuses Phase A arena!)
     const uint64_t strip_cap = std::min<uint64_t>(half, Impl::kBottomStripElems);
     const uint64_t phase_b = is_unit_p ? (18ULL * n + 48ULL * strip_cap + 8192ULL)
@@ -3512,14 +3556,14 @@ CudaLogUpGkrTree::CudaLogUpGkrTree(const GpuLogUpSegmentSource& src, std::string
     const size_t strip_cap = static_cast<size_t>(std::min<uint64_t>(half, Impl::kBottomStripElems));
     impl_->src_bundle.init(src, /*allow_full_resident=*/true, strip_cap, ctx);
 
-    const uint64_t phase_a = 66ULL * n + 8192ULL;
+    const uint64_t phase_a = 48ULL * n + 8192ULL;
     const uint64_t phase_b = impl_->src_bundle.is_unit_p
                                  ? (18ULL * n + 48ULL * strip_cap + 8192ULL)
                                  : (36ULL * n + 96ULL * strip_cap + 8192ULL);
     const size_t arena_bytes = static_cast<size_t>(std::max(phase_a, phase_b));
 
     impl_->arena_base = ctx.acquire_arena(arena_bytes, impl_->owned_arena, impl_->borrowed_arena);
-    impl_->setup_phase_a_ptrs();
+    impl_->setup_phase_a_slab_ptrs();
 
     check_cuda(cudaMemsetAsync(ctx.d_pole, 0, sizeof(uint32_t), ctx.stream), "memset gkr_tree d_pole");
 
@@ -3605,7 +3649,7 @@ void CudaLogUpGkrTree::begin_layer(uint32_t k) {
     impl_->has_tau = false;
 
     if (k + 1U < impl_->ell) {
-        impl_->setup_phase_a_ptrs();
+        impl_->setup_phase_a_layer_ptrs(k);
         impl_->active_is_bottom = false;
         impl_->active_is_unit_p = false;
         impl_->active_is_unit_fp = false;

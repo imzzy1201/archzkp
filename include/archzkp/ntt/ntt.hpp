@@ -88,6 +88,10 @@ void cuda_rs_encode_rows_device_ext(const ExtField* d_coeffs,
 //   d_coset_cw[(row * coset_count + gc) * k_msg + q]
 //       == eval_univariate(coeffs_row[row], omega_{k_msg * rate_inv}^(q * rate_inv + coset_start + gc)).
 // Optional d_scratch must hold at least num_rows * coset_count * k_msg elements when provided.
+// Optional active_coeffs_len (0 => full k_msg) skips reading zero-padded coefficients [active_coeffs_len .. k_msg).
+// When allow_skip_final_transpose is true and out_log_n1/out_log_n2 are non-null, Four-Step NTT may
+// skip its final [N1, N2] -> [N2, N1] transpose, writing non-zero (*out_log_n1, *out_log_n2) so
+// linear index local_k = (i1 << log_n2) | i2 maps to canonical q = (i2 << log_n1) | i1.
 void cuda_rs_encode_cosets_device_fp(const Fp* d_coeffs,
                                      size_t num_rows,
                                      size_t k_msg,
@@ -96,7 +100,11 @@ void cuda_rs_encode_cosets_device_fp(const Fp* d_coeffs,
                                      uint32_t coset_count,
                                      Fp* d_coset_cw,
                                      Fp* d_scratch = nullptr,
-                                     void* cuda_stream = nullptr);
+                                     void* cuda_stream = nullptr,
+                                     size_t active_coeffs_len = 0,
+                                     bool allow_skip_final_transpose = false,
+                                     uint32_t* out_log_n1 = nullptr,
+                                     uint32_t* out_log_n2 = nullptr);
 
 void cuda_rs_encode_cosets_device_ext(const ExtField* d_coeffs,
                                       size_t num_rows,
@@ -106,7 +114,11 @@ void cuda_rs_encode_cosets_device_ext(const ExtField* d_coeffs,
                                       uint32_t coset_count,
                                       ExtField* d_coset_cw,
                                       ExtField* d_scratch = nullptr,
-                                      void* cuda_stream = nullptr);
+                                      void* cuda_stream = nullptr,
+                                      size_t active_coeffs_len = 0,
+                                      bool allow_skip_final_transpose = false,
+                                      uint32_t* out_log_n1 = nullptr,
+                                      uint32_t* out_log_n2 = nullptr);
 }  // namespace cuda
 #endif
 
