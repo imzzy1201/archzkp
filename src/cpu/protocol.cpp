@@ -91,6 +91,24 @@ inline int hex_nibble(char c) {
     return -1;
 }
 
+Seed256 derive_hedged_online_seed(const Seed256& caller_seed,
+                                  std::string_view tag,
+                                  const Seed256& vault_prf_seed,
+                                  const Digest256& replica_root,
+                                  uint64_t query_idx,
+                                  const Digest256& client_nonce,
+                                  const Digest256& tr_state) {
+    BinaryWriter w;
+    w.reserve(tag.size() + 32ULL + 32ULL + 8ULL + 32ULL + 32ULL);
+    w.write_bytes(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(tag.data()), tag.size()));
+    w.write_bytes(vault_prf_seed);
+    w.write_bytes(replica_root);
+    w.write_u64_le(query_idx);
+    w.write_bytes(client_nonce);
+    w.write_bytes(tr_state);
+    return blake2b_256_keyed(caller_seed, w.data());
+}
+
 }  // namespace
 
 bool constant_time_digest_eq(const Digest256& a, const Digest256& b) noexcept {
@@ -259,7 +277,9 @@ InferenceProof InferenceProof::load_from_file(const std::string& path,
                                               const SessionDims& expected_sdims,
                                               uint64_t expected_replica_max_openings,
                                               const RegimeParams& expected_regime) {
-    const auto bytes = BinaryReader::load_file(path);
+    const size_t expected_bytes = compute_symbolic_inference_bytes(
+        expected_tier, expected_tok_dims, expected_sdims, expected_replica_max_openings, expected_regime);
+    const auto bytes = BinaryReader::load_file_exact(path, expected_bytes);
     return from_bytes(bytes, expected_tier, expected_tok_dims, expected_sdims,
                       expected_replica_max_openings, expected_regime);
 }
@@ -372,13 +392,20 @@ ProveInferenceResult prove_inference(const StaticModelBundle& model,
     // 5. Atomic fsync'd quota consumption IMMEDIATELY BEFORE any online commitment or PCS opening!
     const uint64_t query_idx = vault.consume_query_quota();
 
-    // 6. Run online 4-pool prover under DOMAIN_INFER_TRANSCRIPT
+    // 6. Run online 4-pool prover under DOMAIN_INFER_TRANSCRIPT with hedged per-query PRF & session seeds
     const auto p0 = std::chrono::steady_clock::now();
     const Digest256 rep_digest = replica_cm.commitment_digest();
     Transcript tr(DOMAIN_INFER_TRANSCRIPT);
     absorb_inference_public_statement(
         tr, model.tier, replica_cm, rep_digest, tok, prompt, response,
         max_new_tokens, sdims, client_nonce, regime);
+
+    const Seed256 eff_online_prf_seed = derive_hedged_online_seed(
+        online_prf_seed, "AZKP_ONLINE_PRF_HEDGE_V1",
+        vhdr.prf_seed, replica_cm.static_master_root, query_idx, client_nonce, tr.state());
+    const Seed256 eff_session_seed = derive_hedged_online_seed(
+        session_seed, "AZKP_ONLINE_SESS_HEDGE_V1",
+        vhdr.prf_seed, replica_cm.static_master_root, query_idx, client_nonce, tr.state());
 
     InferenceProof proof;
     proof.protocol_version = PROTOCOL_VERSION;
@@ -391,7 +418,7 @@ ProveInferenceResult prove_inference(const StaticModelBundle& model,
     proof.response_len = sdims.response_len;
     proof.pools_proof = prove_online_pools(
         model, tok, *static_tree_ptr, replica_cm, *bus_ptr, prompt, response,
-        regime, online_prf_seed, session_seed, tr, prefer_cuda);
+        regime, eff_online_prf_seed, eff_session_seed, tr, prefer_cuda);
 
     const auto p1 = std::chrono::steady_clock::now();
     const double prove_ms = std::chrono::duration<double, std::milli>(p1 - p0).count();

@@ -93,10 +93,11 @@ enum class PublicColKind : uint8_t {
     LUT_NORM_DIM = 8,
     LUT_NORM_SCALE = 9,
     EXPLICIT_FP = 10,
+    UNINITIALIZED = 255,
 };
 
 struct PublicCol {
-    PublicColKind kind = PublicColKind::CONST_FP;
+    PublicColKind kind = PublicColKind::UNINITIALIZED;
     std::string label;
     std::vector<uint32_t> full_shape;
     std::vector<uint32_t> kept_axes;   // Empty => full domain (unless CONST_*)
@@ -128,7 +129,9 @@ struct PublicCol {
                                  std::vector<uint32_t> kept_axes = {});
 
     bool is_base_field() const noexcept {
-        return kind != PublicColKind::CONST_EXT && kind != PublicColKind::EQ_POINT;
+        return kind != PublicColKind::UNINITIALIZED &&
+               kind != PublicColKind::CONST_EXT &&
+               kind != PublicColKind::EQ_POINT;
     }
     uint64_t sub_size() const;
     uint64_t bit_dep_mask() const;
@@ -260,7 +263,7 @@ struct LogUpQuerySpec {
     std::vector<uint32_t> full_shape;
     std::vector<LookupAffineCol> cols;  // Tuple of d_col >= 1 columns
     bool mu_is_public = true;
-    PublicCol mu_pub{};                 // Used when mu_is_public == true (default const 1)
+    PublicCol mu_pub{};                 // Used when mu_is_public == true (must be explicitly initialized)
     PcsColRef mu_priv{};                // Used when mu_is_public == false (e.g. private 0/1 mask)
 
     uint64_t num_rows() const;

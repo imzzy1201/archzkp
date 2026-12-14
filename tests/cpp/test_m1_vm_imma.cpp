@@ -135,14 +135,21 @@ void test_imma_gemm_3x3() {
 void assert_witness_equal(const BatchWitnessBus& a, const BatchWitnessBus& b, const std::string& tag) {
     ARCHZKP_CHECK(a.T == b.T);
     ARCHZKP_CHECK(a.K_pad == b.K_pad);
+    ARCHZKP_CHECK(a.P_len == b.P_len);
+    ARCHZKP_CHECK(a.R_len == b.R_len);
+    ARCHZKP_CHECK(a.has_aux_tables == b.has_aux_tables);
     ARCHZKP_CHECK(a.tok == b.tok);
+    ARCHZKP_CHECK(a.q_tok == b.q_tok);
+    ARCHZKP_CHECK(a.r_tok == b.r_tok);
+    ARCHZKP_CHECK(a.mu_chk == b.mu_chk);
+    ARCHZKP_CHECK(a.win == b.win);
     ARCHZKP_CHECK(a.X == b.X);
     ARCHZKP_CHECK(a.wid_emb == b.wid_emb);
     ARCHZKP_CHECK(a.Y_emb == b.Y_emb);
     ARCHZKP_CHECK(a.Z_logit == b.Z_logit);
     ARCHZKP_CHECK(a.z_star == b.z_star);
     ARCHZKP_CHECK(a.delta_greedy == b.delta_greedy);
-    if (a.has_aux_tables && b.has_aux_tables) {
+    if (a.has_aux_tables) {
         ARCHZKP_CHECK(a.Acc_lin == b.Acc_lin);
         ARCHZKP_CHECK(a.Q_lin == b.Q_lin);
         ARCHZKP_CHECK(a.Res_lin == b.Res_lin);
@@ -526,6 +533,262 @@ void test_security_hardening_regressions() {
     std::cout << "[PASS] Security hardening regressions (H-2 forged digest, M-2 OOM/size/bounds, M-3 seq cap)\n";
 }
 
+// Round-1 Fix 1: Oblivious full-causal (0..t) attention scan parity across W_swa = 1, 2, T (at T = 16 >= 8)
+void test_swa_oblivious_full_causal_parity() {
+    StaticModelBundle base_m;
+    TokenizerSpec tok;
+    build_builtin_tiny_fixture(base_m, tok);
+
+    // Suppress premature EOS (token 1 lives in logit0 drawer 126, column 1 -> lin slot 6, col 1)
+    // so multi-step autoregressive decode runs all 6 steps (prompt=10 + resp=6 -> L_seq=15 -> T=16 >= 8).
+    for (uint32_t u = 0; u < base_m.tier.N_lin; ++u) {
+        if (base_m.is_real_lin[u] == 1U && base_m.dst_lin[u] == 126U) {
+            base_m.beta[static_cast<size_t>(u) * base_m.tier.D + 1U] = -500000;
+        }
+    }
+    base_m.validate(tok);
+
+    const std::vector<uint32_t> prompt = {2U, 5U, 9U, 3U, 7U, 11U, 14U, 6U, 4U, 8U};
+    const uint32_t max_new_tokens = 6U;
+    const uint32_t expected_T = 16U;
+
+    std::vector<std::vector<int32_t>> o_attn_by_w;
+    const uint32_t w_cases[3] = {1U, 2U, expected_T};
+    for (uint32_t w_val : w_cases) {
+        StaticModelBundle m = base_m;
+        m.W_swa[0] = w_val;
+        m.validate(tok);
+
+        const auto cpu_gen = generate_greedy_cpu(m, tok, prompt, max_new_tokens);
+        ARCHZKP_CHECK(cpu_gen.response_tokens.size() == max_new_tokens);
+        const auto cpu_bus = run_batch_witness_cpu(m, tok, prompt, cpu_gen.response_tokens, max_new_tokens, true);
+        ARCHZKP_CHECK(cpu_bus.T == expected_T && cpu_bus.T >= 8U);
+        o_attn_by_w.push_back(cpu_bus.O_attn);
+
+        if (cuda_vm_available()) {
+            CudaVmEngine engine(m, tok, 32U);
+            for (auto mode : {CudaLinearKernelMode::DENSE_SCALAR, CudaLinearKernelMode::PTX_IMMA_3X3}) {
+                const auto gpu_gen = engine.generate_greedy(prompt, max_new_tokens, mode);
+                ARCHZKP_CHECK(cpu_gen.response_tokens == gpu_gen.response_tokens);
+                ARCHZKP_CHECK(cpu_gen.checked_logits == gpu_gen.checked_logits);
+
+                const auto gpu_bus = engine.run_batch_witness(prompt, cpu_gen.response_tokens, max_new_tokens, mode, true);
+                assert_witness_equal(cpu_bus, gpu_bus, "swa_w" + std::to_string(w_val));
+            }
+        }
+    }
+    // Confirm distinct sliding-window masks genuinely change attention outputs across W_swa = 1, 2, T
+    ARCHZKP_CHECK(o_attn_by_w[0] != o_attn_by_w[1]);
+    ARCHZKP_CHECK(o_attn_by_w[1] != o_attn_by_w[2]);
+    std::cout << "[PASS] Oblivious full-causal attention scan parity across W_swa = {1, 2, T=16}\n";
+}
+
+// Round-1 Fix 2: Multi-batch head-tiled Pool 4 Attention witness extraction (SMALL tier at T=512: B_attn=64 > h_batch=14 -> 5 tiles)
+void test_head_tiled_pool4_witness_parity() {
+    const auto tier = TierConfig::get("SMALL");
+    const uint32_t D = tier.D;  // 16
+    const auto& luts = PublicLuts::instance();
+
+    TokenizerSpec tok;
+    tok.V_tok = 32U;
+    tok.D = D;
+    tok.B_tok = 2U;
+    tok.B_V = 2U;
+    tok.V_pad = 32U;
+    tok.valid_vocab.assign(32U, 1U);
+    tok.valid_vocab[29] = 0U;
+    tok.is_eos.assign(32U, 0U);
+    tok.is_eos[1] = 1U;
+    tok.tokenizer_digest = tok.compute_digest();
+
+    StaticModelBundle m;
+    m.protocol_version = PROTOCOL_VERSION;
+    m.tier = tier;
+    m.tokenizer_digest = tok.tokenizer_digest;
+    m.active_drawer.assign(tier.S_cap, 0U);
+    m.W_packed.assign(static_cast<size_t>(tier.R_cap) * D * D * 3ULL, 0U);
+    m.is_real_emb.assign(tier.B_emb_max, 0U);
+    m.dst_emb.assign(tier.B_emb_max, 1U);
+    m.emb_base.assign(tier.B_emb_max, 0U);
+    m.is_real_mm.assign(tier.I_mm, 0U);
+    m.src_X.assign(tier.I_mm, 0U);
+    m.acc_slot.assign(tier.I_mm, 0U);
+    m.wid.assign(tier.I_mm, 0U);
+    m.is_real_lin.assign(tier.N_lin, 0U);
+    m.dst_lin.assign(tier.N_lin, 1U);
+    m.res_en.assign(tier.N_lin, 0U);
+    m.src_res.assign(tier.N_lin, 0U);
+    m.fanin_lin.assign(tier.N_lin, 0U);
+    m.beta.assign(static_cast<size_t>(tier.N_lin) * D, 0);
+    m.is_real_norm.assign(tier.B_norm, 0U);
+    m.src_norm.assign(tier.B_norm, 0U);
+    m.dst_norm.assign(tier.B_norm, 1U);
+    m.grp_id.assign(tier.B_norm, tier.G_norm - 1U);
+    m.valid_norm_col.assign(static_cast<size_t>(tier.B_norm) * D, 0U);
+    m.gamma.assign(static_cast<size_t>(tier.B_norm) * D, 0);
+    m.b_grp.assign(tier.G_norm, 0U);
+    m.pivot_norm.assign(tier.G_norm, 1U);
+    m.count_norm.assign(tier.G_norm, 0U);
+    m.eff_dim.assign(tier.G_norm, 1U);
+    m.m_dim.assign(tier.G_norm, 0U);
+    m.eps_scaled.assign(tier.G_norm, 1ULL);
+    m.num_scale.assign(tier.G_norm, luts.lookup_norm_scale(1U));
+    m.is_real_rope.assign(tier.B_rope, 0U);
+    m.src_rope.assign(tier.B_rope, 0U);
+    m.dst_rope.assign(tier.B_rope, 1U);
+    m.rope_amp.assign(tier.B_rope, 0U);
+    m.Omega.assign(static_cast<size_t>(tier.B_rope) * (D / 2U), 0U);
+    m.is_real_swiglu.assign(tier.B_swiglu, 0U);
+    m.src_gate.assign(tier.B_swiglu, 0U);
+    m.src_up.assign(tier.B_swiglu, 0U);
+    m.dst_swiglu.assign(tier.B_swiglu, 1U);
+    m.is_real_attn.assign(tier.B_attn, 0U);
+    m.src_Q.assign(tier.B_attn, 0U);
+    m.src_K.assign(tier.B_attn, 0U);
+    m.src_V.assign(tier.B_attn, 0U);
+    m.dst_O.assign(tier.B_attn, 1U);
+    m.q_scale.assign(tier.B_attn, 0U);
+    m.W_swa.assign(tier.B_attn, 1U);
+
+    std::mt19937 rng(20261214);
+    std::uniform_int_distribution<int32_t> dist_w(-1800, 1800);
+    std::uniform_int_distribution<int32_t> dist_b(-400, 400);
+    std::uniform_int_distribution<int32_t> dist_g(3200, 4800);
+    auto fill_w_block = [&](uint32_t bid) {
+        for (uint32_t r = 0; r < D; ++r) {
+            for (uint32_t c = 0; c < D; ++c) {
+                pack_int20_to_3b(dist_w(rng), m.W_packed.data() + (static_cast<size_t>(bid) * D * D + r * D + c) * 3ULL);
+            }
+        }
+    };
+
+    m.active_drawer[0] = 1U;
+    for (uint32_t s = 1U; s <= 17U; ++s) m.active_drawer[s] = 1U;
+    m.active_drawer[tier.S_cap - 2U] = 1U;
+    m.active_drawer[tier.S_cap - 1U] = 1U;
+
+    fill_w_block(1U);
+    fill_w_block(2U);
+    m.is_real_emb[0] = 1U;
+    m.dst_emb[0] = 1U;
+    m.emb_base[0] = 1U;
+
+    m.b_grp[0] = 1U;
+    m.pivot_norm[0] = 2U;
+    m.count_norm[0] = 1U;
+    m.eff_dim[0] = 16U;
+    m.m_dim[0] = 16U;
+    m.eps_scaled[0] = 2684ULL;
+    m.num_scale[0] = luts.lookup_norm_scale(16U);
+    m.is_real_norm[0] = 1U;
+    m.src_norm[0] = 1U;
+    m.dst_norm[0] = 2U;
+    m.grp_id[0] = 0U;
+    for (uint32_t c = 0; c < D; ++c) {
+        m.valid_norm_col[c] = 1U;
+        m.gamma[c] = dist_g(rng);
+    }
+
+    uint32_t lin_u = 0U, mm_i = 0U, wid_c = 10U;
+    auto add_lin_multi = [&](const std::vector<uint32_t>& srcs, uint32_t dst_d, bool use_res, uint32_t s_res) {
+        m.is_real_lin[lin_u] = 1U;
+        m.dst_lin[lin_u] = dst_d;
+        m.res_en[lin_u] = use_res ? 1U : 0U;
+        m.src_res[lin_u] = use_res ? s_res : 0U;
+        m.fanin_lin[lin_u] = static_cast<uint32_t>(srcs.size());
+        for (uint32_t c = 0; c < D; ++c) m.beta[static_cast<size_t>(lin_u) * D + c] = dist_b(rng);
+        for (uint32_t sx : srcs) {
+            fill_w_block(wid_c);
+            m.is_real_mm[mm_i] = 1U;
+            m.src_X[mm_i] = sx;
+            m.acc_slot[mm_i] = lin_u;
+            m.wid[mm_i] = wid_c;
+            ++mm_i;
+            ++wid_c;
+        }
+        ++lin_u;
+    };
+
+    // Q=3, K=4, V=5 from norm=2; RoPE 3->6, 4->7
+    add_lin_multi({2U}, 3U, false, 0U);
+    add_lin_multi({2U}, 4U, false, 0U);
+    add_lin_multi({2U}, 5U, false, 0U);
+    for (uint32_t r = 0; r < 2U; ++r) {
+        m.is_real_rope[r] = 1U;
+        m.src_rope[r] = 3U + r;
+        m.dst_rope[r] = 6U + r;
+        m.rope_amp[r] = 4096U;
+        for (uint32_t mi = 0; mi < D / 2U; ++mi) {
+            m.Omega[static_cast<size_t>(r) * (D / 2U) + mi] = 100000000U / (mi + 1U);
+        }
+    }
+
+    // Place 5 active heads across all 5 head batches [0,14), [14,28), [28,42), [42,56), [56,64)
+    const uint32_t active_heads[5] = {0U, 14U, 29U, 43U, 63U};
+    const uint32_t head_w_swa[5]   = {1U, 2U, 7U, 64U, 512U};
+    for (uint32_t idx = 0; idx < 5U; ++idx) {
+        const uint32_t h = active_heads[idx];
+        m.is_real_attn[h] = 1U;
+        m.src_Q[h] = 6U;
+        m.src_K[h] = 7U;
+        m.src_V[h] = 5U;
+        m.dst_O[h] = 8U + idx;
+        m.q_scale[h] = 1024U;
+        m.W_swa[h] = head_w_swa[idx];
+    }
+
+    // O_proj (fanin=5) -> 13; gate=14, up=15; swiglu=16; down->17; logits=510,511
+    add_lin_multi({8U, 9U, 10U, 11U, 12U}, 13U, true, 1U);
+    add_lin_multi({13U}, 14U, false, 0U);
+    add_lin_multi({13U}, 15U, false, 0U);
+    m.is_real_swiglu[5] = 1U;
+    m.src_gate[5] = 14U;
+    m.src_up[5] = 15U;
+    m.dst_swiglu[5] = 16U;
+    add_lin_multi({16U}, 17U, true, 13U);
+    const uint32_t logit0_slot = lin_u;
+    add_lin_multi({17U}, tier.S_cap - 2U, false, 0U);
+    add_lin_multi({17U}, tier.S_cap - 1U, false, 0U);
+    m.beta[static_cast<size_t>(logit0_slot) * D + 1U] = -500000;  // avoid early EOS
+
+    m.validate(tok);
+
+    // Prompt length 257 + 2 new tokens -> L_seq = 258 -> T = 512 (h_batch = 14 < B_attn = 64 -> 5 batches!)
+    std::vector<uint32_t> prompt(257U);
+    for (uint32_t i = 0; i < 257U; ++i) {
+        prompt[i] = 2U + (i % 26U);  // valid non-EOS tokens in [2, 27]
+    }
+    const uint32_t max_new_tokens = 2U;
+
+    const auto cpu_gen = generate_greedy_cpu(m, tok, prompt, max_new_tokens);
+    const auto cpu_bus = run_batch_witness_cpu(m, tok, prompt, cpu_gen.response_tokens, max_new_tokens, true);
+    ARCHZKP_CHECK(cpu_bus.T == 512U);
+    const size_t bytes_per_head =
+        static_cast<size_t>(cpu_bus.T) * cpu_bus.T * 68ULL +
+        static_cast<size_t>(cpu_bus.T) * D * 36ULL +
+        static_cast<size_t>(cpu_bus.T) * 20ULL;
+    const size_t h_batch = std::clamp<size_t>(
+        (256ULL << 20) / std::max<size_t>(bytes_per_head, 1ULL), 1ULL, static_cast<size_t>(tier.B_attn));
+    ARCHZKP_CHECK(tier.B_attn > h_batch);  // 64 > 14 (5 head tiles including tail batch of 8)
+
+    if (!cuda_vm_available()) {
+        std::cout << "[PASS] SMALL T=512 multi-head SWA fixture validated on CPU (CUDA unavailable; B_attn="
+                  << tier.B_attn << " > h_batch=" << h_batch << ")\n";
+        return;
+    }
+
+    CudaVmEngine engine(m, tok, 512U);
+    for (auto mode : {CudaLinearKernelMode::DENSE_SCALAR, CudaLinearKernelMode::PTX_IMMA_3X3}) {
+        const auto gpu_gen = engine.generate_greedy(prompt, max_new_tokens, mode);
+        ARCHZKP_CHECK(cpu_gen.response_tokens == gpu_gen.response_tokens);
+        ARCHZKP_CHECK(cpu_gen.checked_logits == gpu_gen.checked_logits);
+        const auto gpu_bus = engine.run_batch_witness(prompt, cpu_gen.response_tokens, max_new_tokens, mode, true);
+        assert_witness_equal(cpu_bus, gpu_bus, "SMALL_T512_head_tiled");
+    }
+    std::cout << "[PASS] Head-tiled Pool 4 witness parity (SMALL T=512, B_attn=" << tier.B_attn
+              << " > h_batch=" << h_batch << ", 5 batches, all witness fields bit-identical)\n";
+}
+
 // H-1 (G8): Constant-work timing test on 1B container (40 vs 102,400 active micro-ops at T=64)
 void test_g8_constant_work_1b() {
     if (!cuda_vm_available()) {
@@ -673,6 +936,8 @@ int main(int argc, char** argv) {
         test_isqrt_and_pack();
         test_imma_gemm_3x3();
         test_security_hardening_regressions();
+        test_swa_oblivious_full_causal_parity();
+        test_head_tiled_pool4_witness_parity();
 
         // Always run built-in self-contained TINY fixture
         {

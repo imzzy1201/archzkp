@@ -5,6 +5,11 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <vector>
+
+#if defined(_OPENMP)
+#include <omp.h>
+#endif
 
 namespace archzkp::cuda {
 
@@ -203,12 +208,16 @@ struct DevBlake2b256 {
 
 __global__ void hash_aux_tree_leaves_ext_kernel(uint32_t tree_tag,
                                                 uint32_t num_rows,
-                                                uint64_t n_code,
+                                                uint64_t full_n_code,
+                                                uint64_t col_off,
+                                                uint64_t col_cnt,
+                                                uint64_t cw_row_stride,
                                                 const ExtField* cw,
-                                                const uint8_t* salts,
-                                                uint8_t* leaves_out) {
-    const uint64_t col = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (col >= n_code) return;
+                                                const uint8_t* salts_stripe,
+                                                uint8_t* leaves_stripe_out) {
+    const uint64_t local_col = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (local_col >= col_cnt) return;
+    const uint64_t global_col = col_off + local_col;
 
     DevBlake2b256 st;
     st.init();
@@ -216,24 +225,29 @@ __global__ void hash_aux_tree_leaves_ext_kernel(uint32_t tree_tag,
     st.update_bytes(hdr, 8U);
     st.update_u32_le(tree_tag);
     st.update_u32_le(num_rows);
-    st.update_u64_le(n_code);
-    st.update_u64_le(col);
-    st.update_bytes(salts + col * 16ULL, 16U);
+    st.update_u64_le(full_n_code);
+    st.update_u64_le(global_col);
+    st.update_bytes(salts_stripe + local_col * 16ULL, 16U);
     #pragma unroll 1
     for (uint32_t r = 0; r < num_rows; ++r) {
-        const ExtField e = cw[static_cast<uint64_t>(r) * n_code + col];
+        const ExtField e = cw[static_cast<uint64_t>(r) * cw_row_stride + local_col];
         st.update_u64_le(e.c0.v);
         st.update_u64_le(e.c1.v);
         st.update_u64_le(e.c2.v);
     }
-    st.finalize_256(leaves_out + col * 32ULL);
+    st.finalize_256(leaves_stripe_out + local_col * 32ULL);
 }
 
 __global__ void hash_master_leaves_chunk_fp_kernel(uint32_t tree_id,
                                                    uint32_t flags,
                                                    uint64_t m_rows,
                                                    uint64_t k_msg,
-                                                   uint64_t n_code,
+                                                   uint64_t full_n_code,
+                                                   uint64_t col_off,
+                                                   uint64_t col_cnt,
+                                                   uint64_t cw_row_stride,
+                                                   bool state_uses_local_col,
+                                                   bool pmask_is_striped,
                                                    uint64_t zk_mask,
                                                    bool has_pmask,
                                                    uint64_t chunk_rows,
@@ -242,11 +256,13 @@ __global__ void hash_master_leaves_chunk_fp_kernel(uint32_t tree_id,
                                                    uint64_t prev_bytes,
                                                    const Fp* chunk_cw,
                                                    const ExtField* pmask_cw,
-                                                   const uint8_t* salts,
+                                                   const uint8_t* salts_stripe,
                                                    uint64_t* state_h,
-                                                   uint8_t* leaves_out) {
-    const uint64_t col = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (col >= n_code) return;
+                                                   uint8_t* leaves_stripe_out) {
+    const uint64_t local_col = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (local_col >= col_cnt) return;
+    const uint64_t global_col = col_off + local_col;
+    const uint64_t state_col = state_uses_local_col ? local_col : global_col;
 
     DevBlake2b256 st;
     if (is_first) {
@@ -257,27 +273,28 @@ __global__ void hash_master_leaves_chunk_fp_kernel(uint32_t tree_id,
         st.update_u32_le(flags);
         st.update_u64_le(m_rows);
         st.update_u64_le(k_msg);
-        st.update_u64_le(n_code);
-        st.update_u64_le(col);
-        st.update_bytes(salts + col * 16ULL, 16U);
+        st.update_u64_le(full_n_code);
+        st.update_u64_le(global_col);
+        st.update_bytes(salts_stripe + local_col * 16ULL, 16U);
         if (has_pmask) {
-            const ExtField pm = pmask_cw[col & zk_mask];
+            const ExtField pm = pmask_is_striped ? pmask_cw[local_col] : pmask_cw[global_col & zk_mask];
             st.update_u64_le(pm.c0.v);
             st.update_u64_le(pm.c1.v);
             st.update_u64_le(pm.c2.v);
         }
     } else {
-        st.init_from_state(state_h + col * 8ULL, prev_bytes);
+        st.init_from_state(state_h + state_col * 8ULL, prev_bytes);
     }
 
+    #pragma unroll 1
     for (uint64_t r = 0; r < chunk_rows; ++r) {
-        st.update_u64_le(chunk_cw[r * n_code + col].v);
+        st.update_u64_le(chunk_cw[r * cw_row_stride + local_col].v);
     }
 
     if (is_last) {
-        st.finalize_256(leaves_out + col * 32ULL);
+        st.finalize_256(leaves_stripe_out + local_col * 32ULL);
     } else {
-        st.flush_nonfinal_block(state_h + col * 8ULL);
+        st.flush_nonfinal_block(state_h + state_col * 8ULL);
     }
 }
 
@@ -285,7 +302,12 @@ __global__ void hash_master_leaves_chunk_ext_kernel(uint32_t tree_id,
                                                     uint32_t flags,
                                                     uint64_t m_rows,
                                                     uint64_t k_msg,
-                                                    uint64_t n_code,
+                                                    uint64_t full_n_code,
+                                                    uint64_t col_off,
+                                                    uint64_t col_cnt,
+                                                    uint64_t cw_row_stride,
+                                                    bool state_uses_local_col,
+                                                    bool pmask_is_striped,
                                                     uint64_t zk_mask,
                                                     bool has_pmask,
                                                     uint64_t chunk_rows,
@@ -294,11 +316,13 @@ __global__ void hash_master_leaves_chunk_ext_kernel(uint32_t tree_id,
                                                     uint64_t prev_bytes,
                                                     const ExtField* chunk_cw,
                                                     const ExtField* pmask_cw,
-                                                    const uint8_t* salts,
+                                                    const uint8_t* salts_stripe,
                                                     uint64_t* state_h,
-                                                    uint8_t* leaves_out) {
-    const uint64_t col = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (col >= n_code) return;
+                                                    uint8_t* leaves_stripe_out) {
+    const uint64_t local_col = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (local_col >= col_cnt) return;
+    const uint64_t global_col = col_off + local_col;
+    const uint64_t state_col = state_uses_local_col ? local_col : global_col;
 
     DevBlake2b256 st;
     if (is_first) {
@@ -309,30 +333,31 @@ __global__ void hash_master_leaves_chunk_ext_kernel(uint32_t tree_id,
         st.update_u32_le(flags);
         st.update_u64_le(m_rows);
         st.update_u64_le(k_msg);
-        st.update_u64_le(n_code);
-        st.update_u64_le(col);
-        st.update_bytes(salts + col * 16ULL, 16U);
+        st.update_u64_le(full_n_code);
+        st.update_u64_le(global_col);
+        st.update_bytes(salts_stripe + local_col * 16ULL, 16U);
         if (has_pmask) {
-            const ExtField pm = pmask_cw[col & zk_mask];
+            const ExtField pm = pmask_is_striped ? pmask_cw[local_col] : pmask_cw[global_col & zk_mask];
             st.update_u64_le(pm.c0.v);
             st.update_u64_le(pm.c1.v);
             st.update_u64_le(pm.c2.v);
         }
     } else {
-        st.init_from_state(state_h + col * 8ULL, prev_bytes);
+        st.init_from_state(state_h + state_col * 8ULL, prev_bytes);
     }
 
+    #pragma unroll 1
     for (uint64_t r = 0; r < chunk_rows; ++r) {
-        const ExtField e = chunk_cw[r * n_code + col];
+        const ExtField e = chunk_cw[r * cw_row_stride + local_col];
         st.update_u64_le(e.c0.v);
         st.update_u64_le(e.c1.v);
         st.update_u64_le(e.c2.v);
     }
 
     if (is_last) {
-        st.finalize_256(leaves_out + col * 32ULL);
+        st.finalize_256(leaves_stripe_out + local_col * 32ULL);
     } else {
-        st.flush_nonfinal_block(state_h + col * 8ULL);
+        st.flush_nonfinal_block(state_h + state_col * 8ULL);
     }
 }
 
@@ -366,6 +391,18 @@ __global__ void combine_rows_accum_ext_kernel(const ExtField* coeffs,
 
 }  // namespace
 
+size_t cuda_query_free_vram_bytes() noexcept {
+    size_t free_bytes = 0;
+    size_t total_bytes = 0;
+    if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+        return 0;
+    }
+    return free_bytes;
+}
+
+CudaMasterLeafHasher::CudaMasterLeafHasher(uint64_t max_col_stripe)
+    : max_col_stripe_(max_col_stripe > 0ULL ? max_col_stripe : kMaxColStripe) {}
+
 CudaMasterLeafHasher::~CudaMasterLeafHasher() {
     if (d_state_h_ != nullptr) {
         (void)cudaFree(d_state_h_);
@@ -385,6 +422,11 @@ void CudaMasterLeafHasher::hash_chunk_fp(const JointMatrixLayout& layout,
     if (n_code == 0ULL) return;
     ARCHZKP_CHECK(chunk_rows > 0ULL && chunk_rows <= layout.m_rows);
     ARCHZKP_CHECK(chunk_cw_row_major.size() == static_cast<size_t>(chunk_rows) * static_cast<size_t>(n_code));
+
+    constexpr uint64_t kMaxCwStripeBytes = 1024ULL * 1024ULL * 1024ULL;  // <= 1 GiB d_cw stripe
+    const uint64_t max_cw_cols = std::max<uint64_t>(1ULL, kMaxCwStripeBytes / (chunk_rows * sizeof(Fp)));
+    const uint64_t eff_stripe = std::min<uint64_t>({n_code, max_col_stripe_, max_cw_cols});
+
     if (is_first) {
         ARCHZKP_CHECK(salts.size() == n_code);
         if (layout.has_periodic_mask) {
@@ -392,16 +434,39 @@ void CudaMasterLeafHasher::hash_chunk_fp(const JointMatrixLayout& layout,
         }
         bytes_hashed_ = 0ULL;
         n_code_ = n_code;
+        use_host_state_ = (!is_last) && (n_code > max_col_stripe_);
+        if (d_state_h_ != nullptr) {
+            (void)cudaFree(d_state_h_);
+            d_state_h_ = nullptr;
+            d_state_cols_ = 0;
+        }
+        host_state_h_.clear();
         if (!is_last) {
-            if (d_state_h_ != nullptr) {
-                (void)cudaFree(d_state_h_);
-                d_state_h_ = nullptr;
+            if (use_host_state_) {
+                host_state_h_.resize(static_cast<size_t>(n_code) * 8ULL);
+                d_state_cols_ = eff_stripe;
+            } else {
+                d_state_cols_ = n_code;
             }
-            check_cuda(cudaMalloc(&d_state_h_, static_cast<size_t>(n_code) * 8ULL * sizeof(uint64_t)),
-                       "malloc d_state_h");
+            check_cuda(cudaMalloc(&d_state_h_, static_cast<size_t>(d_state_cols_) * 8ULL * sizeof(uint64_t)),
+                       "malloc d_state_h_fp");
         }
     } else {
-        ARCHZKP_CHECK(d_state_h_ != nullptr && n_code_ == n_code);
+        ARCHZKP_CHECK(n_code_ == n_code);
+        if (use_host_state_) {
+            ARCHZKP_CHECK(host_state_h_.size() == static_cast<size_t>(n_code) * 8ULL);
+            if (d_state_cols_ < eff_stripe) {
+                if (d_state_h_ != nullptr) {
+                    (void)cudaFree(d_state_h_);
+                    d_state_h_ = nullptr;
+                }
+                d_state_cols_ = eff_stripe;
+                check_cuda(cudaMalloc(&d_state_h_, static_cast<size_t>(d_state_cols_) * 8ULL * sizeof(uint64_t)),
+                           "realloc d_state_h_fp");
+            }
+        } else {
+            ARCHZKP_CHECK(d_state_h_ != nullptr && d_state_cols_ == n_code);
+        }
     }
     if (is_last) {
         ARCHZKP_CHECK(leaves_out.size() == n_code);
@@ -412,44 +477,99 @@ void CudaMasterLeafHasher::hash_chunk_fp(const JointMatrixLayout& layout,
         ARCHZKP_CHECK(((bytes_hashed_ + chunk_bytes) % 128ULL) == 0ULL);
     }
 
-    DeviceBuf<Fp> d_cw(chunk_cw_row_major.size(), "malloc chunk d_cw_fp");
-    check_cuda(cudaMemcpy(d_cw.get(), chunk_cw_row_major.data(),
-                          chunk_cw_row_major.size() * sizeof(Fp), cudaMemcpyHostToDevice),
-               "memcpy chunk d_cw_fp");
-    DeviceBuf<ExtField> d_pm((is_first && layout.has_periodic_mask) ? periodic_mask_cw.size() : 0, "malloc chunk d_pm");
-    if (is_first && layout.has_periodic_mask) {
+    const bool pmask_is_striped = is_first && layout.has_periodic_mask && (layout.n_zk_code > max_col_stripe_);
+    DeviceBuf<Fp> d_cw(static_cast<size_t>(chunk_rows) * static_cast<size_t>(eff_stripe), "malloc stripe d_cw_fp");
+    DeviceBuf<ExtField> d_pm(
+        (is_first && layout.has_periodic_mask)
+            ? static_cast<size_t>(pmask_is_striped ? eff_stripe : layout.n_zk_code)
+            : 0,
+        "malloc stripe d_pm_fp");
+    if (is_first && layout.has_periodic_mask && !pmask_is_striped) {
         check_cuda(cudaMemcpy(d_pm.get(), periodic_mask_cw.data(),
                               periodic_mask_cw.size() * sizeof(ExtField), cudaMemcpyHostToDevice),
-                   "memcpy chunk d_pm");
+                   "memcpy d_pm_fp");
     }
-    DeviceBuf<uint8_t> d_salts(is_first ? static_cast<size_t>(n_code) * 16ULL : 0, "malloc chunk d_salts");
-    if (is_first) {
-        check_cuda(cudaMemcpy(d_salts.get(), salts.data(),
-                              static_cast<size_t>(n_code) * 16ULL, cudaMemcpyHostToDevice),
-                   "memcpy chunk d_salts");
+    DeviceBuf<uint8_t> d_salts(is_first ? static_cast<size_t>(eff_stripe) * 16ULL : 0, "malloc stripe d_salts_fp");
+    DeviceBuf<uint8_t> d_leaves(is_last ? static_cast<size_t>(eff_stripe) * 32ULL : 0, "malloc stripe d_leaves_fp");
+
+    std::vector<Fp> h_cw_stripe;
+    if (eff_stripe < n_code) {
+        h_cw_stripe.resize(static_cast<size_t>(chunk_rows) * static_cast<size_t>(eff_stripe));
     }
-    DeviceBuf<uint8_t> d_leaves(is_last ? static_cast<size_t>(n_code) * 32ULL : 0, "malloc chunk d_leaves");
+    std::vector<ExtField> h_pm_stripe;
+    if (pmask_is_striped) {
+        h_pm_stripe.resize(static_cast<size_t>(eff_stripe));
+    }
 
     const uint32_t flags = (layout.is_ext ? 1U : 0U) | (layout.has_periodic_mask ? 2U : 0U);
     const uint64_t zk_mask = layout.has_periodic_mask ? (layout.n_zk_code - 1ULL) : 0ULL;
     const dim3 block(256);
-    const dim3 grid(static_cast<unsigned>((n_code + 255ULL) / 256ULL));
-    hash_master_leaves_chunk_fp_kernel<<<grid, block>>>(
-        layout.tree_id, flags, layout.m_rows, layout.k_msg, n_code, zk_mask, layout.has_periodic_mask,
-        chunk_rows, is_first, is_last, bytes_hashed_,
-        d_cw.get(), d_pm.get(), d_salts.get(), d_state_h_, d_leaves.get());
-    check_cuda(cudaGetLastError(), "hash_master_leaves_chunk_fp_kernel");
-    check_cuda(cudaDeviceSynchronize(), "sync hash_master_leaves_chunk_fp");
+
+    for (uint64_t col_off = 0ULL; col_off < n_code; col_off += eff_stripe) {
+        const uint64_t col_cnt = std::min<uint64_t>(eff_stripe, n_code - col_off);
+        const Fp* host_cw_ptr = nullptr;
+        if (col_cnt == n_code) {
+            host_cw_ptr = chunk_cw_row_major.data();
+        } else {
+            for (uint64_t r = 0; r < chunk_rows; ++r) {
+                std::memcpy(h_cw_stripe.data() + static_cast<size_t>(r * col_cnt),
+                            chunk_cw_row_major.data() + static_cast<size_t>(r * n_code + col_off),
+                            static_cast<size_t>(col_cnt) * sizeof(Fp));
+            }
+            host_cw_ptr = h_cw_stripe.data();
+        }
+        check_cuda(cudaMemcpy(d_cw.get(), host_cw_ptr,
+                              static_cast<size_t>(chunk_rows * col_cnt) * sizeof(Fp), cudaMemcpyHostToDevice),
+                   "memcpy stripe d_cw_fp");
+
+        if (is_first) {
+            check_cuda(cudaMemcpy(d_salts.get(), salts.data() + static_cast<size_t>(col_off),
+                                  static_cast<size_t>(col_cnt) * 16ULL, cudaMemcpyHostToDevice),
+                       "memcpy stripe d_salts_fp");
+            if (pmask_is_striped) {
+                for (uint64_t c = 0; c < col_cnt; ++c) {
+                    h_pm_stripe[static_cast<size_t>(c)] =
+                        periodic_mask_cw[static_cast<size_t>((col_off + c) & zk_mask)];
+                }
+                check_cuda(cudaMemcpy(d_pm.get(), h_pm_stripe.data(),
+                                      static_cast<size_t>(col_cnt) * sizeof(ExtField), cudaMemcpyHostToDevice),
+                           "memcpy stripe d_pm_fp");
+            }
+        } else if (use_host_state_) {
+            check_cuda(cudaMemcpy(d_state_h_, host_state_h_.data() + static_cast<size_t>(col_off) * 8ULL,
+                                  static_cast<size_t>(col_cnt) * 8ULL * sizeof(uint64_t), cudaMemcpyHostToDevice),
+                       "memcpy stripe state_h H2D fp");
+        }
+
+        const dim3 grid(static_cast<unsigned>((col_cnt + 255ULL) / 256ULL));
+        hash_master_leaves_chunk_fp_kernel<<<grid, block>>>(
+            layout.tree_id, flags, layout.m_rows, layout.k_msg, n_code,
+            col_off, col_cnt, col_cnt, use_host_state_, pmask_is_striped,
+            zk_mask, layout.has_periodic_mask, chunk_rows, is_first, is_last, bytes_hashed_,
+            d_cw.get(), d_pm.get(), d_salts.get(), d_state_h_, d_leaves.get());
+        check_cuda(cudaGetLastError(), "hash_master_leaves_chunk_fp_kernel");
+        check_cuda(cudaDeviceSynchronize(), "sync hash_master_leaves_chunk_fp");
+
+        if (is_last) {
+            check_cuda(cudaMemcpy(leaves_out.data() + static_cast<size_t>(col_off), d_leaves.get(),
+                                  static_cast<size_t>(col_cnt) * 32ULL, cudaMemcpyDeviceToHost),
+                       "memcpy stripe leaves_out fp");
+        } else if (use_host_state_) {
+            check_cuda(cudaMemcpy(host_state_h_.data() + static_cast<size_t>(col_off) * 8ULL, d_state_h_,
+                                  static_cast<size_t>(col_cnt) * 8ULL * sizeof(uint64_t), cudaMemcpyDeviceToHost),
+                       "memcpy stripe state_h D2H fp");
+        }
+    }
 
     bytes_hashed_ += chunk_bytes;
     if (is_last) {
-        check_cuda(cudaMemcpy(leaves_out.data(), d_leaves.get(),
-                              static_cast<size_t>(n_code) * 32ULL, cudaMemcpyDeviceToHost),
-                   "memcpy chunk leaves_out");
         if (d_state_h_ != nullptr) {
             (void)cudaFree(d_state_h_);
             d_state_h_ = nullptr;
+            d_state_cols_ = 0;
         }
+        host_state_h_.clear();
+        host_state_h_.shrink_to_fit();
     }
 }
 
@@ -465,6 +585,11 @@ void CudaMasterLeafHasher::hash_chunk_ext(const JointMatrixLayout& layout,
     if (n_code == 0ULL) return;
     ARCHZKP_CHECK(chunk_rows > 0ULL && chunk_rows <= layout.m_rows);
     ARCHZKP_CHECK(chunk_cw_row_major.size() == static_cast<size_t>(chunk_rows) * static_cast<size_t>(n_code));
+
+    constexpr uint64_t kMaxCwStripeBytes = 1024ULL * 1024ULL * 1024ULL;  // <= 1 GiB d_cw stripe
+    const uint64_t max_cw_cols = std::max<uint64_t>(1ULL, kMaxCwStripeBytes / (chunk_rows * sizeof(ExtField)));
+    const uint64_t eff_stripe = std::min<uint64_t>({n_code, max_col_stripe_, max_cw_cols});
+
     if (is_first) {
         ARCHZKP_CHECK(salts.size() == n_code);
         if (layout.has_periodic_mask) {
@@ -472,16 +597,39 @@ void CudaMasterLeafHasher::hash_chunk_ext(const JointMatrixLayout& layout,
         }
         bytes_hashed_ = 0ULL;
         n_code_ = n_code;
+        use_host_state_ = (!is_last) && (n_code > max_col_stripe_);
+        if (d_state_h_ != nullptr) {
+            (void)cudaFree(d_state_h_);
+            d_state_h_ = nullptr;
+            d_state_cols_ = 0;
+        }
+        host_state_h_.clear();
         if (!is_last) {
-            if (d_state_h_ != nullptr) {
-                (void)cudaFree(d_state_h_);
-                d_state_h_ = nullptr;
+            if (use_host_state_) {
+                host_state_h_.resize(static_cast<size_t>(n_code) * 8ULL);
+                d_state_cols_ = eff_stripe;
+            } else {
+                d_state_cols_ = n_code;
             }
-            check_cuda(cudaMalloc(&d_state_h_, static_cast<size_t>(n_code) * 8ULL * sizeof(uint64_t)),
+            check_cuda(cudaMalloc(&d_state_h_, static_cast<size_t>(d_state_cols_) * 8ULL * sizeof(uint64_t)),
                        "malloc d_state_h_ext");
         }
     } else {
-        ARCHZKP_CHECK(d_state_h_ != nullptr && n_code_ == n_code);
+        ARCHZKP_CHECK(n_code_ == n_code);
+        if (use_host_state_) {
+            ARCHZKP_CHECK(host_state_h_.size() == static_cast<size_t>(n_code) * 8ULL);
+            if (d_state_cols_ < eff_stripe) {
+                if (d_state_h_ != nullptr) {
+                    (void)cudaFree(d_state_h_);
+                    d_state_h_ = nullptr;
+                }
+                d_state_cols_ = eff_stripe;
+                check_cuda(cudaMalloc(&d_state_h_, static_cast<size_t>(d_state_cols_) * 8ULL * sizeof(uint64_t)),
+                           "realloc d_state_h_ext");
+            }
+        } else {
+            ARCHZKP_CHECK(d_state_h_ != nullptr && d_state_cols_ == n_code);
+        }
     }
     if (is_last) {
         ARCHZKP_CHECK(leaves_out.size() == n_code);
@@ -492,44 +640,99 @@ void CudaMasterLeafHasher::hash_chunk_ext(const JointMatrixLayout& layout,
         ARCHZKP_CHECK(((bytes_hashed_ + chunk_bytes) % 128ULL) == 0ULL);
     }
 
-    DeviceBuf<ExtField> d_cw(chunk_cw_row_major.size(), "malloc chunk d_cw_ext");
-    check_cuda(cudaMemcpy(d_cw.get(), chunk_cw_row_major.data(),
-                          chunk_cw_row_major.size() * sizeof(ExtField), cudaMemcpyHostToDevice),
-               "memcpy chunk d_cw_ext");
-    DeviceBuf<ExtField> d_pm((is_first && layout.has_periodic_mask) ? periodic_mask_cw.size() : 0, "malloc chunk d_pm");
-    if (is_first && layout.has_periodic_mask) {
+    const bool pmask_is_striped = is_first && layout.has_periodic_mask && (layout.n_zk_code > max_col_stripe_);
+    DeviceBuf<ExtField> d_cw(static_cast<size_t>(chunk_rows) * static_cast<size_t>(eff_stripe), "malloc stripe d_cw_ext");
+    DeviceBuf<ExtField> d_pm(
+        (is_first && layout.has_periodic_mask)
+            ? static_cast<size_t>(pmask_is_striped ? eff_stripe : layout.n_zk_code)
+            : 0,
+        "malloc stripe d_pm_ext");
+    if (is_first && layout.has_periodic_mask && !pmask_is_striped) {
         check_cuda(cudaMemcpy(d_pm.get(), periodic_mask_cw.data(),
                               periodic_mask_cw.size() * sizeof(ExtField), cudaMemcpyHostToDevice),
-                   "memcpy chunk d_pm");
+                   "memcpy d_pm_ext");
     }
-    DeviceBuf<uint8_t> d_salts(is_first ? static_cast<size_t>(n_code) * 16ULL : 0, "malloc chunk d_salts");
-    if (is_first) {
-        check_cuda(cudaMemcpy(d_salts.get(), salts.data(),
-                              static_cast<size_t>(n_code) * 16ULL, cudaMemcpyHostToDevice),
-                   "memcpy chunk d_salts");
+    DeviceBuf<uint8_t> d_salts(is_first ? static_cast<size_t>(eff_stripe) * 16ULL : 0, "malloc stripe d_salts_ext");
+    DeviceBuf<uint8_t> d_leaves(is_last ? static_cast<size_t>(eff_stripe) * 32ULL : 0, "malloc stripe d_leaves_ext");
+
+    std::vector<ExtField> h_cw_stripe;
+    if (eff_stripe < n_code) {
+        h_cw_stripe.resize(static_cast<size_t>(chunk_rows) * static_cast<size_t>(eff_stripe));
     }
-    DeviceBuf<uint8_t> d_leaves(is_last ? static_cast<size_t>(n_code) * 32ULL : 0, "malloc chunk d_leaves");
+    std::vector<ExtField> h_pm_stripe;
+    if (pmask_is_striped) {
+        h_pm_stripe.resize(static_cast<size_t>(eff_stripe));
+    }
 
     const uint32_t flags = (layout.is_ext ? 1U : 0U) | (layout.has_periodic_mask ? 2U : 0U);
     const uint64_t zk_mask = layout.has_periodic_mask ? (layout.n_zk_code - 1ULL) : 0ULL;
     const dim3 block(256);
-    const dim3 grid(static_cast<unsigned>((n_code + 255ULL) / 256ULL));
-    hash_master_leaves_chunk_ext_kernel<<<grid, block>>>(
-        layout.tree_id, flags, layout.m_rows, layout.k_msg, n_code, zk_mask, layout.has_periodic_mask,
-        chunk_rows, is_first, is_last, bytes_hashed_,
-        d_cw.get(), d_pm.get(), d_salts.get(), d_state_h_, d_leaves.get());
-    check_cuda(cudaGetLastError(), "hash_master_leaves_chunk_ext_kernel");
-    check_cuda(cudaDeviceSynchronize(), "sync hash_master_leaves_chunk_ext");
+
+    for (uint64_t col_off = 0ULL; col_off < n_code; col_off += eff_stripe) {
+        const uint64_t col_cnt = std::min<uint64_t>(eff_stripe, n_code - col_off);
+        const ExtField* host_cw_ptr = nullptr;
+        if (col_cnt == n_code) {
+            host_cw_ptr = chunk_cw_row_major.data();
+        } else {
+            for (uint64_t r = 0; r < chunk_rows; ++r) {
+                std::memcpy(h_cw_stripe.data() + static_cast<size_t>(r * col_cnt),
+                            chunk_cw_row_major.data() + static_cast<size_t>(r * n_code + col_off),
+                            static_cast<size_t>(col_cnt) * sizeof(ExtField));
+            }
+            host_cw_ptr = h_cw_stripe.data();
+        }
+        check_cuda(cudaMemcpy(d_cw.get(), host_cw_ptr,
+                              static_cast<size_t>(chunk_rows * col_cnt) * sizeof(ExtField), cudaMemcpyHostToDevice),
+                   "memcpy stripe d_cw_ext");
+
+        if (is_first) {
+            check_cuda(cudaMemcpy(d_salts.get(), salts.data() + static_cast<size_t>(col_off),
+                                  static_cast<size_t>(col_cnt) * 16ULL, cudaMemcpyHostToDevice),
+                       "memcpy stripe d_salts_ext");
+            if (pmask_is_striped) {
+                for (uint64_t c = 0; c < col_cnt; ++c) {
+                    h_pm_stripe[static_cast<size_t>(c)] =
+                        periodic_mask_cw[static_cast<size_t>((col_off + c) & zk_mask)];
+                }
+                check_cuda(cudaMemcpy(d_pm.get(), h_pm_stripe.data(),
+                                      static_cast<size_t>(col_cnt) * sizeof(ExtField), cudaMemcpyHostToDevice),
+                           "memcpy stripe d_pm_ext");
+            }
+        } else if (use_host_state_) {
+            check_cuda(cudaMemcpy(d_state_h_, host_state_h_.data() + static_cast<size_t>(col_off) * 8ULL,
+                                  static_cast<size_t>(col_cnt) * 8ULL * sizeof(uint64_t), cudaMemcpyHostToDevice),
+                       "memcpy stripe state_h H2D ext");
+        }
+
+        const dim3 grid(static_cast<unsigned>((col_cnt + 255ULL) / 256ULL));
+        hash_master_leaves_chunk_ext_kernel<<<grid, block>>>(
+            layout.tree_id, flags, layout.m_rows, layout.k_msg, n_code,
+            col_off, col_cnt, col_cnt, use_host_state_, pmask_is_striped,
+            zk_mask, layout.has_periodic_mask, chunk_rows, is_first, is_last, bytes_hashed_,
+            d_cw.get(), d_pm.get(), d_salts.get(), d_state_h_, d_leaves.get());
+        check_cuda(cudaGetLastError(), "hash_master_leaves_chunk_ext_kernel");
+        check_cuda(cudaDeviceSynchronize(), "sync hash_master_leaves_chunk_ext");
+
+        if (is_last) {
+            check_cuda(cudaMemcpy(leaves_out.data() + static_cast<size_t>(col_off), d_leaves.get(),
+                                  static_cast<size_t>(col_cnt) * 32ULL, cudaMemcpyDeviceToHost),
+                       "memcpy stripe leaves_out ext");
+        } else if (use_host_state_) {
+            check_cuda(cudaMemcpy(host_state_h_.data() + static_cast<size_t>(col_off) * 8ULL, d_state_h_,
+                                  static_cast<size_t>(col_cnt) * 8ULL * sizeof(uint64_t), cudaMemcpyDeviceToHost),
+                       "memcpy stripe state_h D2H ext");
+        }
+    }
 
     bytes_hashed_ += chunk_bytes;
     if (is_last) {
-        check_cuda(cudaMemcpy(leaves_out.data(), d_leaves.get(),
-                              static_cast<size_t>(n_code) * 32ULL, cudaMemcpyDeviceToHost),
-                   "memcpy chunk leaves_out");
         if (d_state_h_ != nullptr) {
             (void)cudaFree(d_state_h_);
             d_state_h_ = nullptr;
+            d_state_cols_ = 0;
         }
+        host_state_h_.clear();
+        host_state_h_.shrink_to_fit();
     }
 }
 
@@ -637,25 +840,56 @@ void cuda_hash_aux_tree_leaves_ext(uint32_t tree_tag,
                                    std::span<const Salt128> salts,
                                    std::span<Digest256> leaves_out) {
     if (n_code == 0ULL) return;
+    ARCHZKP_CHECK(num_rows > 0U);
     ARCHZKP_CHECK(codeword_row_major.size() == static_cast<size_t>(num_rows) * static_cast<size_t>(n_code));
     ARCHZKP_CHECK(salts.size() == n_code && leaves_out.size() == n_code);
 
-    DeviceBuf<ExtField> d_cw(codeword_row_major.size(), "malloc aux d_cw");
-    check_cuda(cudaMemcpy(d_cw.get(), codeword_row_major.data(), codeword_row_major.size() * sizeof(ExtField),
-                          cudaMemcpyHostToDevice),
-               "memcpy aux d_cw");
-    DeviceBuf<uint8_t> d_salts(static_cast<size_t>(n_code) * 16ULL, "malloc aux d_salts");
-    check_cuda(cudaMemcpy(d_salts.get(), salts.data(), static_cast<size_t>(n_code) * 16ULL, cudaMemcpyHostToDevice),
-               "memcpy aux d_salts");
-    DeviceBuf<uint8_t> d_leaves(static_cast<size_t>(n_code) * 32ULL, "malloc aux d_leaves");
+    constexpr uint64_t kMaxCwStripeBytes = 1024ULL * 1024ULL * 1024ULL;  // <= 1 GiB d_cw stripe
+    const uint64_t max_cw_cols =
+        std::max<uint64_t>(1ULL, kMaxCwStripeBytes / (static_cast<uint64_t>(num_rows) * sizeof(ExtField)));
+    const uint64_t eff_stripe = std::min<uint64_t>({n_code, CudaMasterLeafHasher::kMaxColStripe, max_cw_cols});
+
+    DeviceBuf<ExtField> d_cw(static_cast<size_t>(num_rows) * static_cast<size_t>(eff_stripe), "malloc aux d_cw");
+    DeviceBuf<uint8_t> d_salts(static_cast<size_t>(eff_stripe) * 16ULL, "malloc aux d_salts");
+    DeviceBuf<uint8_t> d_leaves(static_cast<size_t>(eff_stripe) * 32ULL, "malloc aux d_leaves");
+
+    std::vector<ExtField> h_cw_stripe;
+    if (eff_stripe < n_code) {
+        h_cw_stripe.resize(static_cast<size_t>(num_rows) * static_cast<size_t>(eff_stripe));
+    }
 
     const dim3 block(256);
-    const dim3 grid(static_cast<unsigned>((n_code + 255ULL) / 256ULL));
-    hash_aux_tree_leaves_ext_kernel<<<grid, block>>>(tree_tag, num_rows, n_code, d_cw.get(), d_salts.get(), d_leaves.get());
-    check_cuda(cudaGetLastError(), "hash_aux_tree_leaves_ext_kernel");
-    check_cuda(cudaDeviceSynchronize(), "sync hash_aux_tree_leaves_ext");
-    check_cuda(cudaMemcpy(leaves_out.data(), d_leaves.get(), static_cast<size_t>(n_code) * 32ULL, cudaMemcpyDeviceToHost),
-               "memcpy aux leaves_out");
+    for (uint64_t col_off = 0ULL; col_off < n_code; col_off += eff_stripe) {
+        const uint64_t col_cnt = std::min<uint64_t>(eff_stripe, n_code - col_off);
+        const ExtField* host_cw_ptr = nullptr;
+        if (col_cnt == n_code) {
+            host_cw_ptr = codeword_row_major.data();
+        } else {
+            for (uint32_t r = 0; r < num_rows; ++r) {
+                std::memcpy(h_cw_stripe.data() + static_cast<size_t>(r) * static_cast<size_t>(col_cnt),
+                            codeword_row_major.data() + static_cast<size_t>(r) * static_cast<size_t>(n_code) +
+                                static_cast<size_t>(col_off),
+                            static_cast<size_t>(col_cnt) * sizeof(ExtField));
+            }
+            host_cw_ptr = h_cw_stripe.data();
+        }
+        check_cuda(cudaMemcpy(d_cw.get(), host_cw_ptr,
+                              static_cast<size_t>(num_rows) * static_cast<size_t>(col_cnt) * sizeof(ExtField),
+                              cudaMemcpyHostToDevice),
+                   "memcpy aux stripe d_cw");
+        check_cuda(cudaMemcpy(d_salts.get(), salts.data() + static_cast<size_t>(col_off),
+                              static_cast<size_t>(col_cnt) * 16ULL, cudaMemcpyHostToDevice),
+                   "memcpy aux stripe d_salts");
+
+        const dim3 grid(static_cast<unsigned>((col_cnt + 255ULL) / 256ULL));
+        hash_aux_tree_leaves_ext_kernel<<<grid, block>>>(
+            tree_tag, num_rows, n_code, col_off, col_cnt, col_cnt, d_cw.get(), d_salts.get(), d_leaves.get());
+        check_cuda(cudaGetLastError(), "hash_aux_tree_leaves_ext_kernel");
+        check_cuda(cudaDeviceSynchronize(), "sync hash_aux_tree_leaves_ext");
+        check_cuda(cudaMemcpy(leaves_out.data() + static_cast<size_t>(col_off), d_leaves.get(),
+                              static_cast<size_t>(col_cnt) * 32ULL, cudaMemcpyDeviceToHost),
+                   "memcpy aux stripe leaves_out");
+    }
 }
 
 void cuda_combine_rows_fp(std::span<const Fp> coeffs_row_major,

@@ -702,18 +702,106 @@ void test_t2_edge_case_and_eos_and_negative_tampers(const fs::path& tmp_root) {
     // Negative T13 (L-2 strictness): replica_cm.max_openings != vault.max_queries + 1 rejected without burning quota!
     {
         const std::string rvault3 = (dir / "replica_vault3").string();
-        const auto lk3 = prove_replica_link(tie_model, su.master_cm, mvault, rvault3, 2ULL, regime,
+        const auto lk3 = prove_replica_link(tie_model, su.master_cm, mvault, rvault3, 4ULL, regime,
                                             make_det_seed(155), make_det_seed(156), false);
+        const auto r3_dig = verify_replica_link(m_dig, su.master_cm, lk3.replica_cm, lk3.proof, regime);
         auto mismatch_cm = lk3.replica_cm;
-        mismatch_cm.max_openings = 10ULL;  // vault has max_queries = 2 (expected max_openings = 3)
+        mismatch_cm.max_openings = 10ULL;  // vault has max_queries = 4 (expected max_openings = 5)
         ARCHZKP_CHECK(expect_throws([&]() {
             (void)prove_inference(tie_model, tok, mismatch_cm, rvault3, prompt1, {3U}, 1U,
                                   make_det_seed(157), regime, make_det_seed(158), make_det_seed(159), false);
         }));
         ARCHZKP_CHECK(ModelVault(rvault3).used_queries() == 0ULL);
+
+        // Round-1 Audit Regression A: InferenceProof::load_from_file pre-allocation exact size rejection!
+        {
+            const auto sdims1 = SessionDims::compute(1U, 1U, tier.T_max);
+            const std::string ok_pf = (dir / "infer_ok.bin").string();
+            const std::string short_pf = (dir / "infer_short.bin").string();
+            const std::string long_pf = (dir / "infer_long.bin").string();
+            inf0.proof.save_to_file(ok_pf);
+
+            // Note: inf0 was proved under lk.replica_cm (max_openings = 3)
+            const auto loaded_inf = InferenceProof::load_from_file(
+                ok_pf, tier, tok_dims, sdims1, lk.replica_cm.max_openings, regime);
+            verify_inference(r_dig, lk.replica_cm, tok, prompt1, {3U}, 1U, nonce0, loaded_inf, regime);
+
+            // Write wrong-sized files with bogus magic ('X') and verify load_file_exact rejects by byte size
+            // BEFORE deserialize() even inspects the magic header!
+            {
+                std::ofstream ofs_s(short_pf, std::ios::binary);
+                ofs_s.write("XXXXXXXX", 8);
+            }
+            {
+                const auto raw_ok = inf0.proof.to_bytes();
+                std::ofstream ofs_l(long_pf, std::ios::binary);
+                ofs_l.write(reinterpret_cast<const char*>(raw_ok.data()), static_cast<std::streamsize>(raw_ok.size()));
+                ofs_l.put('X');
+            }
+            for (const std::string& bad_p : {short_pf, long_pf}) {
+                bool got_size_err = false;
+                try {
+                    (void)InferenceProof::load_from_file(
+                        bad_p, tier, tok_dims, sdims1, lk.replica_cm.max_openings, regime);
+                } catch (const std::runtime_error& ex) {
+                    got_size_err = (std::string(ex.what()).find("File byte size mismatch") != std::string::npos);
+                }
+                ARCHZKP_CHECK(got_size_err);
+            }
+        }
+
+        // Round-1 Audit Regression B: Hedged online_prf_seed & session_seed prevent two-time-pad mask recovery!
+        // Three prove_inference calls on the SAME replica (rvault3) with IDENTICAL online_prf_seed & session_seed
+        // and distinct client_nonces MUST produce completely distinct Tree 1 roots, B_0/B_1 blinders, and masks
+        // (so (m_1 - m_2)/(lam_1 - lam_2) != (m_1 - m_3)/(lam_1 - lam_3)) and ALL THREE verify!
+        {
+            const Seed256 same_onl_seed = make_det_seed(180);
+            const Seed256 same_sess_seed = make_det_seed(181);
+            const Digest256 na = make_det_seed(182);
+            const Digest256 nb = make_det_seed(183);
+            const Digest256 nc = make_det_seed(184);
+
+            const auto ia = prove_inference(tie_model, tok, lk3.replica_cm, rvault3, prompt1, {3U}, 1U,
+                                            na, regime, same_onl_seed, same_sess_seed, false);
+            const auto ib = prove_inference(tie_model, tok, lk3.replica_cm, rvault3, prompt1, {3U}, 1U,
+                                            nb, regime, same_onl_seed, same_sess_seed, false);
+            const auto ic = prove_inference(tie_model, tok, lk3.replica_cm, rvault3, prompt1, {3U}, 1U,
+                                            nc, regime, same_onl_seed, same_sess_seed, false);
+
+            ARCHZKP_CHECK(ia.query_index == 0ULL && ib.query_index == 1ULL && ic.query_index == 2ULL);
+            verify_inference(r3_dig, lk3.replica_cm, tok, prompt1, {3U}, 1U, na, ia.proof, regime);
+            verify_inference(r3_dig, lk3.replica_cm, tok, prompt1, {3U}, 1U, nb, ib.proof, regime);
+            verify_inference(r3_dig, lk3.replica_cm, tok, prompt1, {3U}, 1U, nc, ic.proof, regime);
+
+            const auto& pa = ia.proof.pools_proof;
+            const auto& pb = ib.proof.pools_proof;
+            const auto& pc = ic.proof.pools_proof;
+            ARCHZKP_CHECK(pa.tree1_root != pb.tree1_root && pa.tree1_root != pc.tree1_root);
+            ARCHZKP_CHECK(pa.pcs_proof.tree_proofs[1].b0_root != pb.pcs_proof.tree_proofs[1].b0_root);
+            ARCHZKP_CHECK(pa.pcs_proof.m_blind != pb.pcs_proof.m_blind);
+
+            // Check across ANY non-collinear pair of m_blind coordinates that (m_a - m_b) and (m_a - m_c)
+            // are linearly independent (if B_1 and M were shared across queries, m_a - m_b = (lam_a - lam_b)*M
+            // and m_a - m_c = (lam_a - lam_c)*M would be exact scalar multiples across ALL k_zk coordinates!).
+            const auto& ma = pa.pcs_proof.m_blind;
+            const auto& mb = pb.pcs_proof.m_blind;
+            const auto& mc = pc.pcs_proof.m_blind;
+            ARCHZKP_CHECK(ma.size() >= 16U);
+            const ExtField d_ab0 = ma[0] - mb[0];
+            const ExtField d_ac0 = ma[0] - mc[0];
+            ARCHZKP_CHECK(!d_ab0.is_zero() && !d_ac0.is_zero());
+            const ExtField ratio0 = d_ab0 * d_ac0.inv();
+            size_t non_collinear = 0;
+            for (size_t i = 1; i < ma.size(); ++i) {
+                if ((ma[i] - mb[i]) != ratio0 * (ma[i] - mc[i])) {
+                    ++non_collinear;
+                }
+            }
+            ARCHZKP_CHECK(non_collinear + 1U == ma.size());
+        }
     }
 
-    std::cout << "[PASS] All 13 negative tamper, greedy-tie, master-CM, direct-API, nonce, vault-quota & EOS tests rejected!\n";
+    std::cout << "[PASS] All 15 negative tamper, greedy-tie, hedged-ZK, load_file_exact, master-CM, nonce & EOS tests passed!\n";
 }
 
 void test_small_tier_e2e(const fs::path& tmp_root) {

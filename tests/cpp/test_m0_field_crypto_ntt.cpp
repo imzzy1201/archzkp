@@ -374,6 +374,34 @@ void test_crypto_blake2b_merkle_prf_transcript() {
     const auto sv_b = tr_b.squeeze_ext_vec("vec", 8);
     ARCHZKP_CHECK(sv_a == sv_b);
 
+    // Exact zero-bias squeeze_u64 determinism & state ratcheting
+    const uint64_t su1 = tr_a.squeeze_u64("lift_u64");
+    const uint64_t su2 = tr_a.squeeze_u64("lift_u64");
+    ARCHZKP_CHECK(su1 != su2);
+    ARCHZKP_CHECK(su1 == tr_b.squeeze_u64("lift_u64"));
+    ARCHZKP_CHECK(su2 == tr_b.squeeze_u64("lift_u64"));
+    ARCHZKP_CHECK(tr_a.state() == tr_b.state());
+
+    // Disjoint 0x02 leading byte check on Transcript init vs unprefixed legacy init
+    {
+        Transcript tr_dom("DOM_CHECK");
+        Blake2bState legacy;
+        legacy.init(32);
+        static constexpr const char kInitTag[16] = "AZKP_FS_INIT_V1";
+        legacy.update(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(kInitTag), 15));
+        legacy.update_u64_le(9ULL);
+        legacy.update(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>("DOM_CHECK"), 9));
+        ARCHZKP_CHECK(tr_dom.state() != legacy.finalize_256());
+
+        Blake2bState prefixed;
+        prefixed.init(32);
+        prefixed.update_u8(0x02U);
+        prefixed.update(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(kInitTag), 15));
+        prefixed.update_u64_le(9ULL);
+        prefixed.update(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>("DOM_CHECK"), 9));
+        ARCHZKP_CHECK(tr_dom.state() == prefixed.finalize_256());
+    }
+
     // Distinct uniform indices (power-of-2, non-power-of-2, and full saturation)
     for (auto [n_code, q] : std::vector<std::pair<uint64_t, uint32_t>>{
              {1024ULL, 125U}, {1000ULL, 208U}, {32ULL, 32U}}) {
@@ -388,13 +416,34 @@ void test_crypto_blake2b_merkle_prf_transcript() {
         }
     }
 
-    // PoW grind + verify (CPU path)
+    // PoW grind + verify (CPU path) + 0x03 41-byte PoW domain separation verification
     for (uint32_t bits : {0U, 8U, 14U}) {
         Transcript tr_p = tr_a;
         Transcript tr_v = tr_a;
         const uint64_t nonce = tr_p.grind_pow("pcs_pow", bits, /*prefer_cuda=*/false);
         ARCHZKP_CHECK(tr_v.verify_pow("pcs_pow", bits, nonce));
         ARCHZKP_CHECK(tr_p.state() == tr_v.state());
+
+        if (bits == 8U) {
+            // Recompute 0x02-prefixed pow_seed and verify winning nonce hashes under 0x03 || pow_seed || LE64(nonce)
+            Blake2bState ps_st;
+            ps_st.init(32);
+            ps_st.update_u8(0x02U);
+            ps_st.update(tr_a.state());
+            ps_st.update_u8(0x20U);  // OP_POW_SEED
+            ps_st.update_u64_le(7ULL);
+            ps_st.update(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>("pcs_pow"), 7));
+            ps_st.update_u32_le(bits);
+            const Digest256 pow_seed = ps_st.finalize_256();
+
+            std::array<uint8_t, 41> msg41{};
+            msg41[0] = 0x03U;
+            std::copy(pow_seed.begin(), pow_seed.end(), msg41.begin() + 1);
+            for (int b = 0; b < 8; ++b) {
+                msg41[33 + b] = static_cast<uint8_t>((nonce >> (8 * b)) & 0xFFULL);
+            }
+            ARCHZKP_CHECK(count_leading_zero_bits(blake2b_256(msg41)) >= bits);
+        }
 
         if (bits == 0U) {
             // L-3: pow_bits == 0 must reject non-zero nonce
@@ -672,8 +721,17 @@ void test_cuda_parity_and_benchmarks() {
         build_merkle_tree_from_leaves(leaves, cpu_tree, /*prefer_cuda=*/false);
         build_merkle_tree_from_leaves(leaves, gpu_tree, /*prefer_cuda=*/true);
         ARCHZKP_CHECK(cpu_tree == gpu_tree);
+
+        // Subtree-tiled GPU Merkle parity across multiple passes (max_sub_leaves < n)
+        if (n == 4096 || n == 65536) {
+            for (size_t max_sub : {size_t(16), size_t(256)}) {
+                std::vector<Digest256> gpu_tiled;
+                cuda::cuda_build_merkle_tree_from_leaves_tiled(leaves, gpu_tiled, max_sub);
+                ARCHZKP_CHECK(gpu_tiled == cpu_tree);
+            }
+        }
     }
-    std::cout << "[PASS] CUDA == CPU bit-exact Merkle tree parity (up to 65,536 leaves)\n";
+    std::cout << "[PASS] CUDA == CPU bit-exact Merkle tree parity (monolithic & multi-pass subtree-tiled)\n";
 
     // 3. NTT CPU == CUDA bit-exact parity up to 2^22+
     for (uint32_t log_n : {1U, 4U, 6U, 8U, 12U, 14U, 16U, 20U, 22U}) {
@@ -753,8 +811,38 @@ void test_cuda_parity_and_benchmarks() {
     }
     std::cout << "[PASS] CUDA == CPU bit-exact 8-coset RS row encoding parity (+ H-2 overflow checks)\n";
 
-    // 5. H100 28-bit PoW grinding benchmark (< 15 ms target!)
+    // 5. CPU == CUDA 41-byte (0x03 || pow_seed || LE64(nonce)) exact PoW equivalence + H100 28-bit PoW benchmark
     {
+        uint32_t legacy_40b_accidental_hits = 0U;
+        for (int s_idx = 0; s_idx < 8; ++s_idx) {
+            Digest256 pseed{};
+            for (size_t i = 0; i < 32; ++i) {
+                pseed[i] = static_cast<uint8_t>((rng() & 0xFFULL) ^ (0x80U + s_idx));
+            }
+            const uint64_t gpu_nonce = cuda::cuda_grind_pow(pseed, 12U);
+
+            // Verify GPU winning nonce hashes to >= 12 leading zero bits under CPU 41-byte 0x03 || pseed || LE64(nonce)
+            std::array<uint8_t, 41> msg41{};
+            msg41[0] = 0x03U;
+            std::copy(pseed.begin(), pseed.end(), msg41.begin() + 1);
+            for (int b = 0; b < 8; ++b) {
+                msg41[33 + b] = static_cast<uint8_t>((gpu_nonce >> (8 * b)) & 0xFFULL);
+            }
+            ARCHZKP_CHECK(count_leading_zero_bits(blake2b_256(msg41)) >= 12U);
+
+            // Confirm disjointness from legacy 40-byte unprefixed pseed || LE64(nonce) (chance all 8 hit = 2^-96)
+            std::array<uint8_t, 40> legacy40{};
+            std::copy(pseed.begin(), pseed.end(), legacy40.begin());
+            for (int b = 0; b < 8; ++b) {
+                legacy40[32 + b] = static_cast<uint8_t>((gpu_nonce >> (8 * b)) & 0xFFULL);
+            }
+            if (count_leading_zero_bits(blake2b_256(legacy40)) >= 12U) {
+                ++legacy_40b_accidental_hits;
+            }
+        }
+        ARCHZKP_CHECK(legacy_40b_accidental_hits < 8U);
+        std::cout << "[PASS] CUDA == CPU bit-exact 41-byte (0x03-prefixed) PoW hash equivalence\n";
+
         // Warm up CUDA PoW kernel
         Transcript warm(DOMAIN_INFER_TRANSCRIPT);
         const uint64_t w_nonce = warm.grind_pow("warmup", 12, /*prefer_cuda=*/true);
@@ -763,7 +851,7 @@ void test_cuda_parity_and_benchmarks() {
         ARCHZKP_CHECK(warm.state() == warm_v.state());
 
         std::vector<double> times_ms;
-        for (int trial = 0; trial < 3; ++trial) {
+        for (int trial = 0; trial < 5; ++trial) {
             Transcript tr_p(DOMAIN_INFER_TRANSCRIPT);
             tr_p.absorb_u64("trial", static_cast<uint64_t>(trial));
             Transcript tr_v = tr_p;
@@ -778,11 +866,11 @@ void test_cuda_parity_and_benchmarks() {
             ARCHZKP_CHECK(tr_p.state() == tr_v.state());
             std::cout << "[BENCH] H100 28-bit PoW trial " << trial
                       << ": nonce=" << nonce << ", time=" << std::fixed << std::setprecision(2)
-                      << ms << " ms\n";
+                      << ms << " ms" << std::endl;
         }
         std::sort(times_ms.begin(), times_ms.end());
-        const double median_ms = times_ms[1];
-        std::cout << "[BENCH] H100 28-bit PoW median: " << median_ms << " ms\n";
+        const double median_ms = times_ms[times_ms.size() / 2];
+        std::cout << "[BENCH] H100 28-bit PoW median: " << median_ms << " ms" << std::endl;
         ARCHZKP_CHECK(median_ms < 15.0);
     }
 

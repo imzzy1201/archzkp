@@ -100,6 +100,9 @@ public:
     ExtField squeeze_ext(std::string_view label);
     std::vector<ExtField> squeeze_ext_vec(std::string_view label, size_t count);
 
+    // Exact zero-bias uniform 64-bit integer from 256-bit domain-separated BLAKE2b output.
+    uint64_t squeeze_u64(std::string_view label);
+
     // Rejection-sampled uniform distinct indices in [0, n_code) without modulo bias.
     std::vector<uint64_t> squeeze_distinct_indices(std::string_view label, uint64_t n_code, uint32_t q);
 
@@ -121,6 +124,9 @@ private:
 
 #if defined(ARCHZKP_CUDA_ENABLED)
 namespace cuda {
+void cuda_build_merkle_tree_from_leaves_tiled(std::span<const Digest256> leaves,
+                                              std::vector<Digest256>& tree_nodes_out,
+                                              size_t max_sub_leaves);
 void cuda_build_merkle_tree_from_leaves(std::span<const Digest256> leaves,
                                         std::vector<Digest256>& tree_nodes_out);
 uint64_t cuda_grind_pow(const Digest256& pow_seed, uint32_t pow_bits);

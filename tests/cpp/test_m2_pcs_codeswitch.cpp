@@ -10,8 +10,11 @@
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if !defined(_WIN32)
@@ -647,8 +650,53 @@ void test_model_vault_atomic_quota_and_sealing() {
         ARCHZKP_CHECK(got_sealed_err);
     }
 
+    // 3. Concurrent multi-thread lock & atomic quota serialization (POSIX flock & Windows LockFileEx)
+    {
+        const std::string cdir = (base_tmp / "concurrent_vault").string();
+        ModelVault cv(cdir);
+        ModelVaultHeader hdr;
+        hdr.prf_seed = make_seed(93);
+        hdr.tier_id = "TINY";
+        hdr.regime = SecurityRegime::CA_D2;
+        hdr.pow_bits = 8;
+        hdr.used_queries = 0;
+        hdr.max_queries = 4;
+        hdr.cap_depth = reg.cap_depth;
+        hdr.root = tree.root();
+        hdr.cap_nodes = tree.cap_layer(reg.cap_depth);
+        cv.create(hdr);
+
+        std::mutex mtx;
+        std::vector<uint64_t> indices;
+        std::vector<std::thread> workers;
+        for (int t = 0; t < 4; ++t) {
+            workers.emplace_back([&]() {
+                ModelVault handle(cdir);
+                for (int attempt = 0; attempt < 64; ++attempt) {
+                    try {
+                        const uint64_t idx = handle.consume_query_quota();
+                        std::lock_guard<std::mutex> lk(mtx);
+                        indices.push_back(idx);
+                        return;
+                    } catch (const QuotaExhaustedError&) {
+                        return;
+                    } catch (const std::runtime_error&) {
+                        // On POSIX non-blocking flock contention, brief yield & retry
+                        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    }
+                }
+            });
+        }
+        for (auto& th : workers) th.join();
+        ARCHZKP_CHECK(indices.size() == 4U);
+        std::set<uint64_t> uniq(indices.begin(), indices.end());
+        ARCHZKP_CHECK(uniq == std::set<uint64_t>({0ULL, 1ULL, 2ULL, 3ULL}));
+        ARCHZKP_CHECK(cv.used_queries() == 4ULL);
+        ARCHZKP_CHECK(expect_throws([&]() { (void)cv.consume_query_quota(); }));
+    }
+
     std::filesystem::remove_all(base_tmp);
-    std::cout << "  [OK] 32B PRF Seed ModelVault (keyed MAC, POSIX 0600, O_NOFOLLOW, atomic quota, sealed C_{M,0})\n";
+    std::cout << "  [OK] 32B PRF Seed ModelVault (keyed MAC, POSIX/Win32 lock, atomic quota, sealed C_{M,0})\n";
 }
 
 void test_audit_regressions_m2() {
@@ -771,7 +819,117 @@ void test_audit_regressions_m2() {
         ARCHZKP_CHECK(expect_throws([&]() { (void)pcs_m5.finalize_and_prove(tr_m5); }));
     }
 
-    std::cout << "  [OK] M2 audit regressions passed (C-1, H-2, M-2, M-4, M-5 all closed)\n" << std::flush;
+    // 5. Round-1 Audit Regression: Hedged PCS session_seed_ eliminates two-time-pad cancellation on m_blind!
+    {
+        const Seed256 repeated_sess_seed = make_seed(211);
+        auto run_with_nonce = [&](uint64_t nonce_tag) {
+            Transcript tr("PCS_HEDGE_TEST");
+            tr.absorb_u64("client_nonce", nonce_tag);
+            ProverPcsSession pcs(reg, repeated_sess_seed, false);
+            const uint32_t t0 = pcs.register_tree(&tree, &tr);
+            const auto pt = tr.squeeze_ext_vec("pt", 8);
+            const ExtField val = tree.eval_table_mle(0, pt);
+            const auto hr = pcs.mask_scalar(val, ExtField::one());
+            tr.absorb_ext("shown", hr.shown);
+            LinearForm cl;
+            cl.add_table_eval(t0, 0, pt, ExtField::one());
+            cl.add_hidden(hr, -ExtField::one());
+            pcs.add_claim(std::move(cl));
+
+            // Replay transcript to extract exact lambda_init used in m_blind = B_1 + lambda_init * M_short
+            Transcript tr_copy = tr;
+            const auto prf = pcs.finalize_and_prove(tr);
+
+            // Verify proof passes VerifierPcsSession
+            Transcript tr_v("PCS_HEDGE_TEST");
+            tr_v.absorb_u64("client_nonce", nonce_tag);
+            VerifierPcsSession vpcs(reg);
+            const uint32_t vt0 = vpcs.register_tree(tree.commitment(), &tr_v);
+            const auto vpt = tr_v.squeeze_ext_vec("pt", 8);
+            const uint32_t vslot = vpcs.alloc_mask_slots(1);
+            tr_v.absorb_ext("shown", hr.shown);
+            LinearForm vcl;
+            vcl.add_table_eval(vt0, 0, vpt, ExtField::one());
+            vcl.add_hidden(HiddenScalarRef{vslot, hr.shown, ExtField::one()}, -ExtField::one());
+            vpcs.add_claim(std::move(vcl));
+            vpcs.finalize_and_verify(prf, tr_v);
+
+            // Advance tr_copy through Step 0 & Step 1 & b0_root & tau_init to squeeze exact lambda_init
+            tr_copy.absorb_u64("pcs/num_trees", 1);
+            tr_copy.absorb_u64("pcs/regime", static_cast<uint64_t>(reg.regime));
+            tr_copy.absorb_u64("pcs/q_pcs", reg.q_pcs);
+            tr_copy.absorb_u64("pcs/pow_bits", reg.pow_bits);
+            tr_copy.absorb_u64("pcs/num_claims", 1);
+            lay.absorb_into(tr_copy, "pcs/t0");
+            tr_copy.absorb_digest("pcs/t0/root", tree.root());
+            LinearForm cl_abs;
+            cl_abs.add_table_eval(0, 0, pt, ExtField::one());
+            cl_abs.add_hidden(hr, -ExtField::one());
+            absorb_linear_form(tr_copy, "pcs/cl0", cl_abs);
+            (void)tr_copy.squeeze_ext("pcs/bat_sigma_chi");
+            tr_copy.absorb_ext("pcs/t0/rm_hs", prf.tree_proofs[0].row_merge_sc.hs);
+            for (uint64_t att = 0;; ++att) {
+                std::string lbl = "pcs/t0/rm_eps" + (att > 0 ? ("#" + std::to_string(att)) : std::string());
+                if (!tr_copy.squeeze_ext(lbl).is_zero()) break;
+            }
+            for (uint32_t j = 0; j < lay.log2_m_rows; ++j) {
+                tr_copy.absorb_ext("pcs/t0/rm_r" + std::to_string(j) + "_h0",
+                                   prf.tree_proofs[0].row_merge_sc.round_evals[j][0]);
+                tr_copy.absorb_ext("pcs/t0/rm_r" + std::to_string(j) + "_h2",
+                                   prf.tree_proofs[0].row_merge_sc.round_evals[j][1]);
+                (void)tr_copy.squeeze_ext("pcs/t0/rm_g" + std::to_string(j));
+            }
+            tr_copy.absorb_digest("pcs/t0/b0_root", prf.tree_proofs[0].b0_root);
+            tr_copy.absorb_ext("pcs/tau_init", prf.tau_init);
+            ExtField lam = ExtField::zero();
+            for (uint64_t att = 0;; ++att) {
+                std::string lbl = "pcs/lambda_init" + (att > 0 ? ("#" + std::to_string(att)) : std::string());
+                lam = tr_copy.squeeze_ext(lbl);
+                if (!lam.is_zero()) break;
+            }
+            return std::make_pair(prf, lam);
+        };
+
+        const auto [prf1, lam1] = run_with_nonce(1001ULL);
+        const auto [prf2, lam2] = run_with_nonce(2002ULL);
+        ARCHZKP_CHECK(lam1 != lam2);
+        ARCHZKP_CHECK(prf1.tree_proofs[0].b0_root != prf2.tree_proofs[0].b0_root);
+
+        // Two-time-pad extraction attempt: (m_blind_1 - m_blind_2) / (lam1 - lam2) MUST NOT equal M_short!
+        const ExtField inv_dlam = (lam1 - lam2).inv();
+        const auto m_short = tree.periodic_mask_coeffs();
+        size_t mismatch_cnt = 0;
+        for (size_t i = 0; i < m_short.size(); ++i) {
+            const ExtField cand = (prf1.m_blind[i] - prf2.m_blind[i]) * inv_dlam;
+            if (cand != m_short[i]) ++mismatch_cnt;
+        }
+        ARCHZKP_CHECK(mismatch_cnt == m_short.size());
+    }
+
+    // 6. CapMerkleOpening at cap_depth == 7 (both tree_depth >= 7 and tree_depth < 7)
+    {
+        for (uint64_t n_code : {32ULL, 128ULL, 1024ULL}) {
+            std::vector<Digest256> leaves(static_cast<size_t>(n_code));
+            std::vector<Salt128> salts(static_cast<size_t>(n_code));
+            const PrfDeriver prf(make_seed(222));
+            for (uint64_t i = 0; i < n_code; ++i) {
+                salts[static_cast<size_t>(i)] = prf.derive_column_salt(99U, i);
+                leaves[static_cast<size_t>(i)] = blake2b_merkle_leaf(salts[static_cast<size_t>(i)]);
+            }
+            std::vector<Digest256> nodes;
+            build_merkle_tree_from_leaves(leaves, nodes, false);
+            const std::vector<uint64_t> cols = {0ULL, n_code / 2ULL, n_code - 1ULL};
+            const std::vector<Salt128> csalts = {
+                salts[0], salts[static_cast<size_t>(n_code / 2ULL)], salts[static_cast<size_t>(n_code - 1ULL)]};
+            const std::vector<Digest256> cleaves = {
+                leaves[0], leaves[static_cast<size_t>(n_code / 2ULL)], leaves[static_cast<size_t>(n_code - 1ULL)]};
+            const auto op = extract_cap_merkle_opening(nodes, n_code, /*requested_cap_depth=*/7U, cols, csalts);
+            ARCHZKP_CHECK(verify_cap_merkle_opening(nodes[1], op, cols, cleaves));
+        }
+    }
+
+    std::cout << "  [OK] M2 audit regressions passed (C-1, H-2, M-2, M-4, M-5, hedged PCS two-time-pad, cap_depth=7)\n"
+              << std::flush;
 }
 
 void test_streaming_1b_scale_on_h100() {
@@ -803,6 +961,100 @@ void test_streaming_1b_scale_on_h100() {
         if (is_cuda_available()) {
             const auto t_gpu = JointMasterTree::commit_fp(lay, make_seed(71), sp, true);
             ARCHZKP_CHECK(t_cpu.root() == t_gpu.root());
+
+#if defined(ARCHZKP_CUDA_ENABLED)
+            // Multi-stripe CudaMasterLeafHasher (max_col_stripe = 64 << n_code = 4096) bit-exactness test
+            // across multi-chunk streaming (5 rows + 16 rows + 12 rows = 33 rows) for BOTH Fp and ExtField!
+            {
+                const PrfDeriver prf(make_seed(71));
+                std::vector<Salt128> salts(static_cast<size_t>(lay.n_code));
+                for (uint64_t c = 0; c < lay.n_code; ++c) {
+                    salts[static_cast<size_t>(c)] = prf.derive_column_salt(lay.tree_id, c);
+                }
+                std::vector<ExtField> pm_coeffs(static_cast<size_t>(lay.k_zk));
+                for (uint64_t i = 0; i < lay.k_zk; ++i) {
+                    pm_coeffs[static_cast<size_t>(i)] = prf.derive_ext_blinder(0x80000000U | lay.tree_id, i);
+                }
+                std::vector<ExtField> pm_cw(static_cast<size_t>(lay.n_zk_code));
+                rs_encode_rows_ext(pm_coeffs, 1, static_cast<size_t>(lay.k_zk), lay.rate_inv, pm_cw, false);
+
+                std::vector<Fp> full_coeffs(33ULL * lay.k_msg);
+                for (uint64_t r = 0; r < 33ULL; ++r) {
+                    t_cpu.materialize_row_fp(r, std::span<Fp>(full_coeffs.data() + r * lay.k_msg, lay.k_msg));
+                }
+                std::vector<Fp> full_cw(33ULL * lay.n_code);
+                rs_encode_rows_fp(full_coeffs, 33, static_cast<size_t>(lay.k_msg), lay.rate_inv, full_cw, false);
+
+                cuda::CudaMasterLeafHasher striped_fp(/*max_col_stripe=*/64ULL);
+                std::vector<Digest256> striped_leaves(static_cast<size_t>(lay.n_code));
+                // Chunk 0: 5 rows (88 + 5*8 = 128B exact block boundary!)
+                striped_fp.hash_chunk_fp(
+                    lay, 5ULL, true, false,
+                    std::span<const Fp>(full_cw.data(), 5ULL * lay.n_code), pm_cw, salts, {});
+                // Chunk 1: 16 rows (16*8 = 128B exact block boundary!)
+                striped_fp.hash_chunk_fp(
+                    lay, 16ULL, false, false,
+                    std::span<const Fp>(full_cw.data() + 5ULL * lay.n_code, 16ULL * lay.n_code), {}, {}, {});
+                // Chunk 2: remaining 12 rows
+                striped_fp.hash_chunk_fp(
+                    lay, 12ULL, false, true,
+                    std::span<const Fp>(full_cw.data() + 21ULL * lay.n_code, 12ULL * lay.n_code), {}, {},
+                    striped_leaves);
+
+                std::vector<Digest256> striped_tree;
+                build_merkle_tree_from_leaves(striped_leaves, striped_tree, false);
+                ARCHZKP_CHECK(striped_tree[1] == t_cpu.root());
+
+                // Also test ExtField multi-stripe + multi-chunk (7 rows + 16 rows + 10 rows = 33 rows)
+                const auto lay_ext = JointMatrixLayout::build(4, true, regs, 256, 64, reg, true, 128);
+                std::vector<ExtField> ed0(32 * 256), ed1(256);
+                for (size_t i = 0; i < ed0.size(); ++i) ed0[i] = ExtField(d0[i], Fp(i + 1), Fp(i + 2));
+                for (size_t i = 0; i < ed1.size(); ++i) ed1[i] = ExtField(d1[i], Fp(i + 3), Fp(i + 4));
+                const std::array<std::span<const ExtField>, 2> esp = {ed0, ed1};
+                const auto te_cpu = JointMasterTree::commit_ext(lay_ext, make_seed(72), esp, false);
+
+                const PrfDeriver prf_e(make_seed(72));
+                std::vector<Salt128> esalts(static_cast<size_t>(lay_ext.n_code));
+                for (uint64_t c = 0; c < lay_ext.n_code; ++c) {
+                    esalts[static_cast<size_t>(c)] = prf_e.derive_column_salt(lay_ext.tree_id, c);
+                }
+                std::vector<ExtField> epm_coeffs(static_cast<size_t>(lay_ext.k_zk));
+                for (uint64_t i = 0; i < lay_ext.k_zk; ++i) {
+                    epm_coeffs[static_cast<size_t>(i)] = prf_e.derive_ext_blinder(0x80000000U | lay_ext.tree_id, i);
+                }
+                std::vector<ExtField> epm_cw(static_cast<size_t>(lay_ext.n_zk_code));
+                rs_encode_rows_ext(epm_coeffs, 1, static_cast<size_t>(lay_ext.k_zk), lay_ext.rate_inv, epm_cw, false);
+
+                std::vector<ExtField> efull_coeffs(33ULL * lay_ext.k_msg);
+                for (uint64_t r = 0; r < 33ULL; ++r) {
+                    te_cpu.materialize_row_ext(r, std::span<ExtField>(efull_coeffs.data() + r * lay_ext.k_msg, lay_ext.k_msg));
+                }
+                std::vector<ExtField> efull_cw(33ULL * lay_ext.n_code);
+                rs_encode_rows_ext(efull_coeffs, 33, static_cast<size_t>(lay_ext.k_msg), lay_ext.rate_inv, efull_cw, false);
+
+                cuda::CudaMasterLeafHasher striped_ext(/*max_col_stripe=*/64ULL);
+                std::vector<Digest256> estriped_leaves(static_cast<size_t>(lay_ext.n_code));
+                // Chunk 0: 7 rows (88 + 7*24 = 256B = 2 * 128B exact block boundary!)
+                striped_ext.hash_chunk_ext(
+                    lay_ext, 7ULL, true, false,
+                    std::span<const ExtField>(efull_cw.data(), 7ULL * lay_ext.n_code), epm_cw, esalts, {});
+                // Chunk 1: 16 rows (16*24 = 384B = 3 * 128B exact block boundary!)
+                striped_ext.hash_chunk_ext(
+                    lay_ext, 16ULL, false, false,
+                    std::span<const ExtField>(efull_cw.data() + 7ULL * lay_ext.n_code, 16ULL * lay_ext.n_code),
+                    {}, {}, {});
+                // Chunk 2: remaining 10 rows
+                striped_ext.hash_chunk_ext(
+                    lay_ext, 10ULL, false, true,
+                    std::span<const ExtField>(efull_cw.data() + 23ULL * lay_ext.n_code, 10ULL * lay_ext.n_code),
+                    {}, {}, estriped_leaves);
+
+                std::vector<Digest256> estriped_tree;
+                build_merkle_tree_from_leaves(estriped_leaves, estriped_tree, false);
+                ARCHZKP_CHECK(estriped_tree[1] == te_cpu.root());
+                std::cout << "  [OK] Multi-stripe CudaMasterLeafHasher (stripe=64, 3 chunks, Fp & ExtField) == CPU bit-exact!\n";
+            }
+#endif
         }
     }
 

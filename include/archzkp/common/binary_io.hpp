@@ -5,6 +5,7 @@
 
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -142,24 +143,81 @@ public:
         return std::string(reinterpret_cast<const char*>(b.data()), b.size());
     }
 
-    static std::vector<uint8_t> load_file(const std::string& path) {
-        std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+    static std::vector<uint8_t> load_file_exact(const std::string& path, size_t expected_bytes) {
+        std::ifstream ifs(path, std::ios::binary);
         if (!ifs) {
             throw std::runtime_error("Failed to open file for reading: " + path);
         }
-        const auto sz = ifs.tellg();
-        if (sz < 0) {
+        ifs.seekg(0, std::ios::end);
+        const auto pos = ifs.tellg();
+        if (!ifs || pos < 0) {
             throw std::runtime_error("Failed to stat file size: " + path);
         }
-        std::vector<uint8_t> data(static_cast<size_t>(sz));
+        const uint64_t sz_u64 = static_cast<uint64_t>(pos);
+        if (sz_u64 != static_cast<uint64_t>(expected_bytes)) {
+            throw std::runtime_error("File byte size mismatch for " + path + ": got " +
+                                     std::to_string(sz_u64) + ", expected exact " +
+                                     std::to_string(expected_bytes));
+        }
+        std::vector<uint8_t> data(expected_bytes);
         ifs.seekg(0, std::ios::beg);
-        if (sz > 0) {
-            ifs.read(reinterpret_cast<char*>(data.data()), sz);
-            if (!ifs) {
+        if (!ifs) {
+            throw std::runtime_error("Failed to seek file to beginning: " + path);
+        }
+        constexpr size_t kReadChunk = 64ULL * 1024ULL * 1024ULL;
+        size_t off = 0;
+        while (off < expected_bytes) {
+            const size_t step = (expected_bytes - off < kReadChunk) ? (expected_bytes - off) : kReadChunk;
+            ifs.read(reinterpret_cast<char*>(data.data() + off), static_cast<std::streamsize>(step));
+            if (!ifs || static_cast<size_t>(ifs.gcount()) != step) {
                 throw std::runtime_error("Failed while reading file: " + path);
             }
+            off += step;
         }
         return data;
+    }
+
+    static std::vector<uint8_t> load_file_bounded(const std::string& path, size_t max_bytes) {
+        std::ifstream ifs(path, std::ios::binary);
+        if (!ifs) {
+            throw std::runtime_error("Failed to open file for reading: " + path);
+        }
+        ifs.seekg(0, std::ios::end);
+        const auto pos = ifs.tellg();
+        if (!ifs || pos < 0) {
+            throw std::runtime_error("Failed to stat file size: " + path);
+        }
+        const uint64_t sz_u64 = static_cast<uint64_t>(pos);
+        if (sz_u64 > static_cast<uint64_t>(max_bytes) ||
+            sz_u64 > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+            throw std::runtime_error("File byte size exceeds maximum allowed (" +
+                                     std::to_string(sz_u64) + " > " + std::to_string(max_bytes) +
+                                     "): " + path);
+        }
+        const size_t sz = static_cast<size_t>(sz_u64);
+        std::vector<uint8_t> data(sz);
+        ifs.seekg(0, std::ios::beg);
+        if (!ifs) {
+            throw std::runtime_error("Failed to seek file to beginning: " + path);
+        }
+        constexpr size_t kReadChunk = 64ULL * 1024ULL * 1024ULL;
+        size_t off = 0;
+        while (off < sz) {
+            const size_t step = (sz - off < kReadChunk) ? (sz - off) : kReadChunk;
+            ifs.read(reinterpret_cast<char*>(data.data() + off), static_cast<std::streamsize>(step));
+            if (!ifs || static_cast<size_t>(ifs.gcount()) != step) {
+                throw std::runtime_error("Failed while reading file: " + path);
+            }
+            off += step;
+        }
+        return data;
+    }
+
+    static std::vector<uint8_t> load_file(const std::string& path) {
+        constexpr uint64_t kDefaultMaxBytes = (sizeof(size_t) >= 8)
+                                                  ? (32ULL * 1024ULL * 1024ULL * 1024ULL)
+                                                  : (1024ULL * 1024ULL * 1024ULL);
+        return load_file_bounded(path, static_cast<size_t>(kDefaultMaxBytes));
     }
 
 private:

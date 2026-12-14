@@ -1109,8 +1109,89 @@ void test_audit_m4_regressions(const StaticModelBundle& good_model,
         ARCHZKP_CHECK(err_msg.find("z_nz") == std::string::npos);
     }
 
+    // ------------------------------------------------------------------------
+    // (f) Round-1 Audit Regressions:
+    //     1. Two prove_replica_link calls with the EXACT SAME replica_prf_seed & session_seed
+    //        produce DIFFERENT replica_cm.static_master_root & vault prf_seeds, and BOTH verify!
+    //     2. Existing vault.bin / counter.bin in replica_vault_dir rejected with 0 master quota burned!
+    //     3. SetupProof / ReplicaLinkProof / PublicStaticCommitment load_from_file pre-allocation exact size checks!
+    // ------------------------------------------------------------------------
+    {
+        const std::string mv_dup = tmp.sub("hedge_mv");
+        const auto su_dup = prove_setup(good_model, tok, mv_dup, /*max_replica_links=*/3ULL, reg,
+                                        make_det_seed(170), make_det_seed(171), prefer_cuda);
+        const Digest256 m_dup_dig = verify_setup(su_dup.master_cm, tok, su_dup.proof, reg);
+        const ModelVault mv_dup_h(mv_dup);
+
+        // Pre-existing vault.bin / counter.bin MUST be rejected without burning master quota
+        for (const char* legacy_file : {"vault.bin", "counter.bin"}) {
+            const std::string bad_rv = tmp.sub(std::string("existing_") + legacy_file);
+            fs::create_directories(bad_rv);
+            {
+                std::ofstream ofs(bad_rv + "/" + legacy_file, std::ios::binary);
+                ofs.put('z');
+            }
+            ARCHZKP_CHECK(expect_throws([&]() {
+                (void)prove_replica_link(good_model, su_dup.master_cm, mv_dup, bad_rv, 4ULL, reg,
+                                         make_det_seed(172), make_det_seed(173), prefer_cuda);
+            }));
+            ARCHZKP_CHECK(mv_dup_h.used_queries() == 0ULL);
+        }
+
+        // Two links with IDENTICAL replica_prf_seed AND IDENTICAL session_seed
+        const Seed256 same_rep_seed = make_det_seed(174);
+        const Seed256 same_sess_seed = make_det_seed(175);
+        const std::string rv_a = tmp.sub("hedge_rep_a");
+        const std::string rv_b = tmp.sub("hedge_rep_b");
+
+        const auto lk_a = prove_replica_link(
+            good_model, su_dup.master_cm, mv_dup, rv_a, 4ULL, reg, same_rep_seed, same_sess_seed, prefer_cuda);
+        const auto lk_b = prove_replica_link(
+            good_model, su_dup.master_cm, mv_dup, rv_b, 4ULL, reg, same_rep_seed, same_sess_seed, prefer_cuda);
+
+        ARCHZKP_CHECK(lk_a.master_link_index == 0ULL && lk_b.master_link_index == 1ULL);
+        ARCHZKP_CHECK(lk_a.replica_cm.static_master_root != lk_b.replica_cm.static_master_root);
+        ARCHZKP_CHECK(lk_a.replica_digest != lk_b.replica_digest);
+        ARCHZKP_CHECK(lk_a.proof.link_mask_root != lk_b.proof.link_mask_root);
+        ARCHZKP_CHECK(ModelVault(rv_a).load().prf_seed != ModelVault(rv_b).load().prf_seed);
+
+        ARCHZKP_CHECK(verify_replica_link(m_dup_dig, su_dup.master_cm, lk_a.replica_cm, lk_a.proof, reg) ==
+                      lk_a.replica_digest);
+        ARCHZKP_CHECK(verify_replica_link(m_dup_dig, su_dup.master_cm, lk_b.replica_cm, lk_b.proof, reg) ==
+                      lk_b.replica_digest);
+
+        // Exact file size validation on SetupProof, ReplicaLinkProof & PublicStaticCommitment load_from_file
+        const std::string cm_file = tmp.sub("cm.bin");
+        const std::string su_file = tmp.sub("su.bin");
+        const std::string lk_file = tmp.sub("lk.bin");
+        lk_a.replica_cm.save_to_file(cm_file);
+        su_dup.proof.save_to_file(su_file);
+        lk_a.proof.save_to_file(lk_file);
+
+        const auto cm_loaded = PublicStaticCommitment::load_from_file(cm_file);
+        const auto su_loaded = SetupProof::load_from_file(su_file, good_model.tier, su_dup.master_cm.max_openings, reg);
+        const auto lk_loaded = ReplicaLinkProof::load_from_file(
+            lk_file, good_model.tier, su_dup.master_cm.max_openings, lk_a.replica_cm.max_openings, reg);
+        ARCHZKP_CHECK(cm_loaded.commitment_digest() == lk_a.replica_digest);
+        ARCHZKP_CHECK(verify_setup(su_dup.master_cm, tok, su_loaded, reg) == m_dup_dig);
+        ARCHZKP_CHECK(verify_replica_link(m_dup_dig, su_dup.master_cm, cm_loaded, lk_loaded, reg) == lk_a.replica_digest);
+
+        for (const std::string& p : {cm_file, su_file, lk_file}) {
+            std::ofstream app(p, std::ios::binary | std::ios::app);
+            app.put('\x00');
+        }
+        ARCHZKP_CHECK(expect_throws([&]() { (void)PublicStaticCommitment::load_from_file(cm_file); }));
+        ARCHZKP_CHECK(expect_throws([&]() {
+            (void)SetupProof::load_from_file(su_file, good_model.tier, su_dup.master_cm.max_openings, reg);
+        }));
+        ARCHZKP_CHECK(expect_throws([&]() {
+            (void)ReplicaLinkProof::load_from_file(
+                lk_file, good_model.tier, su_dup.master_cm.max_openings, lk_a.replica_cm.max_openings, reg);
+        }));
+    }
+
     std::cout << "[PASS] Test 7: Audit-M4 regressions (H-1 sealed master, H-2 self-link/seed reuse, "
-                 "M-1 0-quota pre-flight, bypassed-validate soundness, L-1/L-2, 8B k=32 UBSan)\n";
+                 "M-1 0-quota pre-flight, hedged duplicate replica_seed, exact load_from_file, 8B k=32 UBSan)\n";
 }
 
 }  // namespace

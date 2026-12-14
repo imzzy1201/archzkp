@@ -241,7 +241,7 @@ void check_bool_vec(const std::vector<uint32_t>& v, const char* name) {
 // ============================================================================
 
 TokenizerSpec TokenizerSpec::load_from_file(const std::string& path) {
-    const auto raw = BinaryReader::load_file(path);
+    const auto raw = BinaryReader::load_file_bounded(path, 64ULL * 1024ULL * 1024ULL);
     BinaryReader r(raw);
     r.expect_fixed_magic(AZKP_TOK_MAGIC);
 
@@ -1134,7 +1134,7 @@ public:
                 }
             }
 
-            // Attention heads (parallel over heads in wave)
+            // Attention heads (parallel over heads in wave; oblivious full-causal 0..t scan regardless of private W_swa)
             const int64_t n_attn_w = static_cast<int64_t>(wave.attn_slots.size());
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if (n_attn_w >= 4)
@@ -1148,39 +1148,38 @@ public:
                     q_hat[c] = sat_round_shift12(static_cast<int64_t>(q_row[c]) * qs);
                 }
                 const uint32_t w_swa = m_.W_swa[h];
-                const uint32_t j_start = (t + 1U > w_swa) ? (t + 1U - w_swa) : 0U;
-                const uint32_t w_vis = t + 1U - j_start;
+                const uint32_t j_win_start = (t + 1U > w_swa) ? (t + 1U - w_swa) : 0U;
                 const int32_t* k_base = drawer_base_ptr(m_.src_K[h]);
                 const int32_t* v_base = drawer_base_ptr(m_.src_V[h]);
 
-                std::vector<int64_t> scores(w_vis);
+                std::vector<int64_t> scores(static_cast<size_t>(t) + 1ULL);
                 int64_t m_max = std::numeric_limits<int64_t>::min();
-                for (uint32_t idx_j = 0; idx_j < w_vis; ++idx_j) {
-                    const int32_t* kj = k_base + static_cast<size_t>(j_start + idx_j) * D;
+                for (uint32_t j = 0U; j <= t; ++j) {
+                    const int32_t* kj = k_base + static_cast<size_t>(j) * D;
                     int64_t dot = 0;
                     for (uint32_t c = 0; c < D; ++c) {
                         dot += static_cast<int64_t>(kj[c]) * static_cast<int64_t>(q_hat[c]);
                     }
                     const int64_t sc = (dot + Q12_HALF) >> Q12_SHIFT;
-                    scores[idx_j] = sc;
-                    if (sc > m_max) m_max = sc;
+                    scores[j] = sc;
+                    const bool in_win = (j >= j_win_start);
+                    m_max = (in_win && sc > m_max) ? sc : m_max;
                 }
 
                 int64_t z_sum = 0;
                 int64_t acc_v[128];
                 std::memset(acc_v, 0, sizeof(int64_t) * D);
-                for (uint32_t idx_j = 0; idx_j < w_vis; ++idx_j) {
-                    const int64_t u_diff = m_max - scores[idx_j];
-                    const int32_t ew = (u_diff < 65536LL)
-                                           ? luts_.lookup_exp18(static_cast<int32_t>(u_diff))
-                                           : 0;
-                    z_sum += static_cast<int64_t>(ew);
-                    if (ew != 0) {
-                        const int32_t* vj = v_base + static_cast<size_t>(j_start + idx_j) * D;
-                        const int64_t ew64 = static_cast<int64_t>(ew);
-                        for (uint32_t c = 0; c < D; ++c) {
-                            acc_v[c] += ew64 * static_cast<int64_t>(vj[c]);
-                        }
+                for (uint32_t j = 0U; j <= t; ++j) {
+                    const int64_t in_win = (j >= j_win_start) ? 1LL : 0LL;
+                    const int64_t u_diff = in_win * (m_max - scores[j]);
+                    const uint32_t b_big = (u_diff >= 65536LL) ? 1U : 0U;
+                    const uint32_t u_idx = b_big ? 0U : static_cast<uint32_t>(u_diff);
+                    const int64_t raw_ew = static_cast<int64_t>(luts_.lookup_exp18(static_cast<int32_t>(u_idx)));
+                    const int64_t ew64 = in_win * static_cast<int64_t>(1U - b_big) * raw_ew;
+                    z_sum += ew64;
+                    const int32_t* vj = v_base + static_cast<size_t>(j) * D;
+                    for (uint32_t c = 0; c < D; ++c) {
+                        acc_v[c] += ew64 * static_cast<int64_t>(vj[c]);
                     }
                 }
                 int32_t* dst = row_ptr(m_.dst_O[h], t);
@@ -1697,7 +1696,6 @@ BatchWitnessBus run_batch_witness_cpu(
             int64_t* acc_t = bus.Acc_attn.data() + td_h + static_cast<size_t>(t) * D;
             for (uint32_t j = 0; j < T; ++j) {
                 const int64_t ea = static_cast<int64_t>(bus.E_attn[tt_base + j]);
-                if (ea == 0LL) continue;
                 const int32_t* v_j = v_src + static_cast<size_t>(j) * D;
                 for (uint32_t c = 0; c < D; ++c) {
                     acc_t[c] += ea * static_cast<int64_t>(v_j[c]);

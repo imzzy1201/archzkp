@@ -1,6 +1,6 @@
 # `archzkp` Deterministic Binary Wire Format Specification (`ARCHZKP-PROD-V1`)
 
-All binary structures in `archzkp` use **canonical little-endian encoding** with **100% deterministic, public-parameter-determined byte lengths**. No variable-length deduplicated Merkle paths, sparse witness encodings, or occupancy-dependent payloads appear anywhere on the wire. Every parser rejects trailing/truncated bytes and rejects any non-canonical field limb `raw >= P` (`P = 0xFFFFFFFF00000001`).
+All binary structures in `archzkp` use **canonical little-endian encoding** with **100% deterministic, public-parameter-determined byte lengths** determined solely by the public tuple `(tier_id, B_V, T, K_pad, max_openings, regime, pow_bits)` (where `max_openings` is `master_max_openings` for $C_{M,0}$ / $\pi_{\text{setup}}$, `(master_max_openings, replica_max_openings)` for $\pi_{\text{link}}$, and `replica_max_openings` for $\pi_{\text{infer}}$). No variable-length deduplicated Merkle paths, sparse witness encodings, or occupancy-dependent payloads appear anywhere on the wire. Every file loader validates exact symbolic byte counts (`BinaryReader::load_file_exact`) or strict size ceilings (`load_file_bounded`) **before** allocating buffers, rejects trailing/truncated bytes, and rejects any non-canonical field limb `raw >= P` (`P = 0xFFFFFFFF00000001`).
 
 ---
 
@@ -59,11 +59,19 @@ AuxLeaf(col_idx) = BLAKE2b-256(
 )
 ```
 
+### 2.4 Disjoint 1-Byte Unkeyed BLAKE2b Domain Prefixes
+Every unkeyed BLAKE2b hash in `archzkp` begins with a strictly disjoint byte at offset `0`:
+- `0x00`: Merkle tree leaf (`AZKPLF1`, `AZKPAX1`, `blake2b_merkle_leaf`)
+- `0x01`: Merkle tree internal node (`blake2b_merkle_node`)
+- `0x02`: Fiat–Shamir `Transcript` (`init`, `absorb_*`, `squeeze_*`, `squeeze_u64`, `derive_pow_seed`)
+- `0x03`: 41-byte Fiat–Shamir PoW work hash (`0x03 || pow_seed[32B] || LE64(pow_nonce)`)
+- `0x41` (`'A'`): ASCII commitment digest header (`"AZKP_PROD_CMDIG1"` in `PublicStaticCommitment::commitment_digest()`)
+
 ---
 
 ## 3. Fixed-Depth `Cap-Layer` Merkle Opening (`CapMerkleOpening`)
 
-Let `D = log2(n_code)`, `h = min(regime.cap_depth, D)` (`h = 6` for `--regime=ca` with `q = 127`; `h = 7` for `--regime=d3` with `q = 212`), and `q = regime.q_pcs`.
+Let `D = log2(n_code)`, `h = min(regime.cap_depth, D)` (`h = 7` for `--regime=ca` with `q = 128`; `h = 7` for `--regime=d3` with `q = 214` at `pow_bits = 28`), and `q = regime.q_pcs`.
 
 ```text
 CapMerkleOpening:
@@ -123,7 +131,7 @@ TreeOpeningProof:
 BatSigmaPcsProof:
   tau_init                 : 24B ExtField                   (sum_t <B_{0,t}, q_t> + <B_1, MC_all>)
   m_blind[0 .. K_zk - 1]   : K_zk * 24B ExtField            (0 bytes if no periodic-mask tree)
-  pow_nonce                : 8B u64 LE                      (regime.pow_bits leading zeros)
+  pow_nonce                : 8B u64 LE                      (leading_zero_bits(BLAKE2b-256(0x03 || pow_seed || LE64(pow_nonce))) >= pow_bits; pow_nonce == 0 when pow_bits == 0)
   tree_proofs[0 .. T - 1]  : TreeOpeningProof[t]
 ```
 
@@ -180,7 +188,7 @@ where GkrTreeProof(L) = concat_{k=0}^{L-1} ZeroCheckProof(ell=k, d=2, d_Y=2, n_e
 
 ## 6. 32-Byte PRF Seed `ModelVault` On-Disk Persistence Format
 
-Stored inside a `0700` non-symlink directory as two `0600` POSIX-`fsync`ed, atomically renamed regular files (opened with `O_NOFOLLOW | O_CLOEXEC`, strict `fstat` `(st_mode & 0077) == 0 && S_ISREG`, and protected by `.vault.lock` `flock` lock):
+Stored inside a non-symlink vault directory (`0700` on POSIX) as two atomically renamed regular files (`0600` POSIX-`fsync`ed with `O_NOFOLLOW | O_CLOEXEC` and `.vault.lock` `flock` on POSIX; exclusive `CreateFileW` + `LockFileEx` interprocess lock on Windows):
 
 ### 6.1 `vault_header.bin`
 ```text
@@ -210,9 +218,9 @@ Note: Extension-field master tree row blinding tails derive each limb via reject
 
 ## 7. Production Proof-Size Budgets (`1B` & `8B`, `T = 512`, 28-bit PoW)
 
-| Component | `1B` `--regime=ca` (`q=127, h=6`) | `1B` `--regime=d3` (`q=212, h=7`) | `8B` `--regime=ca` (`q=127, h=6`) | `8B` `--regime=d3` (`q=212, h=7`) |
+| Component | `1B` `--regime=ca` (`q=128, h=7`) | `1B` `--regime=d3` (`q=214, h=7`) | `8B` `--regime=ca` (`q=128, h=7`) | `8B` `--regime=d3` (`q=214, h=7`) |
 | :--- | :---: | :---: | :---: | :---: |
-| Static Master Opening (`M=512 / 1024`, `n=2^26 / 2^27`) | `1.02 MiB` | `1.68 MiB` | `1.59 MiB` | `2.62 MiB` |
-| Online Master Opening (`M=1024 / 2048` + `mask row`) | `1.71 MiB` | `2.73 MiB` | `2.89 MiB` | `4.64 MiB` |
+| Static Master Opening (`M=512 / 1024`, `n=2^26 / 2^27`) | `1.03 MiB` | `1.70 MiB` | `1.60 MiB` | `2.65 MiB` |
+| Online Master Opening (`M=1024 / 2048` + `mask row`) | `1.73 MiB` | `2.76 MiB` | `2.92 MiB` | `4.68 MiB` |
 | IOP Sum-Checks (`Gruen` + `LogUp-GKR` + `AuthFold`) | `~0.10 MiB` | `~0.10 MiB` | `~0.18 MiB` | `~0.18 MiB` |
-| **Total Online Proof `\|\pi_infer\|`** | **`~2.83 MiB`** | **`~4.51 MiB`** | **`~4.66 MiB`** | **`~7.44 MiB`** |
+| **Total Online Proof `\|\pi_infer\|`** | **`~2.86 MiB`** | **`~4.56 MiB`** | **`~4.70 MiB`** | **`~7.51 MiB`** |

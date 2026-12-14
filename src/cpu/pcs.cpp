@@ -18,6 +18,14 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#else
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #endif
 
 namespace archzkp {
@@ -256,22 +264,11 @@ inline ExtField squeeze_ext_nonzero(Transcript& tr, std::string_view label) {
     }
 }
 
-// Rejection-free uniform integer in [0, bound) where bound is a power of 2 <= 2^32.
+// Exact zero-bias uniform integer in [0, bound) where bound is a power of 2.
 inline uint64_t squeeze_uniform_pow2(Transcript& tr, std::string_view label, uint64_t bound) {
     if (bound <= 1ULL) return 0ULL;
     ARCHZKP_CHECK(is_pow2_u64(bound));
-    const uint64_t limit = GOLDILOCKS_P - (GOLDILOCKS_P % bound);
-    for (uint64_t attempt = 0;; ++attempt) {
-        std::string lbl(label);
-        if (attempt > 0ULL) {
-            lbl += "#";
-            lbl += std::to_string(attempt);
-        }
-        const uint64_t r = tr.squeeze_fp(lbl).v;
-        if (r < limit) {
-            return r & (bound - 1ULL);
-        }
-    }
+    return tr.squeeze_u64(label) & (bound - 1ULL);
 }
 
 // Evaluate degree-2 polynomial given values at {0, 1, 2} at x in E:
@@ -315,6 +312,84 @@ inline ExtField eval_univariate_ext_at_fp(std::span<const ExtField> coeffs, Fp x
         acc = acc * x + coeffs[i - 1];
     }
     return acc;
+}
+
+// GPU-VRAM-guarded RS row encoders: if free GPU VRAM cannot hold a 4 GiB monolithic batch on huge n_code >= 2^28,
+// dynamically sub-batch row-by-row on GPU or fall back gracefully to OpenMP CPU NTT without OOMing.
+void rs_encode_rows_fp_vram_safe(std::span<const Fp> coeffs_row_major,
+                                 size_t num_rows,
+                                 size_t k_msg,
+                                 uint32_t rate_inv,
+                                 std::span<Fp> codewords_row_major_out,
+                                 bool prefer_cuda) {
+#if defined(ARCHZKP_CUDA_ENABLED)
+    if (prefer_cuda && num_rows > 0 && k_msg > 1 && is_cuda_available()) {
+        const uint64_t n_code = static_cast<uint64_t>(k_msg) * static_cast<uint64_t>(rate_inv);
+        const uint64_t row_ws = (2ULL * n_code + static_cast<uint64_t>(k_msg)) * sizeof(Fp);
+        constexpr uint64_t kHeadroom = 256ULL * 1024ULL * 1024ULL;
+        const uint64_t free_vram = static_cast<uint64_t>(cuda::cuda_query_free_vram_bytes());
+        if (free_vram <= kHeadroom || row_ws > free_vram - kHeadroom) {
+            rs_encode_rows_fp(coeffs_row_major, num_rows, k_msg, rate_inv, codewords_row_major_out, false);
+            return;
+        }
+        const uint64_t usable = free_vram - kHeadroom;
+        if (usable < (4ULL << 30)) {
+            const size_t step =
+                static_cast<size_t>(std::max<uint64_t>(1ULL, usable / std::max<uint64_t>(1ULL, row_ws)));
+            if (step < num_rows) {
+                for (size_t r0 = 0; r0 < num_rows; r0 += step) {
+                    const size_t cnt = std::min(step, num_rows - r0);
+                    rs_encode_rows_fp(
+                        coeffs_row_major.subspan(r0 * k_msg, cnt * k_msg),
+                        cnt, k_msg, rate_inv,
+                        codewords_row_major_out.subspan(r0 * static_cast<size_t>(n_code),
+                                                        cnt * static_cast<size_t>(n_code)),
+                        true);
+                }
+                return;
+            }
+        }
+    }
+#endif
+    rs_encode_rows_fp(coeffs_row_major, num_rows, k_msg, rate_inv, codewords_row_major_out, prefer_cuda);
+}
+
+void rs_encode_rows_ext_vram_safe(std::span<const ExtField> coeffs_row_major,
+                                  size_t num_rows,
+                                  size_t k_msg,
+                                  uint32_t rate_inv,
+                                  std::span<ExtField> codewords_row_major_out,
+                                  bool prefer_cuda) {
+#if defined(ARCHZKP_CUDA_ENABLED)
+    if (prefer_cuda && num_rows > 0 && k_msg > 1 && is_cuda_available()) {
+        const uint64_t n_code = static_cast<uint64_t>(k_msg) * static_cast<uint64_t>(rate_inv);
+        const uint64_t row_ws = (2ULL * n_code + static_cast<uint64_t>(k_msg)) * sizeof(ExtField);
+        constexpr uint64_t kHeadroom = 256ULL * 1024ULL * 1024ULL;
+        const uint64_t free_vram = static_cast<uint64_t>(cuda::cuda_query_free_vram_bytes());
+        if (free_vram <= kHeadroom || row_ws > free_vram - kHeadroom) {
+            rs_encode_rows_ext(coeffs_row_major, num_rows, k_msg, rate_inv, codewords_row_major_out, false);
+            return;
+        }
+        const uint64_t usable = free_vram - kHeadroom;
+        if (usable < (4ULL << 30)) {
+            const size_t step =
+                static_cast<size_t>(std::max<uint64_t>(1ULL, usable / std::max<uint64_t>(1ULL, row_ws)));
+            if (step < num_rows) {
+                for (size_t r0 = 0; r0 < num_rows; r0 += step) {
+                    const size_t cnt = std::min(step, num_rows - r0);
+                    rs_encode_rows_ext(
+                        coeffs_row_major.subspan(r0 * k_msg, cnt * k_msg),
+                        cnt, k_msg, rate_inv,
+                        codewords_row_major_out.subspan(r0 * static_cast<size_t>(n_code),
+                                                        cnt * static_cast<size_t>(n_code)),
+                        true);
+                }
+                return;
+            }
+        }
+    }
+#endif
+    rs_encode_rows_ext(coeffs_row_major, num_rows, k_msg, rate_inv, codewords_row_major_out, prefer_cuda);
 }
 
 // 4-way ILP-pipelined batch Horner evaluation of P in E[X] at q base-field points xs[0..q-1].
@@ -499,8 +574,8 @@ struct AuxExtTree {
         ARCHZKP_CHECK(coeffs_row_major.size() == static_cast<size_t>(num_rows) * static_cast<size_t>(k_msg));
 
         t.codeword.resize(static_cast<size_t>(num_rows) * static_cast<size_t>(t.n_code));
-        rs_encode_rows_ext(coeffs_row_major, num_rows, static_cast<size_t>(k_msg), rate_inv,
-                           t.codeword, prefer_cuda);
+        rs_encode_rows_ext_vram_safe(coeffs_row_major, num_rows, static_cast<size_t>(k_msg), rate_inv,
+                                     t.codeword, prefer_cuda);
 
         t.salts.resize(static_cast<size_t>(t.n_code));
 #if defined(_OPENMP)
@@ -555,14 +630,14 @@ struct AuxExtTree {
         t.n_code = k_msg * static_cast<uint64_t>(rate_inv);
 
         std::vector<ExtField> b0_cw(static_cast<size_t>(t.n_code));
-        rs_encode_rows_ext(b0_coeffs, 1, static_cast<size_t>(k_msg), rate_inv, b0_cw, prefer_cuda);
+        rs_encode_rows_ext_vram_safe(b0_coeffs, 1, static_cast<size_t>(k_msg), rate_inv, b0_cw, prefer_cuda);
 
         std::vector<ExtField> b1_cw;
         uint64_t n_zk_code = 0;
         if (has_b1) {
             n_zk_code = k_zk * static_cast<uint64_t>(rate_inv);
             b1_cw.resize(static_cast<size_t>(n_zk_code));
-            rs_encode_rows_ext(b1_coeffs, 1, static_cast<size_t>(k_zk), rate_inv, b1_cw, prefer_cuda);
+            rs_encode_rows_ext_vram_safe(b1_coeffs, 1, static_cast<size_t>(k_zk), rate_inv, b1_cw, prefer_cuda);
         }
 
         t.codeword.resize(static_cast<size_t>(t.num_rows) * static_cast<size_t>(t.n_code));
@@ -1100,7 +1175,8 @@ void atomic_write_file_0600(const std::string& dir_path,
                             const std::string& filename,
                             std::span<const uint8_t> data) {
     const std::filesystem::path target = std::filesystem::path(dir_path) / filename;
-    const std::filesystem::path tmp = std::filesystem::path(dir_path) / ("." + filename + ".tmp");
+    const std::filesystem::path tmp =
+        std::filesystem::path(dir_path) / ("." + filename + ".tmp." + std::to_string(::GetCurrentProcessId()));
     {
         std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
         if (!ofs) throw std::runtime_error("ModelVault: failed to open temp file");
@@ -1112,12 +1188,44 @@ void atomic_write_file_0600(const std::string& dir_path,
 }
 
 std::vector<uint8_t> read_vault_file_strict_0600(const std::string& path) {
-    return BinaryReader::load_file(path);
+    return BinaryReader::load_file_bounded(path, 64ULL * 1024ULL * 1024ULL);
 }
 
 class ScopedFileLock {
 public:
-    explicit ScopedFileLock(const std::string&, bool = false) {}
+    explicit ScopedFileLock(const std::string& lock_path, bool shared = false) {
+        (void)shared;
+        const std::wstring wpath = std::filesystem::path(lock_path).wstring();
+        h_ = ::CreateFileW(wpath.c_str(),
+                           GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr,
+                           OPEN_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL,
+                           nullptr);
+        if (h_ == INVALID_HANDLE_VALUE) {
+            throw std::runtime_error("ModelVault: failed to open Windows lock file: " + lock_path);
+        }
+        OVERLAPPED ov{};
+        if (!::LockFileEx(h_, LOCKFILE_EXCLUSIVE_LOCK, 0, MAXDWORD, MAXDWORD, &ov)) {
+            ::CloseHandle(h_);
+            h_ = INVALID_HANDLE_VALUE;
+            throw std::runtime_error("ModelVault: failed to acquire Windows file lock: " + lock_path);
+        }
+    }
+    ~ScopedFileLock() {
+        if (h_ != INVALID_HANDLE_VALUE) {
+            OVERLAPPED ov{};
+            (void)::UnlockFileEx(h_, 0, MAXDWORD, MAXDWORD, &ov);
+            (void)::CloseHandle(h_);
+            h_ = INVALID_HANDLE_VALUE;
+        }
+    }
+    ScopedFileLock(const ScopedFileLock&) = delete;
+    ScopedFileLock& operator=(const ScopedFileLock&) = delete;
+
+private:
+    HANDLE h_ = INVALID_HANDLE_VALUE;
 };
 #endif
 
@@ -1746,8 +1854,8 @@ JointMasterTree JointMasterTree::commit_fp(const JointMatrixLayout& layout,
                 prf.derive_ext_blinder(stream_id, static_cast<uint64_t>(i));
         }
         tree.periodic_mask_cw_.resize(n_zk);
-        rs_encode_rows_ext(tree.periodic_mask_coeffs_, 1, k_zk, layout.rate_inv,
-                           tree.periodic_mask_cw_, prefer_cuda);
+        rs_encode_rows_ext_vram_safe(tree.periodic_mask_coeffs_, 1, k_zk, layout.rate_inv,
+                                     tree.periodic_mask_cw_, prefer_cuda);
     }
 
     // Derive column salts
@@ -1807,7 +1915,7 @@ JointMasterTree JointMasterTree::commit_fp(const JointMatrixLayout& layout,
         }
 
         std::vector<Fp> chunk_cw(cr * n_code);
-        rs_encode_rows_fp(chunk_coeffs, cr, k_msg, layout.rate_inv, chunk_cw, prefer_cuda);
+        rs_encode_rows_fp_vram_safe(chunk_coeffs, cr, k_msg, layout.rate_inv, chunk_cw, prefer_cuda);
         if (cache_cw) {
             std::memcpy(tree.codeword_fp_.data() + static_cast<size_t>(ch.row_start) * n_code,
                         chunk_cw.data(), chunk_cw.size() * sizeof(Fp));
@@ -1913,8 +2021,8 @@ JointMasterTree JointMasterTree::commit_ext(const JointMatrixLayout& layout,
                 prf.derive_ext_blinder(stream_id, static_cast<uint64_t>(i));
         }
         tree.periodic_mask_cw_.resize(n_zk);
-        rs_encode_rows_ext(tree.periodic_mask_coeffs_, 1, k_zk, layout.rate_inv,
-                           tree.periodic_mask_cw_, prefer_cuda);
+        rs_encode_rows_ext_vram_safe(tree.periodic_mask_coeffs_, 1, k_zk, layout.rate_inv,
+                                     tree.periodic_mask_cw_, prefer_cuda);
     }
 
     std::vector<Salt128> salts(n_code);
@@ -1972,7 +2080,7 @@ JointMasterTree JointMasterTree::commit_ext(const JointMatrixLayout& layout,
         }
 
         std::vector<ExtField> chunk_cw(cr * n_code);
-        rs_encode_rows_ext(chunk_coeffs, cr, k_msg, layout.rate_inv, chunk_cw, prefer_cuda);
+        rs_encode_rows_ext_vram_safe(chunk_coeffs, cr, k_msg, layout.rate_inv, chunk_cw, prefer_cuda);
         if (cache_cw) {
             std::memcpy(tree.codeword_ext_.data() + static_cast<size_t>(ch.row_start) * n_code,
                         chunk_cw.data(), chunk_cw.size() * sizeof(ExtField));
@@ -2204,36 +2312,43 @@ std::vector<ExtField> JointMasterTree::combine_rows(std::span<const ExtField> w_
         constexpr size_t kMaxCombChunkBytes = 512ULL * 1024ULL * 1024ULL;
         const size_t elem_bytes = layout_.is_ext ? sizeof(ExtField) : sizeof(Fp);
         const size_t chunk_rows = std::max<size_t>(1, kMaxCombChunkBytes / std::max<size_t>(k_msg * elem_bytes, 1));
-        cuda::CudaRowCombiner comb(k_msg);
-        if (!layout_.is_ext) {
-            for (size_t r0 = 0; r0 < m_rows; r0 += chunk_rows) {
-                const size_t cnt = std::min<size_t>(chunk_rows, m_rows - r0);
-                std::vector<Fp> chunk_buf(cnt * k_msg);
+        const uint64_t req_vram =
+            static_cast<uint64_t>(k_msg) * sizeof(ExtField) +
+            static_cast<uint64_t>(std::min(m_rows, chunk_rows)) * static_cast<uint64_t>(k_msg) * elem_bytes +
+            (256ULL * 1024ULL * 1024ULL);
+        const uint64_t free_vram = static_cast<uint64_t>(cuda::cuda_query_free_vram_bytes());
+        if (free_vram >= req_vram) {
+            cuda::CudaRowCombiner comb(k_msg);
+            if (!layout_.is_ext) {
+                for (size_t r0 = 0; r0 < m_rows; r0 += chunk_rows) {
+                    const size_t cnt = std::min<size_t>(chunk_rows, m_rows - r0);
+                    std::vector<Fp> chunk_buf(cnt * k_msg);
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) if (cnt >= 4)
 #endif
-                for (int64_t i = 0; i < static_cast<int64_t>(cnt); ++i) {
-                    materialize_row_fp(static_cast<uint64_t>(r0 + static_cast<size_t>(i)),
-                                       std::span<Fp>(chunk_buf.data() + static_cast<size_t>(i) * k_msg, k_msg));
+                    for (int64_t i = 0; i < static_cast<int64_t>(cnt); ++i) {
+                        materialize_row_fp(static_cast<uint64_t>(r0 + static_cast<size_t>(i)),
+                                           std::span<Fp>(chunk_buf.data() + static_cast<size_t>(i) * k_msg, k_msg));
+                    }
+                    comb.add_chunk_fp(chunk_buf, cnt, w_row.subspan(r0, cnt));
                 }
-                comb.add_chunk_fp(chunk_buf, cnt, w_row.subspan(r0, cnt));
-            }
-        } else {
-            for (size_t r0 = 0; r0 < m_rows; r0 += chunk_rows) {
-                const size_t cnt = std::min<size_t>(chunk_rows, m_rows - r0);
-                std::vector<ExtField> chunk_buf(cnt * k_msg);
+            } else {
+                for (size_t r0 = 0; r0 < m_rows; r0 += chunk_rows) {
+                    const size_t cnt = std::min<size_t>(chunk_rows, m_rows - r0);
+                    std::vector<ExtField> chunk_buf(cnt * k_msg);
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) if (cnt >= 4)
 #endif
-                for (int64_t i = 0; i < static_cast<int64_t>(cnt); ++i) {
-                    materialize_row_ext(static_cast<uint64_t>(r0 + static_cast<size_t>(i)),
-                                        std::span<ExtField>(chunk_buf.data() + static_cast<size_t>(i) * k_msg, k_msg));
+                    for (int64_t i = 0; i < static_cast<int64_t>(cnt); ++i) {
+                        materialize_row_ext(static_cast<uint64_t>(r0 + static_cast<size_t>(i)),
+                                            std::span<ExtField>(chunk_buf.data() + static_cast<size_t>(i) * k_msg, k_msg));
+                    }
+                    comb.add_chunk_ext(chunk_buf, cnt, w_row.subspan(r0, cnt));
                 }
-                comb.add_chunk_ext(chunk_buf, cnt, w_row.subspan(r0, cnt));
             }
+            comb.finalize(out);
+            return out;
         }
-        comb.finalize(out);
-        return out;
     }
 #else
     (void)prefer_cuda;
@@ -2926,7 +3041,17 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
     }
 
     // Step 2: Sample & commit blinding polynomials B_{0, t} (and B_1 on mask tree)
-    const PrfDeriver sess_prf(session_seed_);
+    // Hedge session_seed_ with current post-Step-1 transcript state to eliminate two-time-pad reuse of B_{0,t} / B_1.
+    Seed256 hedged_session_seed{};
+    {
+        static constexpr char kPcsHedgeTag[] = "AZKP_PCS_SESS_HEDGE_V1";
+        constexpr size_t kTagLen = sizeof(kPcsHedgeTag) - 1ULL;
+        std::array<uint8_t, kTagLen + 32ULL> hedge_payload{};
+        std::memcpy(hedge_payload.data(), kPcsHedgeTag, kTagLen);
+        std::memcpy(hedge_payload.data() + kTagLen, tr.state().data(), 32ULL);
+        hedged_session_seed = blake2b_256_keyed(session_seed_, hedge_payload);
+    }
+    const PrfDeriver sess_prf(hedged_session_seed);
     std::vector<std::vector<ExtField>> b0_polys(num_trees);
     std::vector<ExtField> b1_poly;
     std::vector<AuxExtTree> b0_trees(num_trees);

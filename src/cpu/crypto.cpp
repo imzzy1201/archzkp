@@ -82,11 +82,16 @@ inline void blake2b_g(uint64_t& a, uint64_t& b, uint64_t& c, uint64_t& d,
     b = rotr64(b ^ c, 63);
 }
 
-// Fast 1-block BLAKE2b-256 of (pow_seed[32] || u64_le(nonce)) returning big-endian top 64 bits.
+// Fast 1-block BLAKE2b-256 of (0x03 || pow_seed[32] || u64_le(nonce)) returning big-endian top 64 bits.
 inline uint64_t pow_eval_top64(const uint64_t seed_words[4], uint64_t nonce) noexcept {
     uint64_t m[16] = {
-        seed_words[0], seed_words[1], seed_words[2], seed_words[3],
-        nonce, 0ULL, 0ULL, 0ULL,
+        0x03ULL | (seed_words[0] << 8),
+        (seed_words[0] >> 56) | (seed_words[1] << 8),
+        (seed_words[1] >> 56) | (seed_words[2] << 8),
+        (seed_words[2] >> 56) | (seed_words[3] << 8),
+        (seed_words[3] >> 56) | (nonce << 8),
+        (nonce >> 56),
+        0ULL, 0ULL,
         0ULL, 0ULL, 0ULL, 0ULL,
         0ULL, 0ULL, 0ULL, 0ULL,
     };
@@ -105,7 +110,7 @@ inline uint64_t pow_eval_top64(const uint64_t seed_words[4], uint64_t nonce) noe
     v[9] = BLAKE2B_IV[1];
     v[10] = BLAKE2B_IV[2];
     v[11] = BLAKE2B_IV[3];
-    v[12] = BLAKE2B_IV[4] ^ 40ULL;  // t0 = 40 bytes
+    v[12] = BLAKE2B_IV[4] ^ 41ULL;  // t0 = 41 bytes (0x03 || 32B seed || 8B nonce)
     v[13] = BLAKE2B_IV[5];          // t1 = 0
     v[14] = BLAKE2B_IV[6] ^ ~0ULL;  // f0 = ~0 (final block)
     v[15] = BLAKE2B_IV[7];
@@ -195,6 +200,9 @@ uint64_t cpu_grind_pow(const Digest256& pow_seed, uint32_t pow_bits) {
     return winner.load(std::memory_order_relaxed);
 }
 
+constexpr uint8_t DOMAIN_TAG_TRANSCRIPT = 0x02;
+constexpr uint8_t DOMAIN_TAG_POW_WORK = 0x03;
+
 constexpr uint8_t OP_ABSORB_BYTES = 0x01;
 constexpr uint8_t OP_ABSORB_U64 = 0x02;
 constexpr uint8_t OP_ABSORB_DIGEST = 0x03;
@@ -206,6 +214,7 @@ constexpr uint8_t OP_SQUEEZE_FP = 0x10;
 constexpr uint8_t OP_SQUEEZE_EXT = 0x11;
 constexpr uint8_t OP_SQUEEZE_EXT_VEC = 0x12;
 constexpr uint8_t OP_SQUEEZE_INDICES = 0x13;
+constexpr uint8_t OP_SQUEEZE_U64 = 0x14;
 constexpr uint8_t OP_POW_SEED = 0x20;
 constexpr uint8_t OP_POW_ABSORB = 0x21;
 
@@ -520,6 +529,7 @@ void PrfDeriver::fill_fp_blinders(uint32_t table_id, uint64_t row_idx, std::span
 Transcript::Transcript(std::string_view domain_tag) {
     Blake2bState st;
     st.init(32);
+    st.update_u8(DOMAIN_TAG_TRANSCRIPT);
     static constexpr const char kInitTag[16] = "AZKP_FS_INIT_V1";
     st.update(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(kInitTag), 15));
     st.update_u64_le(static_cast<uint64_t>(domain_tag.size()));
@@ -530,6 +540,7 @@ Transcript::Transcript(std::string_view domain_tag) {
 void Transcript::absorb_tagged(uint8_t op_tag, std::string_view label, std::span<const uint8_t> payload) {
     Blake2bState st;
     st.init(32);
+    st.update_u8(DOMAIN_TAG_TRANSCRIPT);
     st.update(state_);
     st.update_u8(op_tag);
     st.update_u64_le(static_cast<uint64_t>(label.size()));
@@ -570,6 +581,7 @@ void Transcript::absorb_ext(std::string_view label, ExtField value) {
 void Transcript::absorb_fp_vec(std::string_view label, std::span<const Fp> values) {
     Blake2bState st;
     st.init(32);
+    st.update_u8(DOMAIN_TAG_TRANSCRIPT);
     st.update(state_);
     st.update_u8(OP_ABSORB_FP_VEC);
     st.update_u64_le(static_cast<uint64_t>(label.size()));
@@ -584,6 +596,7 @@ void Transcript::absorb_fp_vec(std::string_view label, std::span<const Fp> value
 void Transcript::absorb_ext_vec(std::string_view label, std::span<const ExtField> values) {
     Blake2bState st;
     st.init(32);
+    st.update_u8(DOMAIN_TAG_TRANSCRIPT);
     st.update(state_);
     st.update_u8(OP_ABSORB_EXT_VEC);
     st.update_u64_le(static_cast<uint64_t>(label.size()));
@@ -600,6 +613,7 @@ void Transcript::absorb_ext_vec(std::string_view label, std::span<const ExtField
 Fp Transcript::squeeze_fp(std::string_view label) {
     Blake2bState out_st;
     out_st.init(64);
+    out_st.update_u8(DOMAIN_TAG_TRANSCRIPT);
     out_st.update(state_);
     out_st.update_u8(OP_SQUEEZE_FP);
     out_st.update_u64_le(static_cast<uint64_t>(label.size()));
@@ -610,6 +624,7 @@ Fp Transcript::squeeze_fp(std::string_view label) {
     // Ratchet state
     Blake2bState nxt;
     nxt.init(32);
+    nxt.update_u8(DOMAIN_TAG_TRANSCRIPT);
     nxt.update(state_);
     nxt.update_u8(OP_SQUEEZE_FP);
     nxt.update_u64_le(static_cast<uint64_t>(label.size()));
@@ -625,6 +640,7 @@ ExtField Transcript::squeeze_ext(std::string_view label) {
     for (uint64_t i = 0; i < 3; ++i) {
         Blake2bState out_st;
         out_st.init(64);
+        out_st.update_u8(DOMAIN_TAG_TRANSCRIPT);
         out_st.update(state_);
         out_st.update_u8(OP_SQUEEZE_EXT);
         out_st.update_u64_le(static_cast<uint64_t>(label.size()));
@@ -635,6 +651,7 @@ ExtField Transcript::squeeze_ext(std::string_view label) {
 
     Blake2bState nxt;
     nxt.init(32);
+    nxt.update_u8(DOMAIN_TAG_TRANSCRIPT);
     nxt.update(state_);
     nxt.update_u8(OP_SQUEEZE_EXT);
     nxt.update_u64_le(static_cast<uint64_t>(label.size()));
@@ -652,6 +669,7 @@ std::vector<ExtField> Transcript::squeeze_ext_vec(std::string_view label, size_t
         for (uint64_t limb = 0; limb < 3; ++limb) {
             Blake2bState out_st;
             out_st.init(64);
+            out_st.update_u8(DOMAIN_TAG_TRANSCRIPT);
             out_st.update(state_);
             out_st.update_u8(OP_SQUEEZE_EXT_VEC);
             out_st.update_u64_le(static_cast<uint64_t>(label.size()));
@@ -665,6 +683,7 @@ std::vector<ExtField> Transcript::squeeze_ext_vec(std::string_view label, size_t
 
     Blake2bState nxt;
     nxt.init(32);
+    nxt.update_u8(DOMAIN_TAG_TRANSCRIPT);
     nxt.update(state_);
     nxt.update_u8(OP_SQUEEZE_EXT_VEC);
     nxt.update_u64_le(static_cast<uint64_t>(label.size()));
@@ -676,12 +695,37 @@ std::vector<ExtField> Transcript::squeeze_ext_vec(std::string_view label, size_t
     return out;
 }
 
+uint64_t Transcript::squeeze_u64(std::string_view label) {
+    Blake2bState out_st;
+    out_st.init(32);
+    out_st.update_u8(DOMAIN_TAG_TRANSCRIPT);
+    out_st.update(state_);
+    out_st.update_u8(OP_SQUEEZE_U64);
+    out_st.update_u64_le(static_cast<uint64_t>(label.size()));
+    out_st.update(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(label.data()), label.size()));
+    out_st.update_u64_le(0ULL);
+    const Digest256 raw = out_st.finalize_256();
+
+    Blake2bState nxt;
+    nxt.init(32);
+    nxt.update_u8(DOMAIN_TAG_TRANSCRIPT);
+    nxt.update(state_);
+    nxt.update_u8(OP_SQUEEZE_U64);
+    nxt.update_u64_le(static_cast<uint64_t>(label.size()));
+    nxt.update(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(label.data()), label.size()));
+    nxt.update_u8(0xFF);
+    state_ = nxt.finalize_256();
+
+    return load_u64_le(raw.data());
+}
+
 std::vector<uint64_t> Transcript::squeeze_distinct_indices(std::string_view label,
                                                            uint64_t n_code, uint32_t q) {
     if (q == 0) {
         // Still ratchet state deterministically
         Blake2bState nxt;
         nxt.init(32);
+        nxt.update_u8(DOMAIN_TAG_TRANSCRIPT);
         nxt.update(state_);
         nxt.update_u8(OP_SQUEEZE_INDICES);
         nxt.update_u64_le(static_cast<uint64_t>(label.size()));
@@ -712,6 +756,7 @@ std::vector<uint64_t> Transcript::squeeze_distinct_indices(std::string_view labe
     while (result.size() < q) {
         Blake2bState st;
         st.init(32);
+        st.update_u8(DOMAIN_TAG_TRANSCRIPT);
         st.update(state_);
         st.update_u8(OP_SQUEEZE_INDICES);
         st.update_u64_le(static_cast<uint64_t>(label.size()));
@@ -741,6 +786,7 @@ std::vector<uint64_t> Transcript::squeeze_distinct_indices(std::string_view labe
     // Ratchet state
     Blake2bState nxt;
     nxt.init(32);
+    nxt.update_u8(DOMAIN_TAG_TRANSCRIPT);
     nxt.update(state_);
     nxt.update_u8(OP_SQUEEZE_INDICES);
     nxt.update_u64_le(static_cast<uint64_t>(label.size()));
@@ -756,6 +802,7 @@ std::vector<uint64_t> Transcript::squeeze_distinct_indices(std::string_view labe
 Digest256 Transcript::derive_pow_seed(std::string_view label, uint32_t pow_bits) const {
     Blake2bState st;
     st.init(32);
+    st.update_u8(DOMAIN_TAG_TRANSCRIPT);
     st.update(state_);
     st.update_u8(OP_POW_SEED);
     st.update_u64_le(static_cast<uint64_t>(label.size()));
@@ -805,9 +852,10 @@ bool Transcript::verify_pow(std::string_view label, uint32_t pow_bits, uint64_t 
         return true;
     }
     const Digest256 pow_seed = derive_pow_seed(label, pow_bits);
-    uint8_t msg[40];
-    std::memcpy(msg, pow_seed.data(), 32);
-    store_u64_le(msg + 32, nonce);
+    uint8_t msg[41];
+    msg[0] = DOMAIN_TAG_POW_WORK;
+    std::memcpy(msg + 1, pow_seed.data(), 32);
+    store_u64_le(msg + 33, nonce);
     const Digest256 digest = blake2b_256(msg);
     const bool ok = (count_leading_zero_bits(digest) >= pow_bits);
     if (ok) {

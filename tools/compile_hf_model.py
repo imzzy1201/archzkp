@@ -22,6 +22,7 @@ import json
 import math
 import os
 from pathlib import Path
+import secrets
 import struct
 import sys
 import time
@@ -1564,14 +1565,25 @@ def compile_streaming_model(
     src: StreamingModelSource,
     tier_id: str,
     *,
-    shuffle_seed: Optional[int | bytes] = 20261209,
+    shuffle_seed: Optional[int] = None,
     verbose: bool = False,
 ) -> CompiledBundle:
     """
     Stream-compile a `StreamingModelSource` directly into packed 3-byte `W` and 43 static tables.
-    When `shuffle_seed` is an int (default 20261209) or None, uses the EXACT same RNG call order
-    as `archzkp-toy/arch_zkp/compiler/compiler.py` -> 100% bit-for-bit identical compiled tables!
+
+    Slot permutation & dummy-slot selection RNG modes:
+      - `shuffle_seed is None` (production default): draws all slot permutations, sparse drawer
+        selections, weight-block assignments, and idle RMSNorm group selections directly from OS
+        CSPRNG via `secrets.SystemRandom()` (`sys_rng.shuffle` / `sys_rng.randrange`, backed by
+        rejection-sampled `os.urandom` with zero PCG64 PRNG state).
+      - `shuffle_seed is not None` (explicit integer for deterministic test reproduction): uses
+        `np.random.default_rng(int(shuffle_seed))` with the exact same RNG call order as
+        `archzkp-toy/arch_zkp/compiler/compiler.py` for 100% bit-for-bit differential parity.
     """
+    if shuffle_seed is not None and not is_canonical_int(shuffle_seed):
+        raise TypeError(
+            f"shuffle_seed must be None (OS CSPRNG secrets.SystemRandom) or an integer, got {type(shuffle_seed).__name__}"
+        )
     t0 = time.perf_counter()
     tier = get_tier(tier_id)
     D = tier.D
@@ -1659,29 +1671,67 @@ def compile_streaming_model(
         raise ValueError(f"Attention heads {n_attn_total} > B_attn={tier.B_attn}")
 
     # ------------------------------------------------------------------------
-    # Pass B: Pre-sample exact archzkp-toy shuffle permutations
+    # Pass B: Pre-sample pool permutations (OS CSPRNG secrets.SystemRandom by default;
+    # deterministic np.random.default_rng ONLY when an explicit int shuffle_seed is passed)
     # ------------------------------------------------------------------------
     if shuffle_seed is None:
+        sys_rng: Optional[secrets.SystemRandom] = secrets.SystemRandom()
         rng = None
-    elif isinstance(shuffle_seed, (bytes, bytearray)):
-        rng = np.random.default_rng(int.from_bytes(shuffle_seed, "little"))
     else:
+        sys_rng = None
         rng = np.random.default_rng(int(shuffle_seed))
 
-    if rng is not None and max_mid_capacity > n_mid_drawers:
-        chosen_phys = np.sort(
-            rng.choice(np.arange(1, 1 + max_mid_capacity, dtype=np.int64), size=n_mid_drawers, replace=False)
-        )
+    def _csprng_sample_no_replace(population: Sequence[int], k: int) -> List[int]:
+        assert sys_rng is not None
+        pool = list(population)
+        n = len(pool)
+        if k < 0 or k > n:
+            raise ValueError(f"Invalid sample size k={k} for population n={n}")
+        for i in range(k):
+            j = i + sys_rng.randrange(n - i)
+            pool[i], pool[j] = pool[j], pool[i]
+        return pool[:k]
+
+    if max_mid_capacity > n_mid_drawers:
+        if sys_rng is not None:
+            sampled_drawers = _csprng_sample_no_replace(range(1, 1 + max_mid_capacity), n_mid_drawers)
+            sampled_drawers.sort()
+            chosen_phys = np.array(sampled_drawers, dtype=np.int64)
+        else:
+            assert rng is not None
+            chosen_phys = np.sort(
+                rng.choice(np.arange(1, 1 + max_mid_capacity, dtype=np.int64), size=n_mid_drawers, replace=False)
+            )
     else:
         chosen_phys = np.arange(1, 1 + n_mid_drawers, dtype=np.int64)
 
     w_cap = tier.R_cap
-    if rng is not None:
-        n_single_pool = w_cap - 1 - emb_blocks_total
-        item_kinds = [1] * n_emb_runs + [0] * n_single_pool
-        perm_items = rng.permutation(len(item_kinds))
+    n_single_pool = w_cap - 1 - emb_blocks_total
+    item_kinds = [1] * n_emb_runs + [0] * n_single_pool
+    if sys_rng is not None:
+        perm_item_list = list(range(len(item_kinds)))
+        sys_rng.shuffle(perm_item_list)
         emb_bases_list: List[int] = []
         free_single_ids: List[int] = []
+        cursor_w = 1
+        for it_idx in perm_item_list:
+            if item_kinds[it_idx] == 1:
+                emb_bases_list.append(cursor_w)
+                cursor_w += tokenizer.B_tok
+            else:
+                free_single_ids.append(cursor_w)
+                cursor_w += 1
+        assert cursor_w == w_cap
+        sys_rng.shuffle(emb_bases_list)
+        chosen_lin_wids = np.array(
+            _csprng_sample_no_replace(free_single_ids, n_linear_tiles),
+            dtype=np.int64,
+        )
+    else:
+        assert rng is not None
+        perm_items = rng.permutation(len(item_kinds))
+        emb_bases_list = []
+        free_single_ids = []
         cursor_w = 1
         for it_idx in perm_items.tolist():
             if item_kinds[it_idx] == 1:
@@ -1693,12 +1743,14 @@ def compile_streaming_model(
         assert cursor_w == w_cap
         rng.shuffle(emb_bases_list)
         chosen_lin_wids = rng.choice(np.array(free_single_ids, dtype=np.int64), size=n_linear_tiles, replace=False)
-    else:
-        emb_bases_list = [1 + r * tokenizer.B_tok for r in range(n_emb_runs)]
-        chosen_lin_wids = np.arange(1 + emb_blocks_total, 1 + emb_blocks_total + n_linear_tiles, dtype=np.int64)
 
     def perm_indices(cap: int) -> np.ndarray:
-        return rng.permutation(cap) if rng is not None else np.arange(cap, dtype=np.int64)
+        if sys_rng is not None:
+            perm_list = list(range(cap))
+            sys_rng.shuffle(perm_list)
+            return np.array(perm_list, dtype=np.int64)
+        assert rng is not None
+        return rng.permutation(cap)
 
     p_emb = perm_indices(tier.B_emb_max)
     p_lin = perm_indices(tier.N_lin)
@@ -1753,18 +1805,23 @@ def compile_streaming_model(
     eps_scaled = np.ones(tier.G_norm, dtype=np.uint64)
     num_scale = np.full(tier.G_norm, 1 << 24, dtype=np.uint64)
 
-    # Pre-mark active groups so we know the exact default_idle_grp (first b_grp == 0)
+    # Pre-mark active groups and bind idle RMSNorm slots to idle groups (random CSPRNG choice when shuffle_seed is None;
+    # first idle group when explicit int shuffle_seed is provided for archzkp-toy bit-exactness)
     active_grp_phys = set(int(p_grp[g]) for g in range(n_norm_grps_total))
-    default_idle_grp = 0
-    for g_cand in range(tier.G_norm):
-        if g_cand not in active_grp_phys:
-            default_idle_grp = g_cand
-            break
+    idle_grps = [g_cand for g_cand in range(tier.G_norm) if g_cand not in active_grp_phys]
 
     is_real_norm = np.zeros(tier.B_norm, dtype=np.uint32)
     src_norm = np.zeros(tier.B_norm, dtype=np.uint32)
     dst_norm = np.ones(tier.B_norm, dtype=np.uint32)
-    grp_id = np.full(tier.B_norm, default_idle_grp, dtype=np.uint32)
+    if not idle_grps:
+        grp_id = np.zeros(tier.B_norm, dtype=np.uint32)
+    elif sys_rng is not None:
+        grp_id = np.array(
+            [idle_grps[sys_rng.randrange(len(idle_grps))] for _ in range(tier.B_norm)],
+            dtype=np.uint32,
+        )
+    else:
+        grp_id = np.full(tier.B_norm, idle_grps[0], dtype=np.uint32)
     valid_norm_col = np.zeros((tier.B_norm, D), dtype=np.uint32)
     gamma = np.zeros((tier.B_norm, D), dtype=np.int32)
 
@@ -2140,18 +2197,15 @@ def compile_streaming_model(
 # 7. CLI Entry Point
 # ============================================================================
 
-def _parse_shuffle_seed(raw: Optional[str]) -> Optional[int | bytes]:
-    if raw is None or raw.lower() == "none":
+def _parse_shuffle_seed(raw: Optional[str]) -> Optional[int]:
+    if raw is None:
         return None
-    if raw.lower() == "random":
-        return os.urandom(32)
-    if raw.startswith("0x") or len(raw) == 64:
-        hx = raw[2:] if raw.startswith("0x") else raw
-        b = bytes.fromhex(hx)
-        if len(b) == 32:
-            return b
-        return int(hx, 16)
-    return int(raw)
+    s = raw.strip()
+    if not s or s.lower() in ("none", "random", "csprng"):
+        return None
+    if s.lower().startswith("0x"):
+        return int(s, 16)
+    return int(s, 10)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -2173,8 +2227,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument(
         "--shuffle-seed",
         type=str,
-        default="random",
-        help="Pool shuffle seed ('random' [CSPRNG default], int, 64-hex 32B, or 'none')",
+        default=None,
+        help=(
+            "Optional explicit integer seed for deterministic test reproduction "
+            "(default: None / 'random', shuffling all pools directly via OS CSPRNG secrets.SystemRandom)"
+        ),
     )
     ap.add_argument("--verbose", action="store_true", help="Print progress and occupancy")
     args = ap.parse_args(argv)

@@ -164,12 +164,8 @@ inline bool is_zero_digest(const Digest256& d) noexcept {
 }
 
 inline Seed256 derive_sub_seed(const Seed256& base, std::string_view tag) {
-    Blake2bState st;
-    st.init(32);
-    st.update(base);
-    st.update_u64_le(tag.size());
-    st.update(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(tag.data()), tag.size()));
-    return st.finalize_256();
+    return blake2b_256_keyed(
+        base, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(tag.data()), tag.size()));
 }
 
 // ============================================================================
@@ -2093,9 +2089,10 @@ Digest256 PublicStaticCommitment::commitment_digest() const {
     validate();
     Blake2bState st;
     st.init(32);
-    const std::string_view dom(DOMAIN_CM_DIGEST);
-    st.update_u64_le(dom.size());
+    // Leading byte 0x41 ('A') strictly disjoint from 0x00 (leaf), 0x01 (node), 0x02 (Transcript), 0x03 (PoW)
+    const std::string_view dom(DOMAIN_CM_DIGEST);  // "AZKP_PROD_CMDIG1"
     st.update(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(dom.data()), dom.size()));
+    st.update_u64_le(dom.size());
 
     st.update_u64_le(protocol_version.size());
     st.update(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(protocol_version.data()), protocol_version.size()));
@@ -2188,7 +2185,44 @@ void PublicStaticCommitment::save_to_file(const std::string& path) const {
 }
 
 PublicStaticCommitment PublicStaticCommitment::load_from_file(const std::string& path) {
-    const auto raw = BinaryReader::load_file(path);
+    // Peek tiny fixed header on stack (0 heap allocation) to compute exact symbolic byte length for load_file_exact
+    size_t exact_cm_bytes = 0;
+    {
+        std::ifstream ifs(path, std::ios::binary);
+        if (!ifs) {
+            throw std::runtime_error("Failed to open file for reading: " + path);
+        }
+        uint8_t hdr[48]{};
+        ifs.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+        const auto got = ifs.gcount();
+        const size_t ver_len = std::strlen(PROTOCOL_VERSION);
+        if (got >= static_cast<std::streamsize>(8ULL + 4ULL + ver_len + 4ULL) &&
+            std::memcmp(hdr, AZKP_CM_MAGIC, 8) == 0) {
+            const uint32_t vlen = static_cast<uint32_t>(hdr[8]) |
+                                  (static_cast<uint32_t>(hdr[9]) << 8) |
+                                  (static_cast<uint32_t>(hdr[10]) << 16) |
+                                  (static_cast<uint32_t>(hdr[11]) << 24);
+            if (vlen == ver_len && std::memcmp(hdr + 12, PROTOCOL_VERSION, ver_len) == 0) {
+                const size_t toff = 12ULL + ver_len;
+                const uint32_t tlen = static_cast<uint32_t>(hdr[toff]) |
+                                      (static_cast<uint32_t>(hdr[toff + 1]) << 8) |
+                                      (static_cast<uint32_t>(hdr[toff + 2]) << 16) |
+                                      (static_cast<uint32_t>(hdr[toff + 3]) << 24);
+                if (tlen <= 8U && static_cast<size_t>(got) >= toff + 4ULL + tlen) {
+                    const std::string tid(reinterpret_cast<const char*>(hdr + toff + 4ULL), tlen);
+                    try {
+                        const auto tier = TierConfig::get(tid);
+                        exact_cm_bytes = 8ULL + 4ULL + ver_len + 4ULL + tier.tier_id.size() +
+                                         1ULL + 4ULL + 1ULL + 8ULL + 96ULL;
+                    } catch (const std::exception&) {
+                        exact_cm_bytes = 0;
+                    }
+                }
+            }
+        }
+    }
+    const auto raw = (exact_cm_bytes > 0) ? BinaryReader::load_file_exact(path, exact_cm_bytes)
+                                          : BinaryReader::load_file_bounded(path, 256ULL);
     BinaryReader r(raw);
     auto cm = deserialize(r);
     if (!r.eof()) {
@@ -2280,7 +2314,8 @@ SetupProof SetupProof::load_from_file(const std::string& path,
                                       const TierConfig& tier,
                                       uint64_t max_openings,
                                       const RegimeParams& regime) {
-    const auto raw = BinaryReader::load_file(path);
+    const size_t expected_bytes = exact_wire_bytes(tier, max_openings, regime);
+    const auto raw = BinaryReader::load_file_exact(path, expected_bytes);
     BinaryReader r(raw);
     auto p = deserialize(r, tier, max_openings, regime);
     if (!r.eof()) {
@@ -2307,7 +2342,9 @@ SetupResult prove_setup(const StaticModelBundle& model,
     {
         const std::filesystem::path dir(master_vault_dir);
         if (std::filesystem::exists(dir / "vault_header.bin") ||
-            std::filesystem::exists(dir / "quota_state.bin")) {
+            std::filesystem::exists(dir / "quota_state.bin") ||
+            std::filesystem::exists(dir / "vault.bin") ||
+            std::filesystem::exists(dir / "counter.bin")) {
             throw std::runtime_error("prove_setup: master vault already exists at " + master_vault_dir);
         }
     }
@@ -2341,14 +2378,26 @@ SetupResult prove_setup(const StaticModelBundle& model,
     for (size_t i = 0; i < NUM_SETUP_AUX_TABLES; ++i) {
         aux_spans[i] = aux_tables[i];
     }
-    const Seed256 aux_prf_seed = derive_sub_seed(session_seed, "AZKP_SETUP_AUX_TREE");
+    Seed256 eff_setup_session_seed{};
+    {
+        static constexpr std::string_view kSetupHedgeTag = "AZKP_SETUP_SESS_HEDGE_V1";
+        BinaryWriter hw;
+        hw.reserve(kSetupHedgeTag.size() + 32ULL + 32ULL + 8ULL);
+        hw.write_bytes(std::span<const uint8_t>(
+            reinterpret_cast<const uint8_t*>(kSetupHedgeTag.data()), kSetupHedgeTag.size()));
+        hw.write_bytes(master_prf_seed);
+        hw.write_bytes(master_cm.static_master_root);
+        hw.write_u64_le(max_replica_links);
+        eff_setup_session_seed = blake2b_256_keyed(session_seed, hw.data());
+    }
+    const Seed256 aux_prf_seed = derive_sub_seed(eff_setup_session_seed, "AZKP_SETUP_AUX_TREE");
     const JointMasterTree aux_tree = JointMasterTree::commit_fp(aux_layout, aux_prf_seed, aux_spans, prefer_cuda);
 
     // Transcript & Joint BAT-sigma PCS Session across [master_tree (0), aux_tree (1)]
     Transcript tr(DOMAIN_SETUP_TRANSCRIPT);
     master_cm.absorb_into(tr, "su/master_cm");
 
-    ProverPcsSession pcs(regime, derive_sub_seed(session_seed, "AZKP_SETUP_PCS"), prefer_cuda);
+    ProverPcsSession pcs(regime, derive_sub_seed(eff_setup_session_seed, "AZKP_SETUP_PCS"), prefer_cuda);
     const uint32_t t0 = pcs.register_tree(&master_tree, &tr);
     const uint32_t t1 = pcs.register_tree(&aux_tree, &tr);
     ARCHZKP_CHECK(t0 == 0U && t1 == 1U);
@@ -2553,7 +2602,8 @@ ReplicaLinkProof ReplicaLinkProof::load_from_file(const std::string& path,
                                                   uint64_t master_max_openings,
                                                   uint64_t replica_max_openings,
                                                   const RegimeParams& regime) {
-    const auto raw = BinaryReader::load_file(path);
+    const size_t expected_bytes = exact_wire_bytes(tier, master_max_openings, replica_max_openings, regime);
+    const auto raw = BinaryReader::load_file_exact(path, expected_bytes);
     BinaryReader r(raw);
     auto p = deserialize(r, tier, master_max_openings, replica_max_openings, regime);
     if (!r.eof()) {
@@ -2620,13 +2670,23 @@ ReplicaLinkResult prove_replica_link(const StaticModelBundle& model,
 
     // M-1: Check replica_vault_dir distinctness & non-existence BEFORE burning any master quota
     {
-        const std::filesystem::path mdir = std::filesystem::weakly_canonical(std::filesystem::path(master_vault_dir));
-        const std::filesystem::path rdir = std::filesystem::weakly_canonical(std::filesystem::path(replica_vault_dir));
-        if (rdir == mdir) {
+        const std::filesystem::path mpath(master_vault_dir);
+        const std::filesystem::path rpath(replica_vault_dir);
+        if (rpath == mpath ||
+            std::filesystem::weakly_canonical(rpath) == std::filesystem::weakly_canonical(mpath)) {
             throw std::invalid_argument("prove_replica_link: replica_vault_dir must differ from master_vault_dir");
         }
-        if (std::filesystem::exists(rdir / "vault_header.bin") ||
-            std::filesystem::exists(rdir / "quota_state.bin")) {
+        if (std::filesystem::exists(rpath) && std::filesystem::exists(mpath)) {
+            std::error_code ec;
+            if (std::filesystem::equivalent(rpath, mpath, ec) && !ec) {
+                throw std::invalid_argument(
+                    "prove_replica_link: replica_vault_dir refers to same directory as master_vault_dir");
+            }
+        }
+        if (std::filesystem::exists(rpath / "vault_header.bin") ||
+            std::filesystem::exists(rpath / "quota_state.bin") ||
+            std::filesystem::exists(rpath / "vault.bin") ||
+            std::filesystem::exists(rpath / "counter.bin")) {
             throw std::runtime_error("prove_replica_link: replica vault already exists at " + replica_vault_dir);
         }
     }
@@ -2640,19 +2700,37 @@ ReplicaLinkResult prove_replica_link(const StaticModelBundle& model,
             "(model bundle mismatch or regime/q_pcs mismatch, e.g. missing or extra --fast-test)");
     }
 
+    // Atomically reserve 1 master link quota slot BEFORE deriving hedged replica seed so every linked replica
+    // gets a strictly unique master_link_index and can NEVER collide on C_{M,j} even if replica_prf_seed repeats!
+    const uint64_t master_link_index = master_vault.consume_query_quota();
+
+    Seed256 eff_replica_seed{};
+    {
+        static constexpr std::string_view kRepHedgeTag = "AZKP_REPLICA_SEED_HEDGE_V1";
+        BinaryWriter hw;
+        hw.reserve(kRepHedgeTag.size() + 32ULL + 32ULL + 8ULL + 8ULL);
+        hw.write_bytes(std::span<const uint8_t>(
+            reinterpret_cast<const uint8_t*>(kRepHedgeTag.data()), kRepHedgeTag.size()));
+        hw.write_bytes(master_hdr.prf_seed);
+        hw.write_bytes(master_cm.static_master_root);
+        hw.write_u64_le(master_link_index);
+        hw.write_u64_le(replica_max_queries);
+        eff_replica_seed = blake2b_256_keyed(replica_prf_seed, hw.data());
+    }
+    if (ct_eq_32_sl(eff_replica_seed, master_hdr.prf_seed)) {
+        throw std::runtime_error(
+            "prove_replica_link: hedged eff_replica_seed collided with master prf_seed");
+    }
+
     // Commit fresh re-blinded replica C_{M,j} with max_openings = replica_max_queries + 1
     // (1 link opening + replica_max_queries online inferences)
     const uint64_t replica_max_openings = replica_max_queries + 1ULL;
     const JointMasterTree replica_tree = commit_static_master_tree(
-        model, replica_prf_seed, replica_max_openings, regime, prefer_cuda);
-    // H-2: Reject self-link / identical commitment root BEFORE burning any master quota
+        model, eff_replica_seed, replica_max_openings, regime, prefer_cuda);
     if (ct_eq_32_sl(replica_tree.root(), master_cm.static_master_root)) {
         throw std::runtime_error(
             "prove_replica_link: replica static_master_root must differ from sealed master C_{M,0} root");
     }
-
-    // Atomically consume 1 link quota IMMEDIATELY BEFORE opening master_tree in the link proof
-    const uint64_t master_link_index = master_vault.consume_query_quota();
 
     const Digest256 master_digest = master_cm.commitment_digest();
     PublicStaticCommitment replica_cm;
@@ -2667,18 +2745,32 @@ ReplicaLinkResult prove_replica_link(const StaticModelBundle& model,
     replica_cm.linked_master_digest = master_digest;
     replica_cm.validate();
 
+    // Hedge link session_seed against (eff_replica_seed, replica_root, master_link_index)
+    Seed256 eff_link_session_seed{};
+    {
+        static constexpr std::string_view kLinkSessTag = "AZKP_LINK_SESS_HEDGE_V1";
+        BinaryWriter hw;
+        hw.reserve(kLinkSessTag.size() + 32ULL + 32ULL + 8ULL);
+        hw.write_bytes(std::span<const uint8_t>(
+            reinterpret_cast<const uint8_t*>(kLinkSessTag.data()), kLinkSessTag.size()));
+        hw.write_bytes(eff_replica_seed);
+        hw.write_bytes(replica_cm.static_master_root);
+        hw.write_u64_le(master_link_index);
+        eff_link_session_seed = blake2b_256_keyed(session_seed, hw.data());
+    }
+
     // Commit tiny periodic-mask carrier tree (Tree 2) so all Row-Merge sums & Sum-Checks are 100% zero-knowledge!
     const auto mask_layout = build_link_mask_layout(regime);
     const std::array<Fp, 1> zero_anchor = {Fp::zero()};
     const std::array<std::span<const Fp>, 1> mask_spans = {zero_anchor};
     const JointMasterTree link_mask_tree = JointMasterTree::commit_fp(
-        mask_layout, derive_sub_seed(session_seed, "AZKP_LINK_MASK_TREE"), mask_spans, prefer_cuda);
+        mask_layout, derive_sub_seed(eff_link_session_seed, "AZKP_LINK_MASK_TREE"), mask_spans, prefer_cuda);
 
     Transcript tr(DOMAIN_LINK_TRANSCRIPT);
     master_cm.absorb_into(tr, "link/master_cm");
     replica_cm.absorb_into(tr, "link/replica_cm");
 
-    ProverPcsSession pcs(regime, derive_sub_seed(session_seed, "AZKP_LINK_PCS"), prefer_cuda);
+    ProverPcsSession pcs(regime, derive_sub_seed(eff_link_session_seed, "AZKP_LINK_PCS"), prefer_cuda);
     const uint32_t t0 = pcs.register_tree(&master_tree, &tr);
     const uint32_t t1 = pcs.register_tree(&replica_tree, &tr);
     const uint32_t t2 = pcs.register_tree(&link_mask_tree, &tr);
@@ -2699,10 +2791,10 @@ ReplicaLinkResult prove_replica_link(const StaticModelBundle& model,
     proof.link_mask_root = link_mask_tree.root();
     proof.pcs_proof = pcs.finalize_and_prove(tr);
 
-    // Persist fresh replica ModelVault with max_queries = replica_max_queries
+    // Persist fresh replica ModelVault with max_queries = replica_max_queries and hedged eff_replica_seed
     const uint32_t cap_depth = CapMerkleOpening::effective_cap_depth(replica_tree.layout().tree_depth, regime.cap_depth);
     ModelVaultHeader rvhdr;
-    rvhdr.prf_seed = replica_prf_seed;
+    rvhdr.prf_seed = eff_replica_seed;
     rvhdr.tier_id = model.tier.tier_id;
     rvhdr.regime = regime.regime;
     rvhdr.pow_bits = regime.pow_bits;

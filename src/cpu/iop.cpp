@@ -44,11 +44,118 @@ inline uint64_t product_shape(std::span<const uint32_t> shape) {
 }
 
 inline std::vector<uint32_t> gkr_layer_shape(uint32_t k) {
-    ARCHZKP_CHECK(k <= 46U);
+    ARCHZKP_CHECK(k <= 56U);
     if (k <= 30U) {
         return {1U << k};
     }
-    return {1U << 23U, 1U << (k - 23U)};
+    if (k <= 46U) {
+        return {1U << 23U, 1U << (k - 23U)};
+    }
+    return {1U << 20U, 1U << 20U, 1U << (k - 40U)};
+}
+
+inline bool spans_equal_u32(std::span<const uint32_t> a, std::span<const uint32_t> b) noexcept {
+    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin());
+}
+
+inline void validate_col_shape_against_stmt(std::span<const uint32_t> stmt_shape,
+                                            std::span<const uint32_t> col_shape,
+                                            std::span<const uint32_t> kept_axes,
+                                            bool allow_const_1 = false) {
+    (void)product_shape(col_shape);
+    for (size_t i = 0; i < kept_axes.size(); ++i) {
+        ARCHZKP_CHECK(kept_axes[i] < col_shape.size());
+        if (i > 0U) {
+            ARCHZKP_CHECK(kept_axes[i - 1U] < kept_axes[i]);
+        }
+    }
+    if (allow_const_1 && kept_axes.empty() &&
+        (col_shape.empty() || (col_shape.size() == 1U && col_shape[0] == 1U))) {
+        return;
+    }
+    ARCHZKP_CHECK(spans_equal_u32(col_shape, stmt_shape));
+}
+
+inline void validate_priv_col_against_stmt(std::span<const uint32_t> stmt_shape,
+                                           const PcsColRef& col) {
+    ARCHZKP_CHECK(!col.is_single_elem || col.kept_axes.empty());
+    validate_col_shape_against_stmt(stmt_shape, col.full_shape, col.kept_axes, false);
+}
+
+inline void validate_pub_col_against_stmt(std::span<const uint32_t> stmt_shape,
+                                          const PublicCol& col) {
+    ARCHZKP_CHECK(col.kind != PublicColKind::UNINITIALIZED);
+    const bool is_const =
+        (col.kind == PublicColKind::CONST_FP || col.kind == PublicColKind::CONST_EXT);
+    if (is_const) {
+        ARCHZKP_CHECK(col.kept_axes.empty());
+    }
+    validate_col_shape_against_stmt(stmt_shape, col.full_shape, col.kept_axes, is_const);
+    switch (col.kind) {
+        case PublicColKind::CONST_FP:
+        case PublicColKind::CONST_EXT:
+        case PublicColKind::PHYSICAL_INDEX:
+        case PublicColKind::FIRST_ROW:
+            break;
+        case PublicColKind::EQ_POINT:
+            ARCHZKP_CHECK(col.target_point.size() == log2_exact_u64(col.sub_size()));
+            break;
+        case PublicColKind::CAUSAL_GE:
+            ARCHZKP_CHECK((log2_exact_u64(col.sub_size()) % 2U) == 0U);
+            break;
+        case PublicColKind::LUT_U16:
+            ARCHZKP_CHECK(col.sub_size() == T_U16_SIZE);
+            break;
+        case PublicColKind::LUT_FN_VAL:
+            ARCHZKP_CHECK(col.sub_size() == T_FN_TOTAL_SIZE);
+            break;
+        case PublicColKind::LUT_NORM_DIM:
+        case PublicColKind::LUT_NORM_SCALE:
+            ARCHZKP_CHECK(col.sub_size() == T_NORM_SCALE_MAX_DIM);
+            break;
+        case PublicColKind::EXPLICIT_FP:
+            ARCHZKP_CHECK(col.explicit_fp_data.size() == col.sub_size());
+            break;
+        default:
+            throw std::invalid_argument("Unsupported PublicColKind");
+    }
+}
+
+void validate_zerocheck_inputs(ZeroCheckMode mode,
+                               std::span<const uint32_t> full_shape,
+                               std::span<const PcsColRef> priv_cols,
+                               std::span<const PublicCol> pub_cols,
+                               const PointwisePolyCallback& poly,
+                               const LinearForm* start_form_opt,
+                               std::span<const ExtField> tau_given,
+                               uint32_t& ell_out) {
+    ARCHZKP_CHECK(mode == ZeroCheckMode::POINTWISE ||
+                  mode == ZeroCheckMode::SUM ||
+                  mode == ZeroCheckMode::EQ_EVAL);
+    ARCHZKP_CHECK(poly.degree >= 1U && poly.degree <= 3U);
+    ARCHZKP_CHECK(poly.priv_degree <= 3U);
+    if (!priv_cols.empty()) {
+        ARCHZKP_CHECK(poly.priv_degree >= 1U);
+    }
+    ARCHZKP_CHECK(static_cast<bool>(poly.eval_ext));
+
+    const uint64_t dom_sz = product_shape(full_shape);
+    const uint32_t ell = log2_exact_u64(dom_sz);
+    if (mode == ZeroCheckMode::POINTWISE) {
+        ARCHZKP_CHECK(start_form_opt == nullptr && tau_given.empty());
+    } else if (mode == ZeroCheckMode::SUM) {
+        ARCHZKP_CHECK(tau_given.empty());
+    } else {
+        ARCHZKP_CHECK(tau_given.size() == ell);
+    }
+
+    for (const auto& c : priv_cols) {
+        validate_priv_col_against_stmt(full_shape, c);
+    }
+    for (const auto& b : pub_cols) {
+        validate_pub_col_against_stmt(full_shape, b);
+    }
+    ell_out = ell;
 }
 
 // Compact bit extraction: given `x` and `mask`, pack the bits of `x` at positions where `mask` is 1.
@@ -279,24 +386,30 @@ inline ExtField dot_ext_fp_local(std::span<const ExtField> w, std::span<const Fp
 }
 
 // Materialize affine column (scale * col + shift) over Fp (or ExtField if col is Ext).
-std::vector<ExtField> materialize_lookup_col_ext(const LookupAffineCol& lc, const ProverPcsSession& pcs) {
-    const uint64_t n = lc.is_public ? product_shape(lc.pub_col.full_shape) : lc.priv_col.domain_size();
+std::vector<ExtField> materialize_lookup_col_ext(const LookupAffineCol& lc,
+                                                 uint64_t n,
+                                                 const ProverPcsSession& pcs) {
     std::vector<ExtField> out(static_cast<size_t>(n));
     const ExtField shift_e(lc.shift);
 
     if (lc.is_public) {
         const uint64_t mask = lc.pub_col.bit_dep_mask();
+        const uint64_t expected_sub_sz = 1ULL << static_cast<uint32_t>(std::popcount(mask));
         const auto sub = lc.pub_col.materialize_sub_ext();
+        ARCHZKP_CHECK(sub.size() == expected_sub_sz);
         const bool is_full = (sub.size() == n);
         for (uint64_t i = 0; i < n; ++i) {
             const ExtField v = is_full ? sub[static_cast<size_t>(i)] : sub[static_cast<size_t>(compact_bits(i, mask))];
             out[static_cast<size_t>(i)] = v * lc.scale + shift_e;
         }
     } else {
+        ARCHZKP_CHECK(lc.priv_col.domain_size() == n);
         const uint64_t mask = lc.priv_col.bit_dep_mask();
+        const uint64_t expected_sub_sz = 1ULL << static_cast<uint32_t>(std::popcount(mask));
         const auto& tree = pcs.tree(lc.priv_col.tree_idx);
         if (!lc.priv_col.is_ext) {
             const auto sub = tree.extract_table_fp(lc.priv_col.table_id);
+            ARCHZKP_CHECK(sub.size() == expected_sub_sz);
             const bool is_full = (sub.size() == n);
             for (uint64_t i = 0; i < n; ++i) {
                 const Fp v = is_full ? sub[static_cast<size_t>(i)] : sub[static_cast<size_t>(compact_bits(i, mask))];
@@ -304,6 +417,7 @@ std::vector<ExtField> materialize_lookup_col_ext(const LookupAffineCol& lc, cons
             }
         } else {
             const auto sub = tree.extract_table_ext(lc.priv_col.table_id);
+            ARCHZKP_CHECK(sub.size() == expected_sub_sz);
             const bool is_full = (sub.size() == n);
             for (uint64_t i = 0; i < n; ++i) {
                 const ExtField v = is_full ? sub[static_cast<size_t>(i)] : sub[static_cast<size_t>(compact_bits(i, mask))];
@@ -738,6 +852,7 @@ PublicCol PublicCol::explicit_fp(std::string label,
 }
 
 uint64_t PublicCol::sub_size() const {
+    ARCHZKP_CHECK(kind != PublicColKind::UNINITIALIZED);
     if (kind == PublicColKind::CONST_FP || kind == PublicColKind::CONST_EXT) return 1ULL;
     if (kept_axes.empty()) return product_shape(full_shape);
     uint64_t prod = 1ULL;
@@ -749,11 +864,13 @@ uint64_t PublicCol::sub_size() const {
 }
 
 uint64_t PublicCol::bit_dep_mask() const {
+    ARCHZKP_CHECK(kind != PublicColKind::UNINITIALIZED);
     const bool is_const = (kind == PublicColKind::CONST_FP || kind == PublicColKind::CONST_EXT);
     return compute_bit_dependency_mask(full_shape, kept_axes, is_const);
 }
 
 ExtField PublicCol::eval_at_point(std::span<const ExtField> full_pt) const {
+    ARCHZKP_CHECK(kind != PublicColKind::UNINITIALIZED);
     if (kind == PublicColKind::CONST_FP) return ExtField(const_fp_val);
     if (kind == PublicColKind::CONST_EXT) return const_ext_val;
 
@@ -845,6 +962,7 @@ std::vector<Fp> PublicCol::materialize_sub_fp() const {
 }
 
 std::vector<ExtField> PublicCol::materialize_sub_ext() const {
+    ARCHZKP_CHECK(kind != PublicColKind::UNINITIALIZED);
     if (kind == PublicColKind::CONST_EXT) return {const_ext_val};
     if (kind == PublicColKind::EQ_POINT) return build_eq_table(target_point);
     const auto fp_vec = materialize_sub_fp();
@@ -854,6 +972,7 @@ std::vector<ExtField> PublicCol::materialize_sub_ext() const {
 }
 
 void PublicCol::absorb_into(Transcript& tr, std::string_view prefix) const {
+    ARCHZKP_CHECK(kind != PublicColKind::UNINITIALIZED);
     const std::string p(prefix);
     tr.absorb_u64(p + "/kind", static_cast<uint64_t>(kind));
     tr.absorb_bytes(p + "/lbl",
@@ -928,15 +1047,8 @@ std::pair<ZeroCheckProof, ZeroCheckOutput> prove_gruen_zerocheck(
     const LinearForm* start_form_opt,
     std::span<const ExtField> tau_given,
     std::span<const VirtualExtColData> virtual_cols) {
-    ARCHZKP_CHECK(poly.degree >= 1U && poly.degree <= 3U);
-    ARCHZKP_CHECK(poly.priv_degree <= 3U);
-    if (!priv_cols.empty()) {
-        ARCHZKP_CHECK(poly.priv_degree >= 1U);
-    }
-    ARCHZKP_CHECK(static_cast<bool>(poly.eval_ext));
-
-    const uint64_t dom_sz = product_shape(full_shape);
-    const uint32_t ell = log2_exact_u64(dom_sz);
+    uint32_t ell = 0U;
+    validate_zerocheck_inputs(mode, full_shape, priv_cols, pub_cols, poly, start_form_opt, tau_given, ell);
     const bool is_eq_mode = (mode == ZeroCheckMode::POINTWISE || mode == ZeroCheckMode::EQ_EVAL);
     const uint32_t d = poly.degree;
     const uint32_t d_y = poly.priv_degree;
@@ -1040,27 +1152,34 @@ std::pair<ZeroCheckProof, ZeroCheckOutput> prove_gruen_zerocheck(
     size_t virt_cursor = 0;
     for (size_t i = 0; i < n_priv; ++i) {
         priv_masks[i] = priv_cols[i].bit_dep_mask();
+        const uint64_t expected_sub_sz = 1ULL << static_cast<uint32_t>(std::popcount(priv_masks[i]));
         if (priv_cols[i].is_virtual) {
             ARCHZKP_CHECK(virt_cursor < virtual_cols.size());
             all_cols_fp = false;
             const auto sp = virtual_cols[virt_cursor++].data;
+            ARCHZKP_CHECK(sp.size() == expected_sub_sz);
             priv_ext[i].assign(sp.begin(), sp.end());
         } else if (!priv_cols[i].is_ext) {
             priv_fp[i] = pcs.tree(priv_cols[i].tree_idx).extract_table_fp(priv_cols[i].table_id);
+            ARCHZKP_CHECK(priv_fp[i].size() == expected_sub_sz);
         } else {
             all_cols_fp = false;
             priv_ext[i] = pcs.tree(priv_cols[i].tree_idx).extract_table_ext(priv_cols[i].table_id);
+            ARCHZKP_CHECK(priv_ext[i].size() == expected_sub_sz);
         }
     }
     ARCHZKP_CHECK(virt_cursor == virtual_cols.size());
 
     for (size_t i = 0; i < n_pub; ++i) {
         pub_masks[i] = pub_cols[i].bit_dep_mask();
+        const uint64_t expected_sub_sz = 1ULL << static_cast<uint32_t>(std::popcount(pub_masks[i]));
         if (pub_cols[i].is_base_field()) {
             pub_fp[i] = pub_cols[i].materialize_sub_fp();
+            ARCHZKP_CHECK(pub_fp[i].size() == expected_sub_sz);
         } else {
             all_cols_fp = false;
             pub_ext[i] = pub_cols[i].materialize_sub_ext();
+            ARCHZKP_CHECK(pub_ext[i].size() == expected_sub_sz);
         }
     }
 
@@ -1494,15 +1613,8 @@ ZeroCheckOutput verify_gruen_zerocheck(
     Transcript& tr,
     const LinearForm* start_form_opt,
     std::span<const ExtField> tau_given) {
-    ARCHZKP_CHECK(poly.degree >= 1U && poly.degree <= 3U);
-    ARCHZKP_CHECK(poly.priv_degree <= 3U);
-    if (!priv_cols.empty()) {
-        ARCHZKP_CHECK(poly.priv_degree >= 1U);
-    }
-    ARCHZKP_CHECK(static_cast<bool>(poly.eval_ext));
-
-    const uint64_t dom_sz = product_shape(full_shape);
-    const uint32_t ell = log2_exact_u64(dom_sz);
+    uint32_t ell = 0U;
+    validate_zerocheck_inputs(mode, full_shape, priv_cols, pub_cols, poly, start_form_opt, tau_given, ell);
     const bool is_eq_mode = (mode == ZeroCheckMode::POINTWISE || mode == ZeroCheckMode::EQ_EVAL);
     const uint32_t d = poly.degree;
     const uint32_t d_y = poly.priv_degree;
@@ -1656,6 +1768,7 @@ LookupAffineCol LookupAffineCol::from_priv(PcsColRef col, Fp scale, Fp shift) {
 }
 
 LookupAffineCol LookupAffineCol::from_pub(PublicCol col, Fp scale, Fp shift) {
+    ARCHZKP_CHECK(col.kind != PublicColKind::UNINITIALIZED);
     return LookupAffineCol{true, PcsColRef{}, std::move(col), scale, shift};
 }
 
@@ -1727,6 +1840,9 @@ void GkrTreeProof::serialize(BinaryWriter& w) const {
 }
 
 GkrTreeProof GkrTreeProof::deserialize(BinaryReader& r, uint32_t log2_size) {
+    if (log2_size > 57U) {
+        throw std::invalid_argument("GkrTreeProof::deserialize log2_size out of bounds");
+    }
     GkrTreeProof p;
     p.log2_size = log2_size;
     p.layer_proofs.reserve(log2_size);
@@ -1787,7 +1903,7 @@ LogUpGkrProof LogUpGkrProof::deserialize(BinaryReader& r,
 
 std::vector<Fp> compute_u16_multiplicities(std::span<const std::span<const Fp>> query_values,
                                            std::span<const std::span<const Fp>> query_masks) {
-    std::vector<uint64_t> counts(T_U16_SIZE, 0ULL);
+    std::vector<Fp> out(T_U16_SIZE, Fp::zero());
     const bool has_masks = !query_masks.empty();
     if (has_masks) {
         ARCHZKP_CHECK(query_masks.size() == query_values.size());
@@ -1801,12 +1917,8 @@ std::vector<Fp> compute_u16_multiplicities(std::span<const std::span<const Fp>> 
             if (vals[i].v >= T_U16_SIZE) {
                 throw std::invalid_argument("compute_u16_multiplicities: query value >= 65536");
             }
-            counts[vals[i].v] += mult;
+            out[vals[i].v] += Fp(mult);
         }
-    }
-    std::vector<Fp> out(T_U16_SIZE);
-    for (size_t i = 0; i < T_U16_SIZE; ++i) {
-        out[i] = Fp(counts[i]);
     }
     return out;
 }
@@ -1877,20 +1989,21 @@ void materialize_logup_query_leaves(const LogUpQuerySpec& qspec,
                                     std::string_view sid,
                                     std::vector<ExtField>& p_leaf_out,
                                     std::vector<ExtField>& q_leaf_out) {
-    const size_t n_q = static_cast<size_t>(qspec.num_rows());
+    const uint64_t n_q64 = qspec.num_rows();
+    const size_t n_q = static_cast<size_t>(n_q64);
     const size_t d_col = qspec.cols.size();
-    std::vector<ExtField> q_packed = materialize_lookup_col_ext(qspec.cols[0], pcs);
+    std::vector<ExtField> q_packed = materialize_lookup_col_ext(qspec.cols[0], n_q64, pcs);
     ARCHZKP_CHECK(q_packed.size() == n_q);
     for (size_t c = 1; c < d_col; ++c) {
-        const auto col_c = materialize_lookup_col_ext(qspec.cols[c], pcs);
+        const auto col_c = materialize_lookup_col_ext(qspec.cols[c], n_q64, pcs);
         ARCHZKP_CHECK(col_c.size() == n_q);
         for (size_t i = 0; i < n_q; ++i) q_packed[i] += alphas[c - 1] * col_c[i];
     }
 
     if (qspec.mu_is_public) {
-        p_leaf_out = materialize_lookup_col_ext(LookupAffineCol::from_pub(qspec.mu_pub), pcs);
+        p_leaf_out = materialize_lookup_col_ext(LookupAffineCol::from_pub(qspec.mu_pub), n_q64, pcs);
     } else {
-        p_leaf_out = materialize_lookup_col_ext(LookupAffineCol::from_priv(qspec.mu_priv), pcs);
+        p_leaf_out = materialize_lookup_col_ext(LookupAffineCol::from_priv(qspec.mu_priv), n_q64, pcs);
     }
     ARCHZKP_CHECK(p_leaf_out.size() == n_q);
 
@@ -1910,20 +2023,21 @@ void materialize_logup_table_leaves(const LogUpTableSpec& table,
                                     std::string_view sid,
                                     std::vector<ExtField>& p_leaf_out,
                                     std::vector<ExtField>& q_leaf_out) {
-    const size_t n_t = static_cast<size_t>(table.num_rows());
+    const uint64_t n_t64 = table.num_rows();
+    const size_t n_t = static_cast<size_t>(n_t64);
     const size_t d_col = table.cols.size();
-    std::vector<ExtField> t_packed = materialize_lookup_col_ext(table.cols[0], pcs);
+    std::vector<ExtField> t_packed = materialize_lookup_col_ext(table.cols[0], n_t64, pcs);
     ARCHZKP_CHECK(t_packed.size() == n_t);
     for (size_t c = 1; c < d_col; ++c) {
-        const auto col_c = materialize_lookup_col_ext(table.cols[c], pcs);
+        const auto col_c = materialize_lookup_col_ext(table.cols[c], n_t64, pcs);
         ARCHZKP_CHECK(col_c.size() == n_t);
         for (size_t j = 0; j < n_t; ++j) t_packed[j] += alphas[c - 1] * col_c[j];
     }
     std::vector<ExtField> m_leaf;
     if (table.mult_is_public) {
-        m_leaf = materialize_lookup_col_ext(LookupAffineCol::from_pub(table.mult_pub), pcs);
+        m_leaf = materialize_lookup_col_ext(LookupAffineCol::from_pub(table.mult_pub), n_t64, pcs);
     } else {
-        m_leaf = materialize_lookup_col_ext(LookupAffineCol::from_priv(table.mult_priv), pcs);
+        m_leaf = materialize_lookup_col_ext(LookupAffineCol::from_priv(table.mult_priv), n_t64, pcs);
     }
     ARCHZKP_CHECK(m_leaf.size() == n_t);
 
@@ -2015,7 +2129,7 @@ GkrTreeProof prove_single_gkr_tree(std::string_view prefix,
         LinearForm start_k = c_p_cur;
         start_k.add_scaled(c_q_cur, lam_k);
 
-        ARCHZKP_CHECK(k <= 46U);
+        ARCHZKP_CHECK(k <= 56U && k + 1U < sizeof(size_t) * 8U);
         const size_t half = size_t(1) << k;
         auto& pc = layers_p[k + 1U];
         auto& qc = layers_q[k + 1U];
@@ -2234,7 +2348,7 @@ void verify_single_gkr_tree(std::string_view prefix,
         LinearForm start_k = c_p_cur;
         start_k.add_scaled(c_q_cur, lam_k);
 
-        ARCHZKP_CHECK(k <= 46U);
+        ARCHZKP_CHECK(k <= 56U);
         const auto shp = gkr_layer_shape(k);
         std::array<PcsColRef, 4> vcols;
         for (int c = 0; c < 4; ++c) {
@@ -2273,6 +2387,57 @@ void verify_single_gkr_tree(std::string_view prefix,
     leaf_cq_out = std::move(c_q_cur);
 }
 
+void validate_logup_specs(std::span<const LogUpQuerySpec> queries,
+                          const LogUpTableSpec& table) {
+    ARCHZKP_CHECK(!queries.empty());
+    const size_t d_col = table.cols.size();
+    ARCHZKP_CHECK(d_col >= 1U);
+
+    constexpr uint64_t kMaxLogUpTotalRows = 1ULL << 57;
+    const uint64_t tbl_rows = table.num_rows();
+    ARCHZKP_CHECK(tbl_rows <= kMaxLogUpTotalRows);
+
+    uint64_t sum_query_rows = 0ULL;
+    for (const auto& q : queries) {
+        const uint64_t q_rows = q.num_rows();
+        ARCHZKP_CHECK(q_rows <= kMaxLogUpTotalRows - sum_query_rows);
+        sum_query_rows += q_rows;
+
+        ARCHZKP_CHECK(q.cols.size() == d_col);
+        for (const auto& col : q.cols) {
+            if (col.is_public) {
+                validate_pub_col_against_stmt(q.full_shape, col.pub_col);
+            } else {
+                ARCHZKP_CHECK(!col.priv_col.is_virtual);
+                validate_priv_col_against_stmt(q.full_shape, col.priv_col);
+            }
+        }
+        if (q.mu_is_public) {
+            validate_pub_col_against_stmt(q.full_shape, q.mu_pub);
+        } else {
+            ARCHZKP_CHECK(!q.mu_priv.is_virtual);
+            validate_priv_col_against_stmt(q.full_shape, q.mu_priv);
+        }
+    }
+    ARCHZKP_CHECK(sum_query_rows < GOLDILOCKS_P);
+    ARCHZKP_CHECK(tbl_rows <= kMaxLogUpTotalRows - sum_query_rows);
+
+    for (const auto& col : table.cols) {
+        if (col.is_public) {
+            validate_pub_col_against_stmt(table.full_shape, col.pub_col);
+        } else {
+            ARCHZKP_CHECK(!col.priv_col.is_virtual);
+            validate_priv_col_against_stmt(table.full_shape, col.priv_col);
+        }
+    }
+    if (table.mult_is_public) {
+        validate_pub_col_against_stmt(table.full_shape, table.mult_pub);
+    } else {
+        ARCHZKP_CHECK(!table.mult_priv.is_virtual);
+        validate_priv_col_against_stmt(table.full_shape, table.mult_priv);
+    }
+}
+
 }  // namespace
 
 LogUpGkrProof prove_logup_gkr(std::string_view stmt_id,
@@ -2280,25 +2445,9 @@ LogUpGkrProof prove_logup_gkr(std::string_view stmt_id,
                               const LogUpTableSpec& table,
                               ProverPcsSession& pcs,
                               Transcript& tr) {
-    ARCHZKP_CHECK(!queries.empty());
+    validate_logup_specs(queries, table);
     const size_t K = queries.size();
     const size_t d_col = table.cols.size();
-    ARCHZKP_CHECK(d_col >= 1);
-    for (const auto& q : queries) {
-        ARCHZKP_CHECK(q.cols.size() == d_col);
-        for (const auto& col : q.cols) {
-            if (!col.is_public) {
-                ARCHZKP_CHECK(!col.priv_col.is_virtual);
-            }
-        }
-        ARCHZKP_CHECK(q.mu_is_public || !q.mu_priv.is_virtual);
-    }
-    for (const auto& col : table.cols) {
-        if (!col.is_public) {
-            ARCHZKP_CHECK(!col.priv_col.is_virtual);
-        }
-    }
-    ARCHZKP_CHECK(table.mult_is_public || !table.mult_priv.is_virtual);
 
     const std::string sid(stmt_id);
     tr.absorb_bytes("lu/stmt", std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(sid.data()), sid.size()));
@@ -2554,25 +2703,9 @@ void verify_logup_gkr(std::string_view stmt_id,
                       const LogUpGkrProof& proof,
                       VerifierPcsSession& pcs,
                       Transcript& tr) {
-    ARCHZKP_CHECK(!queries.empty());
+    validate_logup_specs(queries, table);
     const size_t K = queries.size();
     const size_t d_col = table.cols.size();
-    ARCHZKP_CHECK(d_col >= 1);
-    for (const auto& q : queries) {
-        ARCHZKP_CHECK(q.cols.size() == d_col);
-        for (const auto& col : q.cols) {
-            if (!col.is_public) {
-                ARCHZKP_CHECK(!col.priv_col.is_virtual);
-            }
-        }
-        ARCHZKP_CHECK(q.mu_is_public || !q.mu_priv.is_virtual);
-    }
-    for (const auto& col : table.cols) {
-        if (!col.is_public) {
-            ARCHZKP_CHECK(!col.priv_col.is_virtual);
-        }
-    }
-    ARCHZKP_CHECK(table.mult_is_public || !table.mult_priv.is_virtual);
 
     if (proof.root_merge_gates.size() != (K > 1 ? (K - 1) : 0) || proof.query_trees.size() != K) {
         throw std::runtime_error("Verifier: LogUpGkrProof segment count mismatch");
@@ -3164,19 +3297,41 @@ SatRoundShift12Proof SatRoundShift12Proof::deserialize(BinaryReader& r, uint32_t
     return p;
 }
 
+namespace {
+
+void validate_sat_round_shift12_cols(const SatRoundShift12Cols& cols,
+                                     const PcsColRef& u16_mult_col) {
+    ARCHZKP_CHECK(!cols.acc.full_shape.empty());
+    (void)product_shape(cols.acc.full_shape);
+    const auto priv_arr = cols.as_priv_array();
+    for (const auto& c : priv_arr) {
+        ARCHZKP_CHECK(!c.is_virtual);
+        ARCHZKP_CHECK(!c.is_single_elem);
+        ARCHZKP_CHECK(c.full_shape == cols.acc.full_shape);
+        ARCHZKP_CHECK(c.kept_axes.empty());
+    }
+    ARCHZKP_CHECK(!u16_mult_col.is_virtual);
+    ARCHZKP_CHECK(!u16_mult_col.is_single_elem);
+    ARCHZKP_CHECK(u16_mult_col.full_shape == std::vector<uint32_t>{T_U16_SIZE});
+    ARCHZKP_CHECK(u16_mult_col.kept_axes.empty());
+}
+
+}  // namespace
+
 SatRoundShift12Proof prove_sat_round_shift12(std::string_view stmt_id,
                                              const SatRoundShift12Cols& cols,
                                              const PcsColRef& u16_mult_col,
                                              ProverPcsSession& pcs,
                                              Transcript& tr) {
+    validate_sat_round_shift12_cols(cols, u16_mult_col);
     const std::string sid(stmt_id);
     const auto priv_arr = cols.as_priv_array();
     std::vector<uint32_t> tids;
     tids.reserve(10);
     for (const auto& c : priv_arr) {
-        if (!c.is_virtual) tids.push_back(c.tree_idx);
+        tids.push_back(c.tree_idx);
     }
-    if (!u16_mult_col.is_virtual) tids.push_back(u16_mult_col.tree_idx);
+    tids.push_back(u16_mult_col.tree_idx);
     absorb_tree_roots_sorted(tr, sid + "/comm", pcs, std::move(tids));
 
     const ExtField eta = tr.squeeze_ext(sid + "/eta");
@@ -3203,14 +3358,15 @@ void verify_sat_round_shift12(std::string_view stmt_id,
                               const SatRoundShift12Proof& proof,
                               VerifierPcsSession& pcs,
                               Transcript& tr) {
+    validate_sat_round_shift12_cols(cols, u16_mult_col);
     const std::string sid(stmt_id);
     const auto priv_arr = cols.as_priv_array();
     std::vector<uint32_t> tids;
     tids.reserve(10);
     for (const auto& c : priv_arr) {
-        if (!c.is_virtual) tids.push_back(c.tree_idx);
+        tids.push_back(c.tree_idx);
     }
-    if (!u16_mult_col.is_virtual) tids.push_back(u16_mult_col.tree_idx);
+    tids.push_back(u16_mult_col.tree_idx);
     absorb_tree_roots_sorted(tr, sid + "/comm", pcs, std::move(tids));
 
     const ExtField eta = tr.squeeze_ext(sid + "/eta");

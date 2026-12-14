@@ -632,6 +632,8 @@ private:
 #if defined(ARCHZKP_CUDA_ENABLED)
 namespace cuda {
 
+size_t cuda_query_free_vram_bytes() noexcept;
+
 void cuda_hash_master_leaves_fp(const JointMatrixLayout& layout,
                                 std::span<const Fp> codeword_row_major,
                                 std::span<const ExtField> periodic_mask_cw,
@@ -663,10 +665,12 @@ void cuda_combine_rows_ext(std::span<const ExtField> coeffs_row_major,
                            std::span<const ExtField> w_row,
                            std::span<ExtField> out_row);
 
-// Row-chunked streaming Master Tree BLAKE2b-256 leaf hasher (only 64B/col state h[8] between chunks!).
+// Row-chunked & column-striped streaming Master Tree BLAKE2b-256 leaf hasher (< 2 GiB GPU VRAM even at n_code = 2^31).
 class CudaMasterLeafHasher {
 public:
-    CudaMasterLeafHasher() = default;
+    static constexpr uint64_t kMaxColStripe = (1ULL << 23);  // 8,388,608 cols -> <= 512 MiB d_state_h
+
+    explicit CudaMasterLeafHasher(uint64_t max_col_stripe = kMaxColStripe);
     CudaMasterLeafHasher(const CudaMasterLeafHasher&) = delete;
     CudaMasterLeafHasher& operator=(const CudaMasterLeafHasher&) = delete;
     ~CudaMasterLeafHasher();
@@ -691,6 +695,10 @@ public:
 
 private:
     uint64_t* d_state_h_ = nullptr;
+    std::vector<uint64_t> host_state_h_;
+    uint64_t max_col_stripe_ = kMaxColStripe;
+    uint64_t d_state_cols_ = 0;
+    bool use_host_state_ = false;
     uint64_t n_code_ = 0;
     uint64_t bytes_hashed_ = 0;
 };

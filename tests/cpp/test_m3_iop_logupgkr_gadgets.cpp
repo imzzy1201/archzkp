@@ -1177,6 +1177,458 @@ void test_audit_regressions_m3() {
               << std::flush;
 }
 
+void test_round1_iop_audit_regressions() {
+    const auto reg = RegimeParams::make_fast_test(SecurityRegime::CA_D2);
+
+    // 1. [HIGH] Standalone prove_sat_round_shift12 & verify_sat_round_shift12 Non-Virtual & Shape Guard:
+    {
+        std::vector<int64_t> accs(16, 0LL);
+        for (size_t i = 0; i < 16; ++i) accs[i] = static_cast<int64_t>(i) * 4096LL - 16384LL;
+        const auto wit = generate_sat_round_shift12_witness(accs);
+
+        std::vector<Fp> y_hi_x256(16), r_x16(16);
+        for (size_t i = 0; i < 16; ++i) {
+            y_hi_x256[i] = wit.y_hi[i] * Fp::from_raw_unchecked(256ULL);
+            r_x16[i] = wit.r[i] * Fp::from_raw_unchecked(16ULL);
+        }
+        const std::array<std::span<const Fp>, 8> u16_qvals = {
+            wit.y_lo, wit.y_hi, y_hi_x256, wit.r, r_x16, wit.d0, wit.d1, wit.d2};
+        const auto u16_mult = compute_u16_multiplicities(u16_qvals);
+
+        const std::vector<TableRegistration> regs = {
+            TableRegistration::make("acc", {16}),
+            TableRegistration::make("y_lo", {16}),
+            TableRegistration::make("y_hi", {16}),
+            TableRegistration::make("r", {16}),
+            TableRegistration::make("s", {16}),
+            TableRegistration::make("d0", {16}),
+            TableRegistration::make("d1", {16}),
+            TableRegistration::make("d2", {16}),
+            TableRegistration::make("m_u16", {T_U16_SIZE}),
+        };
+        const auto lay = JointMatrixLayout::build(0, false, regs, 1024, 64, reg, true, 4096);
+        const std::array<std::span<const Fp>, 9> spans = {
+            wit.acc_fp, wit.y_lo, wit.y_hi, wit.r, wit.s, wit.d0, wit.d1, wit.d2, u16_mult};
+        const auto tree = JointMasterTree::commit_fp(lay, make_seed(180), spans, false);
+
+        SatRoundShift12Cols cols;
+        cols.acc  = PcsColRef{"acc",  0, 0, {16}, {}, false, false, false};
+        cols.y_lo = PcsColRef{"y_lo", 0, 1, {16}, {}, false, false, false};
+        cols.y_hi = PcsColRef{"y_hi", 0, 2, {16}, {}, false, false, false};
+        cols.r    = PcsColRef{"r",    0, 3, {16}, {}, false, false, false};
+        cols.s    = PcsColRef{"s",    0, 4, {16}, {}, false, false, false};
+        cols.d0   = PcsColRef{"d0",   0, 5, {16}, {}, false, false, false};
+        cols.d1   = PcsColRef{"d1",   0, 6, {16}, {}, false, false, false};
+        cols.d2   = PcsColRef{"d2",   0, 7, {16}, {}, false, false, false};
+        const PcsColRef mult_col{"m_u16", 0, 8, {T_U16_SIZE}, {}, false, false, false};
+
+        Transcript tr_ok("R1_SAT_OK");
+        ProverPcsSession pcs_ok(reg, make_seed(181), false);
+        pcs_ok.register_tree(&tree, &tr_ok);
+        const auto sat_prf = prove_sat_round_shift12("sat_r1", cols, mult_col, pcs_ok, tr_ok);
+
+        auto check_sat_rejected = [&](const SatRoundShift12Cols& bad_cols, const PcsColRef& bad_mult) {
+            ARCHZKP_CHECK(expect_throws([&]() {
+                Transcript tp("R1_SAT_P");
+                ProverPcsSession pp(reg, make_seed(182), false);
+                pp.register_tree(&tree, &tp);
+                (void)prove_sat_round_shift12("sat_r1", bad_cols, bad_mult, pp, tp);
+            }));
+            ARCHZKP_CHECK(expect_throws([&]() {
+                Transcript tv("R1_SAT_V");
+                VerifierPcsSession pv(reg);
+                pv.register_tree(tree.commitment(), &tv);
+                verify_sat_round_shift12("sat_r1", bad_cols, bad_mult, sat_prf, pv, tv);
+            }));
+        };
+
+        // Virtual acc, virtual s, virtual y_lo, virtual mult_col -> all rejected immediately!
+        {
+            auto bc = cols;
+            bc.acc.is_virtual = true;
+            check_sat_rejected(bc, mult_col);
+        }
+        {
+            auto bc = cols;
+            bc.s.is_virtual = true;
+            check_sat_rejected(bc, mult_col);
+        }
+        {
+            auto bc = cols;
+            bc.y_lo.is_virtual = true;
+            check_sat_rejected(bc, mult_col);
+        }
+        {
+            auto bm = mult_col;
+            bm.is_virtual = true;
+            check_sat_rejected(cols, bm);
+        }
+        // Shape mismatch, empty shape, non-empty kept_axes, or wrong mult_col shape -> all rejected!
+        {
+            auto bc = cols;
+            bc.d0.full_shape = {8};
+            check_sat_rejected(bc, mult_col);
+        }
+        {
+            auto bc = cols;
+            bc.r.kept_axes = {0U};
+            check_sat_rejected(bc, mult_col);
+        }
+        {
+            auto bm = mult_col;
+            bm.full_shape = {16};
+            check_sat_rejected(cols, bm);
+        }
+    }
+
+    // 2. [MEDIUM] Multi-Axis Column full_shape & kept_axes Validation (ZeroCheck & LogUp)
+    //    + 3. [MEDIUM] Enforce Zero Starting Claim in ZeroCheckMode::POINTWISE:
+    {
+        const std::vector<uint32_t> shp_2x2 = {2U, 2U};
+        std::vector<Fp> a_2x2 = {Fp::zero(), Fp::one(), Fp::zero(), Fp::one()};  // j_idx on {2, 2}
+        std::vector<Fp> mult_2x2 = {Fp::one(), Fp::one(), Fp::one(), Fp::one()};
+        const std::vector<TableRegistration> regs = {
+            TableRegistration::make("a_2x2", {2U, 2U}),
+            TableRegistration::make("m_2x2", {2U, 2U}),
+        };
+        const auto lay = JointMatrixLayout::build(0, false, regs, 64, 64, reg, true, 512);
+        const std::array<std::span<const Fp>, 2> sp = {a_2x2, mult_2x2};
+        const auto tree = JointMasterTree::commit_fp(lay, make_seed(190), sp, false);
+
+        const PcsColRef ref_2x2{"a_2x2", 0, 0, shp_2x2, {}, false, false, false};
+        const PublicCol good_pub = PublicCol::physical_index(shp_2x2, {1U}, "j_idx");
+
+        PointwisePolyCallback diff_cb;
+        diff_cb.degree = 1U;
+        diff_cb.priv_degree = 1U;
+        diff_cb.eval_fp = [](const Fp* p, const Fp* b) -> Fp { return p[0] - b[0]; };
+        diff_cb.eval_ext = [](const ExtField* p, const ExtField* b) -> ExtField { return p[0] - b[0]; };
+
+        // Honest {2, 2} ZeroCheck succeeds
+        ZeroCheckProof honest_zp;
+        {
+            Transcript tp("R1_ZC_2X2");
+            ProverPcsSession pp(reg, make_seed(191), false);
+            pp.register_tree(&tree, &tp);
+            auto [zp, zout] = prove_gruen_zerocheck(
+                "zc_2x2", ZeroCheckMode::POINTWISE, shp_2x2,
+                std::array<PcsColRef, 1>{ref_2x2}, std::array<PublicCol, 1>{good_pub}, diff_cb, pp, tp);
+            honest_zp = zp;
+            (void)zout;
+        }
+
+        auto check_zc_rejected = [&](ZeroCheckMode mode,
+                                     std::span<const PcsColRef> pcols,
+                                     std::span<const PublicCol> bcols,
+                                     const LinearForm* sf_opt = nullptr,
+                                     std::span<const ExtField> tau_opt = {}) {
+            ARCHZKP_CHECK(expect_throws([&]() {
+                Transcript tp("R1_ZC_BAD_P");
+                ProverPcsSession pp(reg, make_seed(192), false);
+                pp.register_tree(&tree, &tp);
+                (void)prove_gruen_zerocheck("zc_bad", mode, shp_2x2, pcols, bcols, diff_cb, pp, tp, sf_opt, tau_opt);
+            }));
+            ARCHZKP_CHECK(expect_throws([&]() {
+                Transcript tv("R1_ZC_BAD_V");
+                VerifierPcsSession pv(reg);
+                pv.register_tree(tree.commitment(), &tv);
+                auto cand = honest_zp;
+                cand.mode = mode;
+                (void)verify_gruen_zerocheck("zc_bad", mode, shp_2x2, pcols, bcols, diff_cb, cand, pv, tv, sf_opt, tau_opt);
+            }));
+        };
+
+        // Passing PublicCol::physical_index({2}) or PublicCol::physical_index({4}) on {2, 2} MUST reject!
+        const std::array<PcsColRef, 1> good_pcols = {ref_2x2};
+        const std::array<PublicCol, 1> bad_pub_2 = {PublicCol::physical_index({2U})};
+        const std::array<PublicCol, 1> bad_pub_4 = {PublicCol::physical_index({4U})};
+        check_zc_rejected(ZeroCheckMode::POINTWISE, good_pcols, bad_pub_2);
+        check_zc_rejected(ZeroCheckMode::POINTWISE, good_pcols, bad_pub_4);
+
+        // Passing PcsColRef with flattened {4} or {2} shape, or unsorted/out-of-range kept_axes on {2, 2} MUST reject!
+        const std::array<PublicCol, 1> good_bcols = {good_pub};
+        const std::array<PcsColRef, 1> bad_priv_flat = {PcsColRef{"a_2x2", 0, 0, {4U}, {}, false, false, false}};
+        const std::array<PcsColRef, 1> bad_priv_unsorted = {PcsColRef{"a_2x2", 0, 0, shp_2x2, {1U, 0U}, false, false, false}};
+        const std::array<PcsColRef, 1> bad_priv_oob = {PcsColRef{"a_2x2", 0, 0, shp_2x2, {2U}, false, false, false}};
+        check_zc_rejected(ZeroCheckMode::POINTWISE, bad_priv_flat, good_bcols);
+        check_zc_rejected(ZeroCheckMode::POINTWISE, bad_priv_unsorted, good_bcols);
+        check_zc_rejected(ZeroCheckMode::POINTWISE, bad_priv_oob, good_bcols);
+
+        // Lazy-broadcast virtual PcsColRef with matching full_shape={2, 2} and sorted kept_axes={1U} succeeds,
+        // while mismatched virtual buffer length is rejected!
+        {
+            const PcsColRef virt_bcast{"v_j", 0, 0, shp_2x2, {1U}, false, true, true};
+            const std::array<ExtField, 2> vbuf_ok = {ExtField::zero(), ExtField::one()};
+            const std::array<ExtField, 4> vbuf_bad_len = {ExtField::zero(), ExtField::one(), ExtField::zero(), ExtField::one()};
+            PointwisePolyCallback vcb;
+            vcb.degree = 1U;
+            vcb.priv_degree = 1U;
+            vcb.eval_ext = [](const ExtField* p, const ExtField*) -> ExtField { return p[0] - p[1]; };
+
+            Transcript tp("R1_VIRT_BCAST");
+            ProverPcsSession pp(reg, make_seed(193), false);
+            pp.register_tree(&tree, &tp);
+            const std::array<PcsColRef, 2> vpcols = {ref_2x2, virt_bcast};
+            const std::array<VirtualExtColData, 1> vdata_ok = {VirtualExtColData{vbuf_ok}};
+            auto [vzp, vzout] = prove_gruen_zerocheck(
+                "zc_vb", ZeroCheckMode::POINTWISE, shp_2x2, vpcols, {}, vcb, pp, tp, nullptr, {}, vdata_ok);
+            ARCHZKP_CHECK(vzout.endpoint.size() == 2U);
+
+            Transcript tv("R1_VIRT_BCAST");
+            VerifierPcsSession pv(reg);
+            pv.register_tree(tree.commitment(), &tv);
+            (void)verify_gruen_zerocheck("zc_vb", ZeroCheckMode::POINTWISE, shp_2x2, vpcols, {}, vcb, vzp, pv, tv);
+
+            ARCHZKP_CHECK(expect_throws([&]() {
+                Transcript tbad("R1_VIRT_BADLEN");
+                ProverPcsSession pbad(reg, make_seed(194), false);
+                pbad.register_tree(&tree, &tbad);
+                const std::array<VirtualExtColData, 1> vdata_bad = {VirtualExtColData{vbuf_bad_len}};
+                (void)prove_gruen_zerocheck(
+                    "zc_vb_bad", ZeroCheckMode::POINTWISE, shp_2x2, vpcols, {}, vcb, pbad, tbad, nullptr, {}, vdata_bad);
+            }));
+        }
+
+        // [MEDIUM] ZeroCheckMode::POINTWISE MUST reject non-null start_form_opt (even zero!) & non-empty tau_given;
+        //          ZeroCheckMode::SUM MUST reject non-empty tau_given!
+        {
+            LinearForm zero_sf;
+            LinearForm nonzero_sf;
+            nonzero_sf.add_const(ExtField::one());
+            const std::array<ExtField, 2> fake_tau = {ExtField::one(), ExtField::zero()};
+            check_zc_rejected(ZeroCheckMode::POINTWISE, good_pcols, good_bcols, &zero_sf, {});
+            check_zc_rejected(ZeroCheckMode::POINTWISE, good_pcols, good_bcols, &nonzero_sf, {});
+            check_zc_rejected(ZeroCheckMode::POINTWISE, good_pcols, good_bcols, nullptr, fake_tau);
+            check_zc_rejected(ZeroCheckMode::SUM, good_pcols, good_bcols, &zero_sf, fake_tau);
+        }
+
+        // LogUp on {2, 2}: passing PublicCol::physical_index({2}) on {2, 2} query or table MUST reject!
+        {
+            LogUpQuerySpec q_ok;
+            q_ok.label = "q_2x2";
+            q_ok.full_shape = shp_2x2;
+            q_ok.cols = {LookupAffineCol::from_priv(ref_2x2)};
+            q_ok.mu_is_public = true;
+            q_ok.mu_pub = PublicCol::const_one(shp_2x2);
+
+            LogUpTableSpec t_ok;
+            t_ok.label = "t_2x2";
+            t_ok.full_shape = shp_2x2;
+            t_ok.cols = {LookupAffineCol::from_priv(ref_2x2)};
+            t_ok.mult_is_public = false;
+            t_ok.mult_priv = PcsColRef{"m_2x2", 0, 1, shp_2x2, {}, false, false, false};
+
+            Transcript tp_lu("R1_LU_2X2");
+            ProverPcsSession pp_lu(reg, make_seed(195), false);
+            pp_lu.register_tree(&tree, &tp_lu);
+            const auto honest_lu = prove_logup_gkr("lu_2x2", std::array<LogUpQuerySpec, 1>{q_ok}, t_ok, pp_lu, tp_lu);
+
+            auto check_lu_rejected = [&](const LogUpQuerySpec& bq, const LogUpTableSpec& bt) {
+                ARCHZKP_CHECK(expect_throws([&]() {
+                    Transcript tp("R1_LU_BAD_P");
+                    ProverPcsSession pp(reg, make_seed(196), false);
+                    pp.register_tree(&tree, &tp);
+                    (void)prove_logup_gkr("lu_bad", std::array<LogUpQuerySpec, 1>{bq}, bt, pp, tp);
+                }));
+                ARCHZKP_CHECK(expect_throws([&]() {
+                    Transcript tv("R1_LU_BAD_V");
+                    VerifierPcsSession pv(reg);
+                    pv.register_tree(tree.commitment(), &tv);
+                    verify_logup_gkr("lu_bad", std::array<LogUpQuerySpec, 1>{bq}, bt, honest_lu, pv, tv);
+                }));
+            };
+
+            {
+                auto bq = q_ok;
+                bq.cols = {LookupAffineCol::from_pub(PublicCol::physical_index({2U}))};
+                check_lu_rejected(bq, t_ok);
+            }
+            {
+                auto bt = t_ok;
+                bt.cols = {LookupAffineCol::from_pub(PublicCol::physical_index({2U}))};
+                check_lu_rejected(q_ok, bt);
+            }
+            {
+                auto bt = t_ok;
+                bt.mult_priv.full_shape = {4U};
+                check_lu_rejected(q_ok, bt);
+            }
+        }
+    }
+
+    // 4. [LOW] gkr_layer_shape(k) extended to k <= 56 (3-axis {2^20, 2^20, 2^(k-40)} for 47 <= k <= 56):
+    {
+        const std::vector<uint32_t> ql_50 = {50U};  // Traverses layers k = 0..49 (hits 3-axis k = 47, 48, 49!)
+        const uint32_t tl_16 = 16U;
+        const size_t nbytes = LogUpGkrProof::exact_wire_bytes(ql_50, tl_16);
+        std::vector<uint8_t> raw(nbytes, 0U);
+        raw[168] = 1U;  // Non-zero z_nz
+        BinaryReader br(raw);
+        const auto lu_50 = LogUpGkrProof::deserialize(br, ql_50, tl_16);
+        ARCHZKP_CHECK(br.remaining() == 0);
+        ARCHZKP_CHECK(lu_50.query_trees[0].layer_proofs.back().num_vars == 49U);
+
+        const std::vector<TableRegistration> regs_50 = {TableRegistration::make("dummy", {16U})};
+        const auto lay_50 = JointMatrixLayout::build(0, false, regs_50, 64, 64, reg, true, 8192);
+        MasterTreeCommitment comm_50;
+        comm_50.layout = lay_50;
+
+        const std::vector<uint32_t> shp_50 = {1048576U, 1048576U, 1024U};  // 2^20 * 2^20 * 2^10 = 2^50
+        LogUpQuerySpec qs_50;
+        qs_50.label = "q_50";
+        qs_50.full_shape = shp_50;
+        qs_50.cols = {LookupAffineCol::from_pub(PublicCol::const_one(shp_50))};
+        qs_50.mu_is_public = true;
+        qs_50.mu_pub = PublicCol::const_one(shp_50);
+
+        LogUpTableSpec ts_50;
+        ts_50.label = "t_u16";
+        ts_50.full_shape = {T_U16_SIZE};
+        ts_50.cols = {LookupAffineCol::from_pub(PublicCol::lut_u16())};
+        ts_50.mult_is_public = true;
+        ts_50.mult_pub = PublicCol::const_one({T_U16_SIZE});
+
+        Transcript tr_50("GKR_K49_3AXIS");
+        VerifierPcsSession pcs_50(reg);
+        pcs_50.register_tree(comm_50, &tr_50);
+        verify_logup_gkr("lu_k49", std::array<LogUpQuerySpec, 1>{qs_50}, ts_50, lu_50, pcs_50, tr_50);
+        ARCHZKP_CHECK(pcs_50.num_claims() > 50);
+    }
+
+    // 5. [LOW] Aggregate Row-Count Guard in prove_logup_gkr & verify_logup_gkr (sum_query_rows + tbl_rows <= 2^57):
+    {
+        const std::vector<TableRegistration> regs_rc = {TableRegistration::make("dummy", {16U})};
+        const auto lay_rc = JointMatrixLayout::build(0, false, regs_rc, 64, 64, reg, true, 512);
+        std::vector<Fp> dummy_fp(16, Fp::zero());
+        const std::array<std::span<const Fp>, 1> sp_rc = {dummy_fp};
+        const auto tree_rc = JointMasterTree::commit_fp(lay_rc, make_seed(200), sp_rc, false);
+
+        const std::vector<uint32_t> shp_56 = {65536U, 131072U, 262144U, 32U};  // 2^16 * 2^17 * 2^18 * 2^5 = 2^56
+        LogUpQuerySpec q_56;
+        q_56.label = "q_56";
+        q_56.full_shape = shp_56;
+        q_56.cols = {LookupAffineCol::from_pub(PublicCol::const_one(shp_56))};
+        q_56.mu_is_public = true;
+        q_56.mu_pub = PublicCol::const_one(shp_56);
+
+        LogUpTableSpec t_16;
+        t_16.label = "t_u16";
+        t_16.full_shape = {T_U16_SIZE};
+        t_16.cols = {LookupAffineCol::from_pub(PublicCol::lut_u16())};
+        t_16.mult_is_public = true;
+        t_16.mult_pub = PublicCol::const_one({T_U16_SIZE});
+
+        // 2 * 2^56 + 65536 = 2^57 + 65536 > 2^57 AND 3 * 2^56 > 2^57 -> BOTH rejected by prover and verifier!
+        const std::array<LogUpQuerySpec, 2> two_q56 = {q_56, q_56};
+        const std::array<LogUpQuerySpec, 3> three_q56 = {q_56, q_56, q_56};
+        LogUpGkrProof dummy_lu;
+
+        ARCHZKP_CHECK(expect_throws([&]() {
+            Transcript tp("R1_RC_P2");
+            ProverPcsSession pp(reg, make_seed(201), false);
+            pp.register_tree(&tree_rc, &tp);
+            (void)prove_logup_gkr("rc_2", two_q56, t_16, pp, tp);
+        }));
+        ARCHZKP_CHECK(expect_throws([&]() {
+            Transcript tv("R1_RC_V2");
+            VerifierPcsSession pv(reg);
+            pv.register_tree(tree_rc.commitment(), &tv);
+            verify_logup_gkr("rc_2", two_q56, t_16, dummy_lu, pv, tv);
+        }));
+        ARCHZKP_CHECK(expect_throws([&]() {
+            Transcript tp("R1_RC_P3");
+            ProverPcsSession pp(reg, make_seed(202), false);
+            pp.register_tree(&tree_rc, &tp);
+            (void)prove_logup_gkr("rc_3", three_q56, t_16, pp, tp);
+        }));
+        ARCHZKP_CHECK(expect_throws([&]() {
+            Transcript tv("R1_RC_V3");
+            VerifierPcsSession pv(reg);
+            pv.register_tree(tree_rc.commitment(), &tv);
+            verify_logup_gkr("rc_3", three_q56, t_16, dummy_lu, pv, tv);
+        }));
+    }
+
+    // 6. [LOW] Fp Accumulation in compute_u16_multiplicities & Uninitialized PublicCol / mu_pub Guard:
+    {
+        // Two large field weights (p - 5) and 10 MUST sum to exact 5 mod GOLDILOCKS_P (not wrap mod 2^64)!
+        const std::array<Fp, 2> vals = {Fp::from_raw_unchecked(42ULL), Fp::from_raw_unchecked(42ULL)};
+        const std::array<Fp, 2> weights = {
+            Fp::from_raw_unchecked(GOLDILOCKS_P - 5ULL),
+            Fp::from_raw_unchecked(10ULL),
+        };
+        const std::array<std::span<const Fp>, 1> qv_sp = {vals};
+        const std::array<std::span<const Fp>, 1> qm_sp = {weights};
+        const auto mults = compute_u16_multiplicities(qv_sp, qm_sp);
+        ARCHZKP_CHECK(mults.size() == T_U16_SIZE);
+        ARCHZKP_CHECK(mults[42] == Fp::from_raw_unchecked(5ULL));
+        ARCHZKP_CHECK(mults[0] == Fp::zero());
+
+        // Default-constructed PublicCol{} has PublicColKind::UNINITIALIZED and is rejected everywhere!
+        PublicCol uninit_pub{};
+        ARCHZKP_CHECK(uninit_pub.kind == PublicColKind::UNINITIALIZED);
+        ARCHZKP_CHECK(!uninit_pub.is_base_field());
+        ARCHZKP_CHECK(expect_throws([&]() { (void)uninit_pub.sub_size(); }));
+        ARCHZKP_CHECK(expect_throws([&]() { (void)LookupAffineCol::from_pub(uninit_pub); }));
+
+        const std::vector<TableRegistration> regs_u = {TableRegistration::make("q", {4U})};
+        const auto lay_u = JointMatrixLayout::build(0, false, regs_u, 64, 64, reg, true, 512);
+        std::vector<Fp> q_dat(4, Fp::zero());
+        const std::array<std::span<const Fp>, 1> sp_u = {q_dat};
+        const auto tree_u = JointMasterTree::commit_fp(lay_u, make_seed(210), sp_u, false);
+
+        // LogUpQuerySpec with mu_is_public == true but default uninitialized mu_pub{} -> rejected!
+        LogUpQuerySpec q_uninit_mu;
+        q_uninit_mu.label = "q_uninit";
+        q_uninit_mu.full_shape = {4U};
+        q_uninit_mu.cols = {LookupAffineCol::from_priv(PcsColRef{"q", 0, 0, {4U}, {}, false, false, false})};
+        q_uninit_mu.mu_is_public = true;  // mu_pub intentionally left default-constructed!
+
+        LogUpTableSpec t_valid;
+        t_valid.label = "t_u16";
+        t_valid.full_shape = {T_U16_SIZE};
+        t_valid.cols = {LookupAffineCol::from_pub(PublicCol::lut_u16())};
+        t_valid.mult_is_public = true;
+        t_valid.mult_pub = PublicCol::const_one({T_U16_SIZE});
+
+        LogUpGkrProof dummy_prf;
+        ARCHZKP_CHECK(expect_throws([&]() {
+            Transcript tp("R1_UNINIT_MU_P");
+            ProverPcsSession pp(reg, make_seed(211), false);
+            pp.register_tree(&tree_u, &tp);
+            (void)prove_logup_gkr("lu_uninit_mu", std::array<LogUpQuerySpec, 1>{q_uninit_mu}, t_valid, pp, tp);
+        }));
+        ARCHZKP_CHECK(expect_throws([&]() {
+            Transcript tv("R1_UNINIT_MU_V");
+            VerifierPcsSession pv(reg);
+            pv.register_tree(tree_u.commitment(), &tv);
+            verify_logup_gkr("lu_uninit_mu", std::array<LogUpQuerySpec, 1>{q_uninit_mu}, t_valid, dummy_prf, pv, tv);
+        }));
+
+        // LogUpTableSpec with mult_is_public == true but default uninitialized mult_pub{} -> rejected!
+        LogUpQuerySpec q_valid = q_uninit_mu;
+        q_valid.mu_pub = PublicCol::const_one({4U});
+        LogUpTableSpec t_uninit_mult = t_valid;
+        t_uninit_mult.mult_pub = PublicCol{};
+        ARCHZKP_CHECK(expect_throws([&]() {
+            Transcript tp("R1_UNINIT_MULT_P");
+            ProverPcsSession pp(reg, make_seed(212), false);
+            pp.register_tree(&tree_u, &tp);
+            (void)prove_logup_gkr("lu_uninit_mult", std::array<LogUpQuerySpec, 1>{q_valid}, t_uninit_mult, pp, tp);
+        }));
+        ARCHZKP_CHECK(expect_throws([&]() {
+            Transcript tv("R1_UNINIT_MULT_V");
+            VerifierPcsSession pv(reg);
+            pv.register_tree(tree_u.commitment(), &tv);
+            verify_logup_gkr("lu_uninit_mult", std::array<LogUpQuerySpec, 1>{q_valid}, t_uninit_mult, dummy_prf, pv, tv);
+        }));
+    }
+
+    std::cout << "  [OK] Round-1 IOP audit regressions passed (SatRoundShift12 non-virtual, multi-axis shape/kept_axes, "
+                 "POINTWISE start_form=null, GKR k<=56, LogUp row-count<=2^57, Fp u16 mults & uninitialized PublicCol)\n"
+              << std::flush;
+}
+
 }  // namespace
 
 int main() {
@@ -1187,6 +1639,7 @@ int main() {
     test_authfold_2axis_and_sumbridge();
     test_sat_round_shift12_boundaries_attacks_and_cuda_parity();
     test_audit_regressions_m3();
+    test_round1_iop_audit_regressions();
 
     std::cout << "[PASS] test_m3_iop_logupgkr_gadgets\n";
     return 0;

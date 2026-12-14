@@ -163,8 +163,8 @@ struct RegimeParams {
                                  ? ((1.0 - rho) / 2.0)   // 7/16 = 0.4375 -> 0.83007 bits/col
                                  : ((1.0 - rho) / 3.0);  // 7/24 = 0.29167 -> 0.49750 bits/col
         const double bits_per_col = -std::log2(1.0 - delta);
-        // 128-bit target + 5-bit union/discrete slack (<= 32 RS domains + 1/n_r unique-decoding gap across all pow_bits)
-        const uint32_t needed_col_bits = (133U > pow_bits) ? (133U - pow_bits) : 16U;
+        // 128-bit target + 6-bit union/discrete slack (<= 46 RS domains across Setup+Link+Online + 1/n_r unique-decoding gap)
+        const uint32_t needed_col_bits = (134U > pow_bits) ? (134U - pow_bits) : 16U;
         const uint32_t q = static_cast<uint32_t>(std::ceil(static_cast<double>(needed_col_bits) / bits_per_col));
         uint32_t h = 0;
         while ((1U << (h + 1U)) <= q) {

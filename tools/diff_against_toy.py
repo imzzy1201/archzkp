@@ -279,7 +279,28 @@ def _run_compiler_negative_tests(tmpdir: Path, serve_bin: Optional[Path], valid_
             if proc.returncode == 0:
                 raise AssertionError(f"Expected CLI to reject {bad_args}, but exited 0:\n{proc.stdout}")
 
-    print("[PASS] M-4 / L-2 / L-3 compiler & CLI negative security checks", flush=True)
+    # Default shuffle_seed=None OS-CSPRNG (secrets.SystemRandom) non-determinism & type-safety checks
+    csprng_src = prod_compiler.open_synthetic_source("qwen3", "TINY", vocab_size=48, eos_token_ids=(1,), seed=1234)
+    b_cs1 = prod_compiler.compile_streaming_model(csprng_src, "TINY")
+    b_cs2 = prod_compiler.compile_streaming_model(csprng_src, "TINY")
+    if (
+        np.array_equal(b_cs1.tables["active_drawer"], b_cs2.tables["active_drawer"])
+        and np.array_equal(b_cs1.tables["wid"], b_cs2.tables["wid"])
+        and np.array_equal(b_cs1.tables["grp_id"], b_cs2.tables["grp_id"])
+    ):
+        raise AssertionError("Expected two default compile_streaming_model() calls (shuffle_seed=None) to differ via OS CSPRNG")
+    if prod_compiler._parse_shuffle_seed(None) is not None or prod_compiler._parse_shuffle_seed("random") is not None:
+        raise AssertionError("Expected _parse_shuffle_seed(None/'random') to return None for secrets.SystemRandom")
+    if prod_compiler._parse_shuffle_seed("0") != 0:
+        raise AssertionError("Expected _parse_shuffle_seed('0') == 0")
+    for bad_seed in (True, False, b"\x00" * 32):
+        try:
+            prod_compiler.compile_streaming_model(csprng_src, "TINY", shuffle_seed=bad_seed)  # type: ignore[arg-type]
+            raise AssertionError(f"Expected TypeError for non-int shuffle_seed={bad_seed!r}")
+        except TypeError:
+            pass
+
+    print("[PASS] M-4 / L-2 / L-3 / OS-CSPRNG compiler & CLI negative security checks", flush=True)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -325,7 +346,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             prod_src = prod_compiler.open_synthetic_source(arch, "TINY", vocab_size=48, eos_token_ids=(1,), seed=1234)
             prod_bundle = prod_compiler.compile_streaming_model(prod_src, "TINY", shuffle_seed=20261209)
             _compare_static_tables(toy_cm, prod_bundle, label)
-            print(f"[TABLE-EXACT PASS] {label}: all 44 static tables + tokenizer_digest match archzkp-toy!", flush=True)
+            toy_cm_zero = compile_dense_transformer(toy_spec, "TINY", shuffle_seed=0)
+            prod_bundle_zero = prod_compiler.compile_streaming_model(prod_src, "TINY", shuffle_seed=0)
+            _compare_static_tables(toy_cm_zero, prod_bundle_zero, f"{label}_seed0")
+            print(f"[TABLE-EXACT PASS] {label}: all 44 static tables + tokenizer_digest match archzkp-toy (seeds 0 & 20261209)!", flush=True)
 
             toy_vm = IncrementalIntegerVM(toy_cm)
             toy_resp, _ = toy_vm.generate_greedy(tiny_prompt, args.max_new_tokens)
