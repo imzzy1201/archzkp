@@ -154,6 +154,86 @@ enum class ZeroCheckMode : uint8_t {
     EQ_EVAL = 2,
 };
 
+enum class GpuPolyOp : uint8_t {
+    LOAD_PRIV = 0,     // push priv[arg]
+    LOAD_PUB = 1,      // push pub[arg]
+    CONST_EXT = 2,     // push imm (ExtField)
+    CONST_FP = 3,      // push ExtField(imm.c0)
+    ADD = 4,           // pop b, pop a -> push a + b
+    SUB = 5,           // pop b, pop a -> push a - b
+    MUL = 6,           // pop b, pop a -> push a * b
+    NEG = 7,           // pop a -> push -a
+    DUP = 8,           // peek a -> push a
+    SWAP = 9,          // pop b, pop a -> push b, push a
+    SQUARE = 10,       // pop a -> push a * a
+    ONE_MINUS = 11,    // pop a -> push 1 - a
+    SCALE_FP = 12,     // pop a -> push a * imm.c0 (fast Fp scalar multiply)
+    ADD_FP = 13,       // pop a -> push a + ExtField(imm.c0)
+    HORNER_STEP = 14,  // pop rel, pop acc -> push acc * imm + rel
+    STORE_TMP = 15,    // pop a -> tmp[arg] = a  (arg in 0..3)
+    LOAD_TMP = 16,     // push tmp[arg]          (arg in 0..3)
+};
+
+struct GpuPolyInst {
+    GpuPolyOp op = GpuPolyOp::ADD;
+    uint32_t arg = 0U;
+    ExtField imm = ExtField::zero();
+
+    static GpuPolyInst load_priv(uint32_t idx) noexcept { return {GpuPolyOp::LOAD_PRIV, idx, ExtField::zero()}; }
+    static GpuPolyInst load_pub(uint32_t idx) noexcept { return {GpuPolyOp::LOAD_PUB, idx, ExtField::zero()}; }
+    static GpuPolyInst const_ext(ExtField v) noexcept { return {GpuPolyOp::CONST_EXT, 0U, v}; }
+    static GpuPolyInst const_fp(Fp v) noexcept { return {GpuPolyOp::CONST_FP, 0U, ExtField(v)}; }
+    static GpuPolyInst add() noexcept { return {GpuPolyOp::ADD, 0U, ExtField::zero()}; }
+    static GpuPolyInst sub() noexcept { return {GpuPolyOp::SUB, 0U, ExtField::zero()}; }
+    static GpuPolyInst mul() noexcept { return {GpuPolyOp::MUL, 0U, ExtField::zero()}; }
+    static GpuPolyInst neg() noexcept { return {GpuPolyOp::NEG, 0U, ExtField::zero()}; }
+    static GpuPolyInst dup() noexcept { return {GpuPolyOp::DUP, 0U, ExtField::zero()}; }
+    static GpuPolyInst swap() noexcept { return {GpuPolyOp::SWAP, 0U, ExtField::zero()}; }
+    static GpuPolyInst square() noexcept { return {GpuPolyOp::SQUARE, 0U, ExtField::zero()}; }
+    static GpuPolyInst one_minus() noexcept { return {GpuPolyOp::ONE_MINUS, 0U, ExtField::zero()}; }
+    static GpuPolyInst scale_fp(Fp s) noexcept { return {GpuPolyOp::SCALE_FP, 0U, ExtField(s)}; }
+    static GpuPolyInst add_fp(Fp c) noexcept { return {GpuPolyOp::ADD_FP, 0U, ExtField(c)}; }
+    static GpuPolyInst horner_step(ExtField eta) noexcept { return {GpuPolyOp::HORNER_STEP, 0U, eta}; }
+    static GpuPolyInst store_tmp(uint32_t slot) noexcept { return {GpuPolyOp::STORE_TMP, slot, ExtField::zero()}; }
+    static GpuPolyInst load_tmp(uint32_t slot) noexcept { return {GpuPolyOp::LOAD_TMP, slot, ExtField::zero()}; }
+};
+
+// Fluent builder for compact GPU RPN ZeroCheck programs (stack depth <= 8, tmp slots <= 4).
+class GpuPolyBuilder {
+public:
+    GpuPolyBuilder& load_priv(uint32_t idx) { prog_.push_back(GpuPolyInst::load_priv(idx)); return *this; }
+    GpuPolyBuilder& load_pub(uint32_t idx) { prog_.push_back(GpuPolyInst::load_pub(idx)); return *this; }
+    GpuPolyBuilder& const_ext(ExtField v) { prog_.push_back(GpuPolyInst::const_ext(v)); return *this; }
+    GpuPolyBuilder& const_fp(Fp v) { prog_.push_back(GpuPolyInst::const_fp(v)); return *this; }
+    GpuPolyBuilder& add() { prog_.push_back(GpuPolyInst::add()); return *this; }
+    GpuPolyBuilder& sub() { prog_.push_back(GpuPolyInst::sub()); return *this; }
+    GpuPolyBuilder& mul() { prog_.push_back(GpuPolyInst::mul()); return *this; }
+    GpuPolyBuilder& neg() { prog_.push_back(GpuPolyInst::neg()); return *this; }
+    GpuPolyBuilder& dup() { prog_.push_back(GpuPolyInst::dup()); return *this; }
+    GpuPolyBuilder& swap() { prog_.push_back(GpuPolyInst::swap()); return *this; }
+    GpuPolyBuilder& square() { prog_.push_back(GpuPolyInst::square()); return *this; }
+    GpuPolyBuilder& one_minus() { prog_.push_back(GpuPolyInst::one_minus()); return *this; }
+    GpuPolyBuilder& scale_fp(Fp s) { prog_.push_back(GpuPolyInst::scale_fp(s)); return *this; }
+    GpuPolyBuilder& add_fp(Fp c) { prog_.push_back(GpuPolyInst::add_fp(c)); return *this; }
+    GpuPolyBuilder& horner_step(ExtField eta) { prog_.push_back(GpuPolyInst::horner_step(eta)); return *this; }
+    GpuPolyBuilder& store_tmp(uint32_t slot) { prog_.push_back(GpuPolyInst::store_tmp(slot)); return *this; }
+    GpuPolyBuilder& load_tmp(uint32_t slot) { prog_.push_back(GpuPolyInst::load_tmp(slot)); return *this; }
+    std::vector<GpuPolyInst> build() && { return std::move(prog_); }
+    const std::vector<GpuPolyInst>& prog() const noexcept { return prog_; }
+
+private:
+    std::vector<GpuPolyInst> prog_;
+};
+
+// Validate stack/index bounds of a GpuPolyInst program and evaluate on host for parity checks.
+bool validate_gpu_poly_prog(std::span<const GpuPolyInst> prog,
+                            size_t n_priv,
+                            size_t n_pub,
+                            uint32_t* max_stack_out = nullptr) noexcept;
+ExtField eval_gpu_poly_prog_ext(std::span<const GpuPolyInst> prog,
+                                const ExtField* priv,
+                                const ExtField* pub);
+
 struct PointwisePolyCallback {
     uint32_t degree = 1;       // Per-variable degree of F (1, 2, or 3)
     uint32_t priv_degree = 1;  // Total degree of F in private columns (0, 1, 2, or 3) for PSC Y
@@ -164,6 +244,8 @@ struct PointwisePolyCallback {
     std::function<ExtField(const Fp* priv, const Fp* pub)> eval_fp_to_ext;
     // General ExtField evaluator (used in folded ExtField rounds, PSC Y, and Verifier endpoint check).
     std::function<ExtField(const ExtField* priv, const ExtField* pub)> eval_ext;
+    // Optional compact RPN bytecode enabling GPU-resident Gruen ZeroCheck execution (default empty).
+    std::vector<GpuPolyInst> gpu_prog;
 };
 
 struct ZeroCheckProof {
@@ -202,9 +284,11 @@ struct ZeroCheckOutput {
     std::vector<HiddenScalarRef> end_refs;   // Masked end scalar refs (useful for virtual GKR layers)
 };
 
-// Prover-side input for a virtual (non-PCS) ExtField column (e.g. internal LogUp-GKR layer).
+// Prover-side input for a virtual (non-PCS) column (e.g. internal LogUp-GKR layer or base-field slice).
+// Set `data` for ExtField virtual columns, or leave `data` empty and set `fp_data` for base-field virtual columns!
 struct VirtualExtColData {
-    std::span<const ExtField> data;  // Length = sub-domain size matching PcsColRef::kept_axes
+    std::span<const ExtField> data{};  // Length = sub-domain size matching PcsColRef::kept_axes
+    std::span<const Fp> fp_data{};     // Optional base-field virtual data (zero host ExtField lift!)
 };
 
 // Prove arbitrary degree-<= 3 relation via Delayed-Extension Gruen ZeroCheck + ZK PSC Y blinding.
@@ -534,6 +618,149 @@ void cuda_logup_gkr_round_evals(std::span<const ExtField> p0,
                                 std::span<const ExtField> eq_hi,
                                 ExtField lambda_k,
                                 std::array<ExtField, 3>& evals_out);
+
+// Host-side descriptor of one ZeroCheck column (Fp or ExtField) for GPU-resident ZeroCheck sessions.
+struct GpuZeroCheckColInput {
+    uint64_t bit_dep_mask = 0ULL;
+    bool is_fp = false;
+    std::span<const Fp> fp_data{};
+    std::span<const ExtField> ext_data{};
+};
+
+// GPU-resident Gruen ZeroCheck session: keeps all private/public columns in HBM3 across rounds 0..ell-1
+// with zero intermediate H2D/D2H round-trips and 0 B register spills on sm_90a!
+class CudaZeroCheckSession {
+public:
+    static constexpr size_t kMaxPrivCols = 64;
+    static constexpr size_t kMaxPubCols = 16;
+    static constexpr size_t kMaxProgLen = 256;
+
+    // Query exact VRAM bytes required to host this session on GPU (including 512 MiB headroom).
+    static uint64_t estimate_vram_bytes(uint32_t ell,
+                                        std::span<const GpuZeroCheckColInput> priv_cols,
+                                        std::span<const GpuZeroCheckColInput> pub_cols) noexcept;
+
+    CudaZeroCheckSession(uint32_t ell,
+                         uint32_t degree,
+                         bool is_eq_mode,
+                         std::span<const GpuZeroCheckColInput> priv_cols,
+                         std::span<const GpuZeroCheckColInput> pub_cols,
+                         std::span<const GpuPolyInst> prog);
+    CudaZeroCheckSession(const CudaZeroCheckSession&) = delete;
+    CudaZeroCheckSession& operator=(const CudaZeroCheckSession&) = delete;
+    ~CudaZeroCheckSession();
+
+    // Evaluate round r (r in [0..ell-1]) sums f_ev[0..degree] on GPU.
+    // For eq_mode, pass eq_lo & eq_hi (empty spans for SUM mode).
+    void eval_round(uint32_t r,
+                    std::span<const ExtField> eq_lo,
+                    std::span<const ExtField> eq_hi,
+                    std::array<ExtField, 4>& evals_out);
+
+    // Fold all active columns on GPU along round r's challenge gamma_r (lifting Fp -> ExtField on round 0).
+    void fold_round(uint32_t r, ExtField gamma_r);
+
+    // Download the final length-1 scalar endpoint values after all ell rounds complete.
+    void fetch_endpoints(std::span<ExtField> priv_end_out,
+                         std::span<ExtField> pub_end_out);
+
+private:
+    struct Impl;
+    Impl* impl_ = nullptr;
+};
+
+// Host-side descriptor of one affine lookup column for GPU LogUp-GKR leaf materialization.
+struct GpuLogUpColSource {
+    bool is_fp = true;
+    uint64_t bit_dep_mask = 0ULL;
+    Fp scale = Fp::one();
+    Fp shift = Fp::zero();
+    std::span<const Fp> fp_data{};
+    std::span<const ExtField> ext_data{};
+};
+
+// Host-side descriptor of one LogUp query or table segment (zero host ExtField leaf allocation!).
+struct GpuLogUpSegmentSource {
+    uint64_t num_rows = 0ULL;
+    bool negate_p = false;       // true for table (-mult), false for query (+mu)
+    bool p_is_const_one = false; // true when mu is public constant 1 (unlocks unit-numerator leaf gate!)
+    GpuLogUpColSource p_col{};   // ignored if p_is_const_one
+    std::vector<GpuLogUpColSource> val_cols;
+    std::span<const ExtField> alphas{};
+    ExtField gamma = ExtField::zero();
+};
+
+// Pass-1 streaming GPU root reduction directly from raw source columns (0 host ExtField leaf RAM!).
+// Sets pole_hit_out = true if any denominator (gamma - val_i) == 0.
+std::pair<ExtField, ExtField> cuda_logup_gkr_reduce_root_from_source(const GpuLogUpSegmentSource& src,
+                                                                     bool& pole_hit_out);
+
+// Persistent-HBM3 GPU LogUp-GKR engine for one tree (rebuilt = 1: stores layers 0..ell-1 in HBM3,
+// recomputes bottom layer ell on the fly from compact source columns, 0 host ExtField layers!).
+class CudaLogUpGkrTree {
+public:
+    // Estimate peak HBM3 VRAM bytes required for a tree of size 2^ell (including 1 GiB headroom).
+    static uint64_t estimate_vram_bytes(uint32_t ell) noexcept;
+
+    // Build layers 0..ell-1 directly on GPU from raw source columns.
+    // Throws LogUpPoleAbortError if any denominator pole is detected.
+    CudaLogUpGkrTree(const GpuLogUpSegmentSource& src, std::string_view stmt_id);
+    CudaLogUpGkrTree(const CudaLogUpGkrTree&) = delete;
+    CudaLogUpGkrTree& operator=(const CudaLogUpGkrTree&) = delete;
+    ~CudaLogUpGkrTree();
+
+    uint32_t ell() const noexcept;
+
+    // Download a small layer `layer_idx` (e.g. <= 2^12) to host vectors for small-k CPU path.
+    void copy_layer_to_host(uint32_t layer_idx,
+                            std::vector<ExtField>& p_out,
+                            std::vector<ExtField>& q_out) const;
+
+    // Begin proving layer k (k in [1 .. ell - 1]):
+    //   - For k < ell - 1: binds layer k+1 already resident in GPU HBM3 (zero H2D!).
+    //   - For k == ell - 1: frees upper slab and streams bottom layer from `src` on round 0!
+    void begin_layer(uint32_t k);
+
+    // Evaluate round r (r in [0 .. k - 1]) of active layer k on GPU.
+    void eval_layer_round(uint32_t r,
+                          std::span<const ExtField> eq_lo,
+                          std::span<const ExtField> eq_hi,
+                          ExtField lambda_k,
+                          std::array<ExtField, 3>& evals_out);
+
+    // Fold active layer k along round r's challenge gamma_r in HBM3 (zero D2H!).
+    void fold_layer_round(uint32_t r, ExtField gamma_r);
+
+    // Download the 4 final scalars {p0[0], q0[0], p1[0], q1[0]} after all k rounds complete.
+    std::array<ExtField, 4> finish_layer();
+
+private:
+    struct Impl;
+    Impl* impl_ = nullptr;
+};
+
+// Standalone per-layer GPU-resident prover helper (used when full tree exceeds VRAM, but single layer fits!).
+class CudaLogUpGkrLayerSession {
+public:
+    CudaLogUpGkrLayerSession(std::span<const ExtField> p0,
+                             std::span<const ExtField> q0,
+                             std::span<const ExtField> p1,
+                             std::span<const ExtField> q1);
+    CudaLogUpGkrLayerSession(const CudaLogUpGkrLayerSession&) = delete;
+    CudaLogUpGkrLayerSession& operator=(const CudaLogUpGkrLayerSession&) = delete;
+    ~CudaLogUpGkrLayerSession();
+
+    void eval_round(std::span<const ExtField> eq_lo,
+                    std::span<const ExtField> eq_hi,
+                    ExtField lambda_k,
+                    std::array<ExtField, 3>& evals_out);
+    void fold_round(ExtField gamma_r);
+    std::array<ExtField, 4> fetch_endpoints();
+
+private:
+    struct Impl;
+    Impl* impl_ = nullptr;
+};
 
 }  // namespace cuda
 #endif

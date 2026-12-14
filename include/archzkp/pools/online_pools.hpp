@@ -503,6 +503,17 @@ void cuda_auth_fold_ext_b(std::span<const ExtField> src_ab,
                           std::span<const ExtField> eq_b,
                           std::span<ExtField> out_a);
 
+// Query currently available GPU VRAM bytes (returns 0 if CUDA query fails).
+size_t cuda_pools_free_vram_bytes() noexcept;
+
+// Stream-fold 3D int64 tensor Acc[A, B, C] over axis 2 with eq_c[C] -> out[A, B].
+void cuda_auth_fold_i64_c(std::span<const int64_t> src_abc,
+                          uint32_t A,
+                          uint32_t B,
+                          uint32_t C,
+                          std::span<const ExtField> eq_c,
+                          std::span<ExtField> out_ab);
+
 // GPU fused SatRoundShift12 witness limb generator (chunked, exact int64 arithmetic).
 void cuda_sat_round_shift12_witness(std::span<const int64_t> acc_signed,
                                     std::span<Fp> y_lo_out,
@@ -512,6 +523,147 @@ void cuda_sat_round_shift12_witness(std::span<const int64_t> acc_signed,
                                     std::span<Fp> d0_out,
                                     std::span<Fp> d1_out,
                                     std::span<Fp> d2_out);
+
+// GPU fused Acc_lin -> Fp + SatRoundShift12 witness limb generator (returns false if insufficient VRAM).
+bool cuda_lin_srs12_and_fp_witness(std::span<const int64_t> acc_signed,
+                                   std::span<Fp> acc_fp_out,
+                                   std::span<Fp> y_lo_out,
+                                   std::span<Fp> y_hi_out,
+                                   std::span<Fp> r_out,
+                                   std::span<Fp> s_out,
+                                   std::span<Fp> d0_out,
+                                   std::span<Fp> d1_out,
+                                   std::span<Fp> d2_out);
+
+// GPU ClampInt24 witness limb generator (returns false if insufficient VRAM).
+bool cuda_clamp_int24_witness(std::span<const int64_t> z_signed,
+                              std::span<Fp> y_lo_out,
+                              std::span<Fp> y_hi_out,
+                              std::span<Fp> s_out,
+                              std::span<Fp> d0_out,
+                              std::span<Fp> d1_out);
+
+// GPU primary integer-to-Fp streaming conversions (return false if insufficient VRAM).
+bool cuda_convert_i32_to_fp(std::span<const int32_t> src, std::span<Fp> dst);
+bool cuda_convert_i64_to_fp(std::span<const int64_t> src, std::span<Fp> dst);
+bool cuda_convert_u32_to_fp(std::span<const uint32_t> src, std::span<Fp> dst);
+bool cuda_convert_u64_to_fp(std::span<const uint64_t> src, std::span<Fp> dst);
+
+// GPU Step 3A RMSNorm 3D (B_norm, T, D) fused witness limb generator.
+struct NormSlot3OutSpans {
+    std::span<Fp> nm_ylo, nm_yhi, nm_r, nm_s, nm_d0, nm_d1, nm_d2;
+    std::span<Fp> yn_ylo, yn_yhi, yn_r, yn_s, yn_d0, yn_d1;
+};
+bool cuda_norm_slot3_witness(uint32_t B_norm,
+                             uint32_t T,
+                             uint32_t D,
+                             std::span<const int32_t> u_eff,
+                             std::span<const uint64_t> r_slot,
+                             std::span<const int32_t> n_mid,
+                             std::span<const int32_t> gamma,
+                             const NormSlot3OutSpans& out);
+
+// GPU Step 3B RoPE witness limb generators.
+bool cuda_rope_y_split_witness(std::span<const int32_t> y_rope,
+                               std::span<Fp> yr_lo,
+                               std::span<Fp> yr_hi);
+
+struct RopeHalfOutSpans {
+    std::span<Fp> qrot_lo, qrot_hi, phi, lo;
+    std::span<Fp> cr_lo, cr_hi, sr_lo, sr_hi;
+    std::span<Fp> r_crot, r_srot;
+    std::span<Fp> ye_s, ye_d0, ye_d1, r_ye;
+    std::span<Fp> yo_s, yo_d0, yo_d1, r_yo;
+    std::span<Fp> cos_idx, cos_val, sin_idx, sin_val;
+};
+bool cuda_rope_half_witness(uint32_t B_rope,
+                            uint32_t T,
+                            uint32_t D,
+                            std::span<const int32_t> u_rope,
+                            std::span<const uint32_t> rope_amp,
+                            std::span<const uint32_t> q_rot,
+                            std::span<const uint32_t> phi_rot,
+                            std::span<const uint32_t> lo_rot,
+                            std::span<const int32_t> c_raw,
+                            std::span<const int32_t> s_raw,
+                            std::span<const int32_t> c_rot,
+                            std::span<const int32_t> s_rot,
+                            const RopeHalfOutSpans& out);
+
+// GPU Step 3C SwiGLU fused witness limb generator.
+struct SwigluOutSpans {
+    std::span<Fp> u_gate_fp, v_up_fp;
+    std::span<Fp> x_lo, x_hi, s_neg, s_pos, sd0, sd1;
+    std::span<Fp> f_idx, f_val;
+    std::span<Fp> y_lo, y_hi, r_p, y_s, d0, d1, d2;
+};
+bool cuda_swiglu_witness(std::span<const int32_t> u_gate,
+                         std::span<const int32_t> v_up,
+                         std::span<const int32_t> s_silu,
+                         std::span<const int32_t> t_fn_silu,
+                         const SwigluOutSpans& out);
+
+// GPU Step 4 AttentionPool 3D (B_attn, T, D) witness limb generator.
+struct AttnFeat3OutSpans {
+    std::span<Fp> qh_ylo, qh_yhi, qh_r, qh_s, qh_d0, qh_d1;
+    std::span<Fp> oa_ylo, oa_yhi;
+    std::span<Fp> ra0, ra1, ra2, rg0, rg1, rg2;
+};
+bool cuda_attn_feat3_witness(uint32_t B_attn,
+                             uint32_t T,
+                             uint32_t D,
+                             std::span<const int32_t> q_attn,
+                             std::span<const uint32_t> q_scale,
+                             std::span<const int32_t> o_attn,
+                             std::span<const uint64_t> rem_attn,
+                             std::span<const int64_t> z_attn,
+                             const AttnFeat3OutSpans& out);
+
+// GPU Step 4 AttentionPool causal lower-triangular (B_attn, T/2, T) folding witness generator.
+struct AttnTriInSpans {
+    std::span<const uint32_t> m_win, d_in, d_out, b_big, u_idx, raw_exp, e_attn;
+    std::span<const int64_t> s_qk, u_diff, r_qk, d_big;
+};
+struct AttnTriOutSpans {
+    std::span<Fp> m_win, s_qk, u_diff, b_big, e_tri;
+    std::span<Fp> din0, din1, dout0, dout1;
+    std::span<Fp> sqk0, sqk1, sqk2, r_qk;
+    std::span<Fp> u_idx, exp_idx, exp_val;
+    std::span<Fp> db0, db1, db2;
+};
+bool cuda_attn_tri_fold_witness(uint32_t B_attn,
+                                uint32_t T,
+                                const AttnTriInSpans& in,
+                                const AttnTriOutSpans& out);
+
+// GPU Step 4 AttentionPool upper-half diagonal (B_attn, T/2) witness generator.
+struct AttnDiagOutSpans {
+    std::span<Fp> sqk_d, bbig_d, e_diag;
+    std::span<Fp> sqkd0, sqkd1, sqkd2, r_qkd;
+    std::span<Fp> uidx_d, expd_idx, expd_val;
+    std::span<Fp> dbd0, dbd1, dbd2;
+};
+bool cuda_attn_diag_witness(uint32_t B_attn,
+                            uint32_t T,
+                            std::span<const int64_t> s_qk,
+                            std::span<const uint32_t> b_big,
+                            std::span<const uint32_t> e_attn,
+                            std::span<const int64_t> r_qk,
+                            std::span<const uint32_t> u_idx,
+                            std::span<const uint32_t> raw_exp,
+                            std::span<const int64_t> d_big,
+                            const AttnDiagOutSpans& out);
+
+// GPU Step 4 AttentionPool per-row peak routing + m_attn_peak multiplicity accumulator.
+bool cuda_attn_peak_route_witness(uint32_t B_attn,
+                                  uint32_t T,
+                                  std::span<const uint32_t> j_peak,
+                                  std::span<Fp> bpk_tri,
+                                  std::span<Fp> apk,
+                                  std::span<Fp> bpk,
+                                  std::span<Fp> dpk0,
+                                  std::span<Fp> dpk1,
+                                  std::span<Fp> m_attn_peak);
 
 // GPU range/LUT histogram accumulator into uint64_t counts[num_bins].
 void cuda_accumulate_histogram_fp(std::span<const Fp> values,

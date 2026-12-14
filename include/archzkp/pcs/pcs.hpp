@@ -279,13 +279,14 @@ public:
     ExtField eval_table_mle(uint32_t table_id, std::span<const ExtField> point) const;
 
     // Compute codeword column values at arbitrary col_indices (uses cached codeword if retained,
-    // otherwise evaluates each row polynomial via Horner at ntt_domain_point(n_code, col_idx)).
+    // otherwise streams GPU batched polynomial evaluation or OpenMP CPU Horner fallback).
     void open_columns(std::span<const uint64_t> col_indices,
                       uint32_t requested_cap_depth,
                       CapMerkleOpening& merkle_out,
                       std::vector<Fp>& fp_cols_out,
                       std::vector<ExtField>& ext_cols_out,
-                      std::vector<ExtField>& periodic_mask_out) const;
+                      std::vector<ExtField>& periodic_mask_out,
+                      int prefer_cuda_override = -1) const;
 
     // Compute row-weighted combination u = w_row^T * A (length k_msg).
     std::vector<ExtField> combine_rows(std::span<const ExtField> w_row, bool prefer_cuda = true) const;
@@ -294,6 +295,7 @@ private:
     JointMatrixLayout layout_{};
     Seed256 prf_seed_{};
     Digest256 root_{};
+    bool prefer_cuda_ = true;
 
     std::vector<Fp> data_fp_;                 // m_rows * k_data if !is_ext (always populated)
     std::vector<ExtField> data_ext_;          // m_rows * k_data if is_ext (always populated)
@@ -664,6 +666,106 @@ void cuda_combine_rows_ext(std::span<const ExtField> coeffs_row_major,
                            size_t k_msg,
                            std::span<const ExtField> w_row,
                            std::span<ExtField> out_row);
+
+// GPU keyed BLAKE2b PRF generators (bit-exact with PrfDeriver & derive_ext_row_blinder).
+void cuda_fill_column_salts(const Seed256& prf_seed,
+                            uint32_t tree_id,
+                            uint64_t col_start,
+                            std::span<Salt128> salts_out);
+
+void cuda_fill_fp_blinders(const Seed256& prf_seed,
+                           uint32_t tree_id,
+                           uint64_t row_start,
+                           uint64_t num_rows,
+                           uint64_t b_tail,
+                           uint64_t dst_row_stride,
+                           std::span<Fp> out_blinders_strided);
+
+void cuda_fill_ext_blinders(const Seed256& prf_seed,
+                            uint32_t tree_id,
+                            uint64_t row_start,
+                            uint64_t num_rows,
+                            uint64_t b_tail,
+                            uint64_t dst_row_stride,
+                            std::span<ExtField> out_blinders_strided);
+
+void cuda_fill_ext_stream_blinders(const Seed256& prf_seed,
+                                   uint32_t stream_id,
+                                   uint64_t idx_start,
+                                   std::span<ExtField> out);
+
+// Streaming GPU column opening at q evaluation points eval_xs[0..q-1] with on-GPU PRF blinders
+// (<= 512 MiB VRAM regardless of matrix height; bit-exact with Horner evaluation).
+void cuda_open_columns_fp(const Seed256& prf_seed,
+                          uint32_t tree_id,
+                          std::span<const Fp> data_fp_row_major,
+                          uint64_t m_rows,
+                          uint64_t k_data,
+                          uint64_t b_tail,
+                          std::span<const Fp> eval_xs,
+                          std::span<Fp> fp_cols_out);
+
+void cuda_open_columns_ext(const Seed256& prf_seed,
+                           uint32_t tree_id,
+                           std::span<const ExtField> data_ext_row_major,
+                           uint64_t m_rows,
+                           uint64_t k_data,
+                           uint64_t b_tail,
+                           std::span<const Fp> eval_xs,
+                           std::span<ExtField> ext_cols_out);
+
+// Streaming GPU combine_rows uploading only [0..k_data) and generating/accumulating [k_data..k_data+b_tail) on GPU.
+void cuda_combine_rows_with_blinders_fp(const Seed256& prf_seed,
+                                        uint32_t tree_id,
+                                        std::span<const Fp> data_fp_row_major,
+                                        uint64_t m_rows,
+                                        uint64_t k_data,
+                                        uint64_t b_tail,
+                                        uint64_t k_msg,
+                                        std::span<const ExtField> w_row,
+                                        std::span<ExtField> out_row);
+
+void cuda_combine_rows_with_blinders_ext(const Seed256& prf_seed,
+                                         uint32_t tree_id,
+                                         std::span<const ExtField> data_ext_row_major,
+                                         uint64_t m_rows,
+                                         uint64_t k_data,
+                                         uint64_t b_tail,
+                                         uint64_t k_msg,
+                                         std::span<const ExtField> w_row,
+                                         std::span<ExtField> out_row);
+
+// Multi-query batched GPU streaming matrix-vector row projections:
+//   out_dots[r] = sum_{c=0}^{q_col.size()-1} q_col[c] * data[r * row_stride + col_offset + c].
+struct RowDotQuery {
+    size_t col_offset = 0;
+    std::span<const ExtField> q_col;
+    std::span<ExtField> out_dots;
+};
+
+void cuda_matrix_row_dots_fp(std::span<const Fp> data_row_major,
+                             size_t m_rows,
+                             size_t row_stride,
+                             size_t col_offset,
+                             std::span<const ExtField> q_col,
+                             std::span<ExtField> out_dots);
+
+void cuda_matrix_row_dots_ext(std::span<const ExtField> data_row_major,
+                              size_t m_rows,
+                              size_t row_stride,
+                              size_t col_offset,
+                              std::span<const ExtField> q_col,
+                              std::span<ExtField> out_dots);
+
+void cuda_matrix_row_dots_batch_fp(std::span<const Fp> data_row_major,
+                                   size_t m_rows,
+                                   size_t row_stride,
+                                   std::span<const RowDotQuery> queries);
+
+void cuda_matrix_row_dots_batch_ext(std::span<const ExtField> data_row_major,
+                                    size_t m_rows,
+                                    size_t row_stride,
+                                    std::span<const RowDotQuery> queries);
 
 // Row-chunked & column-striped streaming Master Tree BLAKE2b-256 leaf hasher (< 2 GiB GPU VRAM even at n_code = 2^31).
 class CudaMasterLeafHasher {

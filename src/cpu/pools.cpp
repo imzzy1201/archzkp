@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <limits>
 #include <numeric>
@@ -9,6 +10,10 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 #if defined(_OPENMP)
 #include <omp.h>
@@ -105,6 +110,18 @@ inline constexpr uint64_t kShift24 = 1ULL << 24;
 inline constexpr uint64_t kShift32 = 1ULL << 32;
 inline constexpr uint64_t kShift47 = 1ULL << 47;
 
+template <typename VecT>
+inline void release_vec(VecT& v) noexcept {
+    VecT empty;
+    v.swap(empty);
+}
+
+inline void trim_host_heap() noexcept {
+#if defined(__GLIBC__)
+    (void)malloc_trim(0);
+#endif
+}
+
 template <size_t N>
 inline ExtField horner_batch_ext(const std::array<ExtField, N>& rels, ExtField eta) noexcept {
     ExtField acc = rels[N - 1];
@@ -131,9 +148,13 @@ inline std::vector<ExtField> build_eq_table_local(std::span<const ExtField> pt) 
         const ExtField om = one - r;
         const size_t half = eq.size();
         std::vector<ExtField> next(half * 2ULL);
-        for (size_t i = 0; i < half; ++i) {
-            next[i] = eq[i] * om;
-            next[i + half] = eq[i] * r;
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (half >= 16384)
+#endif
+        for (int64_t i = 0; i < static_cast<int64_t>(half); ++i) {
+            const size_t ui = static_cast<size_t>(i);
+            next[ui] = eq[ui] * om;
+            next[ui + half] = eq[ui] * r;
         }
         eq = std::move(next);
     }
@@ -221,13 +242,13 @@ inline uint64_t choose_tree3_k_data(uint64_t total_elems) noexcept {
     return k;
 }
 
-// Extract a slice [offset .. offset + len) directly from a committed Fp JointMasterTree
-// without copying the whole packed table (reads compact data_fp_ of shape m_rows x k_data,
-// which is always populated even for 1B/8B streaming trees where coeffs_fp_ is omitted).
-std::vector<Fp> extract_t1_slice_fp(const JointMasterTree& t1,
-                                    uint32_t table_id,
-                                    uint64_t offset,
-                                    uint64_t len) {
+// Return a direct zero-copy pointer to contiguous slice [offset .. offset + len) inside
+// a committed Fp JointMasterTree's row-major data_fp_ buffer (valid since tables with
+// num_elems > k_data start at col_start == 0 and occupy contiguous rows of width k_data).
+const Fp* t1_slice_ptr_fp(const JointMasterTree& t1,
+                          uint32_t table_id,
+                          uint64_t offset,
+                          uint64_t len) {
     const auto& lay = t1.layout();
     ARCHZKP_CHECK(!lay.is_ext && table_id < lay.tables.size());
     const auto& ent = lay.tables[table_id];
@@ -235,40 +256,88 @@ std::vector<Fp> extract_t1_slice_fp(const JointMasterTree& t1,
 
     const auto data = t1.data_fp();
     ARCHZKP_CHECK(lay.m_rows > 0 && data.size() == static_cast<size_t>(lay.m_rows * lay.k_data));
-    const uint64_t stride = lay.k_data;
-
-    std::vector<Fp> out(static_cast<size_t>(len));
-    if (ent.num_elems <= lay.k_data) {
-        const size_t base = static_cast<size_t>(ent.row_start * stride + ent.col_start + offset);
-        std::memcpy(out.data(), data.data() + base, static_cast<size_t>(len) * sizeof(Fp));
-    } else {
-        uint64_t done = 0ULL;
-        while (done < len) {
-            const uint64_t pos = offset + done;
-            const uint64_t r_off = pos / lay.k_data;
-            const uint64_t c_off = pos % lay.k_data;
-            const uint64_t take = std::min(len - done, lay.k_data - c_off);
-            const size_t src = static_cast<size_t>((ent.row_start + r_off) * stride + c_off);
-            std::memcpy(out.data() + done, data.data() + src, static_cast<size_t>(take) * sizeof(Fp));
-            done += take;
-        }
-    }
-    return out;
+    const uint64_t col_base = (ent.num_elems <= lay.k_data) ? ent.col_start : 0ULL;
+    const size_t base = static_cast<size_t>(ent.row_start * lay.k_data + col_base + offset);
+    ARCHZKP_CHECK(base + static_cast<size_t>(len) <= data.size());
+    return data.data() + base;
 }
 
-std::vector<ExtField> extract_t1_slice_ext(const JointMasterTree& t1,
-                                           uint32_t table_id,
-                                           uint64_t offset,
-                                           uint64_t len) {
-    const auto fp_v = extract_t1_slice_fp(t1, table_id, offset, len);
-    std::vector<ExtField> out(fp_v.size());
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (fp_v.size() >= 16384)
-#endif
-    for (int64_t i = 0; i < static_cast<int64_t>(fp_v.size()); ++i) {
-        out[static_cast<size_t>(i)] = ExtField(fp_v[static_cast<size_t>(i)]);
+const ExtField* t2_table_ptr_ext(const JointMasterTree& t2, uint32_t table_id) {
+    const auto& lay = t2.layout();
+    ARCHZKP_CHECK(lay.is_ext && table_id < lay.tables.size());
+    const auto& ent = lay.tables[table_id];
+    const auto data = t2.data_ext();
+    ARCHZKP_CHECK(lay.m_rows > 0 && data.size() == static_cast<size_t>(lay.m_rows * lay.k_data));
+    const uint64_t col_base = (ent.num_elems <= lay.k_data) ? ent.col_start : 0ULL;
+    const size_t base = static_cast<size_t>(ent.row_start * lay.k_data + col_base);
+    ARCHZKP_CHECK(base + static_cast<size_t>(ent.num_elems) <= data.size());
+    return data.data() + base;
+}
+
+// Helper: emit SatRoundShift12 relations r[3], r[2], r[1], r[0] in reverse order into a
+// GpuPolyBuilder Horner accumulator (matching horner_batch_ext(rels, eta)).
+// Uses tmp[0] for y and tmp[1] for d; leaves tmp[2], tmp[3] untouched. Max stack depth <= 6.
+template <typename PushAccFn>
+void emit_srs12_gpu_prog_rev(GpuPolyBuilder& b,
+                             bool& has_acc,
+                             ExtField eta,
+                             PushAccFn&& push_acc,
+                             uint32_t i_ylo,
+                             uint32_t i_yhi,
+                             uint32_t i_r,
+                             uint32_t i_s,
+                             uint32_t i_d0,
+                             uint32_t i_d1,
+                             int32_t i_d2) {
+    const Fp fp_2 = Fp::from_raw_unchecked(2ULL);
+    const Fp fp_16 = Fp::from_raw_unchecked(kShift16);
+    const Fp fp_23 = Fp::from_raw_unchecked(kShift23);
+    const Fp fp_23m1 = Fp::from_raw_unchecked(kShift23 - 1ULL);
+    const Fp fp_32 = Fp::from_raw_unchecked(kShift32);
+    const Fp fp_2048 = Fp::from_raw_unchecked(2048ULL);
+    const Fp fp_4096 = Fp::from_raw_unchecked(4096ULL);
+
+    // tmp[0] = y = y_lo + 2^16 * y_hi - 2^23
+    b.load_priv(i_ylo).load_priv(i_yhi).scale_fp(fp_16).add().add_fp(-fp_23).store_tmp(0U);
+    // tmp[1] = d = d0 + 2^16 * d1 (+ 2^32 * d2)
+    b.load_priv(i_d0).load_priv(i_d1).scale_fp(fp_16).add();
+    if (i_d2 >= 0) {
+        b.load_priv(static_cast<uint32_t>(i_d2)).scale_fp(fp_32).add();
     }
-    return out;
+    b.store_tmp(1U);
+
+    // r[3] = s * d * (y + 2^23)
+    b.load_priv(i_s).load_tmp(1U).mul().load_tmp(0U).add_fp(fp_23).mul();
+    if (has_acc) {
+        b.horner_step(eta);
+    } else {
+        has_acc = true;
+    }
+
+    // r[2] = (1 - s) * d * (2^23 - 1 - y)
+    b.load_priv(i_s).one_minus().load_tmp(1U).mul().const_fp(fp_23m1).load_tmp(0U).sub().mul();
+    b.horner_step(eta);
+
+    // r[1] = acc_in + 2048 - (4096 * (y + (1 - 2*s)*d) + r)
+    push_acc(b);
+    b.add_fp(fp_2048);
+    b.load_tmp(0U)
+        .const_fp(Fp::one())
+        .load_priv(i_s)
+        .scale_fp(fp_2)
+        .sub()
+        .load_tmp(1U)
+        .mul()
+        .add()
+        .scale_fp(fp_4096)
+        .load_priv(i_r)
+        .add()
+        .sub();
+    b.horner_step(eta);
+
+    // r[0] = s * (1 - s)
+    b.load_priv(i_s).dup().one_minus().mul();
+    b.horner_step(eta);
 }
 
 inline PcsColRef mk_ref(std::string lbl,
@@ -313,7 +382,8 @@ std::vector<ExtField> fold_w_packed_1axis(const StaticModelBundle& model,
     std::vector<ExtField> out(static_cast<size_t>(R) * D, ExtField::zero());
 
 #if defined(ARCHZKP_CUDA_ENABLED)
-    if (prefer_cuda && static_cast<uint64_t>(R) * D >= 4096ULL && is_cuda_available()) {
+    if (prefer_cuda && static_cast<uint64_t>(R) * D >= 4096ULL && is_cuda_available() &&
+        cuda::cuda_pools_free_vram_bytes() >= 64ULL * 1024ULL * 1024ULL) {
         cuda::cuda_auth_fold_w_packed_1axis(model.W_packed, R, D, eq_c, out);
         return out;
     }
@@ -353,7 +423,8 @@ std::vector<ExtField> fold_w_packed_2axis(const StaticModelBundle& model,
     std::vector<ExtField> out(R, ExtField::zero());
 
 #if defined(ARCHZKP_CUDA_ENABLED)
-    if (prefer_cuda && static_cast<uint64_t>(R) * D >= 4096ULL && is_cuda_available()) {
+    if (prefer_cuda && static_cast<uint64_t>(R) * D >= 4096ULL && is_cuda_available() &&
+        cuda::cuda_pools_free_vram_bytes() >= 64ULL * 1024ULL * 1024ULL) {
         cuda::cuda_auth_fold_w_packed_2axis(model.W_packed, R, D, eq_k, eq_c, out);
         return out;
     }
@@ -394,7 +465,8 @@ std::vector<ExtField> fold_i32_bc(std::span<const int32_t> src,
     std::vector<ExtField> out(A, ExtField::zero());
 
 #if defined(ARCHZKP_CUDA_ENABLED)
-    if (prefer_cuda && src.size() >= 16384ULL && is_cuda_available()) {
+    if (prefer_cuda && src.size() >= 16384ULL && is_cuda_available() &&
+        cuda::cuda_pools_free_vram_bytes() >= 64ULL * 1024ULL * 1024ULL) {
         cuda::cuda_auth_fold_i32_bc(src, A, B, C, eq_b, eq_c, out);
         return out;
     }
@@ -433,7 +505,8 @@ std::vector<ExtField> fold_i64_bc(std::span<const int64_t> src,
     std::vector<ExtField> out(A, ExtField::zero());
 
 #if defined(ARCHZKP_CUDA_ENABLED)
-    if (prefer_cuda && src.size() >= 16384ULL && is_cuda_available()) {
+    if (prefer_cuda && src.size() >= 16384ULL && is_cuda_available() &&
+        cuda::cuda_pools_free_vram_bytes() >= 64ULL * 1024ULL * 1024ULL) {
         cuda::cuda_auth_fold_i64_bc(src, A, B, C, eq_b, eq_c, out);
         return out;
     }
@@ -471,7 +544,8 @@ std::vector<ExtField> fold_i32_b(std::span<const int32_t> src,
     std::vector<ExtField> out(static_cast<size_t>(A) * C, ExtField::zero());
 
 #if defined(ARCHZKP_CUDA_ENABLED)
-    if (prefer_cuda && src.size() >= 16384ULL && is_cuda_available()) {
+    if (prefer_cuda && src.size() >= 16384ULL && is_cuda_available() &&
+        cuda::cuda_pools_free_vram_bytes() >= 64ULL * 1024ULL * 1024ULL) {
         cuda::cuda_auth_fold_i32_b(src, A, B, C, eq_b, out);
         return out;
     }
@@ -507,7 +581,8 @@ std::vector<ExtField> fold_i32_c(std::span<const int32_t> src,
     std::vector<ExtField> out(static_cast<size_t>(A) * B, ExtField::zero());
 
 #if defined(ARCHZKP_CUDA_ENABLED)
-    if (prefer_cuda && src.size() >= 16384ULL && is_cuda_available()) {
+    if (prefer_cuda && src.size() >= 16384ULL && is_cuda_available() &&
+        cuda::cuda_pools_free_vram_bytes() >= 64ULL * 1024ULL * 1024ULL) {
         cuda::cuda_auth_fold_i32_c(src, A, B, C, eq_c, out);
         return out;
     }
@@ -534,9 +609,19 @@ std::vector<ExtField> fold_i64_c(std::span<const int64_t> src,
                                  uint32_t A,
                                  uint32_t B,
                                  uint32_t C,
-                                 std::span<const ExtField> eq_c) {
+                                 std::span<const ExtField> eq_c,
+                                 bool prefer_cuda) {
     ARCHZKP_CHECK(src.size() == static_cast<size_t>(A) * B * C);
     std::vector<ExtField> out(static_cast<size_t>(A) * B, ExtField::zero());
+#if defined(ARCHZKP_CUDA_ENABLED)
+    if (prefer_cuda && src.size() >= 16384ULL && is_cuda_available() &&
+        cuda::cuda_pools_free_vram_bytes() >= 64ULL * 1024ULL * 1024ULL) {
+        cuda::cuda_auth_fold_i64_c(src, A, B, C, eq_c, out);
+        return out;
+    }
+#else
+    (void)prefer_cuda;
+#endif
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) if (static_cast<size_t>(A) * B >= 128ULL)
 #endif
@@ -581,7 +666,8 @@ std::vector<ExtField> fold_ext_b(std::span<const ExtField> src,
     std::vector<ExtField> out(A, ExtField::zero());
 
 #if defined(ARCHZKP_CUDA_ENABLED)
-    if (prefer_cuda && src.size() >= 16384ULL && is_cuda_available()) {
+    if (prefer_cuda && src.size() >= 16384ULL && is_cuda_available() &&
+        cuda::cuda_pools_free_vram_bytes() >= 64ULL * 1024ULL * 1024ULL) {
         cuda::cuda_auth_fold_ext_b(src, A, B, eq_b, out);
         return out;
     }
@@ -673,12 +759,48 @@ void accumulate_hist_fp(std::span<const Fp> values,
                         bool prefer_cuda) {
     ARCHZKP_CHECK(counts.size() == num_bins);
 #if defined(ARCHZKP_CUDA_ENABLED)
-    if (prefer_cuda && values.size() >= 65536ULL && is_cuda_available()) {
+    if (prefer_cuda && values.size() >= 65536ULL && is_cuda_available() &&
+        cuda::cuda_pools_free_vram_bytes() >= 64ULL * 1024ULL * 1024ULL) {
         cuda::cuda_accumulate_histogram_fp(values, num_bins, counts);
         return;
     }
 #else
     (void)prefer_cuda;
+#endif
+    const size_t n = values.size();
+#if defined(_OPENMP)
+    if (n >= 65536ULL) {
+        std::atomic<int> oob{0};
+        const int max_t = omp_get_max_threads();
+        const int n_threads = (num_bins > 65536U) ? std::min(max_t, 16) : max_t;
+#pragma omp parallel num_threads(n_threads)
+        {
+            std::vector<uint64_t> local(num_bins, 0ULL);
+            int local_oob = 0;
+#pragma omp for schedule(static) nowait
+            for (int64_t i = 0; i < static_cast<int64_t>(n); ++i) {
+                const uint64_t v = values[static_cast<size_t>(i)].v;
+                if (v >= num_bins) {
+                    local_oob = 1;
+                } else {
+                    local[static_cast<size_t>(v)] += 1ULL;
+                }
+            }
+            if (local_oob != 0) {
+                oob.store(1, std::memory_order_relaxed);
+            }
+#pragma omp critical
+            {
+                for (uint32_t b = 0U; b < num_bins; ++b) {
+                    counts[b] += local[b];
+                }
+            }
+        }
+        if (oob.load(std::memory_order_relaxed) != 0) {
+            throw std::runtime_error("Range/LUT witness value exceeds table domain in accumulate_hist_fp");
+        }
+        return;
+    }
 #endif
     for (const Fp& x : values) {
         if (x.v >= num_bins) {
@@ -1258,11 +1380,30 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
         out.r_tok_fp[t] = Fp::from_raw_unchecked(bus.r_tok[t]);
     }
 
-    // Allocate flat table storage for Tree 1
+    // Allocate flat table storage for Tree 1 in parallel (largest tables first to overlap page faults)
     std::vector<std::vector<Fp>> tables(plan.t1_total_tables);
-    for (uint32_t id = 0; id < plan.t1_total_tables; ++id) {
-        tables[id].assign(static_cast<size_t>(plan.tree1_layout.tables[id].num_elems), Fp::zero());
+    {
+        std::vector<uint32_t> alloc_order(plan.t1_total_tables);
+        std::iota(alloc_order.begin(), alloc_order.end(), 0U);
+        std::sort(alloc_order.begin(), alloc_order.end(), [&](uint32_t a, uint32_t b) {
+            return plan.tree1_layout.tables[a].num_elems > plan.tree1_layout.tables[b].num_elems;
+        });
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(dynamic, 1) if (plan.t1_total_tables >= 4U)
+#endif
+        for (int64_t idx = 0; idx < static_cast<int64_t>(plan.t1_total_tables); ++idx) {
+            const uint32_t id = alloc_order[static_cast<size_t>(idx)];
+            tables[id].assign(static_cast<size_t>(plan.tree1_layout.tables[id].num_elems), Fp::zero());
+        }
     }
+
+    const bool use_cuda =
+#if defined(ARCHZKP_CUDA_ENABLED)
+        prefer_cuda && is_cuda_available();
+#else
+        false;
+#endif
+    (void)use_cuda;
 
     auto u16_ptr = [&](U16SliceId sid) -> Fp* {
         const auto& pl = plan.u16_plan.slice(sid);
@@ -1285,8 +1426,13 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
         return tables[plan.t1_fn_val_base + pl.chunk_idx].data() + pl.offset;
     };
 
-    auto copy_i32_to_fp = [](const std::vector<int32_t>& src, std::vector<Fp>& dst) {
+    auto copy_i32_to_fp = [&](const std::vector<int32_t>& src, std::vector<Fp>& dst) {
         ARCHZKP_CHECK(src.size() == dst.size());
+#if defined(ARCHZKP_CUDA_ENABLED)
+        if (use_cuda && src.size() >= (1ULL << 20) && cuda::cuda_convert_i32_to_fp(src, dst)) {
+            return;
+        }
+#endif
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) if (src.size() >= 16384)
 #endif
@@ -1294,8 +1440,13 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
             dst[static_cast<size_t>(i)] = Fp::from_signed(src[static_cast<size_t>(i)]);
         }
     };
-    auto copy_i64_to_fp = [](const std::vector<int64_t>& src, std::vector<Fp>& dst) {
+    auto copy_i64_to_fp = [&](const std::vector<int64_t>& src, std::vector<Fp>& dst) {
         ARCHZKP_CHECK(src.size() == dst.size());
+#if defined(ARCHZKP_CUDA_ENABLED)
+        if (use_cuda && src.size() >= (1ULL << 20) && cuda::cuda_convert_i64_to_fp(src, dst)) {
+            return;
+        }
+#endif
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) if (src.size() >= 16384)
 #endif
@@ -1303,8 +1454,13 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
             dst[static_cast<size_t>(i)] = Fp::from_signed(src[static_cast<size_t>(i)]);
         }
     };
-    auto copy_u32_to_fp = [](const std::vector<uint32_t>& src, std::vector<Fp>& dst) {
+    auto copy_u32_to_fp = [&](const std::vector<uint32_t>& src, std::vector<Fp>& dst) {
         ARCHZKP_CHECK(src.size() == dst.size());
+#if defined(ARCHZKP_CUDA_ENABLED)
+        if (use_cuda && src.size() >= (1ULL << 20) && cuda::cuda_convert_u32_to_fp(src, dst)) {
+            return;
+        }
+#endif
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) if (src.size() >= 16384)
 #endif
@@ -1312,8 +1468,13 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
             dst[static_cast<size_t>(i)] = Fp::from_raw_unchecked(src[static_cast<size_t>(i)]);
         }
     };
-    auto copy_u64_to_fp = [](const std::vector<uint64_t>& src, std::vector<Fp>& dst) {
+    auto copy_u64_to_fp = [&](const std::vector<uint64_t>& src, std::vector<Fp>& dst) {
         ARCHZKP_CHECK(src.size() == dst.size());
+#if defined(ARCHZKP_CUDA_ENABLED)
+        if (use_cuda && src.size() >= (1ULL << 20) && cuda::cuda_convert_u64_to_fp(src, dst)) {
+            return;
+        }
+#endif
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) if (src.size() >= 16384)
 #endif
@@ -1330,29 +1491,37 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
     out.z_logit_k_i32.assign(static_cast<size_t>(K_pad) * V_pad, 0);
     Fp* dg_l0_p = u16_ptr(U16_GREEDY_DG_L0);
     Fp* dg_l1_p = u8_ptr(U8_GREEDY_DG_L1);
-    for (uint32_t k = 0; k < R_len; ++k) {
-        const uint32_t t_pos = P_len - 1U + k;
-        const int32_t zs = bus.z_star[t_pos];
-        tables[T1_Z_STAR_K][k] = Fp::from_signed(zs);
-        const int32_t* z_src = bus.Z_logit.data() + static_cast<size_t>(t_pos) * V_pad;
-        int32_t* z_dst_i32 = out.z_logit_k_i32.data() + static_cast<size_t>(k) * V_pad;
-        std::memcpy(z_dst_i32, z_src, static_cast<size_t>(V_pad) * sizeof(int32_t));
-        const int64_t* dg_src = bus.delta_greedy.data() + static_cast<size_t>(t_pos) * V_pad;
-        Fp* z_dst_fp = tables[T1_Z_LOGIT_K].data() + static_cast<size_t>(k) * V_pad;
-        Fp* l0_row = dg_l0_p + static_cast<size_t>(k) * V_pad;
-        Fp* l1_row = dg_l1_p + static_cast<size_t>(k) * V_pad;
-        for (uint32_t v = 0; v < V_pad; ++v) {
-            z_dst_fp[v] = Fp::from_signed(z_src[v]);
-            const int64_t dg = dg_src[v];
-            ARCHZKP_CHECK(dg >= 0LL && dg < (1LL << 24));
-            const uint64_t udg = static_cast<uint64_t>(dg);
-            l0_row[v] = Fp::from_raw_unchecked(udg & 0xFFFFULL);
-            l1_row[v] = Fp::from_raw_unchecked((udg >> 16) & 0xFFULL);
+    {
+        for (uint32_t k = 0; k < R_len; ++k) {
+            const uint32_t t_pos = P_len - 1U + k;
+            tables[T1_Z_STAR_K][k] = Fp::from_signed(bus.z_star[t_pos]);
         }
+        const size_t rv_tot = static_cast<size_t>(R_len) * V_pad;
+        std::atomic<int> greedy_err{0};
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (rv_tot >= 16384ULL)
+#endif
+        for (int64_t idx = 0; idx < static_cast<int64_t>(rv_tot); ++idx) {
+            const size_t uidx = static_cast<size_t>(idx);
+            const uint32_t k = static_cast<uint32_t>(uidx / V_pad);
+            const uint32_t v = static_cast<uint32_t>(uidx - static_cast<size_t>(k) * V_pad);
+            const size_t src_pos = static_cast<size_t>(P_len - 1U + k) * V_pad + v;
+            const int32_t zv = bus.Z_logit[src_pos];
+            out.z_logit_k_i32[uidx] = zv;
+            tables[T1_Z_LOGIT_K][uidx] = Fp::from_signed(zv);
+            const int64_t dg = bus.delta_greedy[src_pos];
+            if (dg < 0LL || dg >= (1LL << 24)) {
+                greedy_err.store(1, std::memory_order_relaxed);
+            } else {
+                const uint64_t udg = static_cast<uint64_t>(dg);
+                dg_l0_p[uidx] = Fp::from_raw_unchecked(udg & 0xFFFFULL);
+                dg_l1_p[uidx] = Fp::from_raw_unchecked((udg >> 16) & 0xFFULL);
+            }
+        }
+        ARCHZKP_CHECK(greedy_err.load(std::memory_order_relaxed) == 0);
     }
 
     // --- Step 2: LinearPool ---
-    copy_i64_to_fp(bus.Acc_lin, tables[T1_ACC_LIN]);
     copy_i32_to_fp(bus.Res_lin, tables[T1_RES_LIN]);
     {
         const size_t n = bus.Acc_lin.size();
@@ -1363,22 +1532,26 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
         Fp* q_d0 = u16_ptr(U16_LIN_Q_D0);
         Fp* q_d1 = u16_ptr(U16_LIN_Q_D1);
         Fp* q_d2 = u16_ptr(U16_LIN_Q_D2);
+        bool did_gpu_srs = false;
 #if defined(ARCHZKP_CUDA_ENABLED)
-        if (prefer_cuda && n >= 65536ULL && is_cuda_available()) {
-            cuda::cuda_sat_round_shift12_witness(
-                bus.Acc_lin,
+        if (use_cuda && n >= 65536ULL) {
+            did_gpu_srs = cuda::cuda_lin_srs12_and_fp_witness(
+                bus.Acc_lin, tables[T1_ACC_LIN],
                 std::span<Fp>(q_ylo, n), std::span<Fp>(q_yhi, n), std::span<Fp>(q_r, n),
                 std::span<Fp>(q_s, n), std::span<Fp>(q_d0, n), std::span<Fp>(q_d1, n),
                 std::span<Fp>(q_d2, n));
-        } else
+        }
 #endif
-        {
+        if (!did_gpu_srs) {
+            Fp* acc_fp = tables[T1_ACC_LIN].data();
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) if (n >= 16384)
 #endif
             for (int64_t i = 0; i < static_cast<int64_t>(n); ++i) {
                 const size_t ui = static_cast<size_t>(i);
-                sat_round_shift12_elem(bus.Acc_lin[ui], q_ylo[ui], q_yhi[ui], q_r[ui],
+                const int64_t acc = bus.Acc_lin[ui];
+                acc_fp[ui] = Fp::from_signed(acc);
+                sat_round_shift12_elem(acc, q_ylo[ui], q_yhi[ui], q_r[ui],
                                        q_s[ui], q_d0[ui], q_d1[ui], q_d2[ui]);
             }
         }
@@ -1388,12 +1561,23 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
         Fp* y_s = tables[T1_LIN_Y_S].data();
         Fp* y_d0 = u16_ptr(U16_LIN_Y_D0);
         Fp* y_d1 = u16_ptr(U16_LIN_Y_D1);
+        bool did_gpu_clp = false;
+#if defined(ARCHZKP_CUDA_ENABLED)
+        if (use_cuda && n >= 65536ULL) {
+            did_gpu_clp = cuda::cuda_clamp_int24_witness(
+                bus.Z_lin,
+                std::span<Fp>(y_lo, n), std::span<Fp>(y_hi, n), std::span<Fp>(y_s, n),
+                std::span<Fp>(y_d0, n), std::span<Fp>(y_d1, n));
+        }
+#endif
+        if (!did_gpu_clp) {
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) if (n >= 16384)
 #endif
-        for (int64_t i = 0; i < static_cast<int64_t>(n); ++i) {
-            const size_t ui = static_cast<size_t>(i);
-            clamp_int24_elem(bus.Z_lin[ui], y_lo[ui], y_hi[ui], y_s[ui], y_d0[ui], y_d1[ui]);
+            for (int64_t i = 0; i < static_cast<int64_t>(n); ++i) {
+                const size_t ui = static_cast<size_t>(i);
+                clamp_int24_elem(bus.Z_lin[ui], y_lo[ui], y_hi[ui], y_s[ui], y_d0[ui], y_d1[ui]);
+            }
         }
     }
 
@@ -1424,17 +1608,28 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
         Fp* gi0 = u16_ptr(U16_NORM_GI_L0);
         Fp* gi1 = u16_ptr(U16_NORM_GI_L1);
 
-        for (size_t i = 0; i < g2; ++i) {
+        std::atomic<int> norm2_err{0};
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (g2 >= 4096ULL)
+#endif
+        for (int64_t ii = 0; ii < static_cast<int64_t>(g2); ++ii) {
+            const size_t i = static_cast<size_t>(ii);
             const uint64_t Sig = bus.Sigma_grp[i];
             const uint64_t sg = bus.sigma_grp[i];
-            ARCHZKP_CHECK(sg >= 1ULL && sg < kShift32);
-            const uint64_t sgm = sg - 1ULL;
-            const uint64_t rs = Sig - sg * sg;
-            const uint64_t gs = 2ULL * sg - rs;
             const uint64_t hh = bus.h_half[i];
             const uint64_t ri = bus.r_inv[i];
             const uint64_t rm = bus.rem_inv[i];
-            ARCHZKP_CHECK(rm < sg && ri < kShift32 && rs < kShift32 && gs < kShift32);
+            if (sg < 1ULL || sg >= kShift32) {
+                norm2_err.store(1, std::memory_order_relaxed);
+                continue;
+            }
+            const uint64_t sgm = sg - 1ULL;
+            const uint64_t rs = Sig - sg * sg;
+            const uint64_t gs = 2ULL * sg - rs;
+            if (rm >= sg || ri >= kShift32 || rs >= kShift32 || gs >= kShift32) {
+                norm2_err.store(1, std::memory_order_relaxed);
+                continue;
+            }
             const uint64_t gi = sg - 1ULL - rm;
 
             sg0[i] = Fp::from_raw_unchecked(sg & 0xFFFFULL);
@@ -1454,6 +1649,7 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
             gi0[i] = Fp::from_raw_unchecked(gi & 0xFFFFULL);
             gi1[i] = Fp::from_raw_unchecked((gi >> 16) & 0xFFFFULL);
         }
+        ARCHZKP_CHECK(norm2_err.load(std::memory_order_relaxed) == 0);
 
         Fp* nm_ylo = u16_ptr(U16_NORM_NM_YLO);
         Fp* nm_yhi = u8_ptr(U8_NORM_NM_YHI);
@@ -1470,28 +1666,46 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
         Fp* yn_d0 = u16_ptr(U16_NORM_YN_D0);
         Fp* yn_d1 = u16_ptr(U16_NORM_YN_D1);
 
+        const size_t n3 = static_cast<size_t>(tier.B_norm) * T * D;
+        bool did_gpu_norm3 = false;
+#if defined(ARCHZKP_CUDA_ENABLED)
+        if (use_cuda && n3 >= 65536ULL) {
+            const cuda::NormSlot3OutSpans nout{
+                {nm_ylo, n3}, {nm_yhi, n3}, {nm_r, n3}, {nm_s, n3}, {nm_d0, n3}, {nm_d1, n3}, {nm_d2, n3},
+                {yn_ylo, n3}, {yn_yhi, n3}, {yn_r, n3}, {yn_s, n3}, {yn_d0, n3}, {yn_d1, n3},
+            };
+            did_gpu_norm3 = cuda::cuda_norm_slot3_witness(
+                tier.B_norm, T, D, bus.U_eff, bus.r_slot, bus.N_mid, model.gamma, nout);
+        }
+#endif
+        if (!did_gpu_norm3) {
+            std::atomic<int> norm3_err{0};
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) if (tier.B_norm >= 32U)
 #endif
-        for (int64_t u_i = 0; u_i < static_cast<int64_t>(tier.B_norm); ++u_i) {
-            const uint32_t u = static_cast<uint32_t>(u_i);
-            const int32_t* gam = model.gamma.data() + static_cast<size_t>(u) * D;
-            for (uint32_t t = 0; t < T; ++t) {
-                const int64_t rsl = static_cast<int64_t>(bus.r_slot[static_cast<size_t>(u) * T + t]);
-                const size_t base = (static_cast<size_t>(u) * T + t) * D;
-                for (uint32_t c = 0; c < D; ++c) {
-                    const size_t idx = base + c;
-                    const int64_t acc_nm = static_cast<int64_t>(bus.U_eff[idx]) * rsl;
-                    sat_round_shift12_elem(acc_nm, nm_ylo[idx], nm_yhi[idx], nm_r[idx],
-                                           nm_s[idx], nm_d0[idx], nm_d1[idx], nm_d2[idx]);
+            for (int64_t u_i = 0; u_i < static_cast<int64_t>(tier.B_norm); ++u_i) {
+                const uint32_t u = static_cast<uint32_t>(u_i);
+                const int32_t* gam = model.gamma.data() + static_cast<size_t>(u) * D;
+                for (uint32_t t = 0; t < T; ++t) {
+                    const int64_t rsl = static_cast<int64_t>(bus.r_slot[static_cast<size_t>(u) * T + t]);
+                    const size_t base = (static_cast<size_t>(u) * T + t) * D;
+                    for (uint32_t c = 0; c < D; ++c) {
+                        const size_t idx = base + c;
+                        const int64_t acc_nm = static_cast<int64_t>(bus.U_eff[idx]) * rsl;
+                        sat_round_shift12_elem(acc_nm, nm_ylo[idx], nm_yhi[idx], nm_r[idx],
+                                               nm_s[idx], nm_d0[idx], nm_d1[idx], nm_d2[idx]);
 
-                    const int64_t acc_yn = static_cast<int64_t>(bus.N_mid[idx]) * static_cast<int64_t>(gam[c]);
-                    Fp yn_d2_dummy;
-                    sat_round_shift12_elem(acc_yn, yn_ylo[idx], yn_yhi[idx], yn_r[idx],
-                                           yn_s[idx], yn_d0[idx], yn_d1[idx], yn_d2_dummy);
-                    ARCHZKP_CHECK(yn_d2_dummy.is_zero());
+                        const int64_t acc_yn = static_cast<int64_t>(bus.N_mid[idx]) * static_cast<int64_t>(gam[c]);
+                        Fp yn_d2_dummy;
+                        sat_round_shift12_elem(acc_yn, yn_ylo[idx], yn_yhi[idx], yn_r[idx],
+                                               yn_s[idx], yn_d0[idx], yn_d1[idx], yn_d2_dummy);
+                        if (!yn_d2_dummy.is_zero()) {
+                            norm3_err.store(1, std::memory_order_relaxed);
+                        }
+                    }
                 }
             }
+            ARCHZKP_CHECK(norm3_err.load(std::memory_order_relaxed) == 0);
         }
     }
 
@@ -1501,13 +1715,22 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
         Fp* yr_lo = u16_ptr(U16_ROPE_Y_LO);
         Fp* yr_hi = u8_ptr(U8_ROPE_Y_HI);
         const size_t r3 = static_cast<size_t>(tier.B_rope) * T * D;
+        bool did_gpu_ry = false;
+#if defined(ARCHZKP_CUDA_ENABLED)
+        if (use_cuda && r3 >= 65536ULL) {
+            did_gpu_ry = cuda::cuda_rope_y_split_witness(bus.Y_rope, {yr_lo, r3}, {yr_hi, r3});
+        }
+#endif
+        if (!did_gpu_ry) {
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) if (r3 >= 16384)
 #endif
-        for (int64_t i = 0; i < static_cast<int64_t>(r3); ++i) {
-            const uint64_t y_u24 = static_cast<uint64_t>(static_cast<int64_t>(bus.Y_rope[static_cast<size_t>(i)]) + INT24_MAX + 1LL);
-            yr_lo[i] = Fp::from_raw_unchecked(y_u24 & 0xFFFFULL);
-            yr_hi[i] = Fp::from_raw_unchecked((y_u24 >> 16) & 0xFFULL);
+            for (int64_t i = 0; i < static_cast<int64_t>(r3); ++i) {
+                const uint64_t y_u24 =
+                    static_cast<uint64_t>(static_cast<int64_t>(bus.Y_rope[static_cast<size_t>(i)]) + INT24_MAX + 1LL);
+                yr_lo[i] = Fp::from_raw_unchecked(y_u24 & 0xFFFFULL);
+                yr_hi[i] = Fp::from_raw_unchecked((y_u24 >> 16) & 0xFFULL);
+            }
         }
 
         Fp* qrot_lo = u16_ptr(U16_ROPE_QROT_LO);
@@ -1533,66 +1756,89 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
         Fp* sin_idx = fn_idx_ptr(FN_ROPE_SIN);
         Fp* sin_val = fn_val_ptr(FN_ROPE_SIN);
 
+        const size_t rh = static_cast<size_t>(tier.B_rope) * T * Dh;
+        bool did_gpu_rh = false;
+#if defined(ARCHZKP_CUDA_ENABLED)
+        if (use_cuda && rh >= 32768ULL) {
+            const cuda::RopeHalfOutSpans rout{
+                {qrot_lo, rh}, {qrot_hi, rh}, {phi_p, rh}, {lo_p, rh},
+                {cr_lo, rh}, {cr_hi, rh}, {sr_lo, rh}, {sr_hi, rh},
+                {r_crot, rh}, {r_srot, rh},
+                {ye_s, rh}, {ye_d0, rh}, {ye_d1, rh}, {r_ye, rh},
+                {yo_s, rh}, {yo_d0, rh}, {yo_d1, rh}, {r_yo, rh},
+                {cos_idx, rh}, {cos_val, rh}, {sin_idx, rh}, {sin_val, rh},
+            };
+            did_gpu_rh = cuda::cuda_rope_half_witness(
+                tier.B_rope, T, D, bus.U_rope, model.rope_amp, bus.q_rot, bus.phi_rot, bus.lo_rot,
+                bus.c_raw, bus.s_raw, bus.c_rot, bus.s_rot, rout);
+        }
+#endif
+        if (!did_gpu_rh) {
+            std::atomic<int> rope_err{0};
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) if (tier.B_rope >= 16U)
 #endif
-        for (int64_t u_i = 0; u_i < static_cast<int64_t>(tier.B_rope); ++u_i) {
-            const uint32_t u = static_cast<uint32_t>(u_i);
-            const int64_t amp = static_cast<int64_t>(model.rope_amp[u]);
-            for (uint32_t t = 0; t < T; ++t) {
-                const size_t base_h = (static_cast<size_t>(u) * T + t) * Dh;
-                const size_t base_d = (static_cast<size_t>(u) * T + t) * D;
-                for (uint32_t m = 0; m < Dh; ++m) {
-                    const size_t ih = base_h + m;
-                    const uint32_t qr = bus.q_rot[ih];
-                    const uint32_t pr = bus.phi_rot[ih];
-                    const uint32_t lr = bus.lo_rot[ih];
-                    ARCHZKP_CHECK(qr < (1U << 24));
-                    qrot_lo[ih] = Fp::from_raw_unchecked(qr & 0xFFFFULL);
-                    qrot_hi[ih] = Fp::from_raw_unchecked((qr >> 16) & 0xFFULL);
-                    phi_p[ih] = Fp::from_raw_unchecked(pr);
-                    lo_p[ih] = Fp::from_raw_unchecked(lr);
+            for (int64_t u_i = 0; u_i < static_cast<int64_t>(tier.B_rope); ++u_i) {
+                const uint32_t u = static_cast<uint32_t>(u_i);
+                const int64_t amp = static_cast<int64_t>(model.rope_amp[u]);
+                for (uint32_t t = 0; t < T; ++t) {
+                    const size_t base_h = (static_cast<size_t>(u) * T + t) * Dh;
+                    const size_t base_d = (static_cast<size_t>(u) * T + t) * D;
+                    for (uint32_t m = 0; m < Dh; ++m) {
+                        const size_t ih = base_h + m;
+                        const uint32_t qr = bus.q_rot[ih];
+                        const uint32_t pr = bus.phi_rot[ih];
+                        const uint32_t lr = bus.lo_rot[ih];
+                        if (qr >= (1U << 24)) rope_err.store(1, std::memory_order_relaxed);
+                        qrot_lo[ih] = Fp::from_raw_unchecked(qr & 0xFFFFULL);
+                        qrot_hi[ih] = Fp::from_raw_unchecked((qr >> 16) & 0xFFULL);
+                        phi_p[ih] = Fp::from_raw_unchecked(pr);
+                        lo_p[ih] = Fp::from_raw_unchecked(lr);
 
-                    cos_idx[ih] = Fp::from_raw_unchecked(T_FN_COS_OFFSET + pr);
-                    cos_val[ih] = Fp::from_signed(bus.c_raw[ih]);
-                    sin_idx[ih] = Fp::from_raw_unchecked(T_FN_SIN_OFFSET + pr);
-                    sin_val[ih] = Fp::from_signed(bus.s_raw[ih]);
+                        cos_idx[ih] = Fp::from_raw_unchecked(T_FN_COS_OFFSET + pr);
+                        cos_val[ih] = Fp::from_signed(bus.c_raw[ih]);
+                        sin_idx[ih] = Fp::from_raw_unchecked(T_FN_SIN_OFFSET + pr);
+                        sin_val[ih] = Fp::from_signed(bus.s_raw[ih]);
 
-                    const int64_t acc_c = static_cast<int64_t>(bus.c_raw[ih]) * amp + Q12_HALF;
-                    const int64_t cr = acc_c >> Q12_SHIFT;
-                    const uint64_t rc = static_cast<uint64_t>(acc_c - (cr << Q12_SHIFT));
-                    ARCHZKP_CHECK(cr == bus.c_rot[ih] && cr >= -65536LL && cr <= 65535LL);
-                    const uint64_t cr_sh = static_cast<uint64_t>(cr + 65536LL);
-                    cr_lo[ih] = Fp::from_raw_unchecked(cr_sh & 0xFFFFULL);
-                    cr_hi[ih] = Fp::from_raw_unchecked((cr_sh >> 16) & 1ULL);
-                    r_crot[ih] = Fp::from_raw_unchecked(rc);
+                        const int64_t acc_c = static_cast<int64_t>(bus.c_raw[ih]) * amp + Q12_HALF;
+                        const int64_t cr = acc_c >> Q12_SHIFT;
+                        const uint64_t rc = static_cast<uint64_t>(acc_c - (cr << Q12_SHIFT));
+                        if (cr != bus.c_rot[ih] || cr < -65536LL || cr > 65535LL) {
+                            rope_err.store(2, std::memory_order_relaxed);
+                        }
+                        const uint64_t cr_sh = static_cast<uint64_t>(cr + 65536LL);
+                        cr_lo[ih] = Fp::from_raw_unchecked(cr_sh & 0xFFFFULL);
+                        cr_hi[ih] = Fp::from_raw_unchecked((cr_sh >> 16) & 1ULL);
+                        r_crot[ih] = Fp::from_raw_unchecked(rc);
 
-                    const int64_t acc_s = static_cast<int64_t>(bus.s_raw[ih]) * amp + Q12_HALF;
-                    const int64_t sr = acc_s >> Q12_SHIFT;
-                    const uint64_t rs = static_cast<uint64_t>(acc_s - (sr << Q12_SHIFT));
-                    ARCHZKP_CHECK(sr == bus.s_rot[ih] && sr >= -65536LL && sr <= 65535LL);
-                    const uint64_t sr_sh = static_cast<uint64_t>(sr + 65536LL);
-                    sr_lo[ih] = Fp::from_raw_unchecked(sr_sh & 0xFFFFULL);
-                    sr_hi[ih] = Fp::from_raw_unchecked((sr_sh >> 16) & 1ULL);
-                    r_srot[ih] = Fp::from_raw_unchecked(rs);
+                        const int64_t acc_s = static_cast<int64_t>(bus.s_raw[ih]) * amp + Q12_HALF;
+                        const int64_t sr = acc_s >> Q12_SHIFT;
+                        const uint64_t rs = static_cast<uint64_t>(acc_s - (sr << Q12_SHIFT));
+                        if (sr != bus.s_rot[ih] || sr < -65536LL || sr > 65535LL) {
+                            rope_err.store(3, std::memory_order_relaxed);
+                        }
+                        const uint64_t sr_sh = static_cast<uint64_t>(sr + 65536LL);
+                        sr_lo[ih] = Fp::from_raw_unchecked(sr_sh & 0xFFFFULL);
+                        sr_hi[ih] = Fp::from_raw_unchecked((sr_sh >> 16) & 1ULL);
+                        r_srot[ih] = Fp::from_raw_unchecked(rs);
 
-                    const int64_t ue = static_cast<int64_t>(bus.U_rope[base_d + 2U * m]);
-                    const int64_t uo = static_cast<int64_t>(bus.U_rope[base_d + 2U * m + 1U]);
-                    Fp dum_lo, dum_hi, dum_d2;
-                    sat_round_shift12_elem(ue * cr - uo * sr, dum_lo, dum_hi, r_ye[ih],
-                                           ye_s[ih], ye_d0[ih], ye_d1[ih], dum_d2);
-                    ARCHZKP_CHECK(dum_d2.is_zero());
-                    sat_round_shift12_elem(ue * sr + uo * cr, dum_lo, dum_hi, r_yo[ih],
-                                           yo_s[ih], yo_d0[ih], yo_d1[ih], dum_d2);
-                    ARCHZKP_CHECK(dum_d2.is_zero());
+                        const int64_t ue = static_cast<int64_t>(bus.U_rope[base_d + 2U * m]);
+                        const int64_t uo = static_cast<int64_t>(bus.U_rope[base_d + 2U * m + 1U]);
+                        Fp dum_lo, dum_hi, dum_d2;
+                        sat_round_shift12_elem(ue * cr - uo * sr, dum_lo, dum_hi, r_ye[ih],
+                                               ye_s[ih], ye_d0[ih], ye_d1[ih], dum_d2);
+                        if (!dum_d2.is_zero()) rope_err.store(4, std::memory_order_relaxed);
+                        sat_round_shift12_elem(ue * sr + uo * cr, dum_lo, dum_hi, r_yo[ih],
+                                               yo_s[ih], yo_d0[ih], yo_d1[ih], dum_d2);
+                        if (!dum_d2.is_zero()) rope_err.store(5, std::memory_order_relaxed);
+                    }
                 }
             }
+            ARCHZKP_CHECK(rope_err.load(std::memory_order_relaxed) == 0);
         }
     }
 
     // --- Step 3C: SwiGLU ---
-    copy_i32_to_fp(bus.U_gate, tables[T1_U_GATE]);
-    copy_i32_to_fp(bus.V_up, tables[T1_V_UP]);
     {
         const size_t n = bus.U_gate.size();
         Fp* x_lo = u16_ptr(U16_SWI_X_LO);
@@ -1611,41 +1857,65 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
         Fp* d1 = u16_ptr(U16_SWI_D1);
         Fp* d2 = u8_ptr(U8_SWI_D2);
 
+        bool did_gpu_swi = false;
+#if defined(ARCHZKP_CUDA_ENABLED)
+        if (use_cuda && n >= 65536ULL) {
+            const cuda::SwigluOutSpans sout{
+                tables[T1_U_GATE], tables[T1_V_UP],
+                {x_lo, n}, {x_hi, n}, {s_neg, n}, {s_pos, n}, {sd0, n}, {sd1, n},
+                {f_idx, n}, {f_val, n},
+                {y_lo, n}, {y_hi, n}, {r_p, n}, {y_s, n}, {d0, n}, {d1, n}, {d2, n},
+            };
+            did_gpu_swi = cuda::cuda_swiglu_witness(
+                bus.U_gate, bus.V_up, bus.S_silu,
+                std::span<const int32_t>(luts.t_fn_out.data() + T_FN_SILU_OFFSET, T_FN_SILU_SIZE),
+                sout);
+        }
+#endif
+        if (!did_gpu_swi) {
+            Fp* ug_fp = tables[T1_U_GATE].data();
+            Fp* vu_fp = tables[T1_V_UP].data();
+            std::atomic<int> swi_err{0};
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) if (n >= 16384)
 #endif
-        for (int64_t i = 0; i < static_cast<int64_t>(n); ++i) {
-            const size_t ui = static_cast<size_t>(i);
-            const int32_t g = bus.U_gate[ui];
-            uint32_t xi = 0U;
-            uint32_t sn = 0U;
-            uint32_t sp = 0U;
-            uint64_t ds = 0ULL;
-            if (g < -65536) {
-                sn = 1U;
-                xi = 0U;
-                ds = static_cast<uint64_t>(-65537LL - static_cast<int64_t>(g));
-            } else if (g > 65535) {
-                sp = 1U;
-                xi = 131071U;
-                ds = static_cast<uint64_t>(static_cast<int64_t>(g) - 65536LL);
-            } else {
-                xi = static_cast<uint32_t>(g + 65536);
-            }
-            x_lo[ui] = Fp::from_raw_unchecked(xi & 0xFFFFU);
-            x_hi[ui] = Fp::from_raw_unchecked((xi >> 16) & 1U);
-            s_neg[ui] = Fp::from_raw_unchecked(sn);
-            s_pos[ui] = Fp::from_raw_unchecked(sp);
-            sd0[ui] = Fp::from_raw_unchecked(ds & 0xFFFFULL);
-            sd1[ui] = Fp::from_raw_unchecked((ds >> 16) & 0xFFFFULL);
-            f_idx[ui] = Fp::from_raw_unchecked(xi);
-            f_val[ui] = Fp::from_signed(luts.t_fn_out[T_FN_SILU_OFFSET + xi]);
+            for (int64_t i = 0; i < static_cast<int64_t>(n); ++i) {
+                const size_t ui = static_cast<size_t>(i);
+                const int32_t g = bus.U_gate[ui];
+                const int32_t vu = bus.V_up[ui];
+                ug_fp[ui] = Fp::from_signed(g);
+                vu_fp[ui] = Fp::from_signed(vu);
+                uint32_t xi = 0U;
+                uint32_t sn = 0U;
+                uint32_t sp = 0U;
+                uint64_t ds = 0ULL;
+                if (g < -65536) {
+                    sn = 1U;
+                    xi = 0U;
+                    ds = static_cast<uint64_t>(-65537LL - static_cast<int64_t>(g));
+                } else if (g > 65535) {
+                    sp = 1U;
+                    xi = 131071U;
+                    ds = static_cast<uint64_t>(static_cast<int64_t>(g) - 65536LL);
+                } else {
+                    xi = static_cast<uint32_t>(g + 65536);
+                }
+                x_lo[ui] = Fp::from_raw_unchecked(xi & 0xFFFFU);
+                x_hi[ui] = Fp::from_raw_unchecked((xi >> 16) & 1U);
+                s_neg[ui] = Fp::from_raw_unchecked(sn);
+                s_pos[ui] = Fp::from_raw_unchecked(sp);
+                sd0[ui] = Fp::from_raw_unchecked(ds & 0xFFFFULL);
+                sd1[ui] = Fp::from_raw_unchecked((ds >> 16) & 0xFFFFULL);
+                f_idx[ui] = Fp::from_raw_unchecked(xi);
+                f_val[ui] = Fp::from_signed(luts.t_fn_out[T_FN_SILU_OFFSET + xi]);
 
-            const int64_t prod = static_cast<int64_t>(bus.S_silu[ui]) * static_cast<int64_t>(bus.V_up[ui]);
-            Fp d2_fp;
-            sat_round_shift12_elem(prod, y_lo[ui], y_hi[ui], r_p[ui], y_s[ui], d0[ui], d1[ui], d2_fp);
-            ARCHZKP_CHECK(d2_fp.v < 256ULL);
-            d2[ui] = d2_fp;
+                const int64_t prod = static_cast<int64_t>(bus.S_silu[ui]) * static_cast<int64_t>(vu);
+                Fp d2_fp;
+                sat_round_shift12_elem(prod, y_lo[ui], y_hi[ui], r_p[ui], y_s[ui], d0[ui], d1[ui], d2_fp);
+                if (d2_fp.v >= 256ULL) swi_err.store(1, std::memory_order_relaxed);
+                d2[ui] = d2_fp;
+            }
+            ARCHZKP_CHECK(swi_err.load(std::memory_order_relaxed) == 0);
         }
     }
 
@@ -1702,142 +1972,225 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
         Fp* dpk0 = u16_ptr(U16_ATTN_DPK_L0);
         Fp* dpk1 = u8_ptr(U8_ATTN_DPK_L1);
 
+        const size_t a3 = static_cast<size_t>(tier.B_attn) * T * D;
+        const size_t atri = static_cast<size_t>(tier.B_attn) * Th * T;
+        const size_t adiag = static_cast<size_t>(tier.B_attn) * Th;
+        const size_t arow = static_cast<size_t>(tier.B_attn) * T;
+
+        bool did_gpu_af3 = false;
+        bool did_gpu_atri = false;
+        bool did_gpu_adiag = false;
+        bool did_gpu_apk = false;
+#if defined(ARCHZKP_CUDA_ENABLED)
+        if (use_cuda && a3 >= 65536ULL) {
+            const cuda::AttnFeat3OutSpans af3{
+                {qh_ylo, a3}, {qh_yhi, a3}, {qh_r, a3}, {qh_s, a3}, {qh_d0, a3}, {qh_d1, a3},
+                {oa_ylo, a3}, {oa_yhi, a3},
+                {ra0, a3}, {ra1, a3}, {ra2, a3}, {rg0, a3}, {rg1, a3}, {rg2, a3},
+            };
+            did_gpu_af3 = cuda::cuda_attn_feat3_witness(
+                tier.B_attn, T, D, bus.Q_attn, model.q_scale, bus.O_attn, bus.rem_attn, bus.Z_attn, af3);
+        }
+        if (use_cuda && atri >= 65536ULL) {
+            const cuda::AttnTriInSpans tin{
+                bus.M_win, bus.d_in, bus.d_out, bus.b_big, bus.u_idx, bus.raw_exp, bus.E_attn,
+                bus.S_qk, bus.u_diff, bus.r_qk, bus.d_big,
+            };
+            const cuda::AttnTriOutSpans tout{
+                tables[T1_ATTN_MWIN], tables[T1_ATTN_SQK], tables[T1_ATTN_UDIFF],
+                tables[T1_ATTN_BBIG], tables[T1_ATTN_E_TRI],
+                {din0, atri}, {din1, atri}, {dout0, atri}, {dout1, atri},
+                {sqk0, atri}, {sqk1, atri}, {sqk2, atri}, {rqk_p, atri},
+                {uidx_p, atri}, {exp_idx, atri}, {exp_val, atri},
+                {db0, atri}, {db1, atri}, {db2, atri},
+            };
+            did_gpu_atri = cuda::cuda_attn_tri_fold_witness(tier.B_attn, T, tin, tout);
+        }
+        if (use_cuda && adiag >= 32768ULL) {
+            const cuda::AttnDiagOutSpans dout{
+                tables[T1_ATTN_SQK_DIAG], tables[T1_ATTN_BBIG_DIAG], tables[T1_ATTN_E_DIAG],
+                {sqkd0, adiag}, {sqkd1, adiag}, {sqkd2, adiag}, {rqkd_p, adiag},
+                {uidxd_p, adiag}, {expd_idx, adiag}, {expd_val, adiag},
+                {dbd0, adiag}, {dbd1, adiag}, {dbd2, adiag},
+            };
+            did_gpu_adiag = cuda::cuda_attn_diag_witness(
+                tier.B_attn, T, bus.S_qk, bus.b_big, bus.E_attn, bus.r_qk, bus.u_idx, bus.raw_exp, bus.d_big, dout);
+        }
+        if (use_cuda && arow >= 32768ULL) {
+            did_gpu_apk = cuda::cuda_attn_peak_route_witness(
+                tier.B_attn, T, bus.j_peak,
+                tables[T1_ATTN_BPK_TRI], tables[T1_ATTN_APK], tables[T1_ATTN_BPK],
+                {dpk0, arow}, {dpk1, arow}, tables[T1_M_ATTN_PEAK]);
+        }
+#endif
+        (void)a3;
+        (void)atri;
+        (void)adiag;
+        (void)arow;
+
+        if (!did_gpu_af3 || !did_gpu_atri || !did_gpu_adiag || !did_gpu_apk) {
+            std::atomic<int> attn_err{0};
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) if (tier.B_attn >= 8U)
 #endif
-        for (int64_t h_i = 0; h_i < static_cast<int64_t>(tier.B_attn); ++h_i) {
-            const uint32_t h = static_cast<uint32_t>(h_i);
-            const int64_t qsc = static_cast<int64_t>(model.q_scale[h]);
+            for (int64_t h_i = 0; h_i < static_cast<int64_t>(tier.B_attn); ++h_i) {
+                const uint32_t h = static_cast<uint32_t>(h_i);
+                const int64_t qsc = static_cast<int64_t>(model.q_scale[h]);
 
-            // 3D (B_attn, T, D)
-            for (uint32_t t = 0; t < T; ++t) {
-                const uint64_t two_z = static_cast<uint64_t>(2LL * bus.Z_attn[static_cast<size_t>(h) * T + t]);
-                ARCHZKP_CHECK(two_z >= 1ULL);
-                const size_t base = (static_cast<size_t>(h) * T + t) * D;
-                for (uint32_t c = 0; c < D; ++c) {
-                    const size_t idx = base + c;
-                    Fp d2_dum;
-                    sat_round_shift12_elem(static_cast<int64_t>(bus.Q_attn[idx]) * qsc,
-                                           qh_ylo[idx], qh_yhi[idx], qh_r[idx], qh_s[idx],
-                                           qh_d0[idx], qh_d1[idx], d2_dum);
-                    ARCHZKP_CHECK(d2_dum.is_zero());
+                // 3D (B_attn, T, D)
+                if (!did_gpu_af3) {
+                    for (uint32_t t = 0; t < T; ++t) {
+                        const uint64_t two_z = static_cast<uint64_t>(2LL * bus.Z_attn[static_cast<size_t>(h) * T + t]);
+                        if (two_z < 1ULL) attn_err.store(1, std::memory_order_relaxed);
+                        const size_t base = (static_cast<size_t>(h) * T + t) * D;
+                        for (uint32_t c = 0; c < D; ++c) {
+                            const size_t idx = base + c;
+                            Fp d2_dum;
+                            sat_round_shift12_elem(static_cast<int64_t>(bus.Q_attn[idx]) * qsc,
+                                                   qh_ylo[idx], qh_yhi[idx], qh_r[idx], qh_s[idx],
+                                                   qh_d0[idx], qh_d1[idx], d2_dum);
+                            if (!d2_dum.is_zero()) attn_err.store(2, std::memory_order_relaxed);
 
-                    const uint64_t o_u24 = static_cast<uint64_t>(static_cast<int64_t>(bus.O_attn[idx]) + INT24_MAX + 1LL);
-                    oa_ylo[idx] = Fp::from_raw_unchecked(o_u24 & 0xFFFFULL);
-                    oa_yhi[idx] = Fp::from_raw_unchecked((o_u24 >> 16) & 0xFFULL);
+                            const uint64_t o_u24 =
+                                static_cast<uint64_t>(static_cast<int64_t>(bus.O_attn[idx]) + INT24_MAX + 1LL);
+                            oa_ylo[idx] = Fp::from_raw_unchecked(o_u24 & 0xFFFFULL);
+                            oa_yhi[idx] = Fp::from_raw_unchecked((o_u24 >> 16) & 0xFFULL);
 
-                    const uint64_t rem = bus.rem_attn[idx];
-                    ARCHZKP_CHECK(rem < two_z && (two_z >> 32) < 256ULL);
-                    const uint64_t rg = two_z - 1ULL - rem;
-                    ra0[idx] = Fp::from_raw_unchecked(rem & 0xFFFFULL);
-                    ra1[idx] = Fp::from_raw_unchecked((rem >> 16) & 0xFFFFULL);
-                    ra2[idx] = Fp::from_raw_unchecked((rem >> 32) & 0xFFULL);
-                    rg0[idx] = Fp::from_raw_unchecked(rg & 0xFFFFULL);
-                    rg1[idx] = Fp::from_raw_unchecked((rg >> 16) & 0xFFFFULL);
-                    rg2[idx] = Fp::from_raw_unchecked((rg >> 32) & 0xFFULL);
+                            const uint64_t rem = bus.rem_attn[idx];
+                            if (rem >= two_z || (two_z >> 32) >= 256ULL) {
+                                attn_err.store(3, std::memory_order_relaxed);
+                                continue;
+                            }
+                            const uint64_t rg = two_z - 1ULL - rem;
+                            ra0[idx] = Fp::from_raw_unchecked(rem & 0xFFFFULL);
+                            ra1[idx] = Fp::from_raw_unchecked((rem >> 16) & 0xFFFFULL);
+                            ra2[idx] = Fp::from_raw_unchecked((rem >> 32) & 0xFFULL);
+                            rg0[idx] = Fp::from_raw_unchecked(rg & 0xFFFFULL);
+                            rg1[idx] = Fp::from_raw_unchecked((rg >> 16) & 0xFFFFULL);
+                            rg2[idx] = Fp::from_raw_unchecked((rg >> 32) & 0xFFULL);
+                        }
+                    }
+                }
+
+                // Triangle (B_attn, T/2, T)
+                if (!did_gpu_atri) {
+                    for (uint32_t a = 0; a < Th; ++a) {
+                        for (uint32_t b = 0; b < T; ++b) {
+                            const bool is_le = (b <= a);
+                            const uint32_t t_orig = is_le ? a : (T - 1U - a);
+                            const uint32_t j_orig = is_le ? b : (T - 1U - b);
+                            const size_t src_ij = (static_cast<size_t>(h) * T + t_orig) * T + j_orig;
+                            const size_t dst_ab = (static_cast<size_t>(h) * Th + a) * T + b;
+
+                            tables[T1_ATTN_MWIN][dst_ab] = Fp::from_raw_unchecked(bus.M_win[src_ij]);
+                            tables[T1_ATTN_SQK][dst_ab] = Fp::from_signed(bus.S_qk[src_ij]);
+                            tables[T1_ATTN_UDIFF][dst_ab] = Fp::from_signed(bus.u_diff[src_ij]);
+                            tables[T1_ATTN_BBIG][dst_ab] = Fp::from_raw_unchecked(bus.b_big[src_ij]);
+                            tables[T1_ATTN_E_TRI][dst_ab] = Fp::from_raw_unchecked(bus.E_attn[src_ij]);
+
+                            const uint32_t di = bus.d_in[src_ij];
+                            const uint32_t do_ = bus.d_out[src_ij];
+                            if (di >= (1U << 24) || do_ >= (1U << 24)) attn_err.store(4, std::memory_order_relaxed);
+                            din0[dst_ab] = Fp::from_raw_unchecked(di & 0xFFFFU);
+                            din1[dst_ab] = Fp::from_raw_unchecked((di >> 16) & 0xFFU);
+                            dout0[dst_ab] = Fp::from_raw_unchecked(do_ & 0xFFFFU);
+                            dout1[dst_ab] = Fp::from_raw_unchecked((do_ >> 16) & 0xFFU);
+
+                            const int64_t sqk_sh_i = bus.S_qk[src_ij] + static_cast<int64_t>(kShift47);
+                            if (sqk_sh_i < 0LL || static_cast<uint64_t>(sqk_sh_i) >= (1ULL << 48)) {
+                                attn_err.store(5, std::memory_order_relaxed);
+                            }
+                            const uint64_t sqk_sh = static_cast<uint64_t>(sqk_sh_i);
+                            sqk0[dst_ab] = Fp::from_raw_unchecked(sqk_sh & 0xFFFFULL);
+                            sqk1[dst_ab] = Fp::from_raw_unchecked((sqk_sh >> 16) & 0xFFFFULL);
+                            sqk2[dst_ab] = Fp::from_raw_unchecked((sqk_sh >> 32) & 0xFFFFULL);
+
+                            if (bus.r_qk[src_ij] < 0LL || bus.r_qk[src_ij] >= 4096LL) {
+                                attn_err.store(6, std::memory_order_relaxed);
+                            }
+                            rqk_p[dst_ab] = Fp::from_raw_unchecked(static_cast<uint64_t>(bus.r_qk[src_ij]));
+
+                            const uint32_t ui = bus.u_idx[src_ij];
+                            uidx_p[dst_ab] = Fp::from_raw_unchecked(ui);
+                            exp_idx[dst_ab] = Fp::from_raw_unchecked(T_FN_EXP18_OFFSET + ui);
+                            exp_val[dst_ab] = Fp::from_raw_unchecked(bus.raw_exp[src_ij]);
+
+                            if (bus.d_big[src_ij] < 0LL || static_cast<uint64_t>(bus.d_big[src_ij]) >= (1ULL << 48)) {
+                                attn_err.store(7, std::memory_order_relaxed);
+                            }
+                            const uint64_t dbg = static_cast<uint64_t>(bus.d_big[src_ij]);
+                            db0[dst_ab] = Fp::from_raw_unchecked(dbg & 0xFFFFULL);
+                            db1[dst_ab] = Fp::from_raw_unchecked((dbg >> 16) & 0xFFFFULL);
+                            db2[dst_ab] = Fp::from_raw_unchecked((dbg >> 32) & 0xFFFFULL);
+                        }
+                    }
+                }
+
+                // Upper-half Diagonal (B_attn, T/2): t = T/2 + a, j = T/2 + a
+                if (!did_gpu_adiag) {
+                    for (uint32_t a = 0; a < Th; ++a) {
+                        const uint32_t t_orig = Th + a;
+                        const size_t src_ij = (static_cast<size_t>(h) * T + t_orig) * T + t_orig;
+                        const size_t dst_d = static_cast<size_t>(h) * Th + a;
+
+                        tables[T1_ATTN_SQK_DIAG][dst_d] = Fp::from_signed(bus.S_qk[src_ij]);
+                        tables[T1_ATTN_BBIG_DIAG][dst_d] = Fp::from_raw_unchecked(bus.b_big[src_ij]);
+                        tables[T1_ATTN_E_DIAG][dst_d] = Fp::from_raw_unchecked(bus.E_attn[src_ij]);
+
+                        const int64_t sqk_sh_i = bus.S_qk[src_ij] + static_cast<int64_t>(kShift47);
+                        if (sqk_sh_i < 0LL || static_cast<uint64_t>(sqk_sh_i) >= (1ULL << 48)) {
+                            attn_err.store(8, std::memory_order_relaxed);
+                        }
+                        const uint64_t sqk_sh = static_cast<uint64_t>(sqk_sh_i);
+                        sqkd0[dst_d] = Fp::from_raw_unchecked(sqk_sh & 0xFFFFULL);
+                        sqkd1[dst_d] = Fp::from_raw_unchecked((sqk_sh >> 16) & 0xFFFFULL);
+                        sqkd2[dst_d] = Fp::from_raw_unchecked((sqk_sh >> 32) & 0xFFFFULL);
+
+                        rqkd_p[dst_d] = Fp::from_raw_unchecked(static_cast<uint64_t>(bus.r_qk[src_ij]));
+                        const uint32_t ui = bus.u_idx[src_ij];
+                        uidxd_p[dst_d] = Fp::from_raw_unchecked(ui);
+                        expd_idx[dst_d] = Fp::from_raw_unchecked(T_FN_EXP18_OFFSET + ui);
+                        expd_val[dst_d] = Fp::from_raw_unchecked(bus.raw_exp[src_ij]);
+
+                        const uint64_t dbg = static_cast<uint64_t>(bus.d_big[src_ij]);
+                        dbd0[dst_d] = Fp::from_raw_unchecked(dbg & 0xFFFFULL);
+                        dbd1[dst_d] = Fp::from_raw_unchecked((dbg >> 16) & 0xFFFFULL);
+                        dbd2[dst_d] = Fp::from_raw_unchecked((dbg >> 32) & 0xFFFFULL);
+                    }
+                }
+
+                // Per-row peak routing (B_attn, T)
+                if (!did_gpu_apk) {
+                    for (uint32_t t = 0; t < T; ++t) {
+                        const size_t ht = static_cast<size_t>(h) * T + t;
+                        const uint32_t jp = bus.j_peak[ht];
+                        const uint32_t b_t_hi = (t >= Th) ? 1U : 0U;
+                        const uint32_t b_tri = (b_t_hi == 1U && jp == t) ? 0U : 1U;
+                        tables[T1_ATTN_BPK_TRI][ht] = Fp::from_raw_unchecked(b_tri);
+                        if (b_tri == 1U) {
+                            const uint32_t apk = (b_t_hi == 0U) ? t : (T - 1U - t);
+                            const uint32_t bpk = (b_t_hi == 0U) ? jp : (T - 1U - jp);
+                            if (t < jp + b_t_hi) {
+                                attn_err.store(9, std::memory_order_relaxed);
+                                continue;
+                            }
+                            const uint32_t dpk = t - jp - b_t_hi;
+                            tables[T1_ATTN_APK][ht] = Fp::from_raw_unchecked(apk);
+                            tables[T1_ATTN_BPK][ht] = Fp::from_raw_unchecked(bpk);
+                            dpk0[ht] = Fp::from_raw_unchecked(dpk & 0xFFFFU);
+                            dpk1[ht] = Fp::from_raw_unchecked((dpk >> 16) & 0xFFU);
+                            const size_t dst_ab = (static_cast<size_t>(h) * Th + apk) * T + bpk;
+                            tables[T1_M_ATTN_PEAK][dst_ab] += Fp::one();
+                        } else {
+                            tables[T1_ATTN_APK][ht] = Fp::zero();
+                            tables[T1_ATTN_BPK][ht] = Fp::zero();
+                            dpk0[ht] = Fp::zero();
+                            dpk1[ht] = Fp::zero();
+                        }
+                    }
                 }
             }
-
-            // Triangle (B_attn, T/2, T)
-            for (uint32_t a = 0; a < Th; ++a) {
-                for (uint32_t b = 0; b < T; ++b) {
-                    const bool is_le = (b <= a);
-                    const uint32_t t_orig = is_le ? a : (T - 1U - a);
-                    const uint32_t j_orig = is_le ? b : (T - 1U - b);
-                    const size_t src_ij = (static_cast<size_t>(h) * T + t_orig) * T + j_orig;
-                    const size_t dst_ab = (static_cast<size_t>(h) * Th + a) * T + b;
-
-                    tables[T1_ATTN_MWIN][dst_ab] = Fp::from_raw_unchecked(bus.M_win[src_ij]);
-                    tables[T1_ATTN_SQK][dst_ab] = Fp::from_signed(bus.S_qk[src_ij]);
-                    tables[T1_ATTN_UDIFF][dst_ab] = Fp::from_signed(bus.u_diff[src_ij]);
-                    tables[T1_ATTN_BBIG][dst_ab] = Fp::from_raw_unchecked(bus.b_big[src_ij]);
-                    tables[T1_ATTN_E_TRI][dst_ab] = Fp::from_raw_unchecked(bus.E_attn[src_ij]);
-
-                    const uint32_t di = bus.d_in[src_ij];
-                    const uint32_t do_ = bus.d_out[src_ij];
-                    ARCHZKP_CHECK(di < (1U << 24) && do_ < (1U << 24));
-                    din0[dst_ab] = Fp::from_raw_unchecked(di & 0xFFFFU);
-                    din1[dst_ab] = Fp::from_raw_unchecked((di >> 16) & 0xFFU);
-                    dout0[dst_ab] = Fp::from_raw_unchecked(do_ & 0xFFFFU);
-                    dout1[dst_ab] = Fp::from_raw_unchecked((do_ >> 16) & 0xFFU);
-
-                    const int64_t sqk_sh_i = bus.S_qk[src_ij] + static_cast<int64_t>(kShift47);
-                    ARCHZKP_CHECK(sqk_sh_i >= 0LL && static_cast<uint64_t>(sqk_sh_i) < (1ULL << 48));
-                    const uint64_t sqk_sh = static_cast<uint64_t>(sqk_sh_i);
-                    sqk0[dst_ab] = Fp::from_raw_unchecked(sqk_sh & 0xFFFFULL);
-                    sqk1[dst_ab] = Fp::from_raw_unchecked((sqk_sh >> 16) & 0xFFFFULL);
-                    sqk2[dst_ab] = Fp::from_raw_unchecked((sqk_sh >> 32) & 0xFFFFULL);
-
-                    ARCHZKP_CHECK(bus.r_qk[src_ij] >= 0LL && bus.r_qk[src_ij] < 4096LL);
-                    rqk_p[dst_ab] = Fp::from_raw_unchecked(static_cast<uint64_t>(bus.r_qk[src_ij]));
-
-                    const uint32_t ui = bus.u_idx[src_ij];
-                    uidx_p[dst_ab] = Fp::from_raw_unchecked(ui);
-                    exp_idx[dst_ab] = Fp::from_raw_unchecked(T_FN_EXP18_OFFSET + ui);
-                    exp_val[dst_ab] = Fp::from_raw_unchecked(bus.raw_exp[src_ij]);
-
-                    ARCHZKP_CHECK(bus.d_big[src_ij] >= 0LL && static_cast<uint64_t>(bus.d_big[src_ij]) < (1ULL << 48));
-                    const uint64_t dbg = static_cast<uint64_t>(bus.d_big[src_ij]);
-                    db0[dst_ab] = Fp::from_raw_unchecked(dbg & 0xFFFFULL);
-                    db1[dst_ab] = Fp::from_raw_unchecked((dbg >> 16) & 0xFFFFULL);
-                    db2[dst_ab] = Fp::from_raw_unchecked((dbg >> 32) & 0xFFFFULL);
-                }
-            }
-
-            // Upper-half Diagonal (B_attn, T/2): t = T/2 + a, j = T/2 + a
-            for (uint32_t a = 0; a < Th; ++a) {
-                const uint32_t t_orig = Th + a;
-                const size_t src_ij = (static_cast<size_t>(h) * T + t_orig) * T + t_orig;
-                const size_t dst_d = static_cast<size_t>(h) * Th + a;
-
-                tables[T1_ATTN_SQK_DIAG][dst_d] = Fp::from_signed(bus.S_qk[src_ij]);
-                tables[T1_ATTN_BBIG_DIAG][dst_d] = Fp::from_raw_unchecked(bus.b_big[src_ij]);
-                tables[T1_ATTN_E_DIAG][dst_d] = Fp::from_raw_unchecked(bus.E_attn[src_ij]);
-
-                const int64_t sqk_sh_i = bus.S_qk[src_ij] + static_cast<int64_t>(kShift47);
-                ARCHZKP_CHECK(sqk_sh_i >= 0LL && static_cast<uint64_t>(sqk_sh_i) < (1ULL << 48));
-                const uint64_t sqk_sh = static_cast<uint64_t>(sqk_sh_i);
-                sqkd0[dst_d] = Fp::from_raw_unchecked(sqk_sh & 0xFFFFULL);
-                sqkd1[dst_d] = Fp::from_raw_unchecked((sqk_sh >> 16) & 0xFFFFULL);
-                sqkd2[dst_d] = Fp::from_raw_unchecked((sqk_sh >> 32) & 0xFFFFULL);
-
-                rqkd_p[dst_d] = Fp::from_raw_unchecked(static_cast<uint64_t>(bus.r_qk[src_ij]));
-                const uint32_t ui = bus.u_idx[src_ij];
-                uidxd_p[dst_d] = Fp::from_raw_unchecked(ui);
-                expd_idx[dst_d] = Fp::from_raw_unchecked(T_FN_EXP18_OFFSET + ui);
-                expd_val[dst_d] = Fp::from_raw_unchecked(bus.raw_exp[src_ij]);
-
-                const uint64_t dbg = static_cast<uint64_t>(bus.d_big[src_ij]);
-                dbd0[dst_d] = Fp::from_raw_unchecked(dbg & 0xFFFFULL);
-                dbd1[dst_d] = Fp::from_raw_unchecked((dbg >> 16) & 0xFFFFULL);
-                dbd2[dst_d] = Fp::from_raw_unchecked((dbg >> 32) & 0xFFFFULL);
-            }
-
-            // Per-row peak routing (B_attn, T)
-            for (uint32_t t = 0; t < T; ++t) {
-                const size_t ht = static_cast<size_t>(h) * T + t;
-                const uint32_t jp = bus.j_peak[ht];
-                const uint32_t b_t_hi = (t >= Th) ? 1U : 0U;
-                const uint32_t b_tri = (b_t_hi == 1U && jp == t) ? 0U : 1U;
-                tables[T1_ATTN_BPK_TRI][ht] = Fp::from_raw_unchecked(b_tri);
-                if (b_tri == 1U) {
-                    const uint32_t apk = (b_t_hi == 0U) ? t : (T - 1U - t);
-                    const uint32_t bpk = (b_t_hi == 0U) ? jp : (T - 1U - jp);
-                    ARCHZKP_CHECK(t >= jp + b_t_hi);
-                    const uint32_t dpk = t - jp - b_t_hi;
-                    tables[T1_ATTN_APK][ht] = Fp::from_raw_unchecked(apk);
-                    tables[T1_ATTN_BPK][ht] = Fp::from_raw_unchecked(bpk);
-                    dpk0[ht] = Fp::from_raw_unchecked(dpk & 0xFFFFU);
-                    dpk1[ht] = Fp::from_raw_unchecked((dpk >> 16) & 0xFFU);
-                    const size_t dst_ab = (static_cast<size_t>(h) * Th + apk) * T + bpk;
-                    tables[T1_M_ATTN_PEAK][dst_ab] += Fp::one();
-                } else {
-                    tables[T1_ATTN_APK][ht] = Fp::zero();
-                    tables[T1_ATTN_BPK][ht] = Fp::zero();
-                    dpk0[ht] = Fp::zero();
-                    dpk1[ht] = Fp::zero();
-                }
-            }
+            ARCHZKP_CHECK(attn_err.load(std::memory_order_relaxed) == 0);
         }
     }
 
@@ -1891,6 +2244,12 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
     }
 
     out.tree1 = JointMasterTree::commit_fp(plan.tree1_layout, online_prf_seed, spans, prefer_cuda);
+    release_vec(spans);
+    for (auto& tbl : tables) {
+        release_vec(tbl);
+    }
+    release_vec(tables);
+    trim_host_heap();
     return out;
 }
 
@@ -1995,7 +2354,7 @@ Tree2And3BuildOutput build_and_commit_tree2_and_tree3(const StaticModelBundle& m
     {
         const uint32_t s_base = tier.S_cap - tok.B_V;
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (T >= 16U)
+#pragma omp parallel for schedule(static) if (T >= 4U)
 #endif
         for (int64_t t_i = 0; t_i < static_cast<int64_t>(T); ++t_i) {
             const uint32_t t = static_cast<uint32_t>(t_i);
@@ -2064,7 +2423,7 @@ Tree2And3BuildOutput build_and_commit_tree2_and_tree3(const StaticModelBundle& m
     }
 
     // Step 4 Attention Round-1 tables
-    t2[T2_A_STAR_ATTN] = fold_i64_c(bus.Acc_attn, tier.B_attn, T, D, eq_av_c);
+    t2[T2_A_STAR_ATTN] = fold_i64_c(bus.Acc_attn, tier.B_attn, T, D, eq_av_c, prefer_cuda);
     t2[T2_V_STAR_ATTN] = fold_i32_c(bus.V_attn, tier.B_attn, T, D, eq_av_c, prefer_cuda);
 
     // Step 5 BusWiring 1D fingerprints
@@ -2092,6 +2451,13 @@ Tree2And3BuildOutput build_and_commit_tree2_and_tree3(const StaticModelBundle& m
         out.tree2 = JointMasterTree::commit_ext(plan.tree2_layout, seed2, t2_spans, prefer_cuda);
     }
 
+    // Immediately free all Tree 2 staging vectors except T2_U_BAR & T2_W_BAR (needed for Tree 3)
+    for (uint32_t i = 0; i < NUM_TREE2_TABLES; ++i) {
+        if (i != T2_U_BAR && i != T2_W_BAR) {
+            release_vec(t2[i]);
+        }
+    }
+
     // Register & absorb Tree 2 BEFORE squeezing Round-2 challenges (tau_i, alpha_mm_k)!
     const uint32_t tid2 = pcs.register_tree(&out.tree2, &tr);
     ARCHZKP_CHECK(tid2 == 2U);
@@ -2101,13 +2467,21 @@ Tree2And3BuildOutput build_and_commit_tree2_and_tree3(const StaticModelBundle& m
     const auto eq_mm_k = build_eq_table_local(ch.alpha_mm_k);
     std::vector<std::vector<ExtField>> t3(NUM_TREE3_TABLES);
     t3[T3_U_TILDE] = fold_ext_b(t2[T2_U_BAR], tier.I_mm, D, eq_mm_k, prefer_cuda);
+    release_vec(t2[T2_U_BAR]);
     t3[T3_W_TILDE] = fold_ext_b(t2[T2_W_BAR], tier.I_mm, D, eq_mm_k, prefer_cuda);
+    release_vec(t2[T2_W_BAR]);
+    release_vec(t2);
     t3[T3_X_TILDE] = fold_i32_bc(bus.X, tier.S_cap, T, D, eq_mm_t, eq_mm_k, prefer_cuda);
     t3[T3_WB_TILDE] = fold_w_packed_2axis(model, ch.alpha_mm_k, ch.alpha_mm_c, prefer_cuda);
 
-    std::vector<std::span<const ExtField>> t3_spans(NUM_TREE3_TABLES);
-    for (uint32_t i = 0; i < NUM_TREE3_TABLES; ++i) t3_spans[i] = t3[i];
-    out.tree3 = JointMasterTree::commit_ext(plan.tree3_layout, seed3, t3_spans, prefer_cuda);
+    {
+        std::vector<std::span<const ExtField>> t3_spans(NUM_TREE3_TABLES);
+        for (uint32_t i = 0; i < NUM_TREE3_TABLES; ++i) t3_spans[i] = t3[i];
+        out.tree3 = JointMasterTree::commit_ext(plan.tree3_layout, seed3, t3_spans, prefer_cuda);
+    }
+    for (auto& tbl : t3) release_vec(tbl);
+    release_vec(t3);
+    trim_host_heap();
 
     const uint32_t tid3 = pcs.register_tree(&out.tree3, &tr);
     ARCHZKP_CHECK(tid3 == 3U);
@@ -2115,7 +2489,981 @@ Tree2And3BuildOutput build_and_commit_tree2_and_tree3(const StaticModelBundle& m
 }
 
 // ============================================================================
-// 8. Shared Prover/Verifier Constraints Engine (100% Lockstep Transcript & Claims!)
+// 8. Exact O(B_attn * T * D) Prefix/Suffix Contraction Prover for ZC[18]
+// ============================================================================
+
+inline ExtField squeeze_ext_nonzero_local(Transcript& tr, std::string_view label) {
+    for (uint64_t attempt = 0;; ++attempt) {
+        std::string lbl(label);
+        if (attempt > 0ULL) {
+            lbl += "#";
+            lbl += std::to_string(attempt);
+        }
+        const ExtField e = tr.squeeze_ext(lbl);
+        if (!e.is_zero()) {
+            return e;
+        }
+    }
+}
+
+// Wire-, transcript-, and claim-identical O(B_attn * T * D) prover for ZC[18] (s4/attn_qk_tri),
+// exploiting LSB-first axis order {B_attn, T/2, T, D} (c -> b -> a -> h) and the block-triangular
+// recurrence of I_le(a, b) = 1[b <= a]. Verified directly by unmodified verify_gruen_zerocheck!
+std::pair<ZeroCheckProof, ZeroCheckOutput> prove_attn_qk_tri_contracted(
+    const TierConfig& tier,
+    uint32_t T,
+    std::span<const ExtField> tau_qk,
+    std::span<const PcsColRef> priv_cols,
+    std::span<const PublicCol> pub_cols,
+    const PointwisePolyCallback& poly,
+    const LinearForm& start_f,
+    const BatchWitnessBus& bus,
+    ProverPcsSession& pcs,
+    Transcript& tr) {
+    const uint32_t H = tier.B_attn;
+    const uint32_t Th = T / 2U;
+    const uint32_t D = tier.D;
+    const uint32_t l_D = log2_exact_u64(D);
+    const uint32_t l_T = log2_exact_u64(T);
+    const uint32_t l_Th = log2_exact_u64(Th);
+    const uint32_t l_H = log2_exact_u64(H);
+    const uint32_t ell = l_D + l_T + l_Th + l_H;
+    constexpr uint32_t d = 3U;
+    constexpr uint32_t d_y = 3U;
+    constexpr uint32_t n_priv = 5U;
+
+    ARCHZKP_CHECK(priv_cols.size() == n_priv && pub_cols.size() == 1U);
+    ARCHZKP_CHECK(tau_qk.size() == l_H + l_Th + l_T);
+
+    // 1. Identical statement & root transcript absorption as prove_gruen_zerocheck
+    const std::string sid("s4/attn_qk_tri");
+    tr.absorb_bytes("zc/stmt", std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(sid.data()), sid.size()));
+    tr.absorb_u64("zc/mode", static_cast<uint64_t>(ZeroCheckMode::SUM));
+    tr.absorb_u64("zc/ell", ell);
+    tr.absorb_u64("zc/deg", d);
+    tr.absorb_u64("zc/pdeg", d_y);
+    tr.absorb_u64("zc/npriv", priv_cols.size());
+    for (size_t i = 0; i < priv_cols.size(); ++i) priv_cols[i].absorb_into(tr, "zc/p" + std::to_string(i));
+    tr.absorb_u64("zc/npub", pub_cols.size());
+    for (size_t i = 0; i < pub_cols.size(); ++i) pub_cols[i].absorb_into(tr, "zc/b" + std::to_string(i));
+
+    {
+        std::vector<uint32_t> tids;
+        for (const auto& c : priv_cols) {
+            if (!c.is_virtual) tids.push_back(c.tree_idx);
+        }
+        for (const auto& tm : start_f.table_terms) tids.push_back(tm.tree_idx);
+        for (const auto& bm : start_f.bilinear_terms) tids.push_back(bm.tree_idx);
+        if (pcs.has_mask_tree()) tids.push_back(pcs.mask_tree_idx());
+        std::sort(tids.begin(), tids.end());
+        tids.erase(std::unique(tids.begin(), tids.end()), tids.end());
+        tr.absorb_u64("zc/comm/nroots", tids.size());
+        for (size_t i = 0; i < tids.size(); ++i) {
+            tr.absorb_u64("zc/comm/rt_id_" + std::to_string(i), tids[i]);
+            tr.absorb_digest("zc/comm/rt_" + std::to_string(i), pcs.tree(tids[i]).root());
+        }
+        tr.absorb_u64("zc/has_start", 1ULL);
+        absorb_linear_form(tr, "zc/start", start_f);
+    }
+
+    // 2. Identical mask slot allocation & hiding polynomial U(X_0..X_{ell-1}, Y)
+    const size_t u_slots_cnt = static_cast<size_t>(ell) * d + d_y + 1ULL;
+    const uint32_t u_slot_base = pcs.alloc_mask_slots(u_slots_cnt);
+    const uint32_t end_slot_base = pcs.alloc_mask_slots(n_priv);
+
+    std::vector<ExtField> m(u_slots_cnt);
+    for (size_t i = 0; i < u_slots_cnt; ++i) {
+        m[i] = pcs.get_mask_value(u_slot_base + static_cast<uint32_t>(i));
+    }
+    auto u_spatial = [&](uint32_t r, uint32_t k) noexcept -> ExtField {
+        return (k == 0U) ? ExtField::zero() : m[static_cast<size_t>(r) * d + (k - 1U)];
+    };
+    auto u_y = [&](uint32_t k) noexcept -> ExtField {
+        return m[static_cast<size_t>(ell) * d + k];
+    };
+    auto sum_u_spatial_01 = [&](uint32_t r) noexcept -> ExtField {
+        return u_spatial(r, 1U) + u_spatial(r, 2U) + u_spatial(r, 3U);
+    };
+    auto eval_u_spatial_at = [&](uint32_t r, ExtField x) noexcept -> ExtField {
+        const ExtField x2 = x * x;
+        const ExtField x3 = x2 * x;
+        return u_spatial(r, 1U) * x + u_spatial(r, 2U) * x2 + u_spatial(r, 3U) * x3;
+    };
+
+    const ExtField pub_c = start_f.public_part();
+    ExtField diff_pub_minus_c = ExtField::zero();
+    for (const auto& [slot, coeff] : start_f.mask_terms) {
+        diff_pub_minus_c -= coeff * pcs.get_mask_value(slot);
+    }
+    for (const auto& tm : start_f.table_terms) {
+        const auto& tr_obj = pcs.tree(tm.tree_idx);
+        ExtField val = ExtField::zero();
+        if (!tr_obj.layout().is_ext) {
+            size_t rem_bits = tm.point.size();
+            uint64_t slice_off = 0ULL;
+            while (rem_bits > 0U) {
+                const ExtField& bit_v = tm.point[rem_bits - 1U];
+                if (bit_v.is_zero()) {
+                    --rem_bits;
+                } else if (bit_v == ExtField::one()) {
+                    --rem_bits;
+                    slice_off += (1ULL << rem_bits);
+                } else {
+                    break;
+                }
+            }
+            const uint64_t sub_len = 1ULL << rem_bits;
+            const Fp* ptr = t1_slice_ptr_fp(tr_obj, tm.table_id, slice_off, sub_len);
+            const auto eq_sub = build_eq_table_local(std::span<const ExtField>(tm.point.data(), rem_bits));
+            const int n_threads =
+#if defined(_OPENMP)
+                (sub_len >= 16384ULL) ? omp_get_max_threads() : 1;
+#else
+                1;
+#endif
+            std::vector<ExtField> parts(static_cast<size_t>(n_threads), ExtField::zero());
+#if defined(_OPENMP)
+#pragma omp parallel num_threads(n_threads) if (n_threads > 1)
+#endif
+            {
+                const int tid =
+#if defined(_OPENMP)
+                    omp_get_thread_num();
+#else
+                    0;
+#endif
+                ExtField loc = ExtField::zero();
+#if defined(_OPENMP)
+#pragma omp for schedule(static)
+#endif
+                for (int64_t i = 0; i < static_cast<int64_t>(sub_len); ++i) {
+                    const Fp v = ptr[static_cast<size_t>(i)];
+                    if (v.v != 0ULL) loc += eq_sub[static_cast<size_t>(i)] * v;
+                }
+                parts[static_cast<size_t>(tid)] = loc;
+            }
+            for (const auto& p : parts) val += p;
+        } else {
+            val = tr_obj.eval_table_mle(tm.table_id, tm.point);
+        }
+        diff_pub_minus_c -= tm.coeff * val;
+    }
+
+    ZeroCheckProof prf;
+    prf.mode = ZeroCheckMode::SUM;
+    prf.num_vars = ell;
+    prf.degree = d;
+    prf.priv_degree = d_y;
+    prf.num_end_values = n_priv;
+    {
+        ExtField hs = ExtField::zero();
+        Fp pow2 = Fp::one();
+        const Fp two = Fp::from_raw_unchecked(2ULL);
+        for (uint32_t r = 0; r < ell; ++r) {
+            hs += sum_u_spatial_01(r) * pow2;
+            pow2 *= two;
+        }
+        hs += u_y(0U) * pow2;
+        prf.hs = hs;
+    }
+    prf.round_scalars.resize(static_cast<size_t>(ell) * d);
+
+    tr.absorb_ext("zc/hs", prf.hs);
+    const ExtField eps = squeeze_ext_nonzero_local(tr, "zc/eps");
+    ExtField cur = prf.hs + eps * pub_c;
+
+    std::vector<ExtField> gammas(ell);
+    ExtField prefix_u = ExtField::zero();
+    ExtField prod_gamma = ExtField::one();
+
+    auto commit_plain_round = [&](uint32_t r, const std::array<ExtField, 4>& f_ev) -> ExtField {
+        ExtField future_sum = ExtField::zero();
+        Fp pow2 = Fp::one();
+        const Fp two = Fp::from_raw_unchecked(2ULL);
+        for (uint32_t m_idx = r + 1U; m_idx < ell; ++m_idx) {
+            future_sum += sum_u_spatial_01(m_idx) * pow2;
+            pow2 *= two;
+        }
+        future_sum += u_y(0U) * pow2;
+
+        const ExtField shift_k = eps * diff_pub_minus_c * prod_gamma;
+        std::array<ExtField, 4> h_ev{};
+        for (uint32_t k = 0U; k <= d; ++k) {
+            const Fp xf = Fp::from_raw_unchecked(k);
+            const ExtField ux = eval_u_spatial_at(r, ExtField(xf));
+            const ExtField u_k = prefix_u * xf + ux + future_sum;
+            h_ev[k] = u_k + eps * f_ev[k] + shift_k * xf;
+        }
+        ARCHZKP_CHECK(h_ev[0] + h_ev[1] == cur);
+
+        prf.round_scalars[static_cast<size_t>(r) * d + 0U] = h_ev[0];
+        tr.absorb_ext("zc/r" + std::to_string(r) + "_h0", h_ev[0]);
+        prf.round_scalars[static_cast<size_t>(r) * d + 1U] = h_ev[2];
+        tr.absorb_ext("zc/r" + std::to_string(r) + "_h2", h_ev[2]);
+        prf.round_scalars[static_cast<size_t>(r) * d + 2U] = h_ev[3];
+        tr.absorb_ext("zc/r" + std::to_string(r) + "_h3", h_ev[3]);
+
+        const ExtField gamma_r = tr.squeeze_ext("zc/g" + std::to_string(r));
+        gammas[r] = gamma_r;
+        cur = eval_univariate_from_evals(std::span<const ExtField>(h_ev.data(), d + 1U), gamma_r);
+        prefix_u = prefix_u * gamma_r + eval_u_spatial_at(r, gamma_r);
+        prod_gamma *= gamma_r;
+        return gamma_r;
+    };
+
+    // Factor eq(tau_qk, (h, a, b)) = eq_h[h] * eq_a[a] * eq_b[b]
+    const auto tau_ax = split_axis_points(tau_qk, std::array<uint32_t, 3>{H, Th, T});
+    std::vector<ExtField> eq_h = build_eq_table_local(tau_ax[0]);
+    std::vector<ExtField> eq_a = build_eq_table_local(tau_ax[1]);
+    std::vector<ExtField> eq_b = build_eq_table_local(tau_ax[2]);
+
+    const ExtField ext_one = ExtField::one();
+    const Fp fp_3 = Fp::from_raw_unchecked(3ULL);
+
+    // ------------------------------------------------------------------------
+    // Phase 1: c-rounds (r = 0 .. l_D - 1), O(H * T * cur_D) via prefix/suffix scans
+    // ------------------------------------------------------------------------
+    std::vector<ExtField> Qlo, Qhi, K_cur, Krev;
+    {
+        // Round r = 0 directly from compact int32_t bus.Q_hat & bus.K_attn (0 full-D ExtField copies!)
+        const uint32_t half_D0 = D >> 1U;
+        const size_t n_tasks0 = static_cast<size_t>(H) * half_D0;
+        std::array<ExtField, 4> f_ev0 = {ExtField::zero(), ExtField::zero(), ExtField::zero(), ExtField::zero()};
+        {
+            const int n_threads =
+#if defined(_OPENMP)
+                (n_tasks0 >= 64ULL) ? omp_get_max_threads() : 1;
+#else
+                1;
+#endif
+            std::vector<std::array<ExtField, 3>> partials(static_cast<size_t>(n_threads),
+                                                          {ExtField::zero(), ExtField::zero(), ExtField::zero()});
+#if defined(_OPENMP)
+#pragma omp parallel num_threads(n_threads) if (n_threads > 1)
+#endif
+            {
+                const int tid =
+#if defined(_OPENMP)
+                    omp_get_thread_num();
+#else
+                    0;
+#endif
+                ExtField loc0 = ExtField::zero();
+                ExtField loc1 = ExtField::zero();
+                ExtField loc2 = ExtField::zero();
+#if defined(_OPENMP)
+#pragma omp for schedule(static)
+#endif
+                for (int64_t ti = 0; ti < static_cast<int64_t>(n_tasks0); ++ti) {
+                    const uint32_t h = static_cast<uint32_t>(static_cast<size_t>(ti) / half_D0);
+                    const uint32_t cp = static_cast<uint32_t>(static_cast<size_t>(ti) - static_cast<size_t>(h) * half_D0);
+                    const uint32_t c0 = 2U * cp;
+                    const uint32_t c1 = c0 + 1U;
+                    const int32_t* qh_h = bus.Q_hat.data() + static_cast<size_t>(h) * T * D;
+                    const int32_t* ka_h = bus.K_attn.data() + static_cast<size_t>(h) * T * D;
+
+                    ExtField a0 = ExtField::zero(), a1 = ExtField::zero(), a2 = ExtField::zero();
+                    // Lower-half prefix sum: P_lo[a] = sum_{b=0..a} eq_b[b] * K[h, b, c]
+                    ExtField plo0 = ExtField::zero(), plo1 = ExtField::zero();
+                    for (uint32_t a = 0; a < Th; ++a) {
+                        const int32_t k0i = ka_h[static_cast<size_t>(a) * D + c0];
+                        const int32_t k1i = ka_h[static_cast<size_t>(a) * D + c1];
+                        if (k0i != 0) plo0 += eq_b[a] * Fp::from_signed(k0i);
+                        if (k1i != 0) plo1 += eq_b[a] * Fp::from_signed(k1i);
+
+                        const Fp ql0 = Fp::from_signed(qh_h[static_cast<size_t>(a) * D + c0]);
+                        const Fp ql1 = Fp::from_signed(qh_h[static_cast<size_t>(a) * D + c1]);
+                        const Fp ql2 = ql1 + (ql1 - ql0);
+                        const ExtField plo2 = plo1 + (plo1 - plo0);
+                        const ExtField wa = eq_a[a];
+                        a0 += wa * (plo0 * ql0);
+                        a1 += wa * (plo1 * ql1);
+                        a2 += wa * (plo2 * ql2);
+                    }
+                    // Upper-half suffix sum: P_hi[a] = sum_{b=a+1..T-1} eq_b[b] * K_rev[h, b, c]
+                    ExtField suf0 = ExtField::zero(), suf1 = ExtField::zero();
+                    for (uint32_t b = Th; b < T; ++b) {
+                        const uint32_t b_rev = T - 1U - b;
+                        const int32_t k0i = ka_h[static_cast<size_t>(b_rev) * D + c0];
+                        const int32_t k1i = ka_h[static_cast<size_t>(b_rev) * D + c1];
+                        if (k0i != 0) suf0 += eq_b[b] * Fp::from_signed(k0i);
+                        if (k1i != 0) suf1 += eq_b[b] * Fp::from_signed(k1i);
+                    }
+                    for (int32_t a_s = static_cast<int32_t>(Th) - 1; a_s >= 0; --a_s) {
+                        const uint32_t a = static_cast<uint32_t>(a_s);
+                        const uint32_t a_rev = T - 1U - a;
+                        const Fp qh0 = Fp::from_signed(qh_h[static_cast<size_t>(a_rev) * D + c0]);
+                        const Fp qh1 = Fp::from_signed(qh_h[static_cast<size_t>(a_rev) * D + c1]);
+                        const Fp qh2 = qh1 + (qh1 - qh0);
+                        const ExtField suf2 = suf1 + (suf1 - suf0);
+                        const ExtField wa = eq_a[a];
+                        a0 += wa * (suf0 * qh0);
+                        a1 += wa * (suf1 * qh1);
+                        a2 += wa * (suf2 * qh2);
+                        if (a > 0U) {
+                            const int32_t k0i = ka_h[static_cast<size_t>(a_rev) * D + c0];
+                            const int32_t k1i = ka_h[static_cast<size_t>(a_rev) * D + c1];
+                            if (k0i != 0) suf0 += eq_b[a] * Fp::from_signed(k0i);
+                            if (k1i != 0) suf1 += eq_b[a] * Fp::from_signed(k1i);
+                        }
+                    }
+                    const ExtField wh = eq_h[h];
+                    loc0 += wh * a0;
+                    loc1 += wh * a1;
+                    loc2 += wh * a2;
+                }
+                partials[static_cast<size_t>(tid)] = {loc0, loc1, loc2};
+            }
+            for (const auto& pt : partials) {
+                f_ev0[0] += pt[0];
+                f_ev0[1] += pt[1];
+                f_ev0[2] += pt[2];
+            }
+            // Degree in c_r is 2 -> exact quadratic extrapolation at X = 3:
+            f_ev0[3] = f_ev0[2] * fp_3 - f_ev0[1] * fp_3 + f_ev0[0];
+        }
+        const ExtField g0 = commit_plain_round(0U, f_ev0);
+
+        // Fold round 0 directly into half_D0 ExtField arrays
+        Qlo.resize(static_cast<size_t>(H) * Th * half_D0);
+        Qhi.resize(static_cast<size_t>(H) * Th * half_D0);
+        K_cur.resize(static_cast<size_t>(H) * T * half_D0);
+        Krev.resize(static_cast<size_t>(H) * T * half_D0);
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (static_cast<size_t>(H) * T * half_D0 >= 8192ULL)
+#endif
+        for (int64_t h_i = 0; h_i < static_cast<int64_t>(H); ++h_i) {
+            const uint32_t h = static_cast<uint32_t>(h_i);
+            const int32_t* qh_h = bus.Q_hat.data() + static_cast<size_t>(h) * T * D;
+            const int32_t* ka_h = bus.K_attn.data() + static_cast<size_t>(h) * T * D;
+            for (uint32_t a = 0; a < Th; ++a) {
+                const size_t dst = (static_cast<size_t>(h) * Th + a) * half_D0;
+                const int32_t* q_lo_p = qh_h + static_cast<size_t>(a) * D;
+                const int32_t* q_hi_p = qh_h + static_cast<size_t>(T - 1U - a) * D;
+                for (uint32_t cp = 0; cp < half_D0; ++cp) {
+                    const Fp l0 = Fp::from_signed(q_lo_p[2U * cp]);
+                    const Fp l1 = Fp::from_signed(q_lo_p[2U * cp + 1U]);
+                    Qlo[dst + cp] = ExtField(l0) + g0 * (l1 - l0);
+                    const Fp h0 = Fp::from_signed(q_hi_p[2U * cp]);
+                    const Fp h1 = Fp::from_signed(q_hi_p[2U * cp + 1U]);
+                    Qhi[dst + cp] = ExtField(h0) + g0 * (h1 - h0);
+                }
+            }
+            for (uint32_t b = 0; b < T; ++b) {
+                const size_t dst = (static_cast<size_t>(h) * T + b) * half_D0;
+                const int32_t* k_p = ka_h + static_cast<size_t>(b) * D;
+                const int32_t* kr_p = ka_h + static_cast<size_t>(T - 1U - b) * D;
+                for (uint32_t cp = 0; cp < half_D0; ++cp) {
+                    const Fp v0 = Fp::from_signed(k_p[2U * cp]);
+                    const Fp v1 = Fp::from_signed(k_p[2U * cp + 1U]);
+                    K_cur[dst + cp] = ExtField(v0) + g0 * (v1 - v0);
+                    const Fp r0 = Fp::from_signed(kr_p[2U * cp]);
+                    const Fp r1 = Fp::from_signed(kr_p[2U * cp + 1U]);
+                    Krev[dst + cp] = ExtField(r0) + g0 * (r1 - r0);
+                }
+            }
+        }
+
+        // Rounds r = 1 .. l_D - 1 on folded ExtField arrays
+        uint32_t cur_D = half_D0;
+        for (uint32_t r = 1U; r < l_D; ++r) {
+            const uint32_t next_D = cur_D >> 1U;
+            const size_t n_tasks = static_cast<size_t>(H) * next_D;
+            std::array<ExtField, 4> f_ev = {ExtField::zero(), ExtField::zero(), ExtField::zero(), ExtField::zero()};
+            const int n_threads =
+#if defined(_OPENMP)
+                (n_tasks >= 64ULL) ? omp_get_max_threads() : 1;
+#else
+                1;
+#endif
+            std::vector<std::array<ExtField, 3>> partials(static_cast<size_t>(n_threads),
+                                                          {ExtField::zero(), ExtField::zero(), ExtField::zero()});
+#if defined(_OPENMP)
+#pragma omp parallel num_threads(n_threads) if (n_threads > 1)
+#endif
+            {
+                const int tid =
+#if defined(_OPENMP)
+                    omp_get_thread_num();
+#else
+                    0;
+#endif
+                ExtField loc0 = ExtField::zero(), loc1 = ExtField::zero(), loc2 = ExtField::zero();
+#if defined(_OPENMP)
+#pragma omp for schedule(static)
+#endif
+                for (int64_t ti = 0; ti < static_cast<int64_t>(n_tasks); ++ti) {
+                    const uint32_t h = static_cast<uint32_t>(static_cast<size_t>(ti) / next_D);
+                    const uint32_t cp = static_cast<uint32_t>(static_cast<size_t>(ti) - static_cast<size_t>(h) * next_D);
+                    const uint32_t c0 = 2U * cp;
+                    const uint32_t c1 = c0 + 1U;
+                    const ExtField* ql_h = Qlo.data() + static_cast<size_t>(h) * Th * cur_D;
+                    const ExtField* qh_h = Qhi.data() + static_cast<size_t>(h) * Th * cur_D;
+                    const ExtField* k_h = K_cur.data() + static_cast<size_t>(h) * T * cur_D;
+                    const ExtField* kr_h = Krev.data() + static_cast<size_t>(h) * T * cur_D;
+
+                    ExtField a0 = ExtField::zero(), a1 = ExtField::zero(), a2 = ExtField::zero();
+                    ExtField plo0 = ExtField::zero(), plo1 = ExtField::zero();
+                    for (uint32_t a = 0; a < Th; ++a) {
+                        const ExtField wb = eq_b[a];
+                        plo0 += wb * k_h[static_cast<size_t>(a) * cur_D + c0];
+                        plo1 += wb * k_h[static_cast<size_t>(a) * cur_D + c1];
+                        const ExtField ql0 = ql_h[static_cast<size_t>(a) * cur_D + c0];
+                        const ExtField ql1 = ql_h[static_cast<size_t>(a) * cur_D + c1];
+                        const ExtField ql2 = ql1 + (ql1 - ql0);
+                        const ExtField plo2 = plo1 + (plo1 - plo0);
+                        const ExtField wa = eq_a[a];
+                        a0 += wa * (plo0 * ql0);
+                        a1 += wa * (plo1 * ql1);
+                        a2 += wa * (plo2 * ql2);
+                    }
+                    ExtField suf0 = ExtField::zero(), suf1 = ExtField::zero();
+                    for (uint32_t b = Th; b < T; ++b) {
+                        const ExtField wb = eq_b[b];
+                        suf0 += wb * kr_h[static_cast<size_t>(b) * cur_D + c0];
+                        suf1 += wb * kr_h[static_cast<size_t>(b) * cur_D + c1];
+                    }
+                    for (int32_t a_s = static_cast<int32_t>(Th) - 1; a_s >= 0; --a_s) {
+                        const uint32_t a = static_cast<uint32_t>(a_s);
+                        const ExtField qh0 = qh_h[static_cast<size_t>(a) * cur_D + c0];
+                        const ExtField qh1 = qh_h[static_cast<size_t>(a) * cur_D + c1];
+                        const ExtField qh2 = qh1 + (qh1 - qh0);
+                        const ExtField suf2 = suf1 + (suf1 - suf0);
+                        const ExtField wa = eq_a[a];
+                        a0 += wa * (suf0 * qh0);
+                        a1 += wa * (suf1 * qh1);
+                        a2 += wa * (suf2 * qh2);
+                        if (a > 0U) {
+                            const ExtField wb = eq_b[a];
+                            suf0 += wb * kr_h[static_cast<size_t>(a) * cur_D + c0];
+                            suf1 += wb * kr_h[static_cast<size_t>(a) * cur_D + c1];
+                        }
+                    }
+                    const ExtField wh = eq_h[h];
+                    loc0 += wh * a0;
+                    loc1 += wh * a1;
+                    loc2 += wh * a2;
+                }
+                partials[static_cast<size_t>(tid)] = {loc0, loc1, loc2};
+            }
+            for (const auto& pt : partials) {
+                f_ev[0] += pt[0];
+                f_ev[1] += pt[1];
+                f_ev[2] += pt[2];
+            }
+            f_ev[3] = f_ev[2] * fp_3 - f_ev[1] * fp_3 + f_ev[0];
+            const ExtField gr = commit_plain_round(r, f_ev);
+
+            auto fold_last_axis = [&](std::vector<ExtField>& v, size_t rows) {
+                std::vector<ExtField> nxt(rows * next_D);
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (rows * next_D >= 8192ULL)
+#endif
+                for (int64_t row_i = 0; row_i < static_cast<int64_t>(rows); ++row_i) {
+                    const ExtField* src_r = v.data() + static_cast<size_t>(row_i) * cur_D;
+                    ExtField* dst_r = nxt.data() + static_cast<size_t>(row_i) * next_D;
+                    for (uint32_t cp = 0; cp < next_D; ++cp) {
+                        const ExtField v0 = src_r[2U * cp];
+                        dst_r[cp] = v0 + gr * (src_r[2U * cp + 1U] - v0);
+                    }
+                }
+                v = std::move(nxt);
+            };
+            fold_last_axis(Qlo, static_cast<size_t>(H) * Th);
+            fold_last_axis(Qhi, static_cast<size_t>(H) * Th);
+            fold_last_axis(K_cur, static_cast<size_t>(H) * T);
+            fold_last_axis(Krev, static_cast<size_t>(H) * T);
+            cur_D = next_D;
+        }
+        ARCHZKP_CHECK(cur_D == 1U);
+    }
+
+    // ------------------------------------------------------------------------
+    // Phase 2: b-rounds (r = l_D .. l_D + l_T - 1), O(H * T) via block-triangular recurrence
+    // ------------------------------------------------------------------------
+    std::vector<ExtField> eq_b_cur = std::move(eq_b);
+    std::vector<ExtField> r_b_vec(l_T);
+    {
+        std::vector<ExtField> S_lo(static_cast<size_t>(H) * Th);
+        std::vector<ExtField> D_lo(static_cast<size_t>(H) * Th);
+        std::vector<ExtField> S_hi(static_cast<size_t>(H) * Th);
+        std::vector<ExtField> D_hi(static_cast<size_t>(H) * Th);
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (static_cast<size_t>(H) * Th >= 8192ULL)
+#endif
+        for (int64_t h_i = 0; h_i < static_cast<int64_t>(H); ++h_i) {
+            const size_t base = static_cast<size_t>(h_i) * Th;
+            for (uint32_t a = 0; a < Th; ++a) {
+                const ExtField slo = eq_a[a] * Qlo[base + a];
+                const ExtField shi = eq_a[a] * Qhi[base + a];
+                S_lo[base + a] = slo;
+                D_lo[base + a] = slo;
+                S_hi[base + a] = shi;
+                D_hi[base + a] = shi;
+            }
+        }
+
+        uint32_t cur_B = T;
+        uint32_t n_blk = Th;
+
+        // Sub-phase 2A: j = 0 .. l_Th - 1 (binding low l_Th bits of b while b_msb is still free)
+        for (uint32_t j = 0U; j < l_Th; ++j) {
+            const uint32_t r = l_D + j;
+            const uint32_t half_B = cur_B >> 1U;
+            const uint32_t half_blk = n_blk >> 1U;
+
+            std::array<ExtField, 4> f_ev = {ExtField::zero(), ExtField::zero(), ExtField::zero(), ExtField::zero()};
+            const int n_threads =
+#if defined(_OPENMP)
+                (static_cast<size_t>(H) * half_B >= 4096ULL) ? omp_get_max_threads() : 1;
+#else
+                1;
+#endif
+            std::vector<std::array<ExtField, 4>> partials(
+                static_cast<size_t>(n_threads), {ExtField::zero(), ExtField::zero(), ExtField::zero(), ExtField::zero()});
+#if defined(_OPENMP)
+#pragma omp parallel num_threads(n_threads) if (n_threads > 1)
+#endif
+            {
+                const int tid =
+#if defined(_OPENMP)
+                    omp_get_thread_num();
+#else
+                    0;
+#endif
+                std::vector<ExtField> a_lo_row(n_blk);
+                std::vector<ExtField> a_hi_row(n_blk);
+                std::array<ExtField, 4> loc = {ExtField::zero(), ExtField::zero(), ExtField::zero(), ExtField::zero()};
+#if defined(_OPENMP)
+#pragma omp for schedule(static)
+#endif
+                for (int64_t h_i = 0; h_i < static_cast<int64_t>(H); ++h_i) {
+                    const size_t h = static_cast<size_t>(h_i);
+                    const ExtField* slo_h = S_lo.data() + h * n_blk;
+                    const ExtField* dlo_h = D_lo.data() + h * n_blk;
+                    const ExtField* shi_h = S_hi.data() + h * n_blk;
+                    const ExtField* dhi_h = D_hi.data() + h * n_blk;
+
+                    // Suffix scan for A_lo[b_rem] = sum_{i > b_rem} S_lo[i] + D_lo[b_rem]
+                    ExtField suf = ExtField::zero();
+                    for (int32_t i = static_cast<int32_t>(n_blk) - 1; i >= 0; --i) {
+                        a_lo_row[static_cast<size_t>(i)] = suf + dlo_h[static_cast<size_t>(i)];
+                        suf += slo_h[static_cast<size_t>(i)];
+                    }
+                    // Prefix scan for A_hi[b_rem] = sum_{i <= b_rem} S_hi[i] - D_hi[b_rem]
+                    ExtField pref = ExtField::zero();
+                    for (uint32_t i = 0; i < n_blk; ++i) {
+                        pref += shi_h[i];
+                        a_hi_row[i] = pref - dhi_h[i];
+                    }
+                    const ExtField tot_hi = pref;
+
+                    const ExtField* k_h = K_cur.data() + h * cur_B;
+                    const ExtField* kr_h = Krev.data() + h * cur_B;
+                    std::array<ExtField, 4> acc = {ExtField::zero(), ExtField::zero(), ExtField::zero(), ExtField::zero()};
+
+                    // Lower half: b_msb == 0 (bp in [0, half_blk))
+                    for (uint32_t bp = 0; bp < half_blk; ++bp) {
+                        const uint32_t b0 = 2U * bp;
+                        const uint32_t b1 = b0 + 1U;
+                        ExtField w = eq_b_cur[b0], ws = eq_b_cur[b1] - w;
+                        ExtField alo = a_lo_row[b0], alos = a_lo_row[b1] - alo;
+                        ExtField ahi = a_hi_row[b0], ahis = a_hi_row[b1] - ahi;
+                        ExtField kv = k_h[b0], kvs = k_h[b1] - kv;
+                        ExtField krv = kr_h[b0], krvs = kr_h[b1] - krv;
+                        for (uint32_t k = 0U; k <= d; ++k) {
+                            acc[k] += w * (alo * kv + ahi * krv);
+                            if (k < d) {
+                                w += ws;
+                                alo += alos;
+                                ahi += ahis;
+                                kv += kvs;
+                                krv += krvs;
+                            }
+                        }
+                    }
+                    // Upper half: b_msb == 1 (bp in [half_blk, half_B)), I_le == 0 -> A_lo == 0, A_hi == tot_hi
+                    for (uint32_t bp = half_blk; bp < half_B; ++bp) {
+                        const uint32_t b0 = 2U * bp;
+                        const uint32_t b1 = b0 + 1U;
+                        ExtField w = eq_b_cur[b0], ws = eq_b_cur[b1] - w;
+                        ExtField krv = kr_h[b0], krvs = kr_h[b1] - krv;
+                        for (uint32_t k = 0U; k <= d; ++k) {
+                            acc[k] += w * (tot_hi * krv);
+                            if (k < d) {
+                                w += ws;
+                                krv += krvs;
+                            }
+                        }
+                    }
+                    const ExtField wh = eq_h[h];
+                    for (uint32_t k = 0U; k <= d; ++k) loc[k] += wh * acc[k];
+                }
+                partials[static_cast<size_t>(tid)] = loc;
+            }
+            for (const auto& pt : partials) {
+                for (uint32_t k = 0U; k <= d; ++k) f_ev[k] += pt[k];
+            }
+
+            const ExtField gr = commit_plain_round(r, f_ev);
+            r_b_vec[j] = gr;
+            const ExtField om_gr = ext_one - gr;
+
+            // Update block summaries S_lo, D_lo, S_hi, D_hi from n_blk -> half_blk
+            std::vector<ExtField> nS_lo(static_cast<size_t>(H) * half_blk);
+            std::vector<ExtField> nD_lo(static_cast<size_t>(H) * half_blk);
+            std::vector<ExtField> nS_hi(static_cast<size_t>(H) * half_blk);
+            std::vector<ExtField> nD_hi(static_cast<size_t>(H) * half_blk);
+            std::vector<ExtField> nK(static_cast<size_t>(H) * half_B);
+            std::vector<ExtField> nKr(static_cast<size_t>(H) * half_B);
+            std::vector<ExtField> nEqb(half_B);
+            for (uint32_t bp = 0; bp < half_B; ++bp) {
+                const ExtField v0 = eq_b_cur[2U * bp];
+                nEqb[bp] = v0 + gr * (eq_b_cur[2U * bp + 1U] - v0);
+            }
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (static_cast<size_t>(H) * half_B >= 4096ULL)
+#endif
+            for (int64_t h_i = 0; h_i < static_cast<int64_t>(H); ++h_i) {
+                const size_t h = static_cast<size_t>(h_i);
+                const ExtField* slo_h = S_lo.data() + h * n_blk;
+                const ExtField* dlo_h = D_lo.data() + h * n_blk;
+                const ExtField* shi_h = S_hi.data() + h * n_blk;
+                const ExtField* dhi_h = D_hi.data() + h * n_blk;
+                ExtField* nslo_h = nS_lo.data() + h * half_blk;
+                ExtField* ndlo_h = nD_lo.data() + h * half_blk;
+                ExtField* nshi_h = nS_hi.data() + h * half_blk;
+                ExtField* ndhi_h = nD_hi.data() + h * half_blk;
+                for (uint32_t i = 0; i < half_blk; ++i) {
+                    const uint32_t i0 = 2U * i;
+                    const uint32_t i1 = i0 + 1U;
+                    nslo_h[i] = slo_h[i0] + slo_h[i1];
+                    ndlo_h[i] = om_gr * (dlo_h[i0] + slo_h[i1]) + gr * dlo_h[i1];
+                    nshi_h[i] = shi_h[i0] + shi_h[i1];
+                    ndhi_h[i] = om_gr * (dhi_h[i0] + shi_h[i1]) + gr * dhi_h[i1];
+                }
+                const ExtField* k_h = K_cur.data() + h * cur_B;
+                const ExtField* kr_h = Krev.data() + h * cur_B;
+                ExtField* nk_h = nK.data() + h * half_B;
+                ExtField* nkr_h = nKr.data() + h * half_B;
+                for (uint32_t bp = 0; bp < half_B; ++bp) {
+                    const ExtField v0 = k_h[2U * bp];
+                    nk_h[bp] = v0 + gr * (k_h[2U * bp + 1U] - v0);
+                    const ExtField r0 = kr_h[2U * bp];
+                    nkr_h[bp] = r0 + gr * (kr_h[2U * bp + 1U] - r0);
+                }
+            }
+            S_lo = std::move(nS_lo);
+            D_lo = std::move(nD_lo);
+            S_hi = std::move(nS_hi);
+            D_hi = std::move(nD_hi);
+            K_cur = std::move(nK);
+            Krev = std::move(nKr);
+            eq_b_cur = std::move(nEqb);
+            cur_B = half_B;
+            n_blk = half_blk;
+        }
+
+        // Sub-phase 2B: final b-round j = l_Th (binding b_msb in {0, 1}, cur_B == 2, n_blk == 1)
+        ARCHZKP_CHECK(cur_B == 2U && n_blk == 1U);
+        {
+            const uint32_t r = l_D + l_Th;
+            std::array<ExtField, 4> f_ev = {ExtField::zero(), ExtField::zero(), ExtField::zero(), ExtField::zero()};
+            const ExtField w0 = eq_b_cur[0];
+            const ExtField ws = eq_b_cur[1] - w0;
+            for (uint32_t h = 0; h < H; ++h) {
+                const ExtField wh = eq_h[h];
+                ExtField w = w0;
+                ExtField alo = D_lo[h];
+                const ExtField alos = ExtField::zero() - alo;
+                ExtField ahi = S_hi[h] - D_hi[h];
+                const ExtField ahis = D_hi[h];  // S_hi[h] - (S_hi[h] - D_hi[h])
+                ExtField kv = K_cur[2U * h];
+                const ExtField kvs = K_cur[2U * h + 1U] - kv;
+                ExtField krv = Krev[2U * h];
+                const ExtField krvs = Krev[2U * h + 1U] - krv;
+                for (uint32_t k = 0U; k <= d; ++k) {
+                    f_ev[k] += wh * (w * (alo * kv + ahi * krv));
+                    if (k < d) {
+                        w += ws;
+                        alo += alos;
+                        ahi += ahis;
+                        kv += kvs;
+                        krv += krvs;
+                    }
+                }
+            }
+            const ExtField gr = commit_plain_round(r, f_ev);
+            r_b_vec[l_Th] = gr;
+            eq_b_cur[0] = eq_b_cur[0] + gr * (eq_b_cur[1] - eq_b_cur[0]);
+            eq_b_cur.resize(1);
+            std::vector<ExtField> nK(H), nKr(H);
+            for (uint32_t h = 0; h < H; ++h) {
+                nK[h] = K_cur[2U * h] + gr * (K_cur[2U * h + 1U] - K_cur[2U * h]);
+                nKr[h] = Krev[2U * h] + gr * (Krev[2U * h + 1U] - Krev[2U * h]);
+            }
+            K_cur = std::move(nK);
+            Krev = std::move(nKr);
+        }
+    }
+
+    const ExtField eq_b_end = eq_b_cur[0];
+
+    // ------------------------------------------------------------------------
+    // Phase 3: a-rounds (r = l_D + l_T .. l_D + l_T + l_Th - 1), O(H * Th)
+    // ------------------------------------------------------------------------
+    // Build I_le_a[a] = eval_i_le_mle(bin_lsb(a), r_b_vec) in O(Th)
+    std::vector<ExtField> i_le_a = {ExtField::one()};
+    for (uint32_t j = 0U; j < l_Th; ++j) {
+        const ExtField rb = r_b_vec[j];
+        const ExtField om_rb = ext_one - rb;
+        const size_t half = i_le_a.size();
+        std::vector<ExtField> nxt(half * 2ULL);
+        for (size_t i = 0; i < half; ++i) {
+            nxt[i] = om_rb * i_le_a[i];
+            nxt[i + half] = om_rb + rb * i_le_a[i];
+        }
+        i_le_a = std::move(nxt);
+    }
+    {
+        const ExtField om_msb = ext_one - r_b_vec[l_Th];
+        for (auto& v : i_le_a) v *= om_msb;
+    }
+
+    uint32_t cur_A = Th;
+    for (uint32_t j = 0U; j < l_Th; ++j) {
+        const uint32_t r = l_D + l_T + j;
+        const uint32_t half_A = cur_A >> 1U;
+        std::array<ExtField, 4> f_ev = {ExtField::zero(), ExtField::zero(), ExtField::zero(), ExtField::zero()};
+        const int n_threads =
+#if defined(_OPENMP)
+            (static_cast<size_t>(H) * half_A >= 4096ULL) ? omp_get_max_threads() : 1;
+#else
+            1;
+#endif
+        std::vector<std::array<ExtField, 4>> partials(
+            static_cast<size_t>(n_threads), {ExtField::zero(), ExtField::zero(), ExtField::zero(), ExtField::zero()});
+#if defined(_OPENMP)
+#pragma omp parallel num_threads(n_threads) if (n_threads > 1)
+#endif
+        {
+            const int tid =
+#if defined(_OPENMP)
+                omp_get_thread_num();
+#else
+                0;
+#endif
+            std::array<ExtField, 4> loc = {ExtField::zero(), ExtField::zero(), ExtField::zero(), ExtField::zero()};
+#if defined(_OPENMP)
+#pragma omp for schedule(static)
+#endif
+            for (int64_t h_i = 0; h_i < static_cast<int64_t>(H); ++h_i) {
+                const size_t h = static_cast<size_t>(h_i);
+                const ExtField wh = eq_h[h] * eq_b_end;
+                const ExtField kh = K_cur[h];
+                const ExtField krh = Krev[h];
+                const ExtField* ql_h = Qlo.data() + h * cur_A;
+                const ExtField* qh_h = Qhi.data() + h * cur_A;
+                std::array<ExtField, 4> acc = {ExtField::zero(), ExtField::zero(), ExtField::zero(), ExtField::zero()};
+                for (uint32_t ap = 0; ap < half_A; ++ap) {
+                    const uint32_t a0 = 2U * ap;
+                    const uint32_t a1 = a0 + 1U;
+                    ExtField wa = eq_a[a0], was = eq_a[a1] - wa;
+                    ExtField il = i_le_a[a0], ils = i_le_a[a1] - il;
+                    ExtField ql = ql_h[a0], qls = ql_h[a1] - ql;
+                    ExtField qh = qh_h[a0], qhs = qh_h[a1] - qh;
+                    for (uint32_t k = 0U; k <= d; ++k) {
+                        acc[k] += wa * (il * ql * kh + (ext_one - il) * qh * krh);
+                        if (k < d) {
+                            wa += was;
+                            il += ils;
+                            ql += qls;
+                            qh += qhs;
+                        }
+                    }
+                }
+                for (uint32_t k = 0U; k <= d; ++k) loc[k] += wh * acc[k];
+            }
+            partials[static_cast<size_t>(tid)] = loc;
+        }
+        for (const auto& pt : partials) {
+            for (uint32_t k = 0U; k <= d; ++k) f_ev[k] += pt[k];
+        }
+
+        const ExtField gr = commit_plain_round(r, f_ev);
+        std::vector<ExtField> nEqa(half_A), nIle(half_A);
+        for (uint32_t ap = 0; ap < half_A; ++ap) {
+            nEqa[ap] = eq_a[2U * ap] + gr * (eq_a[2U * ap + 1U] - eq_a[2U * ap]);
+            nIle[ap] = i_le_a[2U * ap] + gr * (i_le_a[2U * ap + 1U] - i_le_a[2U * ap]);
+        }
+        std::vector<ExtField> nQlo(static_cast<size_t>(H) * half_A);
+        std::vector<ExtField> nQhi(static_cast<size_t>(H) * half_A);
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (static_cast<size_t>(H) * half_A >= 4096ULL)
+#endif
+        for (int64_t h_i = 0; h_i < static_cast<int64_t>(H); ++h_i) {
+            const size_t h = static_cast<size_t>(h_i);
+            for (uint32_t ap = 0; ap < half_A; ++ap) {
+                const size_t s0 = h * cur_A + 2U * ap;
+                nQlo[h * half_A + ap] = Qlo[s0] + gr * (Qlo[s0 + 1U] - Qlo[s0]);
+                nQhi[h * half_A + ap] = Qhi[s0] + gr * (Qhi[s0 + 1U] - Qhi[s0]);
+            }
+        }
+        eq_a = std::move(nEqa);
+        i_le_a = std::move(nIle);
+        Qlo = std::move(nQlo);
+        Qhi = std::move(nQhi);
+        cur_A = half_A;
+    }
+
+    const ExtField i_le_end = i_le_a[0];
+    const ExtField om_ile_end = ext_one - i_le_end;
+    const ExtField eq_ab_end = eq_a[0] * eq_b_end;
+
+    // ------------------------------------------------------------------------
+    // Phase 4: h-rounds (r = l_D + l_T + l_Th .. ell - 1), O(H)
+    // ------------------------------------------------------------------------
+    uint32_t cur_H = H;
+    for (uint32_t j = 0U; j < l_H; ++j) {
+        const uint32_t r = l_D + l_T + l_Th + j;
+        const uint32_t half_H = cur_H >> 1U;
+        std::array<ExtField, 4> f_ev = {ExtField::zero(), ExtField::zero(), ExtField::zero(), ExtField::zero()};
+        for (uint32_t hp = 0; hp < half_H; ++hp) {
+            const uint32_t h0 = 2U * hp;
+            const uint32_t h1 = h0 + 1U;
+            ExtField wh = eq_h[h0], whs = eq_h[h1] - wh;
+            ExtField ql = Qlo[h0], qls = Qlo[h1] - ql;
+            ExtField qh = Qhi[h0], qhs = Qhi[h1] - qh;
+            ExtField kv = K_cur[h0], kvs = K_cur[h1] - kv;
+            ExtField krv = Krev[h0], krvs = Krev[h1] - krv;
+            for (uint32_t k = 0U; k <= d; ++k) {
+                f_ev[k] += (wh * eq_ab_end) * (i_le_end * ql * kv + om_ile_end * qh * krv);
+                if (k < d) {
+                    wh += whs;
+                    ql += qls;
+                    qh += qhs;
+                    kv += kvs;
+                    krv += krvs;
+                }
+            }
+        }
+        const ExtField gr = commit_plain_round(r, f_ev);
+        for (uint32_t hp = 0; hp < half_H; ++hp) {
+            const uint32_t h0 = 2U * hp;
+            const uint32_t h1 = h0 + 1U;
+            eq_h[hp] = eq_h[h0] + gr * (eq_h[h1] - eq_h[h0]);
+            Qlo[hp] = Qlo[h0] + gr * (Qlo[h1] - Qlo[h0]);
+            Qhi[hp] = Qhi[h0] + gr * (Qhi[h1] - Qhi[h0]);
+            K_cur[hp] = K_cur[h0] + gr * (K_cur[h1] - K_cur[h0]);
+            Krev[hp] = Krev[h0] + gr * (Krev[h1] - Krev[h0]);
+        }
+        cur_H = half_H;
+    }
+
+    // 3. Endpoint PSC Y & Masked End Values (identical to prove_gruen_zerocheck)
+    const std::array<ExtField, n_priv> end_priv_vals = {
+        i_le_end, Qlo[0], Qhi[0], K_cur[0], Krev[0],
+    };
+    const std::array<ExtField, 1> end_pub_vals = {eq_h[0] * eq_ab_end};
+
+    ZeroCheckOutput out;
+    out.endpoint = gammas;
+    std::array<ExtField, n_priv> deltas{};
+    for (size_t c = 0; c < n_priv; ++c) {
+        deltas[c] = pcs.get_mask_value(end_slot_base + static_cast<uint32_t>(c));
+    }
+
+    std::array<ExtField, 4> py_evals{};
+    std::array<ExtField, n_priv> shifted{};
+    for (uint32_t y_val = 0U; y_val <= d_y; ++y_val) {
+        const Fp yf = Fp::from_raw_unchecked(y_val);
+        for (size_t c = 0; c < n_priv; ++c) shifted[c] = end_priv_vals[c] + deltas[c] * yf;
+        py_evals[y_val] = poly.eval_ext(shifted.data(), end_pub_vals.data());
+    }
+    std::array<ExtField, 4> py_mono{};
+    evals_to_monomial_coeffs(std::span<const ExtField>(py_evals.data(), d_y + 1U),
+                             std::span<ExtField>(py_mono.data(), d_y + 1U));
+
+    prf.y_coeffs.resize(d_y);
+    for (uint32_t k = 1U; k <= d_y; ++k) {
+        prf.y_coeffs[k - 1U] = u_y(k) + eps * py_mono[k];
+        tr.absorb_ext("zc/yq" + std::to_string(k), prf.y_coeffs[k - 1U]);
+    }
+
+    const ExtField beta = squeeze_ext_nonzero_local(tr, "zc/beta");
+    {
+        ExtField bpow = beta;
+        for (uint32_t k = 1U; k <= d_y; ++k) {
+            cur += prf.y_coeffs[k - 1U] * bpow;
+            bpow *= beta;
+        }
+    }
+
+    prf.end_values.resize(n_priv);
+    out.end_refs.resize(n_priv);
+    for (size_t c = 0; c < n_priv; ++c) {
+        const ExtField v_hat = end_priv_vals[c] + beta * deltas[c];
+        prf.end_values[c] = v_hat;
+        out.end_refs[c] = HiddenScalarRef{end_slot_base + static_cast<uint32_t>(c), v_hat, beta};
+        tr.absorb_ext("zc/vhat" + std::to_string(c), v_hat);
+    }
+    const ExtField s0_eval = poly.eval_ext(prf.end_values.data(), end_pub_vals.data());
+
+    // 4. Record Claim 0: U(gamma, beta) + eps * prod_gamma * (pub(C) - C) + eps * S0 - cur == 0
+    LinearForm claim0;
+    {
+        std::vector<ExtField> tails(ell, ExtField::one());
+        if (ell >= 2U) {
+            for (int r = static_cast<int>(ell) - 2; r >= 0; --r) {
+                tails[static_cast<size_t>(r)] = tails[static_cast<size_t>(r + 1)] * gammas[static_cast<size_t>(r + 1)];
+            }
+        }
+        for (uint32_t r = 0; r < ell; ++r) {
+            ExtField gpow = gammas[r];
+            for (uint32_t k = 1U; k <= d; ++k) {
+                claim0.add_mask(u_slot_base + r * d + (k - 1U), tails[r] * gpow);
+                gpow *= gammas[r];
+            }
+        }
+        const uint32_t y_base = u_slot_base + ell * d;
+        ExtField bpow = ExtField::one();
+        for (uint32_t k = 0U; k <= d_y; ++k) {
+            claim0.add_mask(y_base + k, bpow);
+            bpow *= beta;
+        }
+    }
+    {
+        const ExtField scale = -(eps * prod_gamma);
+        for (const auto& [slot, coeff] : start_f.mask_terms) {
+            claim0.add_mask(slot, scale * coeff);
+        }
+        for (const auto& tm : start_f.table_terms) {
+            claim0.add_table_eval(tm.tree_idx, tm.table_id, tm.point, scale * tm.coeff);
+        }
+        for (const auto& bm : start_f.bilinear_terms) {
+            claim0.add_bilinear(bm.tree_idx, bm.q_row, bm.q_col, scale * bm.coeff);
+        }
+    }
+    claim0.add_const(eps * s0_eval - cur);
+    pcs.add_claim(std::move(claim0));
+
+    // 5. Record leaf claim for PCS-backed private column priv_cols[3] (K_attn)
+    for (size_t c = 0; c < n_priv; ++c) {
+        if (!priv_cols[c].is_virtual) {
+            LinearForm leaf_cl;
+            const auto sub_pt = priv_cols[c].endpoint_sub_point(gammas);
+            leaf_cl.add_table_eval(priv_cols[c].tree_idx, priv_cols[c].table_id, sub_pt, ExtField::one());
+            leaf_cl.add_mask(end_slot_base + static_cast<uint32_t>(c), beta);
+            leaf_cl.add_const(-prf.end_values[c]);
+            pcs.add_claim(std::move(leaf_cl));
+        }
+    }
+
+    return {std::move(prf), std::move(out)};
+}
+
+// ============================================================================
+// 9. Shared Prover/Verifier Constraints Engine (100% Lockstep Transcript & Claims!)
 // ============================================================================
 
 template <bool IsProver, typename PcsSession>
@@ -2211,42 +3559,60 @@ void run_online_constraints(const TierConfig& tier,
         pcs.add_claim(std::move(lf));
     };
 
-    auto get_u16_ext = [&](U16SliceId sid) -> std::vector<ExtField> {
+    // Zero-copy base-field virtual spans directly into Tree 1's contiguous data_fp_ buffer!
+    auto get_u16_fp = [&](U16SliceId sid) -> VirtualExtColData {
         if constexpr (IsProver) {
             const auto& pl = plan.u16_plan.slice(sid);
-            return extract_t1_slice_ext(*tree1_opt, plan.t1_u16_base + pl.chunk_idx, pl.offset, pl.num_elems);
+            return VirtualExtColData{
+                {},
+                std::span<const Fp>(t1_slice_ptr_fp(*tree1_opt, plan.t1_u16_base + pl.chunk_idx, pl.offset, pl.num_elems),
+                                    static_cast<size_t>(pl.num_elems))};
         } else {
             return {};
         }
     };
-    auto get_u12_ext = [&](U12SliceId sid) -> std::vector<ExtField> {
+    auto get_u12_fp = [&](U12SliceId sid) -> VirtualExtColData {
         if constexpr (IsProver) {
             const auto& pl = plan.u12_plan.slice(sid);
-            return extract_t1_slice_ext(*tree1_opt, plan.t1_u12_base + pl.chunk_idx, pl.offset, pl.num_elems);
+            return VirtualExtColData{
+                {},
+                std::span<const Fp>(t1_slice_ptr_fp(*tree1_opt, plan.t1_u12_base + pl.chunk_idx, pl.offset, pl.num_elems),
+                                    static_cast<size_t>(pl.num_elems))};
         } else {
             return {};
         }
     };
-    auto get_u8_ext = [&](U8SliceId sid) -> std::vector<ExtField> {
+    auto get_u8_fp = [&](U8SliceId sid) -> VirtualExtColData {
         if constexpr (IsProver) {
             const auto& pl = plan.u8_plan.slice(sid);
-            return extract_t1_slice_ext(*tree1_opt, plan.t1_u8_base + pl.chunk_idx, pl.offset, pl.num_elems);
+            return VirtualExtColData{
+                {},
+                std::span<const Fp>(t1_slice_ptr_fp(*tree1_opt, plan.t1_u8_base + pl.chunk_idx, pl.offset, pl.num_elems),
+                                    static_cast<size_t>(pl.num_elems))};
         } else {
             return {};
         }
     };
-    auto get_fn_idx_ext = [&](FnSliceId sid) -> std::vector<ExtField> {
+    auto get_fn_idx_fp = [&](FnSliceId sid) -> VirtualExtColData {
         if constexpr (IsProver) {
             const auto& pl = plan.fn_plan.slice(sid);
-            return extract_t1_slice_ext(*tree1_opt, plan.t1_fn_idx_base + pl.chunk_idx, pl.offset, pl.num_elems);
+            return VirtualExtColData{
+                {},
+                std::span<const Fp>(
+                    t1_slice_ptr_fp(*tree1_opt, plan.t1_fn_idx_base + pl.chunk_idx, pl.offset, pl.num_elems),
+                    static_cast<size_t>(pl.num_elems))};
         } else {
             return {};
         }
     };
-    auto get_fn_val_ext = [&](FnSliceId sid) -> std::vector<ExtField> {
+    auto get_fn_val_fp = [&](FnSliceId sid) -> VirtualExtColData {
         if constexpr (IsProver) {
             const auto& pl = plan.fn_plan.slice(sid);
-            return extract_t1_slice_ext(*tree1_opt, plan.t1_fn_val_base + pl.chunk_idx, pl.offset, pl.num_elems);
+            return VirtualExtColData{
+                {},
+                std::span<const Fp>(
+                    t1_slice_ptr_fp(*tree1_opt, plan.t1_fn_val_base + pl.chunk_idx, pl.offset, pl.num_elems),
+                    static_cast<size_t>(pl.num_elems))};
         } else {
             return {};
         }
@@ -2318,16 +3684,8 @@ void run_online_constraints(const TierConfig& tier,
         pcs.add_claim(std::move(lf));
     };
 
-    // Precompute tiny 2D I_le(a, b) virtual vector on Prover (size Th * T)
-    std::vector<ExtField> i_le_ext;
-    if constexpr (IsProver) {
-        i_le_ext.resize(static_cast<size_t>(Th) * T, ExtField::zero());
-        for (uint32_t a = 0; a < Th; ++a) {
-            for (uint32_t b = 0; b <= a; ++b) {
-                i_le_ext[static_cast<size_t>(a) * T + b] = ExtField::one();
-            }
-        }
-    }
+    // Deferred 2D base-field I_le(a, b) virtual vector (allocated only for AttentionPool ZC[15..22], then freed!)
+    std::vector<Fp> i_le_fp;
 
     // ------------------------------------------------------------------------
     // A. Step 1: X[0] == 0, EmbedPool, Output-Only K_pad Greedy & Logit Link
@@ -2478,29 +3836,35 @@ void run_online_constraints(const TierConfig& tier,
             mk_virt_ref("v_mchk", shp),
             mk_virt_ref("v_mchk_tie", shp),
         };
-        std::vector<ExtField> dg0_v, dg1_v, iwin_v, mchk_v, mchktie_v;
+        std::vector<Fp> iwin_fp, mchk_fp, mchktie_fp;
         std::vector<VirtualExtColData> vd;
         if constexpr (IsProver) {
-            dg0_v = get_u16_ext(U16_GREEDY_DG_L0);
-            dg1_v = get_u8_ext(U8_GREEDY_DG_L1);
             const size_t kv = static_cast<size_t>(K_pad) * V_pad;
-            iwin_v.assign(kv, ExtField::zero());
-            mchk_v.assign(kv, ExtField::zero());
-            mchktie_v.assign(kv, ExtField::zero());
-            for (uint32_t k = 0; k < R_len; ++k) {
+            iwin_fp.assign(kv, Fp::zero());
+            mchk_fp.assign(kv, Fp::zero());
+            mchktie_fp.assign(kv, Fp::zero());
+            const size_t rv_tot = static_cast<size_t>(R_len) * V_pad;
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (rv_tot >= 16384ULL)
+#endif
+            for (int64_t idx = 0; idx < static_cast<int64_t>(rv_tot); ++idx) {
+                const size_t uidx = static_cast<size_t>(idx);
+                const uint32_t k = static_cast<uint32_t>(uidx / V_pad);
+                const uint32_t v = static_cast<uint32_t>(uidx - static_cast<size_t>(k) * V_pad);
                 const uint32_t wk = response[k];
-                iwin_v[static_cast<size_t>(k) * V_pad + wk] = ExtField::one();
-                for (uint32_t v = 0; v < V_pad; ++v) {
-                    if (tok.valid_vocab[v] == 1U) {
-                        mchk_v[static_cast<size_t>(k) * V_pad + v] = ExtField::one();
-                        if (v < wk) {
-                            mchktie_v[static_cast<size_t>(k) * V_pad + v] = ExtField::one();
-                        }
+                if (v == wk) {
+                    iwin_fp[uidx] = Fp::one();
+                }
+                if (tok.valid_vocab[v] == 1U) {
+                    mchk_fp[uidx] = Fp::one();
+                    if (v < wk) {
+                        mchktie_fp[uidx] = Fp::one();
                     }
                 }
             }
-            vd = {VirtualExtColData{dg0_v}, VirtualExtColData{dg1_v}, VirtualExtColData{iwin_v},
-                  VirtualExtColData{mchk_v}, VirtualExtColData{mchktie_v}};
+            vd = {get_u16_fp(U16_GREEDY_DG_L0), get_u8_fp(U8_GREEDY_DG_L1),
+                  VirtualExtColData{{}, iwin_fp}, VirtualExtColData{{}, mchk_fp},
+                  VirtualExtColData{{}, mchktie_fp}};
         }
         PointwisePolyCallback poly;
         poly.degree = 2U;
@@ -2512,7 +3876,20 @@ void run_online_constraints(const TierConfig& tier,
             const ExtField r1 = dg - p[5] * diff + p[6];
             return r0 + eta * r1;
         };
+        if constexpr (IsProver) {
+            GpuPolyBuilder b;
+            b.load_priv(1U).load_priv(0U).sub().store_tmp(0U);
+            b.load_priv(2U).load_priv(3U).scale_fp(fp_16).add()
+                .load_priv(5U).load_tmp(0U).mul().sub()
+                .load_priv(6U).add();
+            b.load_priv(4U).load_tmp(0U).mul().horner_step(eta);
+            poly.gpu_prog = std::move(b).build();
+        }
         const auto zout = run_zc(3, "s1/greedy_pw", ZeroCheckMode::POINTWISE, shp, priv, {}, poly, nullptr, {}, vd);
+        release_vec(vd);
+        release_vec(iwin_fp);
+        release_vec(mchk_fp);
+        release_vec(mchktie_fp);
         bind_u16(zout.end_refs[2], U16_GREEDY_DG_L0, zout.endpoint);
         bind_u8(zout.end_refs[3], U8_GREEDY_DG_L1, zout.endpoint);
 
@@ -2643,17 +4020,10 @@ void run_online_constraints(const TierConfig& tier,
             mk_virt_ref("q_ylo", shp), mk_virt_ref("q_yhi", shp), mk_virt_ref("q_r", shp),
             mk_virt_ref("q_d0", shp), mk_virt_ref("q_d1", shp), mk_virt_ref("q_d2", shp),
         };
-        std::vector<ExtField> v0, v1, v2, v3, v4, v5;
         std::vector<VirtualExtColData> vd;
         if constexpr (IsProver) {
-            v0 = get_u16_ext(U16_LIN_Q_YLO);
-            v1 = get_u8_ext(U8_LIN_Q_YHI);
-            v2 = get_u12_ext(U12_LIN_Q_R);
-            v3 = get_u16_ext(U16_LIN_Q_D0);
-            v4 = get_u16_ext(U16_LIN_Q_D1);
-            v5 = get_u16_ext(U16_LIN_Q_D2);
-            vd = {VirtualExtColData{v0}, VirtualExtColData{v1}, VirtualExtColData{v2},
-                  VirtualExtColData{v3}, VirtualExtColData{v4}, VirtualExtColData{v5}};
+            vd = {get_u16_fp(U16_LIN_Q_YLO), get_u8_fp(U8_LIN_Q_YHI), get_u12_fp(U12_LIN_Q_R),
+                  get_u16_fp(U16_LIN_Q_D0), get_u16_fp(U16_LIN_Q_D1), get_u16_fp(U16_LIN_Q_D2)};
         }
         PointwisePolyCallback poly;
         poly.degree = 3U;
@@ -2662,7 +4032,15 @@ void run_online_constraints(const TierConfig& tier,
             const auto rels = eval_srs12(p[0], p[2], p[3], p[4], p[1], p[5], p[6], p[7]);
             return horner_batch_ext(rels, eta);
         };
+        if constexpr (IsProver) {
+            GpuPolyBuilder b;
+            bool has_acc = false;
+            emit_srs12_gpu_prog_rev(b, has_acc, eta, [](GpuPolyBuilder& gb) { gb.load_priv(0U); },
+                                    2U, 3U, 4U, 1U, 5U, 6U, 7);
+            poly.gpu_prog = std::move(b).build();
+        }
         const auto zout = run_zc(6, "s2/lin_q_srs", ZeroCheckMode::POINTWISE, shp, priv, {}, poly, nullptr, {}, vd);
+        release_vec(vd);
         bind_u16(zout.end_refs[2], U16_LIN_Q_YLO, zout.endpoint);
         bind_u8(zout.end_refs[3], U8_LIN_Q_YHI, zout.endpoint);
         bind_u12(zout.end_refs[4], U12_LIN_Q_R, zout.endpoint);
@@ -2684,17 +4062,11 @@ void run_online_constraints(const TierConfig& tier,
             mk_virt_ref("y_lo", shp), mk_virt_ref("y_hi", shp),
             mk_virt_ref("y_d0", shp), mk_virt_ref("y_d1", shp),
         };
-        std::vector<ExtField> v0, v1, v2, v3, v4, v5;
         std::vector<VirtualExtColData> vd;
         if constexpr (IsProver) {
-            v0 = get_u16_ext(U16_LIN_Q_YLO);
-            v1 = get_u8_ext(U8_LIN_Q_YHI);
-            v2 = get_u16_ext(U16_LIN_Y_LO);
-            v3 = get_u8_ext(U8_LIN_Y_HI);
-            v4 = get_u16_ext(U16_LIN_Y_D0);
-            v5 = get_u16_ext(U16_LIN_Y_D1);
-            vd = {VirtualExtColData{v0}, VirtualExtColData{v1}, VirtualExtColData{v2},
-                  VirtualExtColData{v3}, VirtualExtColData{v4}, VirtualExtColData{v5}};
+            vd = {get_u16_fp(U16_LIN_Q_YLO), get_u8_fp(U8_LIN_Q_YHI),
+                  get_u16_fp(U16_LIN_Y_LO), get_u8_fp(U8_LIN_Y_HI),
+                  get_u16_fp(U16_LIN_Y_D0), get_u16_fp(U16_LIN_Y_D1)};
         }
         PointwisePolyCallback poly;
         poly.degree = 3U;
@@ -2715,7 +4087,29 @@ void run_online_constraints(const TierConfig& tier,
             };
             return horner_batch_ext(rels, eta);
         };
+        if constexpr (IsProver) {
+            const Fp fp_2 = Fp::from_raw_unchecked(2ULL);
+            GpuPolyBuilder b;
+            // tmp[0] = y, tmp[1] = d
+            b.load_priv(6U).load_priv(7U).scale_fp(fp_16).add().add_fp(-fp_23).store_tmp(0U);
+            b.load_priv(8U).load_priv(9U).scale_fp(fp_16).add().store_tmp(1U);
+            // r[3] = s * d * (y + 2^23)
+            b.load_priv(1U).load_tmp(1U).mul().load_tmp(0U).add_fp(fp_23).mul();
+            // r[2] = (1 - s) * d * (2^23 - 1 - y)
+            b.load_priv(1U).one_minus().load_tmp(1U).mul().const_fp(fp_23m1).load_tmp(0U).sub().mul().horner_step(eta);
+            // r[1] = (p[4] + 2^16*p[5] - 2^23 + p[2] + p[3]*p[0]) - (y + (1 - 2*s)*d)
+            b.load_priv(4U).load_priv(5U).scale_fp(fp_16).add().add_fp(-fp_23)
+                .load_priv(2U).add()
+                .load_priv(3U).load_priv(0U).mul().add()
+                .load_tmp(0U)
+                .const_fp(Fp::one()).load_priv(1U).scale_fp(fp_2).sub().load_tmp(1U).mul().add()
+                .sub().horner_step(eta);
+            // r[0] = s * (1 - s)
+            b.load_priv(1U).dup().one_minus().mul().horner_step(eta);
+            poly.gpu_prog = std::move(b).build();
+        }
         const auto zout = run_zc(7, "s2/lin_y_clp", ZeroCheckMode::POINTWISE, shp, priv, {}, poly, nullptr, {}, vd);
+        release_vec(vd);
         bind_u16(zout.end_refs[4], U16_LIN_Q_YLO, zout.endpoint);
         bind_u8(zout.end_refs[5], U8_LIN_Q_YHI, zout.endpoint);
         bind_u16(zout.end_refs[6], U16_LIN_Y_LO, zout.endpoint);
@@ -2784,13 +4178,11 @@ void run_online_constraints(const TierConfig& tier,
         for (uint32_t k = 0; k < 16U; ++k) {
             priv[4U + k] = mk_virt_ref("ng_l" + std::to_string(k), shp);
         }
-        std::array<std::vector<ExtField>, 16> vbufs;
         std::vector<VirtualExtColData> vd;
         if constexpr (IsProver) {
             vd.reserve(16);
             for (uint32_t k = 0; k < 16U; ++k) {
-                vbufs[k] = get_u16_ext(static_cast<U16SliceId>(U16_NORM_SG_L0 + k));
-                vd.push_back(VirtualExtColData{vbufs[k]});
+                vd.push_back(get_u16_fp(static_cast<U16SliceId>(U16_NORM_SG_L0 + k)));
             }
         }
         PointwisePolyCallback poly;
@@ -2817,6 +4209,34 @@ void run_online_constraints(const TierConfig& tier,
             };
             return horner_batch_ext(rels, eta);
         };
+        if constexpr (IsProver) {
+            const Fp fp_2 = Fp::from_raw_unchecked(2ULL);
+            GpuPolyBuilder b;
+            // tmp[0]=sg, tmp[1]=rm, tmp[2]=rs, tmp[3]=hh
+            b.load_priv(4U).load_priv(5U).scale_fp(fp_16).add().store_tmp(0U);
+            b.load_priv(16U).load_priv(17U).scale_fp(fp_16).add().store_tmp(1U);
+            b.load_priv(8U).load_priv(9U).scale_fp(fp_16).add().store_tmp(2U);
+            b.load_priv(12U).load_priv(13U).scale_fp(fp_16).add().store_tmp(3U);
+            // r7 = sg - 1 - rm - gi
+            b.load_tmp(0U).add_fp(-Fp::one()).load_tmp(1U).sub()
+                .load_priv(18U).load_priv(19U).scale_fp(fp_16).add().sub();
+            // r6 = p[3] + hh - p[2]*sg - rm
+            b.load_priv(3U).load_tmp(3U).add().load_priv(2U).load_tmp(0U).mul().sub().load_tmp(1U).sub().horner_step(eta);
+            // r5 = p[2] - ri
+            b.load_priv(2U).load_priv(14U).load_priv(15U).scale_fp(fp_16).add().sub().horner_step(eta);
+            // r4 = sg - 2*hh - p[1]
+            b.load_tmp(0U).load_tmp(3U).scale_fp(fp_2).sub().load_priv(1U).sub().horner_step(eta);
+            // r3 = 2*sg - rs - gs
+            b.load_tmp(0U).scale_fp(fp_2).load_tmp(2U).sub()
+                .load_priv(10U).load_priv(11U).scale_fp(fp_16).add().sub().horner_step(eta);
+            // r2 = p[0] - sg^2 - rs
+            b.load_priv(0U).load_tmp(0U).square().sub().load_tmp(2U).sub().horner_step(eta);
+            // r1 = sg - 1 - sgm
+            b.load_tmp(0U).add_fp(-Fp::one()).load_priv(6U).load_priv(7U).scale_fp(fp_16).add().sub().horner_step(eta);
+            // r0 = p[1] * (1 - p[1])
+            b.load_priv(1U).dup().one_minus().mul().horner_step(eta);
+            poly.gpu_prog = std::move(b).build();
+        }
         const auto zout = run_zc(10, "s3/norm_grp2_pw", ZeroCheckMode::POINTWISE, shp, priv, {}, poly, nullptr, {}, vd);
         for (uint32_t k = 0; k < 16U; ++k) {
             bind_u16(zout.end_refs[4U + k], static_cast<U16SliceId>(U16_NORM_SG_L0 + k), zout.endpoint);
@@ -2840,22 +4260,14 @@ void run_online_constraints(const TierConfig& tier,
             mk_virt_ref("yn_ylo", shp), mk_virt_ref("yn_yhi", shp), mk_virt_ref("yn_r", shp),
             mk_virt_ref("yn_d0", shp), mk_virt_ref("yn_d1", shp),
         };
-        std::array<std::vector<ExtField>, 11> vb;
         std::vector<VirtualExtColData> vd;
         if constexpr (IsProver) {
-            vb[0] = get_u16_ext(U16_NORM_NM_YLO);
-            vb[1] = get_u8_ext(U8_NORM_NM_YHI);
-            vb[2] = get_u12_ext(U12_NORM_NM_R);
-            vb[3] = get_u16_ext(U16_NORM_NM_D0);
-            vb[4] = get_u16_ext(U16_NORM_NM_D1);
-            vb[5] = get_u16_ext(U16_NORM_NM_D2);
-            vb[6] = get_u16_ext(U16_NORM_YN_YLO);
-            vb[7] = get_u8_ext(U8_NORM_YN_YHI);
-            vb[8] = get_u12_ext(U12_NORM_YN_R);
-            vb[9] = get_u16_ext(U16_NORM_YN_D0);
-            vb[10] = get_u16_ext(U16_NORM_YN_D1);
-            vd.reserve(11);
-            for (size_t k = 0; k < 11; ++k) vd.push_back(VirtualExtColData{vb[k]});
+            vd = {
+                get_u16_fp(U16_NORM_NM_YLO), get_u8_fp(U8_NORM_NM_YHI), get_u12_fp(U12_NORM_NM_R),
+                get_u16_fp(U16_NORM_NM_D0), get_u16_fp(U16_NORM_NM_D1), get_u16_fp(U16_NORM_NM_D2),
+                get_u16_fp(U16_NORM_YN_YLO), get_u8_fp(U8_NORM_YN_YHI), get_u12_fp(U12_NORM_YN_R),
+                get_u16_fp(U16_NORM_YN_D0), get_u16_fp(U16_NORM_YN_D1),
+            };
         }
         PointwisePolyCallback poly;
         poly.degree = 3U;
@@ -2870,7 +4282,24 @@ void run_online_constraints(const TierConfig& tier,
             };
             return horner_batch_ext(rels, eta);
         };
+        if constexpr (IsProver) {
+            GpuPolyBuilder b;
+            bool has_acc = false;
+            emit_srs12_gpu_prog_rev(
+                b, has_acc, eta,
+                [fp_16, fp_23](GpuPolyBuilder& gb) {
+                    gb.load_priv(7U).load_priv(8U).scale_fp(fp_16).add().add_fp(-fp_23).load_priv(4U).mul();
+                },
+                13U, 14U, 15U, 6U, 16U, 17U, -1);
+            emit_srs12_gpu_prog_rev(
+                b, has_acc, eta,
+                [](GpuPolyBuilder& gb) { gb.load_priv(1U).load_priv(3U).mul(); },
+                7U, 8U, 9U, 5U, 10U, 11U, 12);
+            b.load_priv(1U).load_priv(2U).load_priv(0U).mul().sub().horner_step(eta);
+            poly.gpu_prog = std::move(b).build();
+        }
         const auto zout = run_zc(11, "s3/norm_slot3_pw", ZeroCheckMode::POINTWISE, shp, priv, {}, poly, nullptr, {}, vd);
+        release_vec(vd);
         bind_u16(zout.end_refs[7], U16_NORM_NM_YLO, zout.endpoint);
         bind_u8(zout.end_refs[8], U8_NORM_NM_YHI, zout.endpoint);
         bind_u12(zout.end_refs[9], U12_NORM_NM_R, zout.endpoint);
@@ -2911,50 +4340,42 @@ void run_online_constraints(const TierConfig& tier,
         };
         const std::array<PublicCol, 1> pub = {PublicCol::physical_index(shp, {1U}, "t_idx")};
 
-        std::array<std::vector<ExtField>, 24> vb;
+        std::array<std::vector<Fp>, 6> lsb_fp;
         std::vector<VirtualExtColData> vd;
         if constexpr (IsProver) {
             const size_t rh = static_cast<size_t>(tier.B_rope) * T * Dh;
-            vb[0].resize(rh);
-            vb[1].resize(rh);
-            vb[2].resize(rh);
-            vb[3].resize(rh);
-            vb[4].resize(rh);
-            vb[5].resize(rh);
-            const auto yr_lo_fp = extract_t1_slice_fp(
-                *tree1_opt, plan.t1_u16_base + plan.u16_plan.slice(U16_ROPE_Y_LO).chunk_idx,
-                plan.u16_plan.slice(U16_ROPE_Y_LO).offset, plan.u16_plan.slice(U16_ROPE_Y_LO).num_elems);
-            const auto yr_hi_fp = extract_t1_slice_fp(
-                *tree1_opt, plan.t1_u8_base + plan.u8_plan.slice(U8_ROPE_Y_HI).chunk_idx,
-                plan.u8_plan.slice(U8_ROPE_Y_HI).offset, plan.u8_plan.slice(U8_ROPE_Y_HI).num_elems);
-            for (size_t i = 0; i < rh; ++i) {
-                vb[0][i] = ExtField(Fp::from_signed(bus_opt->U_rope[2 * i]));
-                vb[1][i] = ExtField(Fp::from_signed(bus_opt->U_rope[2 * i + 1]));
-                vb[2][i] = ExtField(yr_lo_fp[2 * i]);
-                vb[3][i] = ExtField(yr_hi_fp[2 * i]);
-                vb[4][i] = ExtField(yr_lo_fp[2 * i + 1]);
-                vb[5][i] = ExtField(yr_hi_fp[2 * i + 1]);
+            for (size_t k = 0; k < 6; ++k) lsb_fp[k].resize(rh);
+            const auto& pl_ylo = plan.u16_plan.slice(U16_ROPE_Y_LO);
+            const auto& pl_yhi = plan.u8_plan.slice(U8_ROPE_Y_HI);
+            const Fp* yr_lo_fp = t1_slice_ptr_fp(
+                *tree1_opt, plan.t1_u16_base + pl_ylo.chunk_idx, pl_ylo.offset, pl_ylo.num_elems);
+            const Fp* yr_hi_fp = t1_slice_ptr_fp(
+                *tree1_opt, plan.t1_u8_base + pl_yhi.chunk_idx, pl_yhi.offset, pl_yhi.num_elems);
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (rh >= 16384ULL)
+#endif
+            for (int64_t ii = 0; ii < static_cast<int64_t>(rh); ++ii) {
+                const size_t i = static_cast<size_t>(ii);
+                lsb_fp[0][i] = Fp::from_signed(bus_opt->U_rope[2 * i]);
+                lsb_fp[1][i] = Fp::from_signed(bus_opt->U_rope[2 * i + 1]);
+                lsb_fp[2][i] = yr_lo_fp[2 * i];
+                lsb_fp[3][i] = yr_hi_fp[2 * i];
+                lsb_fp[4][i] = yr_lo_fp[2 * i + 1];
+                lsb_fp[5][i] = yr_hi_fp[2 * i + 1];
             }
-            vb[6] = get_u16_ext(U16_ROPE_QROT_LO);
-            vb[7] = get_u8_ext(U8_ROPE_QROT_HI);
-            vb[8] = get_u16_ext(U16_ROPE_PHI);
-            vb[9] = get_u16_ext(U16_ROPE_LOROT);
-            vb[10] = get_u16_ext(U16_ROPE_CR_LO);
-            vb[11] = get_u16_ext(U16_ROPE_SR_LO);
-            vb[12] = get_u12_ext(U12_ROPE_R_CROT);
-            vb[13] = get_u12_ext(U12_ROPE_R_SROT);
-            vb[14] = get_u16_ext(U16_ROPE_YE_D0);
-            vb[15] = get_u16_ext(U16_ROPE_YE_D1);
-            vb[16] = get_u12_ext(U12_ROPE_R_YE);
-            vb[17] = get_u16_ext(U16_ROPE_YO_D0);
-            vb[18] = get_u16_ext(U16_ROPE_YO_D1);
-            vb[19] = get_u12_ext(U12_ROPE_R_YO);
-            vb[20] = get_fn_idx_ext(FN_ROPE_COS);
-            vb[21] = get_fn_val_ext(FN_ROPE_COS);
-            vb[22] = get_fn_idx_ext(FN_ROPE_SIN);
-            vb[23] = get_fn_val_ext(FN_ROPE_SIN);
-            vd.reserve(24);
-            for (size_t k = 0; k < 24; ++k) vd.push_back(VirtualExtColData{vb[k]});
+            vd = {
+                VirtualExtColData{{}, lsb_fp[0]}, VirtualExtColData{{}, lsb_fp[1]},
+                VirtualExtColData{{}, lsb_fp[2]}, VirtualExtColData{{}, lsb_fp[3]},
+                VirtualExtColData{{}, lsb_fp[4]}, VirtualExtColData{{}, lsb_fp[5]},
+                get_u16_fp(U16_ROPE_QROT_LO), get_u8_fp(U8_ROPE_QROT_HI),
+                get_u16_fp(U16_ROPE_PHI), get_u16_fp(U16_ROPE_LOROT),
+                get_u16_fp(U16_ROPE_CR_LO), get_u16_fp(U16_ROPE_SR_LO),
+                get_u12_fp(U12_ROPE_R_CROT), get_u12_fp(U12_ROPE_R_SROT),
+                get_u16_fp(U16_ROPE_YE_D0), get_u16_fp(U16_ROPE_YE_D1), get_u12_fp(U12_ROPE_R_YE),
+                get_u16_fp(U16_ROPE_YO_D0), get_u16_fp(U16_ROPE_YO_D1), get_u12_fp(U12_ROPE_R_YO),
+                get_fn_idx_fp(FN_ROPE_COS), get_fn_val_fp(FN_ROPE_COS),
+                get_fn_idx_fp(FN_ROPE_SIN), get_fn_val_fp(FN_ROPE_SIN),
+            };
         }
         PointwisePolyCallback poly;
         poly.degree = 3U;
@@ -2979,7 +4400,51 @@ void run_online_constraints(const TierConfig& tier,
             };
             return horner_batch_ext(rels, eta);
         };
+        if constexpr (IsProver) {
+            GpuPolyBuilder b;
+            bool has_acc = false;
+            // tmp[2] = c_rot, tmp[3] = s_rot
+            b.load_priv(16U).load_priv(2U).scale_fp(fp_16).add().add_fp(-fp_16).store_tmp(2U);
+            b.load_priv(17U).load_priv(3U).scale_fp(fp_16).add().add_fp(-fp_16).store_tmp(3U);
+            // r_yo[3..0]
+            emit_srs12_gpu_prog_rev(
+                b, has_acc, eta,
+                [](GpuPolyBuilder& gb) {
+                    gb.load_priv(6U).load_tmp(3U).mul().load_priv(7U).load_tmp(2U).mul().add();
+                },
+                10U, 11U, 25U, 5U, 23U, 24U, -1);
+            // r_ye[3..0]
+            emit_srs12_gpu_prog_rev(
+                b, has_acc, eta,
+                [](GpuPolyBuilder& gb) {
+                    gb.load_priv(6U).load_tmp(2U).mul().load_priv(7U).load_tmp(3U).mul().sub();
+                },
+                8U, 9U, 22U, 4U, 20U, 21U, -1);
+            // r6 = p[29]*p[1] + 2048 - 4096*s_rot - p[19]
+            b.load_priv(29U).load_priv(1U).mul().add_fp(fp_2048)
+                .load_tmp(3U).scale_fp(fp_4096).sub().load_priv(19U).sub().horner_step(eta);
+            // r5 = p[27]*p[1] + 2048 - 4096*c_rot - p[18]
+            b.load_priv(27U).load_priv(1U).mul().add_fp(fp_2048)
+                .load_tmp(2U).scale_fp(fp_4096).sub().load_priv(18U).sub().horner_step(eta);
+            // r4 = p[3]*(1 - p[3])
+            b.load_priv(3U).dup().one_minus().mul().horner_step(eta);
+            // r3 = p[2]*(1 - p[2])
+            b.load_priv(2U).dup().one_minus().mul().horner_step(eta);
+            // r2 = p[28] - (fp_sin_off + p[14])
+            b.load_priv(28U).load_priv(14U).add_fp(fp_sin_off).sub().horner_step(eta);
+            // r1 = p[26] - (fp_cos_off + p[14])
+            b.load_priv(26U).load_priv(14U).add_fp(fp_cos_off).sub().horner_step(eta);
+            // r0 = b[0]*p[0] - (2^32*(p[12] + 2^16*p[13]) + 2^16*p[14] + p[15])
+            b.load_pub(0U).load_priv(0U).mul()
+                .load_priv(12U).load_priv(13U).scale_fp(fp_16).add().scale_fp(fp_32)
+                .load_priv(14U).scale_fp(fp_16).add()
+                .load_priv(15U).add()
+                .sub().horner_step(eta);
+            poly.gpu_prog = std::move(b).build();
+        }
         const auto zout = run_zc(12, "s3/rope_half_pw", ZeroCheckMode::POINTWISE, shp, priv, pub, poly, nullptr, {}, vd);
+        release_vec(vd);
+        for (auto& b : lsb_fp) release_vec(b);
 
         // Bind LSB-parity virtuals at [0, gammas] and [1, gammas]!
         std::vector<ExtField> pt_even, pt_odd;
@@ -3041,22 +4506,14 @@ void run_online_constraints(const TierConfig& tier,
             mk_virt_ref("ys_ylo", shp), mk_virt_ref("ys_yhi", shp), mk_virt_ref("ys_r", shp),
             mk_virt_ref("ys_d0", shp), mk_virt_ref("ys_d1", shp), mk_virt_ref("ys_d2", shp),
         };
-        std::array<std::vector<ExtField>, 11> vb;
         std::vector<VirtualExtColData> vd;
         if constexpr (IsProver) {
-            vb[0] = get_u16_ext(U16_SWI_X_LO);
-            vb[1] = get_u16_ext(U16_SWI_SD0);
-            vb[2] = get_u16_ext(U16_SWI_SD1);
-            vb[3] = get_fn_idx_ext(FN_SWI_SILU);
-            vb[4] = get_fn_val_ext(FN_SWI_SILU);
-            vb[5] = get_u16_ext(U16_SWI_YLO);
-            vb[6] = get_u8_ext(U8_SWI_YHI);
-            vb[7] = get_u12_ext(U12_SWI_R);
-            vb[8] = get_u16_ext(U16_SWI_D0);
-            vb[9] = get_u16_ext(U16_SWI_D1);
-            vb[10] = get_u8_ext(U8_SWI_D2);
-            vd.reserve(11);
-            for (size_t k = 0; k < 11; ++k) vd.push_back(VirtualExtColData{vb[k]});
+            vd = {
+                get_u16_fp(U16_SWI_X_LO), get_u16_fp(U16_SWI_SD0), get_u16_fp(U16_SWI_SD1),
+                get_fn_idx_fp(FN_SWI_SILU), get_fn_val_fp(FN_SWI_SILU),
+                get_u16_fp(U16_SWI_YLO), get_u8_fp(U8_SWI_YHI), get_u12_fp(U12_SWI_R),
+                get_u16_fp(U16_SWI_D0), get_u16_fp(U16_SWI_D1), get_u8_fp(U8_SWI_D2),
+            };
         }
         PointwisePolyCallback poly;
         poly.degree = 3U;
@@ -3079,7 +4536,41 @@ void run_online_constraints(const TierConfig& tier,
             };
             return horner_batch_ext(rels, eta);
         };
+        if constexpr (IsProver) {
+            GpuPolyBuilder b;
+            bool has_acc = false;
+            // tmp[2] = x_idx, tmp[3] = s_silu
+            b.load_priv(6U).load_priv(2U).scale_fp(fp_16).add().store_tmp(2U);
+            b.load_priv(3U).one_minus().load_priv(4U).sub().load_priv(10U).mul()
+                .load_priv(4U).load_priv(0U).mul().add().store_tmp(3U);
+            // r_srs[3..0]
+            emit_srs12_gpu_prog_rev(
+                b, has_acc, eta,
+                [](GpuPolyBuilder& gb) { gb.load_tmp(3U).load_priv(1U).mul(); },
+                11U, 12U, 13U, 5U, 14U, 15U, 16);
+            // r7 = p[0] - (x_idx - 2^16) + (p[3] - p[4]) * (1 + p[7] + 2^16*p[8])
+            b.load_priv(0U).load_tmp(2U).add_fp(-fp_16).sub()
+                .load_priv(3U).load_priv(4U).sub()
+                .load_priv(7U).load_priv(8U).scale_fp(fp_16).add().add_fp(Fp::one()).mul()
+                .add().horner_step(eta);
+            // r6 = p[4] * (131071 - x_idx)
+            b.load_priv(4U).const_fp(fp_131071).load_tmp(2U).sub().mul().horner_step(eta);
+            // r5 = p[3] * x_idx
+            b.load_priv(3U).load_tmp(2U).mul().horner_step(eta);
+            // r4 = p[9] - x_idx
+            b.load_priv(9U).load_tmp(2U).sub().horner_step(eta);
+            // r3 = p[3] * p[4]
+            b.load_priv(3U).load_priv(4U).mul().horner_step(eta);
+            // r2 = p[4]*(1 - p[4])
+            b.load_priv(4U).dup().one_minus().mul().horner_step(eta);
+            // r1 = p[3]*(1 - p[3])
+            b.load_priv(3U).dup().one_minus().mul().horner_step(eta);
+            // r0 = p[2]*(1 - p[2])
+            b.load_priv(2U).dup().one_minus().mul().horner_step(eta);
+            poly.gpu_prog = std::move(b).build();
+        }
         const auto zout = run_zc(13, "s3/swiglu_pw", ZeroCheckMode::POINTWISE, shp, priv, {}, poly, nullptr, {}, vd);
+        release_vec(vd);
         bind_u16(zout.end_refs[6], U16_SWI_X_LO, zout.endpoint);
         bind_u16(zout.end_refs[7], U16_SWI_SD0, zout.endpoint);
         bind_u16(zout.end_refs[8], U16_SWI_SD1, zout.endpoint);
@@ -3125,24 +4616,15 @@ void run_online_constraints(const TierConfig& tier,
             mk_virt_ref("ra_l0", shp), mk_virt_ref("ra_l1", shp), mk_virt_ref("ra_l2", shp),
             mk_virt_ref("rg_l0", shp), mk_virt_ref("rg_l1", shp), mk_virt_ref("rg_l2", shp),
         };
-        std::array<std::vector<ExtField>, 13> vb;
         std::vector<VirtualExtColData> vd;
         if constexpr (IsProver) {
-            vb[0] = get_u16_ext(U16_ATTN_QH_YLO);
-            vb[1] = get_u8_ext(U8_ATTN_QH_YHI);
-            vb[2] = get_u12_ext(U12_ATTN_QH_R);
-            vb[3] = get_u16_ext(U16_ATTN_QH_D0);
-            vb[4] = get_u16_ext(U16_ATTN_QH_D1);
-            vb[5] = get_u16_ext(U16_ATTN_OA_YLO);
-            vb[6] = get_u8_ext(U8_ATTN_OA_YHI);
-            vb[7] = get_u16_ext(U16_ATTN_RA_L0);
-            vb[8] = get_u16_ext(U16_ATTN_RA_L1);
-            vb[9] = get_u8_ext(U8_ATTN_RA_L2);
-            vb[10] = get_u16_ext(U16_ATTN_RG_L0);
-            vb[11] = get_u16_ext(U16_ATTN_RG_L1);
-            vb[12] = get_u8_ext(U8_ATTN_RG_L2);
-            vd.reserve(13);
-            for (size_t k = 0; k < 13; ++k) vd.push_back(VirtualExtColData{vb[k]});
+            vd = {
+                get_u16_fp(U16_ATTN_QH_YLO), get_u8_fp(U8_ATTN_QH_YHI), get_u12_fp(U12_ATTN_QH_R),
+                get_u16_fp(U16_ATTN_QH_D0), get_u16_fp(U16_ATTN_QH_D1),
+                get_u16_fp(U16_ATTN_OA_YLO), get_u8_fp(U8_ATTN_OA_YHI),
+                get_u16_fp(U16_ATTN_RA_L0), get_u16_fp(U16_ATTN_RA_L1), get_u8_fp(U8_ATTN_RA_L2),
+                get_u16_fp(U16_ATTN_RG_L0), get_u16_fp(U16_ATTN_RG_L1), get_u8_fp(U8_ATTN_RG_L2),
+            };
         }
         PointwisePolyCallback poly;
         poly.degree = 3U;
@@ -3160,7 +4642,28 @@ void run_online_constraints(const TierConfig& tier,
             };
             return horner_batch_ext(rels, eta);
         };
+        if constexpr (IsProver) {
+            const Fp fp_2 = Fp::from_raw_unchecked(2ULL);
+            GpuPolyBuilder b;
+            bool has_acc = true;
+            // tmp[2] = rem
+            b.load_priv(12U).load_priv(13U).scale_fp(fp_16).add().load_priv(14U).scale_fp(fp_32).add().store_tmp(2U);
+            // r5 = 2*p[4] - 1 - rem - rg
+            b.load_priv(4U).scale_fp(fp_2).add_fp(-Fp::one()).load_tmp(2U).sub()
+                .load_priv(15U).load_priv(16U).scale_fp(fp_16).add().load_priv(17U).scale_fp(fp_32).add().sub();
+            // r4 = 2*p[3] + (2^24+1)*p[4] - 2*p[4]*(p[10] + 2^16*p[11]) - rem
+            b.load_priv(3U).scale_fp(fp_2).load_priv(4U).scale_fp(fp_24p1).add()
+                .load_priv(4U).scale_fp(fp_2).load_priv(10U).load_priv(11U).scale_fp(fp_16).add().mul().sub()
+                .load_tmp(2U).sub().horner_step(eta);
+            // r_qh[3..0]
+            emit_srs12_gpu_prog_rev(
+                b, has_acc, eta,
+                [](GpuPolyBuilder& gb) { gb.load_priv(0U).load_priv(1U).mul(); },
+                5U, 6U, 7U, 2U, 8U, 9U, -1);
+            poly.gpu_prog = std::move(b).build();
+        }
         const auto zout = run_zc(14, "s4/attn_feat3_pw", ZeroCheckMode::POINTWISE, shp, priv, {}, poly, nullptr, {}, vd);
+        release_vec(vd);
         bind_u16(zout.end_refs[5], U16_ATTN_QH_YLO, zout.endpoint);
         bind_u8(zout.end_refs[6], U8_ATTN_QH_YHI, zout.endpoint);
         bind_u12(zout.end_refs[7], U12_ATTN_QH_R, zout.endpoint);
@@ -3174,6 +4677,22 @@ void run_online_constraints(const TierConfig& tier,
         bind_u16(zout.end_refs[15], U16_ATTN_RG_L0, zout.endpoint);
         bind_u16(zout.end_refs[16], U16_ATTN_RG_L1, zout.endpoint);
         bind_u8(zout.end_refs[17], U8_ATTN_RG_L2, zout.endpoint);
+    }
+
+    // Materialize 2D base-field I_le(a, b) virtual vector right before ZC[15..22] (and release immediately after ZC[22])
+    if constexpr (IsProver) {
+        const size_t tht = static_cast<size_t>(Th) * T;
+        i_le_fp.assign(tht, Fp::zero());
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (tht >= 16384ULL)
+#endif
+        for (int64_t a_i = 0; a_i < static_cast<int64_t>(Th); ++a_i) {
+            const uint32_t a = static_cast<uint32_t>(a_i);
+            Fp* row = i_le_fp.data() + static_cast<size_t>(a) * T;
+            for (uint32_t b = 0; b <= a; ++b) {
+                row[b] = Fp::one();
+            }
+        }
     }
 
     // ZC[15]: s4/attn_tri_pw over Triangle (B_attn, T/2, T)
@@ -3201,38 +4720,33 @@ void run_online_constraints(const TierConfig& tier,
             PublicCol::physical_index(shp, {1U}, "a_idx"),
             PublicCol::physical_index(shp, {2U}, "b_idx"),
         };
-        std::vector<ExtField> mmax_lo_v, mmax_hr_v;
-        std::array<std::vector<ExtField>, 13> vb;
+        std::vector<Fp> mmax_lo_fp, mmax_hr_fp;
         std::vector<VirtualExtColData> vd;
         if constexpr (IsProver) {
-            mmax_lo_v.resize(static_cast<size_t>(tier.B_attn) * Th);
-            mmax_hr_v.resize(static_cast<size_t>(tier.B_attn) * Th);
-            for (uint32_t h = 0; h < tier.B_attn; ++h) {
-                for (uint32_t a = 0; a < Th; ++a) {
-                    mmax_lo_v[static_cast<size_t>(h) * Th + a] =
-                        ExtField(Fp::from_signed(bus_opt->m_max[static_cast<size_t>(h) * T + a]));
-                    mmax_hr_v[static_cast<size_t>(h) * Th + a] =
-                        ExtField(Fp::from_signed(bus_opt->m_max[static_cast<size_t>(h) * T + (T - 1U - a)]));
-                }
+            const size_t hth = static_cast<size_t>(tier.B_attn) * Th;
+            mmax_lo_fp.resize(hth);
+            mmax_hr_fp.resize(hth);
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (hth >= 16384ULL)
+#endif
+            for (int64_t idx = 0; idx < static_cast<int64_t>(hth); ++idx) {
+                const size_t uidx = static_cast<size_t>(idx);
+                const uint32_t h = static_cast<uint32_t>(uidx / Th);
+                const uint32_t a = static_cast<uint32_t>(uidx - static_cast<size_t>(h) * Th);
+                mmax_lo_fp[uidx] = Fp::from_signed(bus_opt->m_max[static_cast<size_t>(h) * T + a]);
+                mmax_hr_fp[uidx] = Fp::from_signed(bus_opt->m_max[static_cast<size_t>(h) * T + (T - 1U - a)]);
             }
-            vb[0] = get_u16_ext(U16_ATTN_DIN_L0);
-            vb[1] = get_u8_ext(U8_ATTN_DIN_L1);
-            vb[2] = get_u16_ext(U16_ATTN_DOUT_L0);
-            vb[3] = get_u8_ext(U8_ATTN_DOUT_L1);
-            vb[4] = get_u16_ext(U16_ATTN_SQK_L0);
-            vb[5] = get_u16_ext(U16_ATTN_SQK_L1);
-            vb[6] = get_u16_ext(U16_ATTN_SQK_L2);
-            vb[7] = get_u16_ext(U16_ATTN_UIDX);
-            vb[8] = get_u16_ext(U16_ATTN_DBIG_L0);
-            vb[9] = get_u16_ext(U16_ATTN_DBIG_L1);
-            vb[10] = get_u16_ext(U16_ATTN_DBIG_L2);
-            vb[11] = get_fn_idx_ext(FN_ATTN_EXP_TRI);
-            vb[12] = get_fn_val_ext(FN_ATTN_EXP_TRI);
-            vd.reserve(16);
-            vd.push_back(VirtualExtColData{i_le_ext});
-            vd.push_back(VirtualExtColData{mmax_lo_v});
-            vd.push_back(VirtualExtColData{mmax_hr_v});
-            for (size_t k = 0; k < 13; ++k) vd.push_back(VirtualExtColData{vb[k]});
+            vd = {
+                VirtualExtColData{{}, i_le_fp},
+                VirtualExtColData{{}, mmax_lo_fp},
+                VirtualExtColData{{}, mmax_hr_fp},
+                get_u16_fp(U16_ATTN_DIN_L0), get_u8_fp(U8_ATTN_DIN_L1),
+                get_u16_fp(U16_ATTN_DOUT_L0), get_u8_fp(U8_ATTN_DOUT_L1),
+                get_u16_fp(U16_ATTN_SQK_L0), get_u16_fp(U16_ATTN_SQK_L1), get_u16_fp(U16_ATTN_SQK_L2),
+                get_u16_fp(U16_ATTN_UIDX),
+                get_u16_fp(U16_ATTN_DBIG_L0), get_u16_fp(U16_ATTN_DBIG_L1), get_u16_fp(U16_ATTN_DBIG_L2),
+                get_fn_idx_fp(FN_ATTN_EXP_TRI), get_fn_val_fp(FN_ATTN_EXP_TRI),
+            };
         }
         PointwisePolyCallback poly;
         poly.degree = 3U;
@@ -3265,7 +4779,46 @@ void run_online_constraints(const TierConfig& tier,
             };
             return horner_batch_ext(rels, eta);
         };
+        if constexpr (IsProver) {
+            const Fp fp_2 = Fp::from_raw_unchecked(2ULL);
+            GpuPolyBuilder b;
+            // tmp[0] = diff_tj = (2*ile - 1)*(b[0] - b[1])
+            b.load_priv(6U).scale_fp(fp_2).add_fp(-Fp::one()).load_pub(0U).load_pub(1U).sub().mul().store_tmp(0U);
+            // tmp[1] = mmax_tri = ile*p[7] + (1 - ile)*p[8]
+            b.load_priv(6U).load_priv(7U).mul().load_priv(6U).one_minus().load_priv(8U).mul().add().store_tmp(1U);
+            // r10 = p[4] - p[0]*(1 - p[3])*p[21]
+            b.load_priv(4U).load_priv(0U).load_priv(3U).one_minus().mul().load_priv(21U).mul().sub();
+            // r9 = p[20] - (fp_exp_off + p[16])
+            b.load_priv(20U).load_priv(16U).add_fp(fp_exp_off).sub().horner_step(eta);
+            // r8 = (p[17] + 2^16*p[18] + 2^32*p[19]) - p[3]*(p[2] - 2^16)
+            b.load_priv(17U).load_priv(18U).scale_fp(fp_16).add().load_priv(19U).scale_fp(fp_32).add()
+                .load_priv(3U).load_priv(2U).add_fp(-fp_16).mul().sub().horner_step(eta);
+            // r7 = p[3]*p[16]
+            b.load_priv(3U).load_priv(16U).mul().horner_step(eta);
+            // r6 = (1 - p[3])*(p[2] - p[16])
+            b.load_priv(3U).one_minus().load_priv(2U).load_priv(16U).sub().mul().horner_step(eta);
+            // r5 = p[2] - p[0]*(mmax_tri - p[1])
+            b.load_priv(2U).load_priv(0U).load_tmp(1U).load_priv(1U).sub().mul().sub().horner_step(eta);
+            // r4 = (p[1] + 2^47) - (p[13] + 2^16*p[14] + 2^32*p[15])
+            b.load_priv(1U).add_fp(fp_47)
+                .load_priv(13U).load_priv(14U).scale_fp(fp_16).add().load_priv(15U).scale_fp(fp_32).add()
+                .sub().horner_step(eta);
+            // r3 = (p[11] + 2^16*p[12]) - (1 - p[0])*(diff_tj - p[5])
+            b.load_priv(11U).load_priv(12U).scale_fp(fp_16).add()
+                .load_priv(0U).one_minus().load_tmp(0U).load_priv(5U).sub().mul().sub().horner_step(eta);
+            // r2 = (p[9] + 2^16*p[10]) - p[0]*(p[5] - 1 - diff_tj)
+            b.load_priv(9U).load_priv(10U).scale_fp(fp_16).add()
+                .load_priv(0U).load_priv(5U).add_fp(-Fp::one()).load_tmp(0U).sub().mul().sub().horner_step(eta);
+            // r1 = p[3]*(1 - p[3])
+            b.load_priv(3U).dup().one_minus().mul().horner_step(eta);
+            // r0 = p[0]*(1 - p[0])
+            b.load_priv(0U).dup().one_minus().mul().horner_step(eta);
+            poly.gpu_prog = std::move(b).build();
+        }
         const auto zout = run_zc(15, "s4/attn_tri_pw", ZeroCheckMode::POINTWISE, shp, priv, pub, poly, nullptr, {}, vd);
+        release_vec(vd);
+        release_vec(mmax_lo_fp);
+        release_vec(mmax_hr_fp);
         const auto ax = split_axis_points(zout.endpoint, shp);  // [r_h, r_a, r_b]
         {
             LinearForm l_ile;
@@ -3318,29 +4871,27 @@ void run_online_constraints(const TierConfig& tier,
             mk_virt_ref("dbigd_l0", shp), mk_virt_ref("dbigd_l1", shp), mk_virt_ref("dbigd_l2", shp),
             mk_virt_ref("expd_idx", shp), mk_virt_ref("raw_exp_d", shp),
         };
-        std::vector<ExtField> mmax_hi_v;
-        std::array<std::vector<ExtField>, 9> vb;
+        std::vector<Fp> mmax_hi_fp;
         std::vector<VirtualExtColData> vd;
         if constexpr (IsProver) {
-            mmax_hi_v.resize(static_cast<size_t>(tier.B_attn) * Th);
-            for (uint32_t h = 0; h < tier.B_attn; ++h) {
-                for (uint32_t a = 0; a < Th; ++a) {
-                    mmax_hi_v[static_cast<size_t>(h) * Th + a] =
-                        ExtField(Fp::from_signed(bus_opt->m_max[static_cast<size_t>(h) * T + (Th + a)]));
-                }
+            const size_t hth = static_cast<size_t>(tier.B_attn) * Th;
+            mmax_hi_fp.resize(hth);
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (hth >= 16384ULL)
+#endif
+            for (int64_t idx = 0; idx < static_cast<int64_t>(hth); ++idx) {
+                const size_t uidx = static_cast<size_t>(idx);
+                const uint32_t h = static_cast<uint32_t>(uidx / Th);
+                const uint32_t a = static_cast<uint32_t>(uidx - static_cast<size_t>(h) * Th);
+                mmax_hi_fp[uidx] = Fp::from_signed(bus_opt->m_max[static_cast<size_t>(h) * T + (Th + a)]);
             }
-            vb[0] = get_u16_ext(U16_ATTN_SQKD_L0);
-            vb[1] = get_u16_ext(U16_ATTN_SQKD_L1);
-            vb[2] = get_u16_ext(U16_ATTN_SQKD_L2);
-            vb[3] = get_u16_ext(U16_ATTN_UIDX_D);
-            vb[4] = get_u16_ext(U16_ATTN_DBIGD_L0);
-            vb[5] = get_u16_ext(U16_ATTN_DBIGD_L1);
-            vb[6] = get_u16_ext(U16_ATTN_DBIGD_L2);
-            vb[7] = get_fn_idx_ext(FN_ATTN_EXP_DIAG);
-            vb[8] = get_fn_val_ext(FN_ATTN_EXP_DIAG);
-            vd.reserve(10);
-            vd.push_back(VirtualExtColData{mmax_hi_v});
-            for (size_t k = 0; k < 9; ++k) vd.push_back(VirtualExtColData{vb[k]});
+            vd = {
+                VirtualExtColData{{}, mmax_hi_fp},
+                get_u16_fp(U16_ATTN_SQKD_L0), get_u16_fp(U16_ATTN_SQKD_L1), get_u16_fp(U16_ATTN_SQKD_L2),
+                get_u16_fp(U16_ATTN_UIDX_D),
+                get_u16_fp(U16_ATTN_DBIGD_L0), get_u16_fp(U16_ATTN_DBIGD_L1), get_u16_fp(U16_ATTN_DBIGD_L2),
+                get_fn_idx_fp(FN_ATTN_EXP_DIAG), get_fn_val_fp(FN_ATTN_EXP_DIAG),
+            };
         }
         PointwisePolyCallback poly;
         poly.degree = 2U;
@@ -3361,7 +4912,32 @@ void run_online_constraints(const TierConfig& tier,
             };
             return horner_batch_ext(rels, eta);
         };
+        if constexpr (IsProver) {
+            GpuPolyBuilder b;
+            // tmp[0] = u_d = p[3] - p[0]
+            b.load_priv(3U).load_priv(0U).sub().store_tmp(0U);
+            // r6 = p[2] - (1 - p[1])*p[12]
+            b.load_priv(2U).load_priv(1U).one_minus().load_priv(12U).mul().sub();
+            // r5 = p[11] - (fp_exp_off + p[7])
+            b.load_priv(11U).load_priv(7U).add_fp(fp_exp_off).sub().horner_step(eta);
+            // r4 = (p[8] + 2^16*p[9] + 2^32*p[10]) - p[1]*(u_d - 2^16)
+            b.load_priv(8U).load_priv(9U).scale_fp(fp_16).add().load_priv(10U).scale_fp(fp_32).add()
+                .load_priv(1U).load_tmp(0U).add_fp(-fp_16).mul().sub().horner_step(eta);
+            // r3 = p[1]*p[7]
+            b.load_priv(1U).load_priv(7U).mul().horner_step(eta);
+            // r2 = (1 - p[1])*(u_d - p[7])
+            b.load_priv(1U).one_minus().load_tmp(0U).load_priv(7U).sub().mul().horner_step(eta);
+            // r1 = (p[0] + 2^47) - (p[4] + 2^16*p[5] + 2^32*p[6])
+            b.load_priv(0U).add_fp(fp_47)
+                .load_priv(4U).load_priv(5U).scale_fp(fp_16).add().load_priv(6U).scale_fp(fp_32).add()
+                .sub().horner_step(eta);
+            // r0 = p[1]*(1 - p[1])
+            b.load_priv(1U).dup().one_minus().mul().horner_step(eta);
+            poly.gpu_prog = std::move(b).build();
+        }
         const auto zout = run_zc(16, "s4/attn_diag_pw", ZeroCheckMode::POINTWISE, shp, priv, {}, poly, nullptr, {}, vd);
+        release_vec(vd);
+        release_vec(mmax_hi_fp);
         const auto ax = split_axis_points(zout.endpoint, shp);  // [r_h, r_a]
         {
             std::vector<ExtField> rt_hi = ax[1];
@@ -3399,24 +4975,29 @@ void run_online_constraints(const TierConfig& tier,
             mk_virt_ref("dpk_l1", shp),
         };
         const std::array<PublicCol, 1> pub = {PublicCol::physical_index(shp, {1U}, "t_idx")};
-        std::vector<ExtField> bthi_v, sqkd_ext_v, dpk0_v, dpk1_v;
+        std::vector<Fp> bthi_fp, sqkd_ext_fp;
         std::vector<VirtualExtColData> vd;
         if constexpr (IsProver) {
-            bthi_v.resize(T);
-            for (uint32_t t = 0; t < T; ++t) bthi_v[t] = (t >= Th) ? ExtField::one() : ExtField::zero();
-            sqkd_ext_v.resize(static_cast<size_t>(tier.B_attn) * T);
-            const auto sqkd_fp = tree1_opt->extract_table_fp(T1_ATTN_SQK_DIAG);
-            for (uint32_t h = 0; h < tier.B_attn; ++h) {
-                for (uint32_t t = 0; t < T; ++t) {
-                    sqkd_ext_v[static_cast<size_t>(h) * T + t] = ExtField(sqkd_fp[static_cast<size_t>(h) * Th + (t & (Th - 1U))]);
-                }
+            bthi_fp.resize(T);
+            for (uint32_t t = 0; t < T; ++t) bthi_fp[t] = (t >= Th) ? Fp::one() : Fp::zero();
+            const size_t ht_tot = static_cast<size_t>(tier.B_attn) * T;
+            sqkd_ext_fp.resize(ht_tot);
+            const Fp* sqkd_fp = t1_slice_ptr_fp(
+                *tree1_opt, T1_ATTN_SQK_DIAG, 0ULL, static_cast<uint64_t>(tier.B_attn) * Th);
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (ht_tot >= 16384ULL)
+#endif
+            for (int64_t idx = 0; idx < static_cast<int64_t>(ht_tot); ++idx) {
+                const size_t uidx = static_cast<size_t>(idx);
+                const uint32_t h = static_cast<uint32_t>(uidx / T);
+                const uint32_t t = static_cast<uint32_t>(uidx - static_cast<size_t>(h) * T);
+                sqkd_ext_fp[uidx] = sqkd_fp[static_cast<size_t>(h) * Th + (t & (Th - 1U))];
             }
-            dpk0_v = get_u16_ext(U16_ATTN_DPK_L0);
-            dpk1_v = get_u8_ext(U8_ATTN_DPK_L1);
-            vd = {VirtualExtColData{bthi_v}, VirtualExtColData{sqkd_ext_v},
-                  VirtualExtColData{dpk0_v}, VirtualExtColData{dpk1_v}};
+            vd = {VirtualExtColData{{}, bthi_fp}, VirtualExtColData{{}, sqkd_ext_fp},
+                  get_u16_fp(U16_ATTN_DPK_L0), get_u8_fp(U8_ATTN_DPK_L1)};
         }
-        const ExtField ext_tm1(Fp::from_raw_unchecked(T - 1U));
+        const Fp fp_tm1 = Fp::from_raw_unchecked(T - 1U);
+        const ExtField ext_tm1(fp_tm1);
         PointwisePolyCallback poly;
         poly.degree = 3U;
         poly.priv_degree = 3U;
@@ -3437,7 +5018,38 @@ void run_online_constraints(const TierConfig& tier,
             };
             return horner_batch_ext(rels, eta);
         };
+        if constexpr (IsProver) {
+            GpuPolyBuilder b;
+            // tmp[0] = om_btri = 1 - p[2], tmp[1] = om_bthi = 1 - p[5]
+            b.load_priv(2U).one_minus().store_tmp(0U);
+            b.load_priv(5U).one_minus().store_tmp(1U);
+            // r6 = (p[7] + 2^16*p[8]) - p[2]*(b[0] - p[1] - p[5])
+            b.load_priv(7U).load_priv(8U).scale_fp(fp_16).add()
+                .load_priv(2U).load_pub(0U).load_priv(1U).sub().load_priv(5U).sub().mul().sub();
+            // r5 = p[2]*(p[4] - (om_bthi*p[1] + p[5]*(T-1 - p[1])))
+            b.load_priv(2U).load_priv(4U)
+                .load_tmp(1U).load_priv(1U).mul()
+                .load_priv(5U).const_fp(fp_tm1).load_priv(1U).sub().mul().add()
+                .sub().mul().horner_step(eta);
+            // r4 = p[2]*(p[3] - (om_bthi*b[0] + p[5]*(T-1 - b[0])))
+            b.load_priv(2U).load_priv(3U)
+                .load_tmp(1U).load_pub(0U).mul()
+                .load_priv(5U).const_fp(fp_tm1).load_pub(0U).sub().mul().add()
+                .sub().mul().horner_step(eta);
+            // r3 = om_btri*(p[0] - p[6])
+            b.load_tmp(0U).load_priv(0U).load_priv(6U).sub().mul().horner_step(eta);
+            // r2 = om_btri*(p[1] - b[0])
+            b.load_tmp(0U).load_priv(1U).load_pub(0U).sub().mul().horner_step(eta);
+            // r1 = om_bthi*om_btri
+            b.load_tmp(1U).load_tmp(0U).mul().horner_step(eta);
+            // r0 = p[2]*om_btri
+            b.load_priv(2U).load_tmp(0U).mul().horner_step(eta);
+            poly.gpu_prog = std::move(b).build();
+        }
         const auto zout = run_zc(17, "s4/attn_row_pw", ZeroCheckMode::POINTWISE, shp, priv, pub, poly, nullptr, {}, vd);
+        release_vec(vd);
+        release_vec(bthi_fp);
+        release_vec(sqkd_ext_fp);
         const auto ax = split_axis_points(zout.endpoint, shp);  // [r_h, r_t]
         {
             LinearForm l_bthi;
@@ -3457,6 +5069,7 @@ void run_online_constraints(const TierConfig& tier,
     }
 
     // ZC[18]: s4/attn_qk_tri over (B_attn, T/2, T, D)
+    // Prover uses exact O(B_attn * T * D) prefix/suffix contraction (100% wire- & transcript-identical!).
     {
         const auto tau_qk = tr.squeeze_ext_vec("s4/tau_qk_tri", log2_exact_u64(static_cast<uint64_t>(tier.B_attn) * Th * T));
         const std::vector<uint32_t> shp = {tier.B_attn, Th, T, D};
@@ -3474,41 +5087,22 @@ void run_online_constraints(const TierConfig& tier,
         start_f.add_table_eval(1U, plan.t1_u12_base + pl_rqk.chunk_idx, pl_rqk.extend_point(tau_qk), ext_one);
         start_f.add_const(-ExtField(fp_2048));
 
-        std::vector<ExtField> qh_lo_v, qh_hi_v, k_rev_v;
-        std::vector<VirtualExtColData> vd;
-        if constexpr (IsProver) {
-            const size_t qsz = static_cast<size_t>(tier.B_attn) * Th * D;
-            qh_lo_v.resize(qsz);
-            qh_hi_v.resize(qsz);
-            k_rev_v.resize(static_cast<size_t>(tier.B_attn) * T * D);
-            for (uint32_t h = 0; h < tier.B_attn; ++h) {
-                for (uint32_t a = 0; a < Th; ++a) {
-                    const size_t dst = (static_cast<size_t>(h) * Th + a) * D;
-                    const size_t s_lo = (static_cast<size_t>(h) * T + a) * D;
-                    const size_t s_hi = (static_cast<size_t>(h) * T + (T - 1U - a)) * D;
-                    for (uint32_t c = 0; c < D; ++c) {
-                        qh_lo_v[dst + c] = ExtField(Fp::from_signed(bus_opt->Q_hat[s_lo + c]));
-                        qh_hi_v[dst + c] = ExtField(Fp::from_signed(bus_opt->Q_hat[s_hi + c]));
-                    }
-                }
-                for (uint32_t b = 0; b < T; ++b) {
-                    const size_t dst = (static_cast<size_t>(h) * T + b) * D;
-                    const size_t s_rev = (static_cast<size_t>(h) * T + (T - 1U - b)) * D;
-                    for (uint32_t c = 0; c < D; ++c) {
-                        k_rev_v[dst + c] = ExtField(Fp::from_signed(bus_opt->K_attn[s_rev + c]));
-                    }
-                }
-            }
-            vd = {VirtualExtColData{i_le_ext}, VirtualExtColData{qh_lo_v},
-                  VirtualExtColData{qh_hi_v}, VirtualExtColData{k_rev_v}};
-        }
         PointwisePolyCallback poly;
         poly.degree = 3U;
         poly.priv_degree = 3U;
         poly.eval_ext = [ext_one](const ExtField* p, const ExtField* b) -> ExtField {
             return b[0] * (p[0] * p[1] * p[3] + (ext_one - p[0]) * p[2] * p[4]);
         };
-        const auto zout = run_zc(18, "s4/attn_qk_tri", ZeroCheckMode::SUM, shp, priv, pub, poly, &start_f, {}, vd);
+
+        ZeroCheckOutput zout;
+        if constexpr (IsProver) {
+            auto [zp, zo] = prove_attn_qk_tri_contracted(
+                tier, T, tau_qk, priv, pub, poly, start_f, *bus_opt, pcs, tr);
+            proof_inout.zc_proofs[18] = std::move(zp);
+            zout = std::move(zo);
+        } else {
+            zout = run_zc(18, "s4/attn_qk_tri", ZeroCheckMode::SUM, shp, priv, pub, poly, &start_f);
+        }
         const auto ax = split_axis_points(zout.endpoint, shp);  // [r_h, r_a, r_b, r_c]
         {
             LinearForm l_ile;
@@ -3559,29 +5153,42 @@ void run_online_constraints(const TierConfig& tier,
         start_f.add_table_eval(1U, plan.t1_u12_base + pl_rqkd.chunk_idx, pl_rqkd.extend_point(tau_qkd), ext_one);
         start_f.add_const(-ExtField(fp_2048));
 
-        std::vector<ExtField> qhd_v, kd_v;
+        std::vector<Fp> qhd_fp, kd_fp;
         std::vector<VirtualExtColData> vd;
         if constexpr (IsProver) {
-            const size_t sz = static_cast<size_t>(tier.B_attn) * Th * D;
-            qhd_v.resize(sz);
-            kd_v.resize(sz);
-            for (uint32_t h = 0; h < tier.B_attn; ++h) {
-                for (uint32_t a = 0; a < Th; ++a) {
-                    const size_t dst = (static_cast<size_t>(h) * Th + a) * D;
-                    const size_t src = (static_cast<size_t>(h) * T + (Th + a)) * D;
-                    for (uint32_t c = 0; c < D; ++c) {
-                        qhd_v[dst + c] = ExtField(Fp::from_signed(bus_opt->Q_hat[src + c]));
-                        kd_v[dst + c] = ExtField(Fp::from_signed(bus_opt->K_attn[src + c]));
-                    }
+            const size_t hth = static_cast<size_t>(tier.B_attn) * Th;
+            const size_t sz = hth * D;
+            qhd_fp.resize(sz);
+            kd_fp.resize(sz);
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (sz >= 16384ULL)
+#endif
+            for (int64_t ha_i = 0; ha_i < static_cast<int64_t>(hth); ++ha_i) {
+                const size_t ha = static_cast<size_t>(ha_i);
+                const uint32_t h = static_cast<uint32_t>(ha / Th);
+                const uint32_t a = static_cast<uint32_t>(ha - static_cast<size_t>(h) * Th);
+                const size_t dst = ha * D;
+                const size_t src = (static_cast<size_t>(h) * T + (Th + a)) * D;
+                for (uint32_t c = 0; c < D; ++c) {
+                    qhd_fp[dst + c] = Fp::from_signed(bus_opt->Q_hat[src + c]);
+                    kd_fp[dst + c] = Fp::from_signed(bus_opt->K_attn[src + c]);
                 }
             }
-            vd = {VirtualExtColData{qhd_v}, VirtualExtColData{kd_v}};
+            vd = {VirtualExtColData{{}, qhd_fp}, VirtualExtColData{{}, kd_fp}};
         }
         PointwisePolyCallback poly;
         poly.degree = 3U;
         poly.priv_degree = 2U;
         poly.eval_ext = [](const ExtField* p, const ExtField* b) -> ExtField { return b[0] * p[0] * p[1]; };
+        if constexpr (IsProver) {
+            GpuPolyBuilder b;
+            b.load_pub(0U).load_priv(0U).mul().load_priv(1U).mul();
+            poly.gpu_prog = std::move(b).build();
+        }
         const auto zout = run_zc(19, "s4/attn_qk_diag", ZeroCheckMode::SUM, shp, priv, pub, poly, &start_f, {}, vd);
+        release_vec(vd);
+        release_vec(qhd_fp);
+        release_vec(kd_fp);
         const auto ax = split_axis_points(zout.endpoint, shp);  // [r_h, r_a, r_c]
         std::vector<ExtField> rt_hi = ax[1];
         rt_hi.push_back(ExtField::one());
@@ -3628,7 +5235,7 @@ void run_online_constraints(const TierConfig& tier,
         start_f.add_table_eval(1U, T1_ATTN_Z, tau_z, ext_one);
         start_f.add_table_eval(1U, T1_ATTN_E_DIAG, join_axis_points(diag_pt_ax), -tau_t_hi);
 
-        const std::array<VirtualExtColData, 1> vd = {VirtualExtColData{i_le_ext}};
+        const std::array<VirtualExtColData, 1> vd = {VirtualExtColData{{}, i_le_fp}};
         PointwisePolyCallback poly;
         poly.degree = 3U;
         poly.priv_degree = 2U;
@@ -3637,6 +5244,15 @@ void run_online_constraints(const TierConfig& tier,
             const ExtField w_t = om_hi * b[1] * p[0] + tau_t_hi * b[2] * (ext_one - p[0]);
             return b[0] * w_t * p[1];
         };
+        if constexpr (IsProver) {
+            const ExtField om_hi = ext_one - tau_t_hi;
+            GpuPolyBuilder b;
+            b.load_pub(0U)
+                .const_ext(om_hi).load_pub(1U).mul().load_priv(0U).mul()
+                .const_ext(tau_t_hi).load_pub(2U).mul().load_priv(0U).one_minus().mul()
+                .add().mul().load_priv(1U).mul();
+            poly.gpu_prog = std::move(b).build();
+        }
         const auto zout = run_zc(20, "s4/attn_z_sum", ZeroCheckMode::SUM, shp, priv, pub, poly, &start_f, {}, vd);
         const auto ax = split_axis_points(zout.endpoint, shp);
         LinearForm l_ile;
@@ -3659,21 +5275,56 @@ void run_online_constraints(const TierConfig& tier,
         std::vector<ExtField> vstar_hi_v, vstar_rev_v;
         HiddenScalarRef diag_ref;
         if constexpr (IsProver) {
-            const auto vs_ext = tree2_opt->extract_table_ext(T2_V_STAR_ATTN);
-            const auto ed_fp = tree1_opt->extract_table_fp(T1_ATTN_E_DIAG);
+            const ExtField* vs_ext = t2_table_ptr_ext(*tree2_opt, T2_V_STAR_ATTN);
+            const size_t hth = static_cast<size_t>(tier.B_attn) * Th;
+            const size_t ht = static_cast<size_t>(tier.B_attn) * T;
+            const Fp* ed_fp = t1_slice_ptr_fp(*tree1_opt, T1_ATTN_E_DIAG, 0ULL, hth);
             const auto eq_d = build_eq_table_local(tau_diag);
-            vstar_hi_v.resize(static_cast<size_t>(tier.B_attn) * Th);
-            vstar_rev_v.resize(static_cast<size_t>(tier.B_attn) * T);
+            vstar_hi_v.resize(hth);
+            vstar_rev_v.resize(ht);
             ExtField s_diag = ExtField::zero();
-            for (uint32_t h = 0; h < tier.B_attn; ++h) {
-                for (uint32_t a = 0; a < Th; ++a) {
-                    const size_t idx = static_cast<size_t>(h) * Th + a;
-                    vstar_hi_v[idx] = vs_ext[static_cast<size_t>(h) * T + (Th + a)];
-                    s_diag += eq_d[idx] * ExtField(ed_fp[idx]) * vstar_hi_v[idx];
+            {
+                const int n_threads =
+#if defined(_OPENMP)
+                    (hth >= 16384ULL) ? omp_get_max_threads() : 1;
+#else
+                    1;
+#endif
+                std::vector<ExtField> partials(static_cast<size_t>(n_threads), ExtField::zero());
+#if defined(_OPENMP)
+#pragma omp parallel num_threads(n_threads) if (n_threads > 1)
+#endif
+                {
+                    const int tid =
+#if defined(_OPENMP)
+                        omp_get_thread_num();
+#else
+                        0;
+#endif
+                    ExtField loc = ExtField::zero();
+#if defined(_OPENMP)
+#pragma omp for schedule(static)
+#endif
+                    for (int64_t idx = 0; idx < static_cast<int64_t>(hth); ++idx) {
+                        const size_t uidx = static_cast<size_t>(idx);
+                        const uint32_t h = static_cast<uint32_t>(uidx / Th);
+                        const uint32_t a = static_cast<uint32_t>(uidx - static_cast<size_t>(h) * Th);
+                        const ExtField v = vs_ext[static_cast<size_t>(h) * T + (Th + a)];
+                        vstar_hi_v[uidx] = v;
+                        loc += (eq_d[uidx] * ed_fp[uidx]) * v;
+                    }
+                    partials[static_cast<size_t>(tid)] = loc;
                 }
-                for (uint32_t b = 0; b < T; ++b) {
-                    vstar_rev_v[static_cast<size_t>(h) * T + b] = vs_ext[static_cast<size_t>(h) * T + (T - 1U - b)];
-                }
+                for (const ExtField& p : partials) s_diag += p;
+            }
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (ht >= 16384ULL)
+#endif
+            for (int64_t idx = 0; idx < static_cast<int64_t>(ht); ++idx) {
+                const size_t uidx = static_cast<size_t>(idx);
+                const uint32_t h = static_cast<uint32_t>(uidx / T);
+                const uint32_t b = static_cast<uint32_t>(uidx - static_cast<size_t>(h) * T);
+                vstar_rev_v[uidx] = vs_ext[static_cast<size_t>(h) * T + (T - 1U - b)];
             }
             diag_ref = pcs.mask_scalar(s_diag);
             proof_inout.s_attn_diag_shown = diag_ref.shown;
@@ -3698,6 +5349,7 @@ void run_online_constraints(const TierConfig& tier,
             poly.priv_degree = 2U;
             poly.eval_ext = [](const ExtField* p, const ExtField*) -> ExtField { return p[0] * p[1]; };
             const auto zout = run_zc(21, "s4/attn_av_diag", ZeroCheckMode::EQ_EVAL, shp, priv, {}, poly, &start_d, tau_diag, vd);
+            release_vec(vstar_hi_v);
             const auto ax = split_axis_points(zout.endpoint, shp);
             std::vector<ExtField> rt_hi = ax[1];
             rt_hi.push_back(ExtField::one());
@@ -3727,7 +5379,7 @@ void run_online_constraints(const TierConfig& tier,
             start_tri.add_hidden(diag_ref, -tau_t_hi);
 
             const std::array<VirtualExtColData, 2> vd = {
-                VirtualExtColData{i_le_ext}, VirtualExtColData{vstar_rev_v},
+                VirtualExtColData{{}, i_le_fp}, VirtualExtColData{vstar_rev_v},
             };
             PointwisePolyCallback poly;
             poly.degree = 3U;
@@ -3738,7 +5390,17 @@ void run_online_constraints(const TierConfig& tier,
                 const ExtField term1 = tau_t_hi * b[2] * (ext_one - p[0]) * p[3];
                 return b[0] * (term0 + term1) * p[1];
             };
+            if constexpr (IsProver) {
+                const ExtField om_hi = ext_one - tau_t_hi;
+                GpuPolyBuilder b;
+                b.load_pub(0U)
+                    .const_ext(om_hi).load_pub(1U).mul().load_priv(0U).mul().load_priv(2U).mul()
+                    .const_ext(tau_t_hi).load_pub(2U).mul().load_priv(0U).one_minus().mul().load_priv(3U).mul()
+                    .add().mul().load_priv(1U).mul();
+                poly.gpu_prog = std::move(b).build();
+            }
             const auto zout = run_zc(22, "s4/attn_av_tri", ZeroCheckMode::SUM, shp, priv, pub, poly, &start_tri, {}, vd);
+            release_vec(vstar_rev_v);
             const auto ax = split_axis_points(zout.endpoint, shp);
             {
                 LinearForm l_ile;
@@ -3753,6 +5415,7 @@ void run_online_constraints(const TierConfig& tier,
                 pcs.add_claim(std::move(l_vr));
             }
         }
+        release_vec(i_le_fp);
     }
 
     // ------------------------------------------------------------------------
@@ -3804,6 +5467,13 @@ void run_online_constraints(const TierConfig& tier,
             const ExtField inact = ext_one - p[0];
             return inact * p[1] + eta * (inact * p[2]);
         };
+        if constexpr (IsProver) {
+            GpuPolyBuilder b;
+            b.load_priv(0U).one_minus().store_tmp(0U)
+                .load_tmp(0U).load_priv(2U).mul()
+                .load_tmp(0U).load_priv(1U).mul().horner_step(eta);
+            poly.gpu_prog = std::move(b).build();
+        }
         run_zc(23, "s5/bus_inact", ZeroCheckMode::POINTWISE, shp, priv, {}, poly);
     }
 
