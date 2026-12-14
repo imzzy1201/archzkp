@@ -414,8 +414,9 @@ void test_tiny_heterogeneous_hiding_and_regimes(const fs::path& tmp_root) {
         models.push_back(build_heterogeneous_model("TINY", tok, k, 5000ULL + static_cast<uint64_t>(k) * 97ULL));
     }
 
-    // Test BOTH regimes: CA_D2 (fast_test + production pow=12 for speed) and STRICT_D3!
-    const std::array<RegimeParams, 2> regimes = {
+    // Test ALL THREE V2 regimes: JOHNSON_OOD, CA_D2, and STRICT_D3 (pow=12 for speed)!
+    const std::array<RegimeParams, 3> regimes = {
+        RegimeParams::make_production(SecurityRegime::JOHNSON_OOD, /*pow_bits=*/12U),
         RegimeParams::make_production(SecurityRegime::CA_D2, /*pow_bits=*/12U),
         RegimeParams::make_production(SecurityRegime::STRICT_D3, /*pow_bits=*/12U),
     };
@@ -429,6 +430,7 @@ void test_tiny_heterogeneous_hiding_and_regimes(const fs::path& tmp_root) {
         std::array<size_t, 3> setup_sizes{};
         std::array<size_t, 3> link_sizes{};
         std::array<size_t, 3> infer_sizes{};
+        std::array<uint32_t, 3> resp_lens{};
 
         for (int k = 0; k < 3; ++k) {
             const fs::path dir = tmp_root / ("tiny_" + rtag + "_" + std::to_string(k));
@@ -505,6 +507,7 @@ void test_tiny_heterogeneous_hiding_and_regimes(const fs::path& tmp_root) {
             setup_sizes[k] = w_su.size();
             link_sizes[k] = w_lk.size();
             infer_sizes[k] = wire.size();
+            resp_lens[k] = static_cast<uint32_t>(resp.size());
 
             ARCHZKP_CHECK(cm_sizes[k] == compute_symbolic_cm_bytes(tier));
             ARCHZKP_CHECK(setup_sizes[k] == compute_symbolic_setup_bytes(tier, su.master_cm.max_openings, regime));
@@ -520,8 +523,15 @@ void test_tiny_heterogeneous_hiding_and_regimes(const fs::path& tmp_root) {
         ARCHZKP_CHECK(cm_sizes[0] == cm_sizes[1] && cm_sizes[1] == cm_sizes[2]);
         ARCHZKP_CHECK(setup_sizes[0] == setup_sizes[1] && setup_sizes[1] == setup_sizes[2]);
         ARCHZKP_CHECK(link_sizes[0] == link_sizes[1] && link_sizes[1] == link_sizes[2]);
-        // Note: all 3 models generated responses of length 3 (unless an EOS was randomly hit, check T/K_pad equality)
-        std::cout << "[PASS] TINY Cross-Family Byte-Identical C_M/Setup/Link/Infer Manifest (regime=" << rtag << ")\n";
+        if (resp_lens[0] == resp_lens[1]) ARCHZKP_CHECK(infer_sizes[0] == infer_sizes[1]);
+        if (resp_lens[1] == resp_lens[2]) ARCHZKP_CHECK(infer_sizes[1] == infer_sizes[2]);
+        // Also verify symbolic OnlinePoolPlan Jagged layout invariance across families:
+        const auto sdims_ref = SessionDims::compute(static_cast<uint32_t>(prompt.size()), max_new, tier.T_max);
+        const auto plan_ref = OnlinePoolPlan::build(tier, tok_dims, sdims_ref, 5ULL, regime);
+        ARCHZKP_CHECK(plan_ref.jagged_t1.slices[T1_Z_LOGIT_K].exact_elems ==
+                      static_cast<uint64_t>(sdims_ref.K_pad) * tok_dims.V_tok);
+        std::cout << "[PASS] TINY Cross-Family Byte-Identical C_M/Setup/Link/Infer Manifest (regime=" << rtag
+                  << ", V_tok=" << tok.V_tok << " < V_pad=" << tok.V_pad << " Jagged packed)\n";
     }
 }
 
@@ -632,6 +642,27 @@ void test_t2_edge_case_and_eos_and_negative_tampers(const fs::path& tmp_root) {
             const auto p = InferenceProof::from_bytes(wire_bad_pcs, tier, tok_dims, sdims1, lk.replica_cm.max_openings, regime);
             verify_inference(r_dig, lk.replica_cm, tok, prompt1, {3U}, 1U, nonce0, p, regime);
         }));
+
+        // V2 Tamper T7b: Mutated LogUp* eval_sc_proof, pushforward_gkr, and JaggedReductionProof rejected!
+        {
+            auto bad_star_sc = inf0.proof;
+            bad_star_sc.pools_proof.lu_fn_proof.eval_sc_proof.round_scalars[0] += ExtField::one();
+            ARCHZKP_CHECK(expect_throws([&]() {
+                verify_inference(r_dig, lk.replica_cm, tok, prompt1, {3U}, 1U, nonce0, bad_star_sc, regime);
+            }));
+
+            auto bad_star_gkr = inf0.proof;
+            bad_star_gkr.pools_proof.lu_fn_proof.pushforward_gkr.z_nz += ExtField::one();
+            ARCHZKP_CHECK(expect_throws([&]() {
+                verify_inference(r_dig, lk.replica_cm, tok, prompt1, {3U}, 1U, nonce0, bad_star_gkr, regime);
+            }));
+
+            auto bad_jagged = inf0.proof;
+            bad_jagged.pools_proof.tree1_jagged_proof.dense_sc_proof.round_scalars[0] += ExtField::one();
+            ARCHZKP_CHECK(expect_throws([&]() {
+                verify_inference(r_dig, lk.replica_cm, tok, prompt1, {3U}, 1U, nonce0, bad_jagged, regime);
+            }));
+        }
     }
 
     // Negative T8: Atomic ModelVault quota enforcement (max_queries = 2 -> Query #1 succeeds, Query #2 throws QuotaExhaustedError!)
@@ -810,7 +841,7 @@ void test_small_tier_e2e(const fs::path& tmp_root) {
     const auto tok_dims = TokenizerDims::from_v_tok(tok.V_tok, tok.D);
     const auto model = build_heterogeneous_model("SMALL", tok, /*Mini-Qwen3=*/2, 9999ULL);
 
-    for (const auto reg_enum : {SecurityRegime::CA_D2, SecurityRegime::STRICT_D3}) {
+    for (const auto reg_enum : {SecurityRegime::JOHNSON_OOD, SecurityRegime::CA_D2, SecurityRegime::STRICT_D3}) {
         const auto regime = RegimeParams::make_production(reg_enum, /*pow_bits=*/12U);
         const std::string rtag = regime_to_string(reg_enum);
         const fs::path dir = tmp_root / ("small_" + rtag);

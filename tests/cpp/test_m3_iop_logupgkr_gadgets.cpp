@@ -1,4 +1,5 @@
 #include "archzkp/common/binary_io.hpp"
+#include "archzkp/common/jagged_layout.hpp"
 #include "archzkp/common/luts.hpp"
 #include "archzkp/common/tier_config.hpp"
 #include "archzkp/common/types.hpp"
@@ -1766,6 +1767,496 @@ void test_round1_iop_audit_regressions() {
               << std::flush;
 }
 
+void test_logup_star_and_jagged_reduction_v2() {
+    for (const auto reg_enum : {SecurityRegime::CA_D2, SecurityRegime::JOHNSON_OOD}) {
+        const auto reg = RegimeParams::make_fast_test(reg_enum);
+        const uint64_t b_tail = static_cast<uint64_t>(reg.per_opening_blinding_slots());
+        const std::string rtag = regime_to_string(reg_enum);
+
+        // --------------------------------------------------------------------
+        // Part A: LogUp* (ePrint 2025/946) multi-query (1-col shift + 2-col combo),
+        //         CPU == CUDA bit-exact parity, wire round-trip & tamper rejection!
+        // --------------------------------------------------------------------
+        {
+            constexpr uint32_t kTblLog2 = 6U;
+            constexpr uint64_t kTblSize = 1ULL << kTblLog2;
+            std::vector<Fp> pub_table(kTblSize);
+            for (uint64_t k = 0; k < kTblSize; ++k) {
+                pub_table[static_cast<size_t>(k)] = Fp::from_raw_unchecked((k * 997ULL + 12345ULL) % GOLDILOCKS_P);
+            }
+            const PublicCol tbl_pub = PublicCol::explicit_fp("pub_t", {static_cast<uint32_t>(kTblSize)}, pub_table);
+
+            // Query 0: shape {8, 4} (32 elems), idx = q0_idx + 10 in [10, 41]
+            std::vector<Fp> q0_idx(32), q0_val(32);
+            for (size_t i = 0; i < 32; ++i) {
+                const uint64_t raw = (i * 7ULL + 3ULL) % 32ULL;
+                q0_idx[i] = Fp::from_raw_unchecked(raw);
+                q0_val[i] = pub_table[static_cast<size_t>(raw + 10ULL)];
+            }
+            // Query 1: shape {16}, idx = 2 * q1_hi + q1_lo + 3 in [3, 34]
+            std::vector<Fp> q1_hi(16), q1_lo(16), q1_val(16);
+            for (size_t i = 0; i < 16; ++i) {
+                const uint64_t hi = (i * 5ULL + 1ULL) % 16ULL;
+                const uint64_t lo = (i * 3ULL) & 1ULL;
+                q1_hi[i] = Fp::from_raw_unchecked(hi);
+                q1_lo[i] = Fp::from_raw_unchecked(lo);
+                q1_val[i] = pub_table[static_cast<size_t>(2ULL * hi + lo + 3ULL)];
+            }
+
+            const std::vector<TableRegistration> t0_regs = {
+                TableRegistration::make("q0_idx", {8U, 4U}),
+                TableRegistration::make("q1_hi", {16U}),
+                TableRegistration::make("q1_lo", {16U}),
+            };
+            const auto t0_lay = JointMatrixLayout::build(0U, false, t0_regs, 64ULL, b_tail, reg, true, 1024ULL);
+            const std::array<std::span<const Fp>, 3> t0_sp = {q0_idx, q1_hi, q1_lo};
+            const auto t0_tree = JointMasterTree::commit_fp(t0_lay, make_seed(230), t0_sp, false);
+
+            Transcript tr_pts("LOGUP_STAR_PTS_" + rtag);
+            const auto r0 = tr_pts.squeeze_ext_vec("r0", 5U);
+            const auto r1 = tr_pts.squeeze_ext_vec("r1", 4U);
+            const auto betas = tr_pts.squeeze_ext_vec("betas", 2U);
+
+            auto eval_fp_mle = [](std::span<const Fp> vec, std::span<const ExtField> pt) -> ExtField {
+                const auto eq = build_eq_table(pt);
+                ExtField acc = ExtField::zero();
+                for (size_t i = 0; i < vec.size(); ++i) acc += eq[i] * vec[i];
+                return acc;
+            };
+            const ExtField v0_hat = eval_fp_mle(q0_val, r0);
+            const ExtField v1_hat = eval_fp_mle(q1_val, r1);
+
+            const std::array<LogUpStarPushforwardInput, 2> pf_in = {{
+                {q0_idx, Fp::one(), Fp::from_raw_unchecked(10ULL), {}, Fp::zero(), r0, betas[0]},
+                {q1_hi, Fp::from_raw_unchecked(2ULL), Fp::from_raw_unchecked(3ULL), q1_lo, Fp::one(), r1, betas[1]},
+            }};
+            const auto m_push_cpu = compute_logup_star_pushforward(kTblSize, pf_in, /*prefer_cuda=*/false);
+            ARCHZKP_CHECK(m_push_cpu.size() == kTblSize);
+
+            ExtField check_ip = ExtField::zero();
+            for (size_t k = 0; k < kTblSize; ++k) check_ip += m_push_cpu[k] * pub_table[k];
+            ARCHZKP_CHECK(check_ip == betas[0] * v0_hat + betas[1] * v1_hat);
+
+            if (is_cuda_available()) {
+                const auto m_push_gpu = compute_logup_star_pushforward(kTblSize, pf_in, /*prefer_cuda=*/true);
+                ARCHZKP_CHECK(m_push_gpu == m_push_cpu);
+            }
+
+            const std::vector<TableRegistration> t1_regs = {
+                TableRegistration::make("m_push", {static_cast<uint32_t>(kTblSize)}),
+            };
+            const auto t1_lay = JointMatrixLayout::build(1U, true, t1_regs, 64ULL, b_tail, reg, false);
+            const std::array<std::span<const ExtField>, 1> t1_sp = {m_push_cpu};
+            const auto t1_tree = JointMasterTree::commit_ext(t1_lay, make_seed(231), t1_sp, false);
+
+            const PcsColRef r_q0{"q0_idx", 0U, 0U, {8U, 4U}, {}, false, false, false};
+            const PcsColRef r_q1h{"q1_hi", 0U, 1U, {16U}, {}, false, false, false};
+            const PcsColRef r_q1l{"q1_lo", 0U, 2U, {16U}, {}, false, false, false};
+            const PcsColRef r_mp{"m_push", 1U, 0U, {static_cast<uint32_t>(kTblSize)}, {}, false, true, false};
+            const std::array<uint32_t, 2> qlogs = {5U, 4U};
+
+            auto run_star = [&](bool prefer_cuda) {
+                Transcript tp("LOGUP_STAR_E2E_" + rtag);
+                ProverPcsSession pp(reg, make_seed(232), prefer_cuda);
+                pp.register_tree(&t0_tree, &tp);
+                pp.register_tree(&t1_tree, &tp);
+
+                const HiddenScalarRef h0 = pp.mask_scalar(v0_hat);
+                const HiddenScalarRef h1 = pp.mask_scalar(v1_hat);
+                tp.absorb_ext("v0_shown", h0.shown);
+                tp.absorb_ext("v1_shown", h1.shown);
+
+                const std::array<LogUpStarQuerySpec, 2> specs = {{
+                    {"q0", {8U, 4U}, LookupAffineCol::from_priv(r_q0, Fp::one(), Fp::from_raw_unchecked(10ULL)), r0, h0},
+                    {"q1", {16U}, LookupAffineCol::from_priv2(r_q1h, Fp::from_raw_unchecked(2ULL), r_q1l, Fp::one(), Fp::from_raw_unchecked(3ULL)), r1, h1},
+                }};
+                const auto star_pf = prove_logup_star("star_v2", specs, betas, r_mp, tbl_pub, pp, tp);
+                const auto pcs_pf = pp.finalize_and_prove(tp);
+
+                BinaryWriter bw;
+                star_pf.serialize(bw);
+                ARCHZKP_CHECK(bw.size() == LogUpStarProof::exact_wire_bytes(qlogs, kTblLog2));
+                BinaryReader br(bw.data());
+                const auto parsed = LogUpStarProof::deserialize(br, qlogs, kTblLog2);
+                ARCHZKP_CHECK(br.eof());
+
+                // Honest verify
+                {
+                    Transcript tv("LOGUP_STAR_E2E_" + rtag);
+                    VerifierPcsSession pv(reg);
+                    pv.register_tree(t0_tree.commitment(), &tv);
+                    pv.register_tree(t1_tree.commitment(), &tv);
+                    const uint32_t s0 = pv.alloc_mask_slots(1U);
+                    const uint32_t s1 = pv.alloc_mask_slots(1U);
+                    const HiddenScalarRef vh0{s0, h0.shown, ExtField::one()};
+                    const HiddenScalarRef vh1{s1, h1.shown, ExtField::one()};
+                    tv.absorb_ext("v0_shown", vh0.shown);
+                    tv.absorb_ext("v1_shown", vh1.shown);
+                    const std::array<LogUpStarQuerySpec, 2> vspecs = {{
+                        {"q0", {8U, 4U}, specs[0].index_col, r0, vh0},
+                        {"q1", {16U}, specs[1].index_col, r1, vh1},
+                    }};
+                    verify_logup_star("star_v2", vspecs, betas, r_mp, tbl_pub, parsed, pv, tv);
+                    pv.finalize_and_verify(pcs_pf, tv);
+                }
+
+                // Tamper 1: mutate eval_sc_proof round polynomial -> rejected
+                {
+                    auto bad = parsed;
+                    bad.eval_sc_proof.round_scalars[0] += ExtField::one();
+                    ARCHZKP_CHECK(expect_throws([&]() {
+                        Transcript tv("LOGUP_STAR_E2E_" + rtag);
+                        VerifierPcsSession pv(reg);
+                        pv.register_tree(t0_tree.commitment(), &tv);
+                        pv.register_tree(t1_tree.commitment(), &tv);
+                        const HiddenScalarRef vh0{pv.alloc_mask_slots(1U), h0.shown, ExtField::one()};
+                        const HiddenScalarRef vh1{pv.alloc_mask_slots(1U), h1.shown, ExtField::one()};
+                        tv.absorb_ext("v0_shown", vh0.shown);
+                        tv.absorb_ext("v1_shown", vh1.shown);
+                        const std::array<LogUpStarQuerySpec, 2> vspecs = {{
+                            {"q0", {8U, 4U}, specs[0].index_col, r0, vh0},
+                            {"q1", {16U}, specs[1].index_col, r1, vh1},
+                        }};
+                        verify_logup_star("star_v2", vspecs, betas, r_mp, tbl_pub, bad, pv, tv);
+                        pv.finalize_and_verify(pcs_pf, tv);
+                    }));
+                }
+
+                // Tamper 2: mutate pushforward_gkr.z_nz -> rejected
+                {
+                    auto bad = parsed;
+                    bad.pushforward_gkr.z_nz += ExtField::one();
+                    ARCHZKP_CHECK(expect_throws([&]() {
+                        Transcript tv("LOGUP_STAR_E2E_" + rtag);
+                        VerifierPcsSession pv(reg);
+                        pv.register_tree(t0_tree.commitment(), &tv);
+                        pv.register_tree(t1_tree.commitment(), &tv);
+                        const HiddenScalarRef vh0{pv.alloc_mask_slots(1U), h0.shown, ExtField::one()};
+                        const HiddenScalarRef vh1{pv.alloc_mask_slots(1U), h1.shown, ExtField::one()};
+                        tv.absorb_ext("v0_shown", vh0.shown);
+                        tv.absorb_ext("v1_shown", vh1.shown);
+                        const std::array<LogUpStarQuerySpec, 2> vspecs = {{
+                            {"q0", {8U, 4U}, specs[0].index_col, r0, vh0},
+                            {"q1", {16U}, specs[1].index_col, r1, vh1},
+                        }};
+                        verify_logup_star("star_v2", vspecs, betas, r_mp, tbl_pub, bad, pv, tv);
+                        pv.finalize_and_verify(pcs_pf, tv);
+                    }));
+                }
+
+                // Tamper 3: wrong claimed value (+1) -> rejected
+                {
+                    ARCHZKP_CHECK(expect_throws([&]() {
+                        Transcript tv("LOGUP_STAR_E2E_" + rtag);
+                        VerifierPcsSession pv(reg);
+                        pv.register_tree(t0_tree.commitment(), &tv);
+                        pv.register_tree(t1_tree.commitment(), &tv);
+                        const HiddenScalarRef vh0{pv.alloc_mask_slots(1U), h0.shown + ExtField::one(), ExtField::one()};
+                        const HiddenScalarRef vh1{pv.alloc_mask_slots(1U), h1.shown, ExtField::one()};
+                        tv.absorb_ext("v0_shown", vh0.shown);
+                        tv.absorb_ext("v1_shown", vh1.shown);
+                        const std::array<LogUpStarQuerySpec, 2> vspecs = {{
+                            {"q0", {8U, 4U}, specs[0].index_col, r0, vh0},
+                            {"q1", {16U}, specs[1].index_col, r1, vh1},
+                        }};
+                        verify_logup_star("star_v2", vspecs, betas, r_mp, tbl_pub, parsed, pv, tv);
+                        pv.finalize_and_verify(pcs_pf, tv);
+                    }));
+                }
+                return bw.data();
+            };
+
+            const auto star_wire_cpu = run_star(false);
+            if (is_cuda_available()) {
+                const auto star_wire_gpu = run_star(true);
+                ARCHZKP_CHECK(star_wire_gpu == star_wire_cpu);
+            }
+        }
+
+        // --------------------------------------------------------------------
+        // Part A2: MSB-Paired LogUp* (n=4096 -> ell=13 exercises GPU GKR path!)
+        //          testing from_priv_msb_pair + SCALED_EQ_POINT_MSB_PAIR CPU==CUDA parity!
+        // --------------------------------------------------------------------
+        {
+            constexpr uint32_t kTblLog2 = 8U;
+            constexpr uint64_t kTblSize = 1ULL << kTblLog2;
+            constexpr uint32_t kSubN = 4096U;
+            std::vector<Fp> pub_table(kTblSize);
+            for (uint64_t k = 0; k < kTblSize; ++k) {
+                pub_table[static_cast<size_t>(k)] = Fp::from_raw_unchecked((k * 131071ULL + 777ULL) % GOLDILOCKS_P);
+            }
+            const PublicCol tbl_pub = PublicCol::explicit_fp("pub_t256", {static_cast<uint32_t>(kTblSize)}, pub_table);
+
+            std::vector<Fp> q_base(kSubN), q_val0(kSubN), q_val1(kSubN);
+            for (size_t i = 0; i < kSubN; ++i) {
+                const uint64_t raw = (i * 13ULL + 7ULL) % 128ULL;
+                q_base[i] = Fp::from_raw_unchecked(raw);
+                q_val0[i] = pub_table[static_cast<size_t>(raw + 5ULL)];
+                q_val1[i] = pub_table[static_cast<size_t>(raw + 120ULL)];
+            }
+
+            const std::vector<TableRegistration> t0_regs = {TableRegistration::make("q_base", {64U, 64U})};
+            const auto t0_lay = JointMatrixLayout::build(0U, false, t0_regs, 256ULL, b_tail, reg, true, 2048ULL);
+            const std::array<std::span<const Fp>, 1> t0_sp = {q_base};
+            const auto t0_tree = JointMasterTree::commit_fp(t0_lay, make_seed(235), t0_sp, false);
+
+            Transcript tr_pts("LOGUP_STAR_PAIR_" + rtag);
+            const auto rp = tr_pts.squeeze_ext_vec("rp", 12U);
+            const auto bpair = tr_pts.squeeze_ext_vec("bpair", 2U);
+
+            const auto eq_rp = build_eq_table(rp);
+            ExtField v0_hat = ExtField::zero(), v1_hat = ExtField::zero();
+            for (size_t i = 0; i < kSubN; ++i) {
+                v0_hat += eq_rp[i] * q_val0[i];
+                v1_hat += eq_rp[i] * q_val1[i];
+            }
+
+            const std::array<LogUpStarPushforwardInput, 2> pf_in = {{
+                {q_base, Fp::one(), Fp::from_raw_unchecked(5ULL), {}, Fp::zero(), rp, bpair[0]},
+                {q_base, Fp::one(), Fp::from_raw_unchecked(120ULL), {}, Fp::zero(), rp, bpair[1]},
+            }};
+            const auto m_push = compute_logup_star_pushforward(kTblSize, pf_in, is_cuda_available());
+            const std::vector<TableRegistration> t1_regs = {
+                TableRegistration::make("m_push", {static_cast<uint32_t>(kTblSize)}),
+            };
+            const auto t1_lay = JointMatrixLayout::build(1U, true, t1_regs, 256ULL, b_tail, reg, false);
+            const std::array<std::span<const ExtField>, 1> t1_sp = {m_push};
+            const auto t1_tree = JointMasterTree::commit_ext(t1_lay, make_seed(236), t1_sp, false);
+
+            const PcsColRef r_qpair{"q_base_p", 0U, 0U, {2U, 64U, 64U}, {1U, 2U}, false, false, false};
+            const PcsColRef r_mp{"m_push", 1U, 0U, {static_cast<uint32_t>(kTblSize)}, {}, false, true, false};
+            const std::array<uint32_t, 1> qlogs = {13U};
+
+            auto run_pair = [&](bool prefer_cuda) {
+                Transcript tp("LOGUP_STAR_PAIR_E2E_" + rtag);
+                ProverPcsSession pp(reg, make_seed(237), prefer_cuda);
+                pp.register_tree(&t0_tree, &tp);
+                pp.register_tree(&t1_tree, &tp);
+                const HiddenScalarRef h0 = pp.mask_scalar(v0_hat);
+                const HiddenScalarRef h1 = pp.mask_scalar(v1_hat);
+                tp.absorb_ext("h0", h0.shown);
+                tp.absorb_ext("h1", h1.shown);
+                const std::array<LogUpStarQuerySpec, 1> specs = {{
+                    {
+                        "q_pair",
+                        {2U, 64U, 64U},
+                        LookupAffineCol::from_priv_msb_pair(
+                            r_qpair, Fp::one(), Fp::from_raw_unchecked(5ULL),
+                            Fp::one(), Fp::from_raw_unchecked(120ULL)),
+                        rp,
+                        h0,
+                        true,
+                        h1,
+                    },
+                }};
+                const auto star_pf = prove_logup_star("star_pair", specs, bpair, r_mp, tbl_pub, pp, tp);
+                const auto pcs_pf = pp.finalize_and_prove(tp);
+                BinaryWriter bw;
+                star_pf.serialize(bw);
+                ARCHZKP_CHECK(bw.size() == LogUpStarProof::exact_wire_bytes(qlogs, kTblLog2));
+
+                Transcript tv("LOGUP_STAR_PAIR_E2E_" + rtag);
+                VerifierPcsSession pv(reg);
+                pv.register_tree(t0_tree.commitment(), &tv);
+                pv.register_tree(t1_tree.commitment(), &tv);
+                const HiddenScalarRef vh0{pv.alloc_mask_slots(1U), h0.shown, ExtField::one()};
+                const HiddenScalarRef vh1{pv.alloc_mask_slots(1U), h1.shown, ExtField::one()};
+                tv.absorb_ext("h0", vh0.shown);
+                tv.absorb_ext("h1", vh1.shown);
+                const std::array<LogUpStarQuerySpec, 1> vspecs = {{
+                    {"q_pair", {2U, 64U, 64U}, specs[0].index_col, rp, vh0, true, vh1},
+                }};
+                verify_logup_star("star_pair", vspecs, bpair, r_mp, tbl_pub, star_pf, pv, tv);
+                pv.finalize_and_verify(pcs_pf, tv);
+                return bw.data();
+            };
+
+            const auto w_cpu = run_pair(false);
+            if (is_cuda_available()) {
+                const auto w_gpu = run_pair(true);
+                ARCHZKP_CHECK(w_gpu == w_cpu);
+            }
+        }
+
+        // --------------------------------------------------------------------
+        // Part B: Public-Shape Jagged PCS Packing + JaggedReductionProof
+        //         (1D non-pow2 + 2D strided K_pad x V_tok + subslice aliases +
+        //          ZeroCheck routing + CPU == CUDA parity + tamper rejection!)
+        // --------------------------------------------------------------------
+        {
+            // Table 0: 1D non-pow2 length 19 (log2=5)
+            // Table 1: 2D strided 4 x 13 (padded col = 16, exact = 52, log2=6)
+            // Table 2: 1D exact length 32 (log2=5), where Table 2[i] == Table 0[i] * 3 + 1 for i < 19, 0 else
+            const std::vector<JaggedTableSpec> jspecs = {
+                JaggedTableSpec::make(0U, "t0_nonpow2", 19ULL, 5U),
+                JaggedTableSpec::make(1U, "t1_2d_strided", 4ULL * 13ULL, 6U),
+                JaggedTableSpec::make(2U, "t2_linked", 32ULL, 5U),
+            };
+            constexpr uint64_t kData = 32ULL;
+            const auto jplan = JaggedPackPlan::build(jspecs, kData);
+            ARCHZKP_CHECK(jplan.total_packed_elems == 19ULL + 52ULL + 32ULL);
+            ARCHZKP_CHECK(jplan.m_rows_packed == 4ULL);  // ceil(103 / 32) = 4
+
+            const auto row_regs = build_jagged_row_block_registrations(jplan.m_rows_packed, kData);
+            const auto jlay = JointMatrixLayout::build(0U, false, row_regs, kData, b_tail, reg, true, 1024ULL);
+            ARCHZKP_CHECK(jlay.m_rows == jplan.m_rows_packed);
+
+            std::vector<Fp> dense(static_cast<size_t>(jplan.m_rows_packed * kData), Fp::zero());
+            // Fill Table 0 (19 elems) and Table 2 (32 elems, linked on 0..18, 0 on 19..31)
+            for (size_t i = 0; i < 19; ++i) {
+                const Fp x = Fp::from_raw_unchecked(i * 17ULL + 5ULL);
+                dense[static_cast<size_t>(jplan.slices[0].start_offset) + i] = x;
+                dense[static_cast<size_t>(jplan.slices[2].start_offset) + i] = x * Fp::from_raw_unchecked(3ULL) + Fp::one();
+            }
+            for (size_t i = 19; i < 32; ++i) {
+                dense[static_cast<size_t>(jplan.slices[2].start_offset) + i] = Fp::one();
+            }
+            // Fill Table 1 (4 x 13 contiguous)
+            for (size_t r = 0; r < 4; ++r) {
+                for (size_t c = 0; c < 13; ++c) {
+                    dense[static_cast<size_t>(jplan.slices[1].start_offset) + r * 13 + c] =
+                        Fp::from_raw_unchecked(r * 101ULL + c * 7ULL + 11ULL);
+                }
+            }
+
+            std::vector<std::span<const Fp>> rb_spans;
+            rb_spans.reserve(row_regs.size());
+            size_t roff = 0;
+            for (const auto& rr : row_regs) {
+                rb_spans.emplace_back(dense.data() + roff, static_cast<size_t>(rr.num_elems));
+                roff += static_cast<size_t>(rr.num_elems);
+            }
+            const auto jtree = JointMasterTree::commit_fp(jlay, make_seed(240), rb_spans, false);
+
+            auto setup_sink = [&](const JointMasterTree* ptree) {
+                auto sink = JaggedTreeClaimSink::create(0U, jplan, ptree);
+                sink.set_2d_strided(1U, 4ULL, 13ULL, 4U);  // 4 rows x 13 exact cols, padded col width 16 (log2=4)
+                const uint32_t alias_1d = sink.add_subslice_alias(1U, 0ULL, 52ULL, 6U);
+                const uint32_t alias_sub = sink.add_subslice_alias(2U, 8ULL, 12ULL, 4U);
+                return std::tuple<JaggedTreeClaimSink, uint32_t, uint32_t>{std::move(sink), alias_1d, alias_sub};
+            };
+
+            PointwisePolyCallback rel_cb;
+            rel_cb.degree = 1U;
+            rel_cb.priv_degree = 1U;
+            rel_cb.eval_fp = [](const Fp* p, const Fp*) -> Fp {
+                return p[1] - (p[0] * Fp::from_raw_unchecked(3ULL) + Fp::one());
+            };
+            rel_cb.eval_ext = [](const ExtField* p, const ExtField*) -> ExtField {
+                return p[1] - (p[0] * Fp::from_raw_unchecked(3ULL) + ExtField::one());
+            };
+
+            const std::array<uint32_t, 1> shp32 = {32U};
+            const std::array<PcsColRef, 2> zc_cols = {{
+                {"t0", 0U, 0U, {32U}, {}, false, false, false},
+                {"t2", 0U, 2U, {32U}, {}, false, false, false},
+            }};
+
+            auto run_jagged = [&](bool prefer_cuda) {
+                Transcript tp("JAGGED_E2E_" + rtag);
+                ProverPcsSession pp(reg, make_seed(241), prefer_cuda);
+                pp.register_tree(&jtree, &tp);
+
+                auto [psink, alias_1d, alias_sub] = setup_sink(&jtree);
+
+                // 1. Routed ZeroCheck on Table 0 (1D non-pow2=19) & Table 2 (pow2=32)
+                const auto zc_out = prove_gruen_zerocheck(
+                    "jg/zc", ZeroCheckMode::POINTWISE, shp32, zc_cols, {}, rel_cb,
+                    pp, tp, nullptr, {}, {}, &psink);
+
+                // 2. Direct 2D-strided claim on Table 1 (4 x 13 inside 4 x 16) + 1D alias + mid-table subslice alias
+                const auto pt_2d = tp.squeeze_ext_vec("jg/pt_2d", 6U);
+                const auto pt_1d = tp.squeeze_ext_vec("jg/pt_1d", 6U);
+                const auto pt_sub = tp.squeeze_ext_vec("jg/pt_sub", 4U);
+                const ExtField v_2d = psink.eval_logical_mle(1U, pt_2d);
+                const ExtField v_1d = psink.eval_logical_mle(alias_1d, pt_1d);
+                const ExtField v_sub = psink.eval_logical_mle(alias_sub, pt_sub);
+                tp.absorb_ext("v_2d", v_2d);
+                tp.absorb_ext("v_1d", v_1d);
+                tp.absorb_ext("v_sub", v_sub);
+
+                auto push_claim = [&](JaggedTreeClaimSink& s, uint32_t tid, std::span<const ExtField> pt, ExtField v) {
+                    LinearForm cl;
+                    cl.add_table_eval(0U, tid, pt, ExtField::one());
+                    cl.const_term = -v;
+                    ARCHZKP_CHECK(s.try_intercept_claim(cl));
+                };
+                push_claim(psink, 1U, pt_2d, v_2d);
+                push_claim(psink, alias_1d, pt_1d, v_1d);
+                push_claim(psink, alias_sub, pt_sub, v_sub);
+
+                const auto jpf = prove_jagged_reduction("jg/reduce", psink, pp, tp);
+                const auto pcs_pf = pp.finalize_and_prove(tp);
+
+                BinaryWriter bw;
+                jpf.serialize(bw);
+                ARCHZKP_CHECK(bw.size() == JaggedReductionProof::exact_wire_bytes(jplan.log2_dense_domain));
+                BinaryReader br(bw.data());
+                const auto parsed = JaggedReductionProof::deserialize(br, jplan.log2_dense_domain);
+                ARCHZKP_CHECK(br.eof());
+
+                // Honest verify
+                {
+                    Transcript tv("JAGGED_E2E_" + rtag);
+                    VerifierPcsSession pv(reg);
+                    pv.register_tree(jtree.commitment(), &tv);
+                    auto [vsink, valias_1d, valias_sub] = setup_sink(nullptr);
+                    (void)verify_gruen_zerocheck(
+                        "jg/zc", ZeroCheckMode::POINTWISE, shp32, zc_cols, {}, rel_cb,
+                        zc_out.first, pv, tv, nullptr, {}, &vsink);
+                    const auto vpt_2d = tv.squeeze_ext_vec("jg/pt_2d", 6U);
+                    const auto vpt_1d = tv.squeeze_ext_vec("jg/pt_1d", 6U);
+                    const auto vpt_sub = tv.squeeze_ext_vec("jg/pt_sub", 4U);
+                    tv.absorb_ext("v_2d", v_2d);
+                    tv.absorb_ext("v_1d", v_1d);
+                    tv.absorb_ext("v_sub", v_sub);
+                    push_claim(vsink, 1U, vpt_2d, v_2d);
+                    push_claim(vsink, valias_1d, vpt_1d, v_1d);
+                    push_claim(vsink, valias_sub, vpt_sub, v_sub);
+                    verify_jagged_reduction("jg/reduce", vsink, parsed, pv, tv);
+                    pv.finalize_and_verify(pcs_pf, tv);
+                }
+
+                // Tamper: mutate dense_sc_proof round poly -> rejected
+                {
+                    auto bad = parsed;
+                    bad.dense_sc_proof.round_scalars[0] += ExtField::one();
+                    ARCHZKP_CHECK(expect_throws([&]() {
+                        Transcript tv("JAGGED_E2E_" + rtag);
+                        VerifierPcsSession pv(reg);
+                        pv.register_tree(jtree.commitment(), &tv);
+                        auto [vsink, valias_1d, valias_sub] = setup_sink(nullptr);
+                        (void)verify_gruen_zerocheck(
+                            "jg/zc", ZeroCheckMode::POINTWISE, shp32, zc_cols, {}, rel_cb,
+                            zc_out.first, pv, tv, nullptr, {}, &vsink);
+                        const auto vpt_2d = tv.squeeze_ext_vec("jg/pt_2d", 6U);
+                        const auto vpt_1d = tv.squeeze_ext_vec("jg/pt_1d", 6U);
+                        const auto vpt_sub = tv.squeeze_ext_vec("jg/pt_sub", 4U);
+                        tv.absorb_ext("v_2d", v_2d);
+                        tv.absorb_ext("v_1d", v_1d);
+                        tv.absorb_ext("v_sub", v_sub);
+                        push_claim(vsink, 1U, vpt_2d, v_2d);
+                        push_claim(vsink, valias_1d, vpt_1d, v_1d);
+                        push_claim(vsink, valias_sub, vpt_sub, v_sub);
+                        verify_jagged_reduction("jg/reduce", vsink, bad, pv, tv);
+                        pv.finalize_and_verify(pcs_pf, tv);
+                    }));
+                }
+                return bw.data();
+            };
+
+            const auto j_wire_cpu = run_jagged(false);
+            if (is_cuda_available()) {
+                const auto j_wire_gpu = run_jagged(true);
+                ARCHZKP_CHECK(j_wire_gpu == j_wire_cpu);
+            }
+        }
+    }
+    std::cout << "  [OK] V2 LogUp* (1-col + 2-col pushforward) & Public-Shape Jagged PCS Reduction "
+                 "(CA_D2 + JOHNSON_OOD, CPU==CUDA parity, wire round-trip & tamper rejection)\n"
+              << std::flush;
+}
+
 }  // namespace
 
 int main() {
@@ -1777,6 +2268,7 @@ int main() {
     test_sat_round_shift12_boundaries_attacks_and_cuda_parity();
     test_audit_regressions_m3();
     test_round1_iop_audit_regressions();
+    test_logup_star_and_jagged_reduction_v2();
 
     std::cout << "[PASS] test_m3_iop_logupgkr_gadgets\n";
     return 0;

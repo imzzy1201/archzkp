@@ -91,7 +91,7 @@ void authenticate_tokenizer_spec(const TokenizerSpec& tok, const TierConfig& tie
 // ============================================================================
 
 // Build deterministic public-parameter-only JointMatrixLayout packing all 44 static tables
-// (matching build_static_table_schema(tier) 1-to-1) with b_tail = max_openings * regime.q_pcs
+// (matching build_static_table_schema(tier) 1-to-1) with b_tail = regime.blinding_tail_for_openings(max_openings)
 // and ultra-flat wide geometry keeping n_code <= 2^27 << 2^32.
 JointMatrixLayout build_static_master_layout(const TierConfig& tier,
                                              uint64_t max_openings,
@@ -118,7 +118,7 @@ struct PublicStaticCommitment {
     // Validate structural consistency of all commitment metadata fields.
     void validate() const;
 
-    // Canonical domain-separated (DOMAIN_CM_DIGEST) BLAKE2b-256 digest binding ALL fields.
+    // Canonical domain-separated (DOMAIN_CM_DIGEST) BLAKE3-256 digest binding ALL fields.
     Digest256 commitment_digest() const;
 
     // Absorb all commitment fields and commitment_digest() into a Fiat-Shamir Transcript.

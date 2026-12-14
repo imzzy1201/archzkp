@@ -148,10 +148,14 @@ struct JointMatrixLayout {
                                        std::vector<ExtField>& eq_row_out,
                                        std::vector<ExtField>& full_col_point_out) const;
 
-    // Usable scalar mask slots in periodic mask row (reserves >= q_pcs tail slots for perfect ZK).
-    uint64_t max_usable_mask_slots(uint32_t q_pcs) const noexcept {
-        if (!has_periodic_mask || k_zk <= q_pcs) return 0ULL;
-        return k_zk - static_cast<uint64_t>(q_pcs);
+    // Usable scalar mask slots in periodic mask row (reserves >= blinding_slots tail slots for perfect ZK).
+    uint64_t max_usable_mask_slots(uint32_t blinding_slots) const noexcept {
+        if (!has_periodic_mask || k_zk <= blinding_slots) return 0ULL;
+        return k_zk - static_cast<uint64_t>(blinding_slots);
+    }
+
+    uint64_t max_usable_mask_slots(const RegimeParams& regime) const noexcept {
+        return max_usable_mask_slots(regime.per_opening_blinding_slots());
     }
 };
 
@@ -172,7 +176,7 @@ Digest256 hash_master_leaf_ext(const JointMatrixLayout& layout,
                                const ExtField* periodic_mask_cell,
                                std::span<const ExtField> col_vals);
 
-// Generic 1-indexed fold-tree / blinding-tree leaf hash (0x00 prefix + "AZKPAX1").
+// Generic 1-indexed fold-tree / blinding-tree leaf hash (0x00 prefix + "AZKPAX2", BLAKE3-256).
 Digest256 hash_aux_tree_leaf_ext(uint32_t tree_tag,
                                  uint32_t num_rows,
                                  uint64_t n_code,
@@ -432,6 +436,7 @@ struct TreeOpeningProof {
     Digest256 b0_root{};                    // Merkle root of 1-row blinding tree B_0 (+ periodic B_1)
     ExtField v0_claim = ExtField::zero();   // Serialized iff has_explicit_v0 (tree_idx < num_trees - 1)
     bool has_explicit_v0 = false;
+    std::vector<ExtField> ood_evals;        // O = regime.num_ood_samples masked OOD evals u_t^(0)(z_{ood,t})
 
     std::vector<CodeSwitchRoundProof> rounds;  // Recursive 16x Fold + Code-Switch rounds
     std::vector<ExtField> base_poly;           // Blinded base polynomial coefficients (len K_base)
@@ -667,7 +672,7 @@ void cuda_combine_rows_ext(std::span<const ExtField> coeffs_row_major,
                            std::span<const ExtField> w_row,
                            std::span<ExtField> out_row);
 
-// GPU keyed BLAKE2b PRF generators (bit-exact with PrfDeriver & derive_ext_row_blinder).
+// GPU keyed BLAKE3 PRF generators (bit-exact with PrfDeriver & derive_ext_row_blinder).
 void cuda_fill_column_salts(const Seed256& prf_seed,
                             uint32_t tree_id,
                             uint64_t col_start,
@@ -767,10 +772,10 @@ void cuda_matrix_row_dots_batch_ext(std::span<const ExtField> data_row_major,
                                     size_t row_stride,
                                     std::span<const RowDotQuery> queries);
 
-// Row-chunked & column-striped streaming Master Tree BLAKE2b-256 leaf hasher (< 2 GiB GPU VRAM even at n_code = 2^31).
+// Row-chunked & column-striped streaming Master Tree BLAKE3-256 leaf hasher (< 2 GiB GPU VRAM even at n_code = 2^31).
 class CudaMasterLeafHasher {
 public:
-    static constexpr uint64_t kMaxColStripe = (1ULL << 23);  // 8,388,608 cols -> <= 512 MiB d_state_h
+    static constexpr uint64_t kMaxColStripe = (1ULL << 23);  // 8,388,608 cols default stripe
 
     explicit CudaMasterLeafHasher(uint64_t max_col_stripe = kMaxColStripe);
     CudaMasterLeafHasher(const CudaMasterLeafHasher&) = delete;
@@ -796,10 +801,11 @@ public:
                         std::span<Digest256> leaves_out);
 
 private:
-    uint64_t* d_state_h_ = nullptr;
-    std::vector<uint64_t> host_state_h_;
+    uint32_t* d_state_cv_ = nullptr;
+    std::vector<uint32_t> host_state_cv_;
     uint64_t max_col_stripe_ = kMaxColStripe;
     uint64_t d_state_cols_ = 0;
+    uint32_t state_slots_ = 0;
     bool use_host_state_ = false;
     uint64_t n_code_ = 0;
     uint64_t bytes_hashed_ = 0;

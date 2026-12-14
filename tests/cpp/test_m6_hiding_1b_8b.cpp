@@ -446,24 +446,31 @@ void run_symbolic_manifest_audit() {
         const auto tier = TierConfig::get(c.tier_id);
         const auto tok_dims = TokenizerDims::from_v_tok(c.v_tok, tier.D);
         const auto sdims = SessionDims::compute(c.prompt_len, c.resp_len, tier.T_max);
-        for (const auto reg : {SecurityRegime::CA_D2, SecurityRegime::STRICT_D3}) {
+        size_t in_b_johnson = 0;
+        size_t in_b_ca = 0;
+        for (const auto reg : {SecurityRegime::JOHNSON_OOD, SecurityRegime::CA_D2, SecurityRegime::STRICT_D3}) {
             const auto rp = RegimeParams::make_production(reg, 28U);
             const auto plan = OnlinePoolPlan::build(tier, tok_dims, sdims, c.rep_max_open, rp);
-            ARCHZKP_CHECK(plan.required_mask_slots <= plan.tree1_layout.max_usable_mask_slots(rp.q_pcs));
+            ARCHZKP_CHECK(plan.required_mask_slots <= plan.tree1_layout.max_usable_mask_slots(rp));
 
             const uint32_t total_domains =
                 count_tree_rs_domains(plan.tree0_layout, rp) +
                 count_tree_rs_domains(plan.tree1_layout, rp) +
                 count_tree_rs_domains(plan.tree2_layout, rp) +
                 count_tree_rs_domains(plan.tree3_layout, rp);
-            const double rho = 1.0 / static_cast<double>(rp.rs_rate_inv);
-            const double delta_cont = (reg == SecurityRegime::CA_D2) ? ((1.0 - rho) / 2.0) : ((1.0 - rho) / 3.0);
+            const double delta_cont = RegimeParams::proximity_delta(reg, rp.rs_rate_inv);
             const double delta_disc = delta_cont - (1.0 / 4096.0);
             const double eff_bits =
                 static_cast<double>(rp.q_pcs) * (-std::log2(1.0 - delta_disc)) +
                 static_cast<double>(rp.pow_bits) -
                 std::log2(static_cast<double>(total_domains));
             ARCHZKP_CHECK(eff_bits >= 128.0);
+            if (reg == SecurityRegime::JOHNSON_OOD) {
+                const uint64_t max_n = std::max(
+                    std::max(plan.tree0_layout.n_code, plan.tree1_layout.n_code),
+                    std::max(plan.tree2_layout.n_code, plan.tree3_layout.n_code));
+                ARCHZKP_CHECK(RegimeParams::johnson_algebraic_soundness_bits(max_n, rp.rs_rate_inv) >= 128.0);
+            }
 
             const size_t cm_b = compute_symbolic_cm_bytes(tier);
             const size_t su_b = compute_symbolic_setup_bytes(tier, 17ULL, rp);
@@ -471,7 +478,7 @@ void run_symbolic_manifest_audit() {
             const size_t in_b = compute_symbolic_inference_bytes(tier, tok_dims, sdims, c.rep_max_open, rp);
 
             std::cout << "  " << std::setw(5) << c.tier_id
-                      << " " << std::setw(2) << regime_to_string(reg)
+                      << " " << std::setw(7) << regime_to_string(reg)
                       << " T=" << std::setw(4) << sdims.T
                       << " K_pad=" << std::setw(2) << sdims.K_pad
                       << " dom=" << std::setw(2) << total_domains
@@ -483,12 +490,17 @@ void run_symbolic_manifest_audit() {
                       << " |link|=" << bytes_to_mib(lk_b) << " MiB"
                       << " |infer|=" << bytes_to_mib(in_b) << " MiB\n";
 
-            if (reg == SecurityRegime::CA_D2) {
+            if (reg == SecurityRegime::JOHNSON_OOD) {
+                in_b_johnson = in_b;
+                ARCHZKP_CHECK(bytes_to_mib(in_b) < c.max_ca_mib);
+            } else if (reg == SecurityRegime::CA_D2) {
+                in_b_ca = in_b;
                 ARCHZKP_CHECK(bytes_to_mib(in_b) < c.max_ca_mib);
             }
         }
+        ARCHZKP_CHECK(in_b_johnson < in_b_ca);
     }
-    // Exhaustive T in [2 .. T_max] OnlinePoolPlan::build + mask-slot + discrete >= 128b sweep across ALL 4 tiers!
+    // Exhaustive T in [2 .. T_max] OnlinePoolPlan::build + mask-slot + discrete >= 128b sweep across ALL 4 tiers & ALL 3 regimes!
     uint32_t max_domains_seen = 0U;
     double min_disc_bits_seen = 1e9;
     for (const char* tid : {"TINY", "SMALL", "1B", "8B"}) {
@@ -501,20 +513,19 @@ void run_symbolic_manifest_audit() {
             const uint32_t p_len = T - r_len;
             const auto sdims = SessionDims::compute(p_len, r_len, tier.T_max);
             ARCHZKP_CHECK(sdims.T == T);
-            for (const auto reg : {SecurityRegime::CA_D2, SecurityRegime::STRICT_D3}) {
+            for (const auto reg : {SecurityRegime::JOHNSON_OOD, SecurityRegime::CA_D2, SecurityRegime::STRICT_D3}) {
                 const auto rp = RegimeParams::make_production(reg, 28U);
                 const auto plan = OnlinePoolPlan::build(tier, tok_dims, sdims, rep_open, rp);
                 ARCHZKP_CHECK(plan.tree1_layout.n_code <= (1ULL << 31));
-                ARCHZKP_CHECK(plan.required_mask_slots <= plan.tree1_layout.max_usable_mask_slots(rp.q_pcs));
+                ARCHZKP_CHECK(plan.required_mask_slots <= plan.tree1_layout.max_usable_mask_slots(rp));
                 const uint32_t dom =
                     count_tree_rs_domains(plan.tree0_layout, rp) +
                     count_tree_rs_domains(plan.tree1_layout, rp) +
                     count_tree_rs_domains(plan.tree2_layout, rp) +
                     count_tree_rs_domains(plan.tree3_layout, rp);
                 if (dom > max_domains_seen) max_domains_seen = dom;
-                const double rho = 1.0 / static_cast<double>(rp.rs_rate_inv);
                 const double delta_disc =
-                    ((reg == SecurityRegime::CA_D2) ? ((1.0 - rho) / 2.0) : ((1.0 - rho) / 3.0)) - (1.0 / 4096.0);
+                    RegimeParams::proximity_delta(reg, rp.rs_rate_inv) - (1.0 / 4096.0);
                 const double bits =
                     static_cast<double>(rp.q_pcs) * (-std::log2(1.0 - delta_disc)) +
                     static_cast<double>(rp.pow_bits) - std::log2(static_cast<double>(dom));
@@ -524,7 +535,7 @@ void run_symbolic_manifest_audit() {
             if (T == tier.T_max) break;
         }
     }
-    std::cout << "[PASS] Exhaustive T=2..T_max sweep across TINY/SMALL/1B/8B (up to T=262144): max_domains="
+    std::cout << "[PASS] Exhaustive T=2..T_max sweep across TINY/SMALL/1B/8B & johnson/ca/d3 (up to T=262144): max_domains="
               << max_domains_seen << ", min_discrete_soundness=" << std::setprecision(2) << min_disc_bits_seen
               << "b >= 128.00b!\n";
     std::cout << "[PASS] Symbolic manifest audit: 1B (T=16..1024) & 8B (T=16..2048) >= 128.0b soundness & size targets!\n";
@@ -536,6 +547,7 @@ void run_live_tier_benchmark(const std::string& tier_id,
                              bool run_families,
                              const fs::path& tmp_root) {
     const auto tier = TierConfig::get(tier_id);
+    const auto regime_johnson = RegimeParams::make_production(SecurityRegime::JOHNSON_OOD, 28U);
     const auto regime_ca = RegimeParams::make_production(SecurityRegime::CA_D2, 28U);
     const auto regime_d3 = RegimeParams::make_production(SecurityRegime::STRICT_D3, 28U);
     const uint64_t q_rep = tier.Q_rep_default;
@@ -581,7 +593,7 @@ void run_live_tier_benchmark(const std::string& tier_id,
         const auto sdims = SessionDims::compute(
             static_cast<uint32_t>(prompt.size()), static_cast<uint32_t>(resp.size()), tier.T_max);
 
-        for (const auto& reg : {regime_ca, regime_d3}) {
+        for (const auto& reg : {regime_johnson, regime_ca, regime_d3}) {
             const std::string rtag = regime_to_string(reg.regime);
             const fs::path dir = tmp_root / (tier_id + "_real_" + rtag);
             fs::create_directories(dir);
@@ -600,7 +612,7 @@ void run_live_tier_benchmark(const std::string& tier_id,
             const size_t sym_bytes = compute_symbolic_inference_bytes(
                 tier, tok_dims, sdims, fix.replica_cm.max_openings, reg);
             ARCHZKP_CHECK(inf.proof_bytes == sym_bytes);
-            if (reg.regime == SecurityRegime::CA_D2) {
+            if (reg.regime == SecurityRegime::CA_D2 || reg.regime == SecurityRegime::JOHNSON_OOD) {
                 const double cap_mib = (tier_id == "1B") ? 3.5 : 6.0;
                 ARCHZKP_CHECK(bytes_to_mib(inf.proof_bytes) < cap_mib);
             }
@@ -626,24 +638,17 @@ void run_live_tier_benchmark(const std::string& tier_id,
 
     // 2. Cross-family byte-identical architecture-hiding audit (Llama vs Qwen2.5 vs Qwen3 on this tier!)
     if (run_families) {
-        std::cout << "\n=== Cross-Family Byte-Identical Hiding Audit (" << tier_id << ", ca pow=28) ===\n";
+        std::cout << "\n=== Cross-Family Byte-Identical Hiding Audit (" << tier_id << ", johnson & ca pow=28) ===\n";
         const auto tok = make_tokenizer(151936U, tier.D, /*eos_id=*/151935U);
         const auto tok_dims = TokenizerDims::from_v_tok(tok.V_tok, tok.D);
         const std::vector<uint32_t> prompt = {5U, 6U, 7U, 8U, 9U, 10U, 11U, 12U};
         const uint32_t max_new = 4U;
         const std::array<const char*, 3> fams = {"Llama", "Qwen2.5", "Qwen3"};
-        std::array<size_t, 3> infer_sizes{};
+        std::array<size_t, 3> infer_sizes_j{};
+        std::array<size_t, 3> infer_sizes_ca{};
 
         for (int k = 0; k < 3; ++k) {
             auto model = build_family_model(tier_id, tok, k, 8000ULL + static_cast<uint64_t>(k) * 31ULL);
-            const fs::path dir = tmp_root / (tier_id + "_fam_" + std::to_string(k));
-            fs::create_directories(dir);
-            const std::string rvault = (dir / "rvault").string();
-
-            auto fix = mint_direct_replica_for_bench(
-                model, tok, rvault, q_rep, regime_ca,
-                make_det_seed(static_cast<uint8_t>(40 + k)),
-                make_det_seed(static_cast<uint8_t>(50 + k)));
 
             std::vector<uint32_t> resp;
             BatchWitnessBus bus;
@@ -659,31 +664,49 @@ void run_live_tier_benchmark(const std::string& tier_id,
             }
             ARCHZKP_CHECK(resp.size() == max_new);
 
-            const auto nonce = make_det_seed(static_cast<uint8_t>(80 + k));
-            const auto inf = prove_inference(
-                model, tok, fix.replica_cm, rvault, prompt, resp, max_new, nonce, regime_ca,
-                make_det_seed(static_cast<uint8_t>(90 + k)),
-                make_det_seed(static_cast<uint8_t>(100 + k)), true, &fix.static_tree, &bus);
-
-            const double ver_1t_ms = verify_inference_single_core_ms(
-                fix.replica_digest, fix.replica_cm, tok, prompt, resp, max_new, nonce, inf.proof, regime_ca);
-
             const auto sdims = SessionDims::compute(
                 static_cast<uint32_t>(prompt.size()), static_cast<uint32_t>(resp.size()), tier.T_max);
-            ARCHZKP_CHECK(inf.proof_bytes == compute_symbolic_inference_bytes(
-                tier, tok_dims, sdims, fix.replica_cm.max_openings, regime_ca));
-            infer_sizes[k] = inf.proof_bytes;
 
-            std::cout << "  [PASS] " << tier_id << " " << fams[k]
-                      << " |pi_infer|=" << std::fixed << std::setprecision(3)
-                      << bytes_to_mib(inf.proof_bytes) << " MiB (" << inf.proof_bytes << " B)"
-                      << " tree0_s=" << std::setprecision(2) << fix.static_commit_s
-                      << " prove_s=" << std::setprecision(2) << (inf.prove_ms / 1000.0)
-                      << " cpu_1t_verify_ms=" << std::setprecision(2) << ver_1t_ms << "\n";
+            for (const auto& reg : {regime_johnson, regime_ca}) {
+                const std::string rtag = regime_to_string(reg.regime);
+                const fs::path dir = tmp_root / (tier_id + "_fam_" + rtag + "_" + std::to_string(k));
+                fs::create_directories(dir);
+                const std::string rvault = (dir / "rvault").string();
+
+                auto fix = mint_direct_replica_for_bench(
+                    model, tok, rvault, q_rep, reg,
+                    make_det_seed(static_cast<uint8_t>(40 + k)),
+                    make_det_seed(static_cast<uint8_t>(50 + k)));
+
+                const auto nonce = make_det_seed(static_cast<uint8_t>(80 + k));
+                const auto inf = prove_inference(
+                    model, tok, fix.replica_cm, rvault, prompt, resp, max_new, nonce, reg,
+                    make_det_seed(static_cast<uint8_t>(90 + k)),
+                    make_det_seed(static_cast<uint8_t>(100 + k)), true, &fix.static_tree, &bus);
+
+                const double ver_1t_ms = verify_inference_single_core_ms(
+                    fix.replica_digest, fix.replica_cm, tok, prompt, resp, max_new, nonce, inf.proof, reg);
+
+                ARCHZKP_CHECK(inf.proof_bytes == compute_symbolic_inference_bytes(
+                    tier, tok_dims, sdims, fix.replica_cm.max_openings, reg));
+                if (reg.regime == SecurityRegime::JOHNSON_OOD) {
+                    infer_sizes_j[k] = inf.proof_bytes;
+                } else {
+                    infer_sizes_ca[k] = inf.proof_bytes;
+                }
+
+                std::cout << "  [PASS] " << tier_id << " " << fams[k] << " regime=" << rtag
+                          << " |pi_infer|=" << std::fixed << std::setprecision(3)
+                          << bytes_to_mib(inf.proof_bytes) << " MiB (" << inf.proof_bytes << " B)"
+                          << " tree0_s=" << std::setprecision(2) << fix.static_commit_s
+                          << " prove_s=" << std::setprecision(2) << (inf.prove_ms / 1000.0)
+                          << " cpu_1t_verify_ms=" << std::setprecision(2) << ver_1t_ms << "\n";
+            }
         }
-        ARCHZKP_CHECK(infer_sizes[0] == infer_sizes[1] && infer_sizes[1] == infer_sizes[2]);
-        std::cout << "[PASS] " << tier_id << " Cross-Family Llama == Qwen2.5 == Qwen3 BYTE-IDENTICAL ("
-                  << infer_sizes[0] << " B)!\n";
+        ARCHZKP_CHECK(infer_sizes_j[0] == infer_sizes_j[1] && infer_sizes_j[1] == infer_sizes_j[2]);
+        ARCHZKP_CHECK(infer_sizes_ca[0] == infer_sizes_ca[1] && infer_sizes_ca[1] == infer_sizes_ca[2]);
+        std::cout << "[PASS] " << tier_id << " Cross-Family Llama == Qwen2.5 == Qwen3 BYTE-IDENTICAL "
+                  << "(johnson=" << infer_sizes_j[0] << " B, ca=" << infer_sizes_ca[0] << " B)!\n";
     }
 }
 

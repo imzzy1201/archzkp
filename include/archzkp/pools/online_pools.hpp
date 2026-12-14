@@ -24,9 +24,9 @@ namespace archzkp {
 // Binary container magic header for serialized InferenceProof payloads
 inline constexpr char AZKP_INFER_MAGIC[8] = {'A', 'Z', 'K', 'P', 'I', 'N', '0', '1'};
 
-// Fixed count of Gruen ZeroChecks & LogUp-GKRs in the online 4-pool protocol
+// Fixed count of Gruen ZeroChecks & LogUp-GKRs in the online 4-pool protocol (V2: LU[0..8] + unified LU[9] T_u16; lu_fn via LogUp*)
 inline constexpr size_t NUM_ONLINE_ZEROCHECKS = 24;
-inline constexpr size_t NUM_ONLINE_LOGUPS = 13;
+inline constexpr size_t NUM_ONLINE_LOGUPS = 10;
 
 // Target packed range/LUT GKR chunk bin size (2^30 -> cuts 8B GKR peak temp RAM in half to ~72 GiB; larger slices use dedicated multi-axis chunks <= 2^46)
 inline constexpr uint64_t MAX_FLAT_GKR_CHUNK_ELEMS = 1ULL << 30;
@@ -60,6 +60,13 @@ struct FlatPackPlan {
 
     static FlatPackPlan build(std::span<const FlatSliceSpec> specs,
                               uint64_t max_chunk_elems = MAX_FLAT_GKR_CHUNK_ELEMS);
+
+    // Append a non-power-of-2 public jagged tail slice onto the least-loaded chunk fitting within
+    // `max_chunk_elems` (or a new chunk if none fits), updating `chunk_lens` & `log2_chunk` cleanly.
+    void append_jagged_tail(uint64_t exact_elems,
+                            uint32_t& chunk_idx_out,
+                            uint64_t& offset_out,
+                            uint64_t max_chunk_elems = MAX_FLAT_GKR_CHUNK_ELEMS);
 
     const FlatSlicePlacement& slice(uint32_t slice_id) const { return slices.at(slice_id); }
     size_t num_chunks() const noexcept { return chunk_lens.size(); }
@@ -131,7 +138,7 @@ enum OnlineTree1DirectIdx : uint32_t {
     T1_ATTN_APK = 46,
     T1_ATTN_BPK = 47,
 
-    // Pre-challenge LogUp-GKR Multiplicity Columns
+    // Pre-challenge LogUp-GKR Multiplicity Columns (unified T_u16 only; jagged dg_l0/dg_l1 appended to u16/u8 chunks)
     T1_M_EMB = 48,
     T1_M_LIN_SRC_X = 49,
     T1_M_LIN_WID = 50,
@@ -140,103 +147,97 @@ enum OnlineTree1DirectIdx : uint32_t {
     T1_M_ATTN_PEAK = 53,
     T1_M_BUS_READS = 54,
     T1_M_U16 = 55,
-    T1_M_U12 = 56,
-    T1_M_U8 = 57,
-    T1_M_FN = 58,
 
-    T1_NUM_DIRECT_TABLES = 59,
+    T1_NUM_DIRECT_TABLES = 56,
 };
 
-// Packed T_u16 slices inside Tree 1 U16_CHUNK[*]
+// Packed T_u16 slices inside Tree 1 U16_CHUNK[*] (jagged K_pad * V_tok dg_l0 appended to u16_plan)
 enum U16SliceId : uint32_t {
-    // Step 1: Greedy
-    U16_GREEDY_DG_L0 = 0,
-
     // Step 2: LinearPool Q_lin (SatRoundShift12) & Y_lin (ClampInt24)
-    U16_LIN_Q_YLO = 1,
-    U16_LIN_Q_D0 = 2,
-    U16_LIN_Q_D1 = 3,
-    U16_LIN_Q_D2 = 4,
-    U16_LIN_Y_LO = 5,
-    U16_LIN_Y_D0 = 6,
-    U16_LIN_Y_D1 = 7,
+    U16_LIN_Q_YLO = 0,
+    U16_LIN_Q_D0 = 1,
+    U16_LIN_Q_D1 = 2,
+    U16_LIN_Q_D2 = 3,
+    U16_LIN_Y_LO = 4,
+    U16_LIN_Y_D0 = 5,
+    U16_LIN_Y_D1 = 6,
 
     // Step 3A: RMSNorm 3D (N_mid, Y_norm) & 2D (isqrt, h_half, r_inv, rem_inv)
-    U16_NORM_NM_YLO = 8,
-    U16_NORM_NM_D0 = 9,
-    U16_NORM_NM_D1 = 10,
-    U16_NORM_NM_D2 = 11,
-    U16_NORM_YN_YLO = 12,
-    U16_NORM_YN_D0 = 13,
-    U16_NORM_YN_D1 = 14,
-    U16_NORM_SG_L0 = 15,
-    U16_NORM_SG_L1 = 16,
-    U16_NORM_SGM1_L0 = 17,
-    U16_NORM_SGM1_L1 = 18,
-    U16_NORM_RS_L0 = 19,
-    U16_NORM_RS_L1 = 20,
-    U16_NORM_GS_L0 = 21,
-    U16_NORM_GS_L1 = 22,
-    U16_NORM_HH_L0 = 23,
-    U16_NORM_HH_L1 = 24,
-    U16_NORM_RI_L0 = 25,
-    U16_NORM_RI_L1 = 26,
-    U16_NORM_RM_L0 = 27,
-    U16_NORM_RM_L1 = 28,
-    U16_NORM_GI_L0 = 29,
-    U16_NORM_GI_L1 = 30,
+    U16_NORM_NM_YLO = 7,
+    U16_NORM_NM_D0 = 8,
+    U16_NORM_NM_D1 = 9,
+    U16_NORM_NM_D2 = 10,
+    U16_NORM_YN_YLO = 11,
+    U16_NORM_YN_D0 = 12,
+    U16_NORM_YN_D1 = 13,
+    U16_NORM_SG_L0 = 14,
+    U16_NORM_SG_L1 = 15,
+    U16_NORM_SGM1_L0 = 16,
+    U16_NORM_SGM1_L1 = 17,
+    U16_NORM_RS_L0 = 18,
+    U16_NORM_RS_L1 = 19,
+    U16_NORM_GS_L0 = 20,
+    U16_NORM_GS_L1 = 21,
+    U16_NORM_HH_L0 = 22,
+    U16_NORM_HH_L1 = 23,
+    U16_NORM_RI_L0 = 24,
+    U16_NORM_RI_L1 = 25,
+    U16_NORM_RM_L0 = 26,
+    U16_NORM_RM_L1 = 27,
+    U16_NORM_GI_L0 = 28,
+    U16_NORM_GI_L1 = 29,
 
     // Step 3B: RoPE
-    U16_ROPE_Y_LO = 31,
-    U16_ROPE_QROT_LO = 32,
-    U16_ROPE_PHI = 33,
-    U16_ROPE_LOROT = 34,
-    U16_ROPE_CR_LO = 35,
-    U16_ROPE_SR_LO = 36,
-    U16_ROPE_YE_D0 = 37,
-    U16_ROPE_YE_D1 = 38,
-    U16_ROPE_YO_D0 = 39,
-    U16_ROPE_YO_D1 = 40,
+    U16_ROPE_Y_LO = 30,
+    U16_ROPE_QROT_LO = 31,
+    U16_ROPE_PHI = 32,
+    U16_ROPE_LOROT = 33,
+    U16_ROPE_CR_LO = 34,
+    U16_ROPE_SR_LO = 35,
+    U16_ROPE_YE_D0 = 36,
+    U16_ROPE_YE_D1 = 37,
+    U16_ROPE_YO_D0 = 38,
+    U16_ROPE_YO_D1 = 39,
 
     // Step 3C: SwiGLU
-    U16_SWI_X_LO = 41,
-    U16_SWI_SD0 = 42,
-    U16_SWI_SD1 = 43,
-    U16_SWI_YLO = 44,
-    U16_SWI_D0 = 45,
-    U16_SWI_D1 = 46,
+    U16_SWI_X_LO = 40,
+    U16_SWI_SD0 = 41,
+    U16_SWI_SD1 = 42,
+    U16_SWI_YLO = 43,
+    U16_SWI_D0 = 44,
+    U16_SWI_D1 = 45,
 
     // Step 4: AttentionPool (3D, Tri, Diag, Row)
-    U16_ATTN_QH_YLO = 47,
-    U16_ATTN_QH_D0 = 48,
-    U16_ATTN_QH_D1 = 49,
-    U16_ATTN_OA_YLO = 50,
-    U16_ATTN_RA_L0 = 51,
-    U16_ATTN_RA_L1 = 52,
-    U16_ATTN_RG_L0 = 53,
-    U16_ATTN_RG_L1 = 54,
-    U16_ATTN_DIN_L0 = 55,
-    U16_ATTN_DOUT_L0 = 56,
-    U16_ATTN_SQK_L0 = 57,
-    U16_ATTN_SQK_L1 = 58,
-    U16_ATTN_SQK_L2 = 59,
-    U16_ATTN_UIDX = 60,
-    U16_ATTN_DBIG_L0 = 61,
-    U16_ATTN_DBIG_L1 = 62,
-    U16_ATTN_DBIG_L2 = 63,
-    U16_ATTN_SQKD_L0 = 64,
-    U16_ATTN_SQKD_L1 = 65,
-    U16_ATTN_SQKD_L2 = 66,
-    U16_ATTN_UIDX_D = 67,
-    U16_ATTN_DBIGD_L0 = 68,
-    U16_ATTN_DBIGD_L1 = 69,
-    U16_ATTN_DBIGD_L2 = 70,
-    U16_ATTN_DPK_L0 = 71,
+    U16_ATTN_QH_YLO = 46,
+    U16_ATTN_QH_D0 = 47,
+    U16_ATTN_QH_D1 = 48,
+    U16_ATTN_OA_YLO = 49,
+    U16_ATTN_RA_L0 = 50,
+    U16_ATTN_RA_L1 = 51,
+    U16_ATTN_RG_L0 = 52,
+    U16_ATTN_RG_L1 = 53,
+    U16_ATTN_DIN_L0 = 54,
+    U16_ATTN_DOUT_L0 = 55,
+    U16_ATTN_SQK_L0 = 56,
+    U16_ATTN_SQK_L1 = 57,
+    U16_ATTN_SQK_L2 = 58,
+    U16_ATTN_UIDX = 59,
+    U16_ATTN_DBIG_L0 = 60,
+    U16_ATTN_DBIG_L1 = 61,
+    U16_ATTN_DBIG_L2 = 62,
+    U16_ATTN_SQKD_L0 = 63,
+    U16_ATTN_SQKD_L1 = 64,
+    U16_ATTN_SQKD_L2 = 65,
+    U16_ATTN_UIDX_D = 66,
+    U16_ATTN_DBIGD_L0 = 67,
+    U16_ATTN_DBIGD_L1 = 68,
+    U16_ATTN_DBIGD_L2 = 69,
+    U16_ATTN_DPK_L0 = 70,
 
-    NUM_U16_SLICES = 72,
+    NUM_U16_SLICES = 71,
 };
 
-// Packed T_u12 slices inside Tree 1 U12_CHUNK[*]
+// Packed T_u12 slices inside Tree 1 U12_CHUNK[*] (folded into unified T_u16 via (x, 16*x))
 enum U12SliceId : uint32_t {
     U12_LIN_Q_R = 0,
     U12_NORM_NM_R = 1,
@@ -253,29 +254,28 @@ enum U12SliceId : uint32_t {
     NUM_U12_SLICES = 11,
 };
 
-// Packed T_u8 slices inside Tree 1 U8_CHUNK[*]
+// Packed T_u8 slices inside Tree 1 U8_CHUNK[*] (dg_l1 lives in direct jagged T1_GREEDY_DG_L1; folded into T_u16 via (x, 256*x))
 enum U8SliceId : uint32_t {
-    U8_GREEDY_DG_L1 = 0,
-    U8_LIN_Q_YHI = 1,
-    U8_LIN_Y_HI = 2,
-    U8_NORM_NM_YHI = 3,
-    U8_NORM_YN_YHI = 4,
-    U8_ROPE_Y_HI = 5,
-    U8_ROPE_QROT_HI = 6,
-    U8_SWI_YHI = 7,
-    U8_SWI_D2 = 8,
-    U8_ATTN_QH_YHI = 9,
-    U8_ATTN_OA_YHI = 10,
-    U8_ATTN_RA_L2 = 11,
-    U8_ATTN_RG_L2 = 12,
-    U8_ATTN_DIN_L1 = 13,
-    U8_ATTN_DOUT_L1 = 14,
-    U8_ATTN_DPK_L1 = 15,
+    U8_LIN_Q_YHI = 0,
+    U8_LIN_Y_HI = 1,
+    U8_NORM_NM_YHI = 2,
+    U8_NORM_YN_YHI = 3,
+    U8_ROPE_Y_HI = 4,
+    U8_ROPE_QROT_HI = 5,
+    U8_SWI_YHI = 6,
+    U8_SWI_D2 = 7,
+    U8_ATTN_QH_YHI = 8,
+    U8_ATTN_OA_YHI = 9,
+    U8_ATTN_RA_L2 = 10,
+    U8_ATTN_RG_L2 = 11,
+    U8_ATTN_DIN_L1 = 12,
+    U8_ATTN_DOUT_L1 = 13,
+    U8_ATTN_DPK_L1 = 14,
 
-    NUM_U8_SLICES = 16,
+    NUM_U8_SLICES = 15,
 };
 
-// Packed T_fn (idx, val) lookup slices inside Tree 1 FN_IDX_CHUNK[*] & FN_VAL_CHUNK[*]
+// Logical T_fn indexed evaluation queries proved via LogUp* pushforward (ZERO committed fn_idx/fn_val columns!)
 enum FnSliceId : uint32_t {
     FN_SWI_SILU = 0,
     FN_ROPE_COS = 1,
@@ -286,7 +286,7 @@ enum FnSliceId : uint32_t {
     NUM_FN_SLICES = 5,
 };
 
-// Tree 2: Round-1 Challenge-Dependent ExtField Master Tree (28 tables)
+// Tree 2: Round-1 Challenge-Dependent ExtField Master Tree (30 tables incl. LogUp* T2_M_FN_PUSH)
 enum OnlineTree2Idx : uint32_t {
     T2_W_STAR_EMB = 0,
     T2_Y_STAR_EMB = 1,
@@ -322,7 +322,10 @@ enum OnlineTree2Idx : uint32_t {
     T2_WR_Y_SWIGLU = 27,
     T2_WR_O_ATTN = 28,
 
-    NUM_TREE2_TABLES = 29,
+    // LogUp* pushforward multiplicity column over T_fn (2^19 ExtField elements)
+    T2_M_FN_PUSH = 29,
+
+    NUM_TREE2_TABLES = 30,
 };
 
 // Tree 3: Round-2 Tiny 1D LinearPool Single-Pass 2-Axis AuthFold Tree (4 tables, NO W_bar / X_bar!)
@@ -356,18 +359,25 @@ struct OnlinePoolPlan {
     FlatPackPlan u16_plan;
     FlatPackPlan u12_plan;
     FlatPackPlan u8_plan;
-    FlatPackPlan fn_plan;
 
-    // Starting Tree 1 table IDs for each packed chunk group
+    // Starting Tree 1 logical table IDs for each packed chunk group
     uint32_t t1_u16_base = 0;
     uint32_t t1_u12_base = 0;
     uint32_t t1_u8_base = 0;
-    uint32_t t1_fn_idx_base = 0;
-    uint32_t t1_fn_val_base = 0;
     uint32_t t1_total_tables = 0;
+
+    // Jagged K_pad * V_tok greedy difference limb placements appended inside u16_plan / u8_plan
+    uint32_t dg_l0_chunk = 0;
+    uint64_t dg_l0_offset = 0;
+    uint32_t dg_l1_chunk = 0;
+    uint64_t dg_l1_offset = 0;
+
+    // Public-shape Jagged PCS packing plan for Tree 1 (II.3)
+    JaggedPackPlan jagged_t1;
 
     std::array<OnlineZcShapeMeta, NUM_ONLINE_ZEROCHECKS> zc_metas;
     std::array<OnlineLogUpShapeMeta, NUM_ONLINE_LOGUPS> logup_metas;
+    OnlineLogUpShapeMeta lu_fn_meta;  // 4-tree LogUp* pushforward over T_fn (2^19, RoPE cos+sin MSB-paired)
 
     uint64_t required_mask_slots = 0;
 
@@ -396,7 +406,9 @@ struct OnlinePoolsProof {
     ExtField s_attn_diag_shown = ExtField::zero();
 
     std::vector<ZeroCheckProof> zc_proofs;    // Exactly NUM_ONLINE_ZEROCHECKS
-    std::vector<LogUpGkrProof> logup_proofs;  // Exactly NUM_ONLINE_LOGUPS
+    std::vector<LogUpGkrProof> logup_proofs;  // Exactly NUM_ONLINE_LOGUPS (LU[0..8] + unified LU[9] T_u16)
+    LogUpStarProof lu_fn_proof;               // II.4 LogUp* pushforward evaluation proof for T_fn (2^19)
+    JaggedReductionProof tree1_jagged_proof;  // II.3 Public-shape Jagged PCS reduction proof for Tree 1
     BatSigmaPcsProof pcs_proof;               // Unified 4-tree BAT-sigma + Code-Switch PCS proof
 
     static size_t exact_wire_bytes(const TierConfig& tier,

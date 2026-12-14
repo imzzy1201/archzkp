@@ -173,7 +173,7 @@ inline bool is_zero_digest(const Digest256& d) noexcept {
 }
 
 inline Seed256 derive_sub_seed(const Seed256& base, std::string_view tag) {
-    return blake2b_256_keyed(
+    return blake3_256_keyed(
         base, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(tag.data()), tag.size()));
 }
 
@@ -482,7 +482,7 @@ JointMatrixLayout build_setup_aux_layout(const TierConfig& tier, const RegimePar
     }
 
     const uint64_t min_mask_slots = compute_setup_required_mask_slots(tier);
-    const uint64_t b_tail = static_cast<uint64_t>(regime.q_pcs);
+    const uint64_t b_tail = static_cast<uint64_t>(regime.per_opening_blinding_slots());
     auto lay = JointMatrixLayout::build(
         /*tree_id=*/1U,
         /*is_ext=*/false,
@@ -492,7 +492,7 @@ JointMatrixLayout build_setup_aux_layout(const TierConfig& tier, const RegimePar
         regime,
         /*attach_periodic_mask=*/true,
         min_mask_slots);
-    ARCHZKP_CHECK(min_mask_slots <= lay.max_usable_mask_slots(regime.q_pcs));
+    ARCHZKP_CHECK(min_mask_slots <= lay.max_usable_mask_slots(regime.per_opening_blinding_slots()));
     return lay;
 }
 
@@ -505,7 +505,7 @@ JointMatrixLayout build_link_mask_layout(const RegimeParams& regime) {
         /*is_ext=*/false,
         regs,
         /*target_k_data=*/1ULL,
-        /*b_tail=*/static_cast<uint64_t>(regime.q_pcs),
+        /*b_tail=*/static_cast<uint64_t>(regime.per_opening_blinding_slots()),
         regime,
         /*attach_periodic_mask=*/true,
         /*min_mask_slots=*/256ULL);
@@ -2062,10 +2062,11 @@ JointMatrixLayout build_static_master_layout(const TierConfig& tier,
     if (max_openings == 0ULL) {
         throw std::invalid_argument("build_static_master_layout: max_openings must be >= 1");
     }
-    if (regime.q_pcs == 0U || max_openings > (std::numeric_limits<uint64_t>::max() / regime.q_pcs)) {
+    const uint64_t per_open = static_cast<uint64_t>(regime.per_opening_blinding_slots());
+    if (per_open == 0ULL || max_openings > (std::numeric_limits<uint64_t>::max() / per_open)) {
         throw std::overflow_error("build_static_master_layout: b_tail overflow");
     }
-    const uint64_t b_tail = max_openings * static_cast<uint64_t>(regime.q_pcs);
+    const uint64_t b_tail = regime.blinding_tail_for_openings(max_openings);
 
     const auto schema = build_static_table_schema(tier);
     ARCHZKP_CHECK(schema.size() == NUM_STATIC_TABLES);
@@ -2219,7 +2220,8 @@ void PublicStaticCommitment::validate() const {
         throw std::runtime_error("PublicStaticCommitment: unsupported protocol_version: " + protocol_version);
     }
     (void)TierConfig::get(tier_id);
-    if (regime != SecurityRegime::CA_D2 && regime != SecurityRegime::STRICT_D3) {
+    if (regime != SecurityRegime::CA_D2 && regime != SecurityRegime::STRICT_D3 &&
+        regime != SecurityRegime::JOHNSON_OOD) {
         throw std::runtime_error("PublicStaticCommitment: invalid SecurityRegime");
     }
     if (pow_bits > 32U) {
@@ -2244,10 +2246,10 @@ void PublicStaticCommitment::validate() const {
 
 Digest256 PublicStaticCommitment::commitment_digest() const {
     validate();
-    Blake2bState st;
-    st.init(32);
+    Blake3State st;
+    st.init();
     // Leading byte 0x41 ('A') strictly disjoint from 0x00 (leaf), 0x01 (node), 0x02 (Transcript), 0x03 (PoW)
-    const std::string_view dom(DOMAIN_CM_DIGEST);  // "AZKP_PROD_CMDIG1"
+    const std::string_view dom(DOMAIN_CM_DIGEST);  // "AZKP_PROD_CMDIG2"
     st.update(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(dom.data()), dom.size()));
     st.update_u64_le(dom.size());
 
@@ -2317,7 +2319,7 @@ PublicStaticCommitment PublicStaticCommitment::deserialize(BinaryReader& r) {
     cm.protocol_version = r.read_string(256);
     cm.tier_id = r.read_string(64);
     const uint8_t reg_u8 = r.read_u8();
-    if (reg_u8 > 1U) {
+    if (reg_u8 > 2U) {
         throw std::runtime_error("PublicStaticCommitment::deserialize: invalid regime byte");
     }
     cm.regime = static_cast<SecurityRegime>(reg_u8);
@@ -2518,7 +2520,7 @@ SetupResult prove_setup(const StaticModelBundle& model,
     // identical caller seeds never share a static_master_root or static blinding tails!
     Seed256 eff_master_seed{};
     {
-        static constexpr std::string_view kMasterHedgeTag = "AZKP_MASTER_SEED_HEDGE_V1";
+        static constexpr std::string_view kMasterHedgeTag = "AZKP_MASTER_SEED_HEDGE_V2";
         const Seed256 os_entropy = generate_csprng_seed();
         BinaryWriter hw;
         hw.reserve(kMasterHedgeTag.size() + 32ULL + 32ULL + 8ULL);
@@ -2527,7 +2529,7 @@ SetupResult prove_setup(const StaticModelBundle& model,
         hw.write_bytes(os_entropy);
         hw.write_bytes(model.tokenizer_digest);
         hw.write_u64_le(master_max_openings);
-        eff_master_seed = blake2b_256_keyed(master_prf_seed, hw.data());
+        eff_master_seed = blake3_256_keyed(master_prf_seed, hw.data());
     }
 
     const JointMasterTree master_tree =
@@ -2554,7 +2556,7 @@ SetupResult prove_setup(const StaticModelBundle& model,
     }
     Seed256 eff_setup_session_seed{};
     {
-        static constexpr std::string_view kSetupHedgeTag = "AZKP_SETUP_SESS_HEDGE_V1";
+        static constexpr std::string_view kSetupHedgeTag = "AZKP_SETUP_SESS_HEDGE_V2";
         BinaryWriter hw;
         hw.reserve(kSetupHedgeTag.size() + 32ULL + 32ULL + 8ULL);
         hw.write_bytes(std::span<const uint8_t>(
@@ -2562,7 +2564,7 @@ SetupResult prove_setup(const StaticModelBundle& model,
         hw.write_bytes(eff_master_seed);
         hw.write_bytes(master_cm.static_master_root);
         hw.write_u64_le(max_replica_links);
-        eff_setup_session_seed = blake2b_256_keyed(session_seed, hw.data());
+        eff_setup_session_seed = blake3_256_keyed(session_seed, hw.data());
     }
     const Seed256 aux_prf_seed = derive_sub_seed(eff_setup_session_seed, "AZKP_SETUP_AUX_TREE");
     const JointMasterTree aux_tree = JointMasterTree::commit_fp(aux_layout, aux_prf_seed, aux_spans, prefer_cuda);
@@ -2898,7 +2900,7 @@ ReplicaLinkResult prove_replica_link(const StaticModelBundle& model,
 
     Seed256 eff_replica_seed{};
     {
-        static constexpr std::string_view kRepHedgeTag = "AZKP_REPLICA_SEED_HEDGE_V1";
+        static constexpr std::string_view kRepHedgeTag = "AZKP_REPLICA_SEED_HEDGE_V2";
         const Seed256 os_entropy = generate_csprng_seed();
         BinaryWriter hw;
         hw.reserve(kRepHedgeTag.size() + 32ULL + 32ULL + 32ULL + 8ULL + 8ULL);
@@ -2909,7 +2911,7 @@ ReplicaLinkResult prove_replica_link(const StaticModelBundle& model,
         hw.write_bytes(master_cm.static_master_root);
         hw.write_u64_le(master_link_index);
         hw.write_u64_le(replica_max_queries);
-        eff_replica_seed = blake2b_256_keyed(replica_prf_seed, hw.data());
+        eff_replica_seed = blake3_256_keyed(replica_prf_seed, hw.data());
     }
     if (ct_eq_32_sl(eff_replica_seed, master_hdr.prf_seed)) {
         throw std::runtime_error(
@@ -2941,7 +2943,7 @@ ReplicaLinkResult prove_replica_link(const StaticModelBundle& model,
     // Hedge link session_seed against (eff_replica_seed, replica_root, master_link_index)
     Seed256 eff_link_session_seed{};
     {
-        static constexpr std::string_view kLinkSessTag = "AZKP_LINK_SESS_HEDGE_V1";
+        static constexpr std::string_view kLinkSessTag = "AZKP_LINK_SESS_HEDGE_V2";
         BinaryWriter hw;
         hw.reserve(kLinkSessTag.size() + 32ULL + 32ULL + 8ULL);
         hw.write_bytes(std::span<const uint8_t>(
@@ -2949,7 +2951,7 @@ ReplicaLinkResult prove_replica_link(const StaticModelBundle& model,
         hw.write_bytes(eff_replica_seed);
         hw.write_bytes(replica_cm.static_master_root);
         hw.write_u64_le(master_link_index);
-        eff_link_session_seed = blake2b_256_keyed(session_seed, hw.data());
+        eff_link_session_seed = blake3_256_keyed(session_seed, hw.data());
     }
 
     // Commit tiny periodic-mask carrier tree (Tree 2) so all Row-Merge sums & Sum-Checks are 100% zero-knowledge!

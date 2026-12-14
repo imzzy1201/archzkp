@@ -1,6 +1,7 @@
 #pragma once
 
 #include "archzkp/common/binary_io.hpp"
+#include "archzkp/common/jagged_layout.hpp"
 #include "archzkp/common/luts.hpp"
 #include "archzkp/common/tier_config.hpp"
 #include "archzkp/common/types.hpp"
@@ -93,6 +94,8 @@ enum class PublicColKind : uint8_t {
     LUT_NORM_DIM = 8,
     LUT_NORM_SCALE = 9,
     EXPLICIT_FP = 10,
+    SCALED_EQ_POINT = 11,
+    SCALED_EQ_POINT_MSB_PAIR = 12,
     UNINITIALIZED = 255,
 };
 
@@ -103,6 +106,7 @@ struct PublicCol {
     std::vector<uint32_t> kept_axes;   // Empty => full domain (unless CONST_*)
     Fp const_fp_val = Fp::zero();
     ExtField const_ext_val = ExtField::zero();
+    ExtField pair_ext_val = ExtField::zero();
     std::vector<ExtField> target_point;
     std::vector<Fp> explicit_fp_data;
 
@@ -119,6 +123,16 @@ struct PublicCol {
                               std::vector<ExtField> target_pt,
                               std::vector<uint32_t> kept_axes = {},
                               std::string label = "eq_pt");
+    static PublicCol scaled_eq_point(std::vector<uint32_t> full_shape,
+                                     std::vector<ExtField> target_pt,
+                                     ExtField scale,
+                                     std::vector<uint32_t> kept_axes = {},
+                                     std::string label = "scaled_eq_pt");
+    static PublicCol scaled_eq_point_msb_pair(std::vector<uint32_t> full_shape,
+                                              std::vector<ExtField> target_pt,
+                                              ExtField scale0,
+                                              ExtField scale1,
+                                              std::string label = "scaled_eq_pair");
     static PublicCol lut_u16();
     static PublicCol lut_fn_val();
     static PublicCol lut_norm_dim();
@@ -131,7 +145,9 @@ struct PublicCol {
     bool is_base_field() const noexcept {
         return kind != PublicColKind::UNINITIALIZED &&
                kind != PublicColKind::CONST_EXT &&
-               kind != PublicColKind::EQ_POINT;
+               kind != PublicColKind::EQ_POINT &&
+               kind != PublicColKind::SCALED_EQ_POINT &&
+               kind != PublicColKind::SCALED_EQ_POINT_MSB_PAIR;
     }
     uint64_t sub_size() const;
     uint64_t bit_dep_mask() const;
@@ -291,8 +307,11 @@ struct VirtualExtColData {
     std::span<const Fp> fp_data{};     // Optional base-field virtual data (zero host ExtField lift!)
 };
 
+struct JaggedTreeClaimSink;
+
 // Prove arbitrary degree-<= 3 relation via Delayed-Extension Gruen ZeroCheck + ZK PSC Y blinding.
-// For PCS-backed private columns, automatically appends leaf evaluation claims into `pcs`.
+// For PCS-backed private columns, automatically appends leaf evaluation claims into `pcs`
+// (or routes claims referencing `jagged_sink->tree_idx` into `jagged_sink` when non-null).
 // For virtual private columns (`is_virtual == true`), passes their data in `virtual_cols` (same order
 // as virtual entries in `priv_cols`) and returns their HiddenScalarRef handles in `ZeroCheckOutput`.
 std::pair<ZeroCheckProof, ZeroCheckOutput> prove_gruen_zerocheck(
@@ -306,7 +325,8 @@ std::pair<ZeroCheckProof, ZeroCheckOutput> prove_gruen_zerocheck(
     Transcript& tr,
     const LinearForm* start_form_opt = nullptr,
     std::span<const ExtField> tau_given = {},
-    std::span<const VirtualExtColData> virtual_cols = {});
+    std::span<const VirtualExtColData> virtual_cols = {},
+    JaggedTreeClaimSink* jagged_sink = nullptr);
 
 ZeroCheckOutput verify_gruen_zerocheck(
     std::string_view stmt_id,
@@ -319,7 +339,8 @@ ZeroCheckOutput verify_gruen_zerocheck(
     VerifierPcsSession& pcs,
     Transcript& tr,
     const LinearForm* start_form_opt = nullptr,
-    std::span<const ExtField> tau_given = {});
+    std::span<const ExtField> tau_given = {},
+    JaggedTreeClaimSink* jagged_sink = nullptr);
 
 // ============================================================================
 // ZK-Masked LogUp-GKR + LogUp* Batched Small-Table Lookups (Zero Phase-2 NTTs!)
@@ -336,8 +357,16 @@ struct LookupAffineCol {
     PublicCol pub_col{};
     Fp scale = Fp::one();
     Fp shift = Fp::zero();
+    bool has_second_priv = false;
+    PcsColRef priv_col2{};
+    Fp scale2 = Fp::zero();
+    bool has_msb_pair = false;  // Axis 0 (MSB bit b in {0,1}) selects (scale, shift) vs (pair_scale, pair_shift)
+    Fp pair_scale = Fp::zero();
+    Fp pair_shift = Fp::zero();
 
     static LookupAffineCol from_priv(PcsColRef col, Fp scale = Fp::one(), Fp shift = Fp::zero());
+    static LookupAffineCol from_priv2(PcsColRef col1, Fp scale1, PcsColRef col2, Fp scale2, Fp shift = Fp::zero());
+    static LookupAffineCol from_priv_msb_pair(PcsColRef col, Fp scale0, Fp shift0, Fp scale1, Fp shift1);
     static LookupAffineCol from_pub(PublicCol col, Fp scale = Fp::one(), Fp shift = Fp::zero());
     void absorb_into(Transcript& tr, std::string_view prefix) const;
 };
@@ -418,14 +447,182 @@ LogUpGkrProof prove_logup_gkr(std::string_view stmt_id,
                               std::span<const LogUpQuerySpec> queries,
                               const LogUpTableSpec& table,
                               ProverPcsSession& pcs,
-                              Transcript& tr);
+                              Transcript& tr,
+                              JaggedTreeClaimSink* jagged_sink = nullptr);
 
 void verify_logup_gkr(std::string_view stmt_id,
                       std::span<const LogUpQuerySpec> queries,
                       const LogUpTableSpec& table,
                       const LogUpGkrProof& proof,
                       VerifierPcsSession& pcs,
-                      Transcript& tr);
+                      Transcript& tr,
+                      JaggedTreeClaimSink* jagged_sink = nullptr);
+
+// ============================================================================
+// LogUp* (ePrint 2025/946) Pushforward Indexed Table Evaluation (ARCHZKP-PROD-V2)
+// ============================================================================
+
+struct LogUpStarQuerySpec {
+    std::string label;
+    std::vector<uint32_t> full_shape;
+    LookupAffineCol index_col;        // Committed index column (supports 1 col + shift, 2-col combo, or MSB-paired dual shift)
+    std::vector<ExtField> eval_point; // Random evaluation point r_s (length == log2(domain_size / (has_msb_pair ? 2 : 1)))
+    HiddenScalarRef claimed_val_ref;  // Masked scalar ref for claimed lookup output value at r_s (MSB=0)
+    bool has_msb_pair = false;        // If true, axis 0 == 2 pairs two queries sharing eval_point (e.g. RoPE cos + sin)
+    HiddenScalarRef pair_claimed_val_ref{};  // Masked scalar ref for MSB=1 query
+};
+
+struct LogUpStarPushforwardInput {
+    std::span<const Fp> idx1_fp{};
+    Fp scale1 = Fp::one();
+    Fp shift = Fp::zero();
+    std::span<const Fp> idx2_fp{};    // Optional second base-field index column (empty if unused)
+    Fp scale2 = Fp::zero();
+    std::span<const ExtField> eval_point{};
+    ExtField beta = ExtField::one();
+};
+
+// Compute exact batched pushforward multiplicity vector M_push[0..table_size-1] over E = F_{P^3}:
+//   M_push[k] = sum_s beta_s * sum_{j : idx_s(j) == k} eq(r_s, j).
+// Uses GPU acceleration when prefer_cuda && CUDA is available; OpenMP CPU otherwise.
+std::vector<ExtField> compute_logup_star_pushforward(uint64_t table_size,
+                                                     std::span<const LogUpStarPushforwardInput> inputs,
+                                                     bool prefer_cuda = true);
+
+struct LogUpStarProof {
+    LogUpGkrProof pushforward_gkr;
+    ZeroCheckProof eval_sc_proof;  // SUM mode, ell = log2(table_size), d = 2, d_Y = 2, n_end = 1
+
+    static size_t exact_wire_bytes(std::span<const uint32_t> query_log2_sizes,
+                                   uint32_t table_log2_size) noexcept {
+        return LogUpGkrProof::exact_wire_bytes(query_log2_sizes, table_log2_size) +
+               ZeroCheckProof::exact_wire_bytes(table_log2_size, 2U, 2U, 1U);
+    }
+
+    void serialize(BinaryWriter& w) const;
+    static LogUpStarProof deserialize(BinaryReader& r,
+                                      std::span<const uint32_t> query_log2_sizes,
+                                      uint32_t table_log2_size);
+};
+
+// Prove & verify batched LogUp* indexed table evaluation against committed ExtField M_push
+// (`m_push_ref` committed AFTER `betas` are squeezed) and public value table `table_val_pub`.
+LogUpStarProof prove_logup_star(std::string_view stmt_id,
+                                std::span<const LogUpStarQuerySpec> queries,
+                                std::span<const ExtField> betas,
+                                const PcsColRef& m_push_ref,
+                                const PublicCol& table_val_pub,
+                                ProverPcsSession& pcs,
+                                Transcript& tr,
+                                JaggedTreeClaimSink* jagged_sink = nullptr);
+
+void verify_logup_star(std::string_view stmt_id,
+                       std::span<const LogUpStarQuerySpec> queries,
+                       std::span<const ExtField> betas,
+                       const PcsColRef& m_push_ref,
+                       const PublicCol& table_val_pub,
+                       const LogUpStarProof& proof,
+                       VerifierPcsSession& pcs,
+                       Transcript& tr,
+                       JaggedTreeClaimSink* jagged_sink = nullptr);
+
+// ============================================================================
+// Public-Shape Jagged PCS Claim Collector & Dense Sum-Check Reduction (II.3)
+// ============================================================================
+
+struct JaggedLogicalEntry {
+    uint64_t start_offset = 0;   // Contiguous offset in dense buffer D[0..total_packed_elems)
+    uint64_t exact_elems = 0;    // Exact public element count
+    uint32_t log2_domain = 0;    // 1D power-of-2 MLE domain bit-width
+    uint64_t num_rows_2d = 0;    // 0 => 1D interval only; >0 => 2D strided (num_rows_2d x row_len_2d)
+    uint64_t row_len_2d = 0;     // Exact inner row length V_tok
+    uint32_t log2_col_2d = 0;    // log2(V_pad)
+    uint32_t log2_domain_2d = 0; // log2(num_rows_2d) + log2_col_2d
+};
+
+struct JaggedClaimTerm {
+    uint64_t start_offset = 0;
+    uint64_t exact_elems = 0;
+    uint32_t log2_domain = 0;
+    uint64_t num_rows_2d = 0;
+    uint64_t row_len_2d = 0;
+    uint32_t log2_col_2d = 0;
+    std::vector<ExtField> point;
+    ExtField coeff = ExtField::one();
+};
+
+struct JaggedBatchedClaim {
+    std::vector<JaggedClaimTerm> lhs_terms;  // Tree `tree_idx` logical evaluations
+    LinearForm rhs_form;                     // Non-jagged terms negated to RHS: sum(lhs) == eval(rhs_form)
+};
+
+// Decompose `m_rows_packed` into <= popcount(m_rows_packed) descending power-of-2 row-block
+// TableRegistrations of shape {2^b, k_data} so JointMatrixLayout::build packs m_rows == m_rows_packed
+// with ZERO padding rows and ZERO gaps.
+std::vector<TableRegistration> build_jagged_row_block_registrations(uint64_t m_rows_packed,
+                                                                    uint64_t k_data);
+
+// Add `coeff * D(r_dense)` onto `cl` across the power-of-2 row-blocks of `tree_idx`
+// (deduplicates into 1 single TensorGroup in BAT-sigma!).
+void add_jagged_dense_eval_to_claim(uint32_t tree_idx,
+                                    const JaggedPackPlan& plan,
+                                    std::span<const ExtField> r_dense,
+                                    ExtField coeff,
+                                    LinearForm& cl);
+
+struct JaggedTreeClaimSink {
+    uint32_t tree_idx = 1U;
+    JaggedPackPlan plan;
+    std::vector<JaggedLogicalEntry> logical_tables;
+    const JointMasterTree* prover_tree = nullptr;
+    std::vector<JaggedBatchedClaim> claims;
+
+    static JaggedTreeClaimSink create(uint32_t tree_idx,
+                                      JaggedPackPlan plan,
+                                      const JointMasterTree* prover_tree = nullptr);
+
+    void set_2d_strided(uint32_t table_id, uint64_t num_rows_2d, uint64_t row_len_2d, uint32_t log2_col_2d);
+    uint32_t add_subslice_alias(uint32_t parent_table_id, uint64_t sub_offset, uint64_t sub_elems, uint32_t sub_log2);
+
+    // If `cl` references `tree_idx`, extracts its jagged terms into `claims` and returns true.
+    // Otherwise leaves `cl` untouched and returns false.
+    bool try_intercept_claim(LinearForm& cl);
+
+    // Prover-side raw contiguous Fp slice into prover_tree->data_fp().
+    std::span<const Fp> raw_slice_fp(uint32_t table_id) const;
+
+    // Prover-side zero-padded logical vector of length (1ULL << expected_log2) (1D or 2D strided).
+    std::vector<Fp> materialize_padded_fp(uint32_t table_id, uint32_t expected_log2) const;
+
+    // Prover-side exact MLE evaluation of logical table at `point` (1D or 2D strided).
+    ExtField eval_logical_mle(uint32_t table_id, std::span<const ExtField> point) const;
+};
+
+struct JaggedReductionProof {
+    ZeroCheckProof dense_sc_proof;  // SUM mode, ell = log2_dense_domain, d = 2, d_Y = 2, n_end = 1
+
+    static size_t exact_wire_bytes(uint32_t ell_dense) noexcept {
+        return ZeroCheckProof::exact_wire_bytes(ell_dense, 2U, 2U, 1U);
+    }
+
+    static size_t required_mask_slots(uint32_t ell_dense) noexcept {
+        return 2ULL * static_cast<size_t>(ell_dense) + 4ULL;
+    }
+
+    void serialize(BinaryWriter& w) const;
+    static JaggedReductionProof deserialize(BinaryReader& r, uint32_t ell_dense);
+};
+
+JaggedReductionProof prove_jagged_reduction(std::string_view stmt_id,
+                                            const JaggedTreeClaimSink& sink,
+                                            ProverPcsSession& pcs,
+                                            Transcript& tr);
+
+void verify_jagged_reduction(std::string_view stmt_id,
+                             const JaggedTreeClaimSink& sink,
+                             const JaggedReductionProof& proof,
+                             VerifierPcsSession& pcs,
+                             Transcript& tr);
 
 // ============================================================================
 // Single-Pass 1-Axis & 2-Axis AuthFold and ZK_SumBridge
@@ -454,7 +651,8 @@ void prove_auth_fold(std::string_view stmt_id,
                      std::span<const uint32_t> fold_axes,
                      std::span<const ExtField> alpha_fold,
                      ProverPcsSession& pcs,
-                     Transcript& tr);
+                     Transcript& tr,
+                     JaggedTreeClaimSink* jagged_sink = nullptr);
 
 void verify_auth_fold(std::string_view stmt_id,
                       const PcsColRef& src_ref,
@@ -463,7 +661,8 @@ void verify_auth_fold(std::string_view stmt_id,
                       std::span<const uint32_t> fold_axes,
                       std::span<const ExtField> alpha_fold,
                       VerifierPcsSession& pcs,
-                      Transcript& tr);
+                      Transcript& tr,
+                      JaggedTreeClaimSink* jagged_sink = nullptr);
 
 // ZK_SumBridge: proves sum_{x in L_1} F_1(x) == sum_{y in L_2} F_2(y) without revealing the common sum!
 struct SumBridgeProof {
@@ -675,6 +874,11 @@ struct GpuLogUpColSource {
     uint64_t bit_dep_mask = 0ULL;
     Fp scale = Fp::one();
     Fp shift = Fp::zero();
+    uint8_t has_msb_pair = 0U;  // 0=none, 1=Fp(scale/shift vs pair_scale/pair_shift), 2=Ext(pair_ext_scale0 vs pair_ext_scale1)
+    Fp pair_scale = Fp::zero();
+    Fp pair_shift = Fp::zero();
+    ExtField pair_ext_scale0 = ExtField::zero();
+    ExtField pair_ext_scale1 = ExtField::zero();
     std::span<const Fp> fp_data{};
     std::span<const ExtField> ext_data{};
 };
@@ -756,6 +960,49 @@ public:
                     std::array<ExtField, 3>& evals_out);
     void fold_round(ExtField gamma_r);
     std::array<ExtField, 4> fetch_endpoints();
+
+private:
+    struct Impl;
+    Impl* impl_ = nullptr;
+};
+
+// GPU LogUp* pushforward multiplicity accumulator (warp-aggregated Goldilocks ExtField atomicAdd):
+//   m_push_inout[k] += beta * eq_lo[i & lo_mask] * eq_hi[i >> log2_n_lo]
+// where k = (scale1 * idx1[i] + (has_idx2 ? scale2 * idx2[i] : 0) + shift).v < table_size.
+void cuda_logup_star_accumulate_pushforward(std::span<const Fp> idx1_fp,
+                                            Fp scale1,
+                                            Fp shift,
+                                            std::span<const Fp> idx2_fp,
+                                            Fp scale2,
+                                            std::span<const ExtField> eq_lo,
+                                            std::span<const ExtField> eq_hi,
+                                            ExtField beta,
+                                            std::span<ExtField> m_push_inout);
+
+// GPU Jagged dense Sum-Check round 0 chunked eval + fold (D_fp * W_ext) & resident rounds r >= 1!
+void cuda_jagged_sc_round0_eval_chunk(std::span<const Fp> d_fp,
+                                      std::span<const ExtField> w_ext,
+                                      std::array<ExtField, 3>& evals_out);
+
+void cuda_jagged_sc_fold0_chunk(std::span<const Fp> d_fp,
+                                std::span<const ExtField> w_ext,
+                                ExtField gamma0,
+                                std::span<ExtField> d_out,
+                                std::span<ExtField> w_out);
+
+class CudaJaggedSumCheckSession {
+public:
+    static uint64_t estimate_vram_bytes(size_t active_len) noexcept;
+
+    CudaJaggedSumCheckSession(std::span<const ExtField> d_init,
+                              std::span<const ExtField> w_init);
+    CudaJaggedSumCheckSession(const CudaJaggedSumCheckSession&) = delete;
+    CudaJaggedSumCheckSession& operator=(const CudaJaggedSumCheckSession&) = delete;
+    ~CudaJaggedSumCheckSession();
+
+    void eval_round(std::array<ExtField, 3>& evals_out);
+    void fold_round(ExtField gamma_r);
+    std::pair<ExtField, ExtField> fetch_endpoints();
 
 private:
     struct Impl;

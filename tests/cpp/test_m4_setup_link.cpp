@@ -394,6 +394,38 @@ void test_tokenizer_and_commitment_wire() {
     ARCHZKP_CHECK(r.eof());
     ARCHZKP_CHECK(parsed.commitment_digest() == cm.commitment_digest());
 
+    // V2 BLAKE3-256 commitment_digest & JOHNSON_OOD wire round-trip
+    {
+        Blake3State bh;
+        bh.init();
+        const std::string_view dom(DOMAIN_CM_DIGEST);
+        bh.update(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(dom.data()), dom.size()));
+        bh.update_u64_le(dom.size());
+        bh.update_u64_le(cm.protocol_version.size());
+        bh.update(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(cm.protocol_version.data()), cm.protocol_version.size()));
+        bh.update_u64_le(cm.tier_id.size());
+        bh.update(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(cm.tier_id.data()), cm.tier_id.size()));
+        bh.update_u8(static_cast<uint8_t>(cm.regime));
+        bh.update_u32_le(cm.pow_bits);
+        bh.update_u8(cm.is_replica ? 1U : 0U);
+        bh.update_u64_le(cm.max_openings);
+        bh.update(cm.tokenizer_digest);
+        bh.update(cm.static_master_root);
+        bh.update(cm.linked_master_digest);
+        ARCHZKP_CHECK(cm.commitment_digest() == bh.finalize_256());
+
+        auto cm_j = cm;
+        cm_j.regime = SecurityRegime::JOHNSON_OOD;
+        BinaryWriter wj;
+        cm_j.serialize(wj);
+        BinaryReader rj(wj.data());
+        const auto parsed_j = PublicStaticCommitment::deserialize(rj);
+        ARCHZKP_CHECK(rj.eof());
+        ARCHZKP_CHECK(parsed_j.regime == SecurityRegime::JOHNSON_OOD);
+        ARCHZKP_CHECK(parsed_j.commitment_digest() == cm_j.commitment_digest());
+        ARCHZKP_CHECK(parsed_j.commitment_digest() != cm.commitment_digest());
+    }
+
     // Master commitment with non-zero linked_master_digest must be rejected
     {
         auto bad = cm;
@@ -704,7 +736,8 @@ void test_negative_link_mutation_and_quota(const StaticModelBundle& good_model,
         const auto master_tree = commit_static_master_tree(
             good_model, mv_handle.load().prf_seed, su.master_cm.max_openings, reg, prefer_cuda);
         const std::array<TableRegistration, 1> mregs = {TableRegistration::make("link/zero_anchor", {1U})};
-        const auto mlay = JointMatrixLayout::build(2U, false, mregs, 1ULL, reg.q_pcs, reg, true, 256ULL);
+        const auto mlay = JointMatrixLayout::build(
+            2U, false, mregs, 1ULL, static_cast<uint64_t>(reg.per_opening_blinding_slots()), reg, true, 256ULL);
         const std::array<Fp, 1> z0 = {Fp::zero()};
         const std::array<std::span<const Fp>, 1> msp = {z0};
         const auto mtree = JointMasterTree::commit_fp(mlay, make_det_seed(75), msp, prefer_cuda);
@@ -797,7 +830,8 @@ ReplicaLinkProof forge_raw_link_proof(const JointMasterTree& master_tree,
                                       const Seed256& seed,
                                       bool prefer_cuda) {
     const std::array<TableRegistration, 1> mregs = {TableRegistration::make("link/zero_anchor", {1U})};
-    const auto mlay = JointMatrixLayout::build(2U, false, mregs, 1ULL, reg.q_pcs, reg, true, 256ULL);
+    const auto mlay = JointMatrixLayout::build(
+        2U, false, mregs, 1ULL, static_cast<uint64_t>(reg.per_opening_blinding_slots()), reg, true, 256ULL);
     const std::array<Fp, 1> z0 = {Fp::zero()};
     const std::array<std::span<const Fp>, 1> msp = {z0};
     const auto mtree = JointMasterTree::commit_fp(mlay, seed, msp, prefer_cuda);
@@ -978,7 +1012,8 @@ void test_audit_m4_regressions(const StaticModelBundle& good_model,
             const auto bad_tree = commit_static_master_tree(bad_w0, make_det_seed(150), 2ULL, reg, prefer_cuda);
 
             const std::array<TableRegistration, 1> mregs = {TableRegistration::make("m", {1U})};
-            const auto mlay = JointMatrixLayout::build(1U, false, mregs, 1ULL, reg.q_pcs, reg, true, 128ULL);
+            const auto mlay = JointMatrixLayout::build(
+                1U, false, mregs, 1ULL, static_cast<uint64_t>(reg.per_opening_blinding_slots()), reg, true, 128ULL);
             const std::array<Fp, 1> z0 = {Fp::zero()};
             const std::array<std::span<const Fp>, 1> msp = {z0};
             const auto mtree = JointMasterTree::commit_fp(mlay, make_det_seed(151), msp, prefer_cuda);
@@ -1010,7 +1045,8 @@ void test_audit_m4_regressions(const StaticModelBundle& good_model,
             bad_ssa.dst_lin[second_lin] = bad_ssa.dst_lin[first_lin];  // Double-write + orphan active drawer!
             const auto bad_tree = commit_static_master_tree(bad_ssa, make_det_seed(153), 2ULL, reg, prefer_cuda);
             const std::array<TableRegistration, 1> mregs = {TableRegistration::make("m", {1U})};
-            const auto mlay = JointMatrixLayout::build(1U, false, mregs, 1ULL, reg.q_pcs, reg, true, 1024ULL);
+            const auto mlay = JointMatrixLayout::build(
+                1U, false, mregs, 1ULL, static_cast<uint64_t>(reg.per_opening_blinding_slots()), reg, true, 1024ULL);
             const std::array<Fp, 1> z0 = {Fp::zero()};
             const std::array<std::span<const Fp>, 1> msp = {z0};
             const auto mtree = JointMasterTree::commit_fp(mlay, make_det_seed(154), msp, prefer_cuda);
@@ -1063,12 +1099,14 @@ void test_audit_m4_regressions(const StaticModelBundle& good_model,
     //                8B SetupProof deserialize + verify_setup layer k=32 UBSan test!
     // ------------------------------------------------------------------------
     {
-        const auto reg_d3 = RegimeParams::make_production(SecurityRegime::STRICT_D3, 28U);
-        for (const char* tid : {"TINY", "SMALL", "1B", "8B"}) {
-            const auto tier = TierConfig::get(tid);
-            const size_t su_bytes = SetupProof::exact_wire_bytes(tier, 2ULL, reg_d3);
-            const size_t lk_bytes = ReplicaLinkProof::exact_wire_bytes(tier, 2ULL, tier.Q_rep_default + 1ULL, reg_d3);
-            ARCHZKP_CHECK(su_bytes > 0 && lk_bytes > 0);
+        for (const auto reg_enum : {SecurityRegime::JOHNSON_OOD, SecurityRegime::CA_D2, SecurityRegime::STRICT_D3}) {
+            const auto reg_p = RegimeParams::make_production(reg_enum, 28U);
+            for (const char* tid : {"TINY", "SMALL", "1B", "8B"}) {
+                const auto tier = TierConfig::get(tid);
+                const size_t su_bytes = SetupProof::exact_wire_bytes(tier, 2ULL, reg_p);
+                const size_t lk_bytes = ReplicaLinkProof::exact_wire_bytes(tier, 2ULL, tier.Q_rep_default + 1ULL, reg_p);
+                ARCHZKP_CHECK(su_bytes > 0 && lk_bytes > 0);
+            }
         }
 
         // 8B tier H-3 regression: deserialize full 8B SetupProof (l_w = 33 -> layer k = 32!)
@@ -1314,7 +1352,9 @@ int main(int argc, char** argv) {
         tiny_models.emplace_back("Mini-Qwen2", build_heterogeneous_model("TINY", tiny_tok, 1, 2002ULL));
         tiny_models.emplace_back("Mini-Qwen3", build_heterogeneous_model("TINY", tiny_tok, 2, 3003ULL));
 
-        // Positive heterogeneous byte-identical hiding test under both CA_D2 and STRICT_D3
+        // Positive heterogeneous byte-identical hiding test under JOHNSON_OOD, CA_D2, and STRICT_D3
+        test_heterogeneous_tiny_hiding_and_link(
+            RegimeParams::make_fast_test(SecurityRegime::JOHNSON_OOD), "TINY_JOHNSON_fast", tiny_models, tiny_tok, prefer_cuda);
         test_heterogeneous_tiny_hiding_and_link(
             RegimeParams::make_fast_test(SecurityRegime::CA_D2), "TINY_CA_fast", tiny_models, tiny_tok, prefer_cuda);
         test_heterogeneous_tiny_hiding_and_link(
@@ -1326,6 +1366,8 @@ int main(int argc, char** argv) {
             std::vector<std::pair<std::string, StaticModelBundle>> small_models;
             small_models.emplace_back("SMALL-Builtin-Qwen3", build_heterogeneous_model("SMALL", small_tok, 2, 4004ULL));
             test_heterogeneous_tiny_hiding_and_link(
+                RegimeParams::make_fast_test(SecurityRegime::JOHNSON_OOD), "SMALL_JOHNSON_fast", small_models, small_tok, prefer_cuda);
+            test_heterogeneous_tiny_hiding_and_link(
                 RegimeParams::make_fast_test(SecurityRegime::CA_D2), "SMALL_CA_fast", small_models, small_tok, prefer_cuda);
         }
 
@@ -1334,10 +1376,13 @@ int main(int argc, char** argv) {
         test_negative_link_mutation_and_quota(tiny_models[0].second, tiny_tok, prefer_cuda);
         test_audit_m4_regressions(tiny_models[0].second, tiny_tok, prefer_cuda);
 
-        // Production 128-bit q_pcs regime test (CA_D2)
+        // Production 128-bit regime tests (JOHNSON_OOD + CA_D2)
         {
             std::vector<std::pair<std::string, StaticModelBundle>> single_prod;
             single_prod.emplace_back("Mini-Llama-128b", tiny_models[0].second);
+            test_heterogeneous_tiny_hiding_and_link(
+                RegimeParams::make_production(SecurityRegime::JOHNSON_OOD, prod_pow_bits),
+                "TINY_JOHNSON_128b", single_prod, tiny_tok, prefer_cuda);
             test_heterogeneous_tiny_hiding_and_link(
                 RegimeParams::make_production(SecurityRegime::CA_D2, prod_pow_bits),
                 "TINY_CA_128b", single_prod, tiny_tok, prefer_cuda);

@@ -842,67 +842,57 @@ inline void blake2b_g(uint64_t& a, uint64_t& b, uint64_t& c, uint64_t& d,
     b = rotr64(b ^ c, 63);
 }
 
-// Fast 1-block BLAKE2b-256 of (0x03 || pow_seed[32] || u64_le(nonce)) returning big-endian top 64 bits.
-inline uint64_t pow_eval_top64(const uint64_t seed_words[4], uint64_t nonce) noexcept {
-    uint64_t m[16] = {
-        0x03ULL | (seed_words[0] << 8),
-        (seed_words[0] >> 56) | (seed_words[1] << 8),
-        (seed_words[1] >> 56) | (seed_words[2] << 8),
-        (seed_words[2] >> 56) | (seed_words[3] << 8),
-        (seed_words[3] >> 56) | (nonce << 8),
-        (nonce >> 56),
-        0ULL, 0ULL,
-        0ULL, 0ULL, 0ULL, 0ULL,
-        0ULL, 0ULL, 0ULL, 0ULL,
+// Fast 1-block BLAKE3-256 of (0x03 || pow_seed[32] || u64_le(nonce)) returning big-endian top 32 bits.
+inline uint32_t pow_eval_top32(const uint32_t seed_words[8], uint64_t nonce) noexcept {
+    const uint32_t n_lo = static_cast<uint32_t>(nonce);
+    const uint32_t n_hi = static_cast<uint32_t>(nonce >> 32);
+    const uint32_t m[16] = {
+        0x03U | (seed_words[0] << 8),
+        (seed_words[0] >> 24) | (seed_words[1] << 8),
+        (seed_words[1] >> 24) | (seed_words[2] << 8),
+        (seed_words[2] >> 24) | (seed_words[3] << 8),
+        (seed_words[3] >> 24) | (seed_words[4] << 8),
+        (seed_words[4] >> 24) | (seed_words[5] << 8),
+        (seed_words[5] >> 24) | (seed_words[6] << 8),
+        (seed_words[6] >> 24) | (seed_words[7] << 8),
+        (seed_words[7] >> 24) | (n_lo << 8),
+        (n_lo >> 24) | (n_hi << 8),
+        (n_hi >> 24),
+        0U, 0U, 0U, 0U, 0U,
     };
 
-    uint64_t v[16];
-    const uint64_t h0 = BLAKE2B_IV[0] ^ 0x01010020ULL;
-    v[0] = h0;
-    v[1] = BLAKE2B_IV[1];
-    v[2] = BLAKE2B_IV[2];
-    v[3] = BLAKE2B_IV[3];
-    v[4] = BLAKE2B_IV[4];
-    v[5] = BLAKE2B_IV[5];
-    v[6] = BLAKE2B_IV[6];
-    v[7] = BLAKE2B_IV[7];
-    v[8] = BLAKE2B_IV[0];
-    v[9] = BLAKE2B_IV[1];
-    v[10] = BLAKE2B_IV[2];
-    v[11] = BLAKE2B_IV[3];
-    v[12] = BLAKE2B_IV[4] ^ 41ULL;  // t0 = 41 bytes (0x03 || 32B seed || 8B nonce)
-    v[13] = BLAKE2B_IV[5];          // t1 = 0
-    v[14] = BLAKE2B_IV[6] ^ ~0ULL;  // f0 = ~0 (final block)
-    v[15] = BLAKE2B_IV[7];
+    uint32_t cv[8] = {
+        BLAKE3_IV[0], BLAKE3_IV[1], BLAKE3_IV[2], BLAKE3_IV[3],
+        BLAKE3_IV[4], BLAKE3_IV[5], BLAKE3_IV[6], BLAKE3_IV[7],
+    };
+    blake3_compress_in_place(cv, m, 0ULL, 41U,
+                             BLAKE3_FLAG_CHUNK_START | BLAKE3_FLAG_CHUNK_END | BLAKE3_FLAG_ROOT);
 
-    for (int r = 0; r < 12; ++r) {
-        const uint8_t* s = BLAKE2B_SIGMA[r];
-        blake2b_g(v[0], v[4], v[8], v[12], m[s[0]], m[s[1]]);
-        blake2b_g(v[1], v[5], v[9], v[13], m[s[2]], m[s[3]]);
-        blake2b_g(v[2], v[6], v[10], v[14], m[s[4]], m[s[5]]);
-        blake2b_g(v[3], v[7], v[11], v[15], m[s[6]], m[s[7]]);
-        blake2b_g(v[0], v[5], v[10], v[15], m[s[8]], m[s[9]]);
-        blake2b_g(v[1], v[6], v[11], v[12], m[s[10]], m[s[11]]);
-        blake2b_g(v[2], v[7], v[8], v[13], m[s[12]], m[s[13]]);
-        blake2b_g(v[3], v[4], v[9], v[14], m[s[14]], m[s[15]]);
-    }
-
-    const uint64_t out0 = h0 ^ v[0] ^ v[8];
-    // Convert LE digest bytes [0..7] into big-endian uint64 for MSB leading-zero check
-    return ((out0 & 0x00000000000000FFULL) << 56) |
-           ((out0 & 0x000000000000FF00ULL) << 40) |
-           ((out0 & 0x0000000000FF0000ULL) << 24) |
-           ((out0 & 0x00000000FF000000ULL) << 8) |
-           ((out0 & 0x000000FF00000000ULL) >> 8) |
-           ((out0 & 0x0000FF0000000000ULL) >> 24) |
-           ((out0 & 0x00FF000000000000ULL) >> 40) |
-           ((out0 & 0xFF00000000000000ULL) >> 56);
+    const uint32_t out0 = cv[0];
+    // Convert LE digest bytes [0..3] into big-endian uint32 for MSB leading-zero check (pow_bits <= 32).
+    return ((out0 & 0x000000FFU) << 24) |
+           ((out0 & 0x0000FF00U) << 8) |
+           ((out0 & 0x00FF0000U) >> 8) |
+           ((out0 & 0xFF000000U) >> 24);
 }
 
-inline bool check_top64_pow(uint64_t top64, uint32_t pow_bits) noexcept {
+inline bool check_top32_pow(uint32_t top32, uint32_t pow_bits) noexcept {
     if (pow_bits == 0U) return true;
-    if (pow_bits >= 64U) return top64 == 0ULL;
-    return (top64 >> (64U - pow_bits)) == 0ULL;
+    if (pow_bits >= 32U) return top32 == 0U;
+    return (top32 >> (32U - pow_bits)) == 0U;
+}
+
+inline Fp reduce_512_u32_words_mod_p(const uint32_t words[16]) noexcept {
+    constexpr Fp eps = Fp::from_raw_unchecked(GOLDILOCKS_EPS);
+    auto w64 = [&](int k) noexcept -> uint64_t {
+        return static_cast<uint64_t>(words[2 * k]) |
+               (static_cast<uint64_t>(words[2 * k + 1]) << 32);
+    };
+    Fp acc = Fp(w64(7));
+    for (int k = 6; k >= 0; --k) {
+        acc = acc * eps + Fp(w64(k));
+    }
+    return acc;
 }
 
 uint64_t cpu_grind_pow(const Digest256& pow_seed, uint32_t pow_bits) {
@@ -913,9 +903,9 @@ uint64_t cpu_grind_pow(const Digest256& pow_seed, uint32_t pow_bits) {
         throw std::invalid_argument("grind_pow: pow_bits must be <= 32");
     }
 
-    uint64_t seed_words[4];
-    for (int i = 0; i < 4; ++i) {
-        seed_words[i] = load_u64_le(pow_seed.data() + 8 * i);
+    uint32_t seed_words[8];
+    for (int i = 0; i < 8; ++i) {
+        seed_words[i] = load_u32_le(pow_seed.data() + 4 * i);
     }
 
     std::atomic<bool> found{false};
@@ -929,8 +919,8 @@ uint64_t cpu_grind_pow(const Digest256& pow_seed, uint32_t pow_bits) {
         uint64_t nonce = static_cast<uint64_t>(tid);
         const uint64_t stride = static_cast<uint64_t>(nthreads);
         while (!found.load(std::memory_order_relaxed)) {
-            const uint64_t top64 = pow_eval_top64(seed_words, nonce);
-            if (check_top64_pow(top64, pow_bits)) {
+            const uint32_t top32 = pow_eval_top32(seed_words, nonce);
+            if (check_top32_pow(top32, pow_bits)) {
                 uint64_t prev = winner.load(std::memory_order_relaxed);
                 while (nonce < prev && !winner.compare_exchange_weak(prev, nonce, std::memory_order_relaxed)) {}
                 found.store(true, std::memory_order_relaxed);
@@ -944,7 +934,7 @@ uint64_t cpu_grind_pow(const Digest256& pow_seed, uint32_t pow_bits) {
     }
 #else
     for (uint64_t nonce = 0;; ++nonce) {
-        if (check_top64_pow(pow_eval_top64(seed_words, nonce), pow_bits)) {
+        if (check_top32_pow(pow_eval_top32(seed_words, nonce), pow_bits)) {
             winner.store(nonce, std::memory_order_relaxed);
             found.store(true, std::memory_order_relaxed);
             break;
@@ -1366,6 +1356,13 @@ Digest512 blake3_xof_512(std::span<const uint8_t> data) {
     return st.finalize_512();
 }
 
+Digest512 blake3_xof_512_keyed(std::span<const uint8_t> key, std::span<const uint8_t> data) {
+    Blake3State st;
+    st.init_keyed(key);
+    st.update(data);
+    return st.finalize_512();
+}
+
 Digest256 blake3_merkle_leaf(std::span<const uint8_t> payload) {
     Blake3State st;
     st.init();
@@ -1679,68 +1676,132 @@ uint32_t count_leading_zero_bits(const Digest256& digest) noexcept {
 }
 
 // ============================================================================
-// PrfDeriver
+// PrfDeriver (Keyed BLAKE3-256 / BLAKE3-XOF-512)
 // ============================================================================
 
 Salt128 PrfDeriver::derive_column_salt(uint32_t tree_id, uint64_t col_idx) const {
-    uint8_t msg[24];
-    std::memcpy(msg, "AZKP_PRF_SL1", 12);
-    store_u32_le(msg + 12, tree_id);
-    store_u64_le(msg + 16, col_idx);
-    const Digest256 d = blake2b_256_keyed(seed_, msg);
+    uint32_t cv[8];
+    for (int i = 0; i < 8; ++i) {
+        cv[i] = load_u32_le(seed_.data() + 4 * i);
+    }
+    // 24-byte message: "AZKP_PRF_SL2" || u32_le(tree_id) || u64_le(col_idx)
+    const uint32_t m[16] = {
+        0x504B5A41U,  // "AZKP"
+        0x4652505FU,  // "_PRF"
+        0x324C535FU,  // "_SL2"
+        tree_id,
+        static_cast<uint32_t>(col_idx),
+        static_cast<uint32_t>(col_idx >> 32),
+        0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U,
+    };
+    blake3_compress_in_place(cv, m, 0ULL, 24U,
+                             BLAKE3_FLAG_KEYED_HASH | BLAKE3_FLAG_CHUNK_START |
+                             BLAKE3_FLAG_CHUNK_END | BLAKE3_FLAG_ROOT);
     Salt128 out{};
-    std::memcpy(out.data(), d.data(), 16);
+    for (int i = 0; i < 4; ++i) {
+        store_u32_le(out.data() + 4 * i, cv[i]);
+    }
     return out;
 }
 
 Fp PrfDeriver::derive_fp_blinder(uint32_t table_id, uint64_t row_idx, uint64_t blinder_idx) const {
-    uint8_t msg[32];
-    std::memcpy(msg, "AZKP_PRF_FP1", 12);
-    store_u32_le(msg + 12, table_id);
-    store_u64_le(msg + 16, row_idx);
-    store_u64_le(msg + 24, blinder_idx);
-    return reduce_512_mod_p(blake2b_512_keyed(seed_, msg));
+    uint32_t key_words[8];
+    for (int i = 0; i < 8; ++i) {
+        key_words[i] = load_u32_le(seed_.data() + 4 * i);
+    }
+    // 32-byte message: "AZKP_PRF_FP2" || u32_le(table_id) || u64_le(row_idx) || u64_le(blinder_idx)
+    const uint32_t m[16] = {
+        0x504B5A41U,  // "AZKP"
+        0x4652505FU,  // "_PRF"
+        0x3250465FU,  // "_FP2"
+        table_id,
+        static_cast<uint32_t>(row_idx),
+        static_cast<uint32_t>(row_idx >> 32),
+        static_cast<uint32_t>(blinder_idx),
+        static_cast<uint32_t>(blinder_idx >> 32),
+        0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U,
+    };
+    uint32_t words[16];
+    blake3_compress_xof(key_words, m, 0ULL, 32U,
+                        BLAKE3_FLAG_KEYED_HASH | BLAKE3_FLAG_CHUNK_START |
+                        BLAKE3_FLAG_CHUNK_END | BLAKE3_FLAG_ROOT,
+                        words);
+    return reduce_512_u32_words_mod_p(words);
 }
 
 ExtField PrfDeriver::derive_ext_blinder(uint32_t stream_id, uint64_t idx) const {
-    uint8_t msg[25];
-    std::memcpy(msg, "AZKP_PRF_EX1", 12);
-    store_u32_le(msg + 12, stream_id);
-    store_u64_le(msg + 16, idx);
-
+    uint32_t key_words[8];
+    for (int i = 0; i < 8; ++i) {
+        key_words[i] = load_u32_le(seed_.data() + 4 * i);
+    }
+    // 24-byte message: "AZKP_PRF_EX2" || u32_le(stream_id) || u64_le(idx) -> 192B keyed BLAKE3-XOF
+    const uint32_t m[16] = {
+        0x504B5A41U,  // "AZKP"
+        0x4652505FU,  // "_PRF"
+        0x3258455FU,  // "_EX2"
+        stream_id,
+        static_cast<uint32_t>(idx),
+        static_cast<uint32_t>(idx >> 32),
+        0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U,
+    };
+    constexpr uint32_t kKeyedRoot =
+        BLAKE3_FLAG_KEYED_HASH | BLAKE3_FLAG_CHUNK_START | BLAKE3_FLAG_CHUNK_END | BLAKE3_FLAG_ROOT;
     Fp limbs[3];
-    for (uint8_t limb = 0; limb < 3; ++limb) {
-        msg[24] = limb;
-        limbs[limb] = reduce_512_mod_p(blake2b_512_keyed(seed_, msg));
+    for (uint64_t ctr = 0; ctr < 3ULL; ++ctr) {
+        uint32_t words[16];
+        blake3_compress_xof(key_words, m, ctr, 24U, kKeyedRoot, words);
+        limbs[ctr] = reduce_512_u32_words_mod_p(words);
     }
     return ExtField(limbs[0], limbs[1], limbs[2]);
 }
 
 void PrfDeriver::fill_fp_blinders(uint32_t table_id, uint64_t row_idx, std::span<Fp> out) const {
     const size_t n = out.size();
+    uint32_t key_words[8];
+    for (int i = 0; i < 8; ++i) {
+        key_words[i] = load_u32_le(seed_.data() + 4 * i);
+    }
+    constexpr uint32_t kKeyedRoot =
+        BLAKE3_FLAG_KEYED_HASH | BLAKE3_FLAG_CHUNK_START | BLAKE3_FLAG_CHUNK_END | BLAKE3_FLAG_ROOT;
+    const uint32_t r_lo = static_cast<uint32_t>(row_idx);
+    const uint32_t r_hi = static_cast<uint32_t>(row_idx >> 32);
+
+    auto eval_one = [&](uint64_t blinder_idx) noexcept -> Fp {
+        const uint32_t m[16] = {
+            0x504B5A41U, 0x4652505FU, 0x3250465FU, table_id,
+            r_lo, r_hi,
+            static_cast<uint32_t>(blinder_idx),
+            static_cast<uint32_t>(blinder_idx >> 32),
+            0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U,
+        };
+        uint32_t words[16];
+        blake3_compress_xof(key_words, m, 0ULL, 32U, kKeyedRoot, words);
+        return reduce_512_u32_words_mod_p(words);
+    };
+
     if (n >= 1024) {
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static)
 #endif
         for (size_t i = 0; i < n; ++i) {
-            out[i] = derive_fp_blinder(table_id, row_idx, static_cast<uint64_t>(i));
+            out[i] = eval_one(static_cast<uint64_t>(i));
         }
     } else {
         for (size_t i = 0; i < n; ++i) {
-            out[i] = derive_fp_blinder(table_id, row_idx, static_cast<uint64_t>(i));
+            out[i] = eval_one(static_cast<uint64_t>(i));
         }
     }
 }
 
 // ============================================================================
-// Transcript
+// Transcript (BLAKE3-256 / BLAKE3-XOF-512)
 // ============================================================================
 
 Transcript::Transcript(std::string_view domain_tag) {
-    Blake2bState st;
-    st.init(32);
+    Blake3State st;
+    st.init();
     st.update_u8(DOMAIN_TAG_TRANSCRIPT);
-    static constexpr const char kInitTag[16] = "AZKP_FS_INIT_V1";
+    static constexpr const char kInitTag[16] = "AZKP_FS_INIT_V2";
     st.update(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(kInitTag), 15));
     st.update_u64_le(static_cast<uint64_t>(domain_tag.size()));
     st.update(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(domain_tag.data()), domain_tag.size()));
@@ -1748,8 +1809,8 @@ Transcript::Transcript(std::string_view domain_tag) {
 }
 
 void Transcript::absorb_tagged(uint8_t op_tag, std::string_view label, std::span<const uint8_t> payload) {
-    Blake2bState st;
-    st.init(32);
+    Blake3State st;
+    st.init();
     st.update_u8(DOMAIN_TAG_TRANSCRIPT);
     st.update(state_);
     st.update_u8(op_tag);
@@ -1789,8 +1850,8 @@ void Transcript::absorb_ext(std::string_view label, ExtField value) {
 }
 
 void Transcript::absorb_fp_vec(std::string_view label, std::span<const Fp> values) {
-    Blake2bState st;
-    st.init(32);
+    Blake3State st;
+    st.init();
     st.update_u8(DOMAIN_TAG_TRANSCRIPT);
     st.update(state_);
     st.update_u8(OP_ABSORB_FP_VEC);
@@ -1804,8 +1865,8 @@ void Transcript::absorb_fp_vec(std::string_view label, std::span<const Fp> value
 }
 
 void Transcript::absorb_ext_vec(std::string_view label, std::span<const ExtField> values) {
-    Blake2bState st;
-    st.init(32);
+    Blake3State st;
+    st.init();
     st.update_u8(DOMAIN_TAG_TRANSCRIPT);
     st.update(state_);
     st.update_u8(OP_ABSORB_EXT_VEC);
@@ -1821,8 +1882,8 @@ void Transcript::absorb_ext_vec(std::string_view label, std::span<const ExtField
 }
 
 Fp Transcript::squeeze_fp(std::string_view label) {
-    Blake2bState out_st;
-    out_st.init(64);
+    Blake3State out_st;
+    out_st.init();
     out_st.update_u8(DOMAIN_TAG_TRANSCRIPT);
     out_st.update(state_);
     out_st.update_u8(OP_SQUEEZE_FP);
@@ -1832,8 +1893,8 @@ Fp Transcript::squeeze_fp(std::string_view label) {
     const Digest512 raw = out_st.finalize_512();
 
     // Ratchet state
-    Blake2bState nxt;
-    nxt.init(32);
+    Blake3State nxt;
+    nxt.init();
     nxt.update_u8(DOMAIN_TAG_TRANSCRIPT);
     nxt.update(state_);
     nxt.update_u8(OP_SQUEEZE_FP);
@@ -1848,8 +1909,8 @@ Fp Transcript::squeeze_fp(std::string_view label) {
 ExtField Transcript::squeeze_ext(std::string_view label) {
     Fp limbs[3];
     for (uint64_t i = 0; i < 3; ++i) {
-        Blake2bState out_st;
-        out_st.init(64);
+        Blake3State out_st;
+        out_st.init();
         out_st.update_u8(DOMAIN_TAG_TRANSCRIPT);
         out_st.update(state_);
         out_st.update_u8(OP_SQUEEZE_EXT);
@@ -1859,8 +1920,8 @@ ExtField Transcript::squeeze_ext(std::string_view label) {
         limbs[i] = reduce_512_mod_p(out_st.finalize_512());
     }
 
-    Blake2bState nxt;
-    nxt.init(32);
+    Blake3State nxt;
+    nxt.init();
     nxt.update_u8(DOMAIN_TAG_TRANSCRIPT);
     nxt.update(state_);
     nxt.update_u8(OP_SQUEEZE_EXT);
@@ -1877,8 +1938,8 @@ std::vector<ExtField> Transcript::squeeze_ext_vec(std::string_view label, size_t
     for (size_t i = 0; i < count; ++i) {
         Fp limbs[3];
         for (uint64_t limb = 0; limb < 3; ++limb) {
-            Blake2bState out_st;
-            out_st.init(64);
+            Blake3State out_st;
+            out_st.init();
             out_st.update_u8(DOMAIN_TAG_TRANSCRIPT);
             out_st.update(state_);
             out_st.update_u8(OP_SQUEEZE_EXT_VEC);
@@ -1891,8 +1952,8 @@ std::vector<ExtField> Transcript::squeeze_ext_vec(std::string_view label, size_t
         out[i] = ExtField(limbs[0], limbs[1], limbs[2]);
     }
 
-    Blake2bState nxt;
-    nxt.init(32);
+    Blake3State nxt;
+    nxt.init();
     nxt.update_u8(DOMAIN_TAG_TRANSCRIPT);
     nxt.update(state_);
     nxt.update_u8(OP_SQUEEZE_EXT_VEC);
@@ -1906,8 +1967,8 @@ std::vector<ExtField> Transcript::squeeze_ext_vec(std::string_view label, size_t
 }
 
 uint64_t Transcript::squeeze_u64(std::string_view label) {
-    Blake2bState out_st;
-    out_st.init(32);
+    Blake3State out_st;
+    out_st.init();
     out_st.update_u8(DOMAIN_TAG_TRANSCRIPT);
     out_st.update(state_);
     out_st.update_u8(OP_SQUEEZE_U64);
@@ -1916,8 +1977,8 @@ uint64_t Transcript::squeeze_u64(std::string_view label) {
     out_st.update_u64_le(0ULL);
     const Digest256 raw = out_st.finalize_256();
 
-    Blake2bState nxt;
-    nxt.init(32);
+    Blake3State nxt;
+    nxt.init();
     nxt.update_u8(DOMAIN_TAG_TRANSCRIPT);
     nxt.update(state_);
     nxt.update_u8(OP_SQUEEZE_U64);
@@ -1933,8 +1994,8 @@ std::vector<uint64_t> Transcript::squeeze_distinct_indices(std::string_view labe
                                                            uint64_t n_code, uint32_t q) {
     if (q == 0) {
         // Still ratchet state deterministically
-        Blake2bState nxt;
-        nxt.init(32);
+        Blake3State nxt;
+        nxt.init();
         nxt.update_u8(DOMAIN_TAG_TRANSCRIPT);
         nxt.update(state_);
         nxt.update_u8(OP_SQUEEZE_INDICES);
@@ -1964,8 +2025,8 @@ std::vector<uint64_t> Transcript::squeeze_distinct_indices(std::string_view labe
 
     uint64_t ctr = 0;
     while (result.size() < q) {
-        Blake2bState st;
-        st.init(32);
+        Blake3State st;
+        st.init();
         st.update_u8(DOMAIN_TAG_TRANSCRIPT);
         st.update(state_);
         st.update_u8(OP_SQUEEZE_INDICES);
@@ -1994,8 +2055,8 @@ std::vector<uint64_t> Transcript::squeeze_distinct_indices(std::string_view labe
     }
 
     // Ratchet state
-    Blake2bState nxt;
-    nxt.init(32);
+    Blake3State nxt;
+    nxt.init();
     nxt.update_u8(DOMAIN_TAG_TRANSCRIPT);
     nxt.update(state_);
     nxt.update_u8(OP_SQUEEZE_INDICES);
@@ -2010,8 +2071,8 @@ std::vector<uint64_t> Transcript::squeeze_distinct_indices(std::string_view labe
 }
 
 Digest256 Transcript::derive_pow_seed(std::string_view label, uint32_t pow_bits) const {
-    Blake2bState st;
-    st.init(32);
+    Blake3State st;
+    st.init();
     st.update_u8(DOMAIN_TAG_TRANSCRIPT);
     st.update(state_);
     st.update_u8(OP_POW_SEED);
@@ -2066,7 +2127,7 @@ bool Transcript::verify_pow(std::string_view label, uint32_t pow_bits, uint64_t 
     msg[0] = DOMAIN_TAG_POW_WORK;
     std::memcpy(msg + 1, pow_seed.data(), 32);
     store_u64_le(msg + 33, nonce);
-    const Digest256 digest = blake2b_256(msg);
+    const Digest256 digest = blake3_256(msg);
     const bool ok = (count_leading_zero_bits(digest) >= pow_bits);
     if (ok) {
         absorb_pow_nonce(label, pow_bits, nonce);

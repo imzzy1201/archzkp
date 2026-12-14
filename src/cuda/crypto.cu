@@ -34,41 +34,6 @@ struct DeviceBuf {
     DeviceBuf& operator=(const DeviceBuf&) = delete;
 };
 
-__device__ __constant__ uint64_t d_BLAKE2B_IV[8] = {
-    0x6a09e667f3bcc908ULL, 0xbb67ae8584caa73bULL,
-    0x3c6ef372fe94f82bULL, 0xa54ff53a5f1d36f1ULL,
-    0x510e527fade682d1ULL, 0x9b05688c2b3e6c1fULL,
-    0x1f83d9abfb41bd6bULL, 0x5be0cd19137e2179ULL,
-};
-
-__device__ __forceinline__ uint64_t dev_rotr64(uint64_t x, uint32_t n) {
-    return (x >> n) | (x << (64U - n));
-}
-
-__device__ __forceinline__ void dev_g(uint64_t& a, uint64_t& b, uint64_t& c, uint64_t& d,
-                                      uint64_t x, uint64_t y) {
-    a = a + b + x;
-    d = dev_rotr64(d ^ a, 32);
-    c = c + d;
-    b = dev_rotr64(b ^ c, 24);
-    a = a + b + y;
-    d = dev_rotr64(d ^ a, 16);
-    c = c + d;
-    b = dev_rotr64(b ^ c, 63);
-}
-
-#define DEV_ROUND(v, m, s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15) \
-    do {                                                                                        \
-        dev_g(v[0], v[4], v[8], v[12], m[s0], m[s1]);                                           \
-        dev_g(v[1], v[5], v[9], v[13], m[s2], m[s3]);                                           \
-        dev_g(v[2], v[6], v[10], v[14], m[s4], m[s5]);                                          \
-        dev_g(v[3], v[7], v[11], v[15], m[s6], m[s7]);                                          \
-        dev_g(v[0], v[5], v[10], v[15], m[s8], m[s9]);                                          \
-        dev_g(v[1], v[6], v[11], v[12], m[s10], m[s11]);                                        \
-        dev_g(v[2], v[7], v[8], v[13], m[s12], m[s13]);                                         \
-        dev_g(v[3], v[4], v[9], v[14], m[s14], m[s15]);                                         \
-    } while (0)
-
 __device__ __forceinline__ uint64_t dev_load_u64_le(const uint8_t* p) {
     return static_cast<uint64_t>(p[0]) |
            (static_cast<uint64_t>(p[1]) << 8) |
@@ -78,14 +43,6 @@ __device__ __forceinline__ uint64_t dev_load_u64_le(const uint8_t* p) {
            (static_cast<uint64_t>(p[5]) << 40) |
            (static_cast<uint64_t>(p[6]) << 48) |
            (static_cast<uint64_t>(p[7]) << 56);
-}
-
-__device__ __forceinline__ uint64_t dev_bswap64(uint64_t x) {
-    const uint32_t lo = static_cast<uint32_t>(x & 0xFFFFFFFFULL);
-    const uint32_t hi = static_cast<uint32_t>(x >> 32);
-    const uint32_t slo = __byte_perm(lo, 0, 0x0123);
-    const uint32_t shi = __byte_perm(hi, 0, 0x0123);
-    return (static_cast<uint64_t>(slo) << 32) | static_cast<uint64_t>(shi);
 }
 
 // ============================================================================
@@ -165,8 +122,6 @@ __device__ __forceinline__ void dev_blake3_compress(uint32_t cv[8],
     cv[6] = s[6] ^ s[14];
     cv[7] = s[7] ^ s[15];
 }
-
-#undef DEV_B3_ROUND
 
 __device__ __forceinline__ void dev_blake3_merkle_node(const uint32_t L[8],
                                                        const uint32_t R[8],
@@ -536,39 +491,38 @@ struct PowState {
     int pad;
 };
 
-// High-throughput persistent single-wave multi-SM H100 PoW grinder kernel
-// (1-block 41-byte 0x03 || seed || LE64(nonce) BLAKE2b-256 purely in registers).
+// High-throughput persistent single-wave multi-SM Hopper BLAKE3-256 PoW grinder kernel
+// (1-block 41-byte 0x03 || seed || LE64(nonce), 7-round 32-bit ARX purely in registers, 0 B spills).
 template <bool kHighNonceZero>
-__global__ void pow_grind_kernel(uint64_t m0, uint64_t m1, uint64_t m2, uint64_t m3, uint64_t s3_hi,
-                                 uint32_t pow_bits, uint64_t base_nonce, uint32_t iters_per_thread,
-                                 PowState* d_state) {
+__global__ void pow_grind_kernel(uint32_t m0, uint32_t m1, uint32_t m2, uint32_t m3,
+                                 uint32_t m4, uint32_t m5, uint32_t m6, uint32_t m7,
+                                 uint32_t s7_hi, uint32_t pow_bits, uint64_t base_nonce,
+                                 uint32_t iters_per_thread, PowState* d_state) {
     const uint64_t tid = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
-    const uint32_t shift = (pow_bits < 64U) ? (64U - pow_bits) : 0U;
-    const uint64_t h0 = d_BLAKE2B_IV[0] ^ 0x01010020ULL;
+    const uint32_t shift = (pow_bits < 32U) ? (32U - pow_bits) : 0U;
 
-    uint64_t m[16];
+    uint32_t m[16];
     m[0] = m0;
     m[1] = m1;
     m[2] = m2;
     m[3] = m3;
+    m[4] = m4;
+    m[5] = m5;
+    m[6] = m6;
+    m[7] = m7;
     if constexpr (kHighNonceZero) {
-        m[5] = 0ULL;
+        m[10] = 0U;
     }
-    m[6] = 0ULL;
-    m[7] = 0ULL;
-    m[8] = 0ULL;
-    m[9] = 0ULL;
-    m[10] = 0ULL;
-    m[11] = 0ULL;
-    m[12] = 0ULL;
-    m[13] = 0ULL;
-    m[14] = 0ULL;
-    m[15] = 0ULL;
+    m[11] = 0U;
+    m[12] = 0U;
+    m[13] = 0U;
+    m[14] = 0U;
+    m[15] = 0U;
 
     uint64_t nonce = base_nonce + tid;
     for (uint32_t it = 0; it < iters_per_thread; ++it) {
-        if ((it & 0x1FU) == 0U) {
+        if ((it & 0x3FU) == 0U) {
             int found_flag = 0;
             asm volatile("ld.global.relaxed.gpu.s32 %0, [%1];"
                          : "=r"(found_flag)
@@ -577,45 +531,45 @@ __global__ void pow_grind_kernel(uint64_t m0, uint64_t m1, uint64_t m2, uint64_t
                 return;
             }
         }
-        m[4] = s3_hi | (nonce << 8);
-        if constexpr (!kHighNonceZero) {
-            m[5] = (nonce >> 56);
+        const uint32_t n_lo = static_cast<uint32_t>(nonce);
+        m[8] = s7_hi | (n_lo << 8);
+        if constexpr (kHighNonceZero) {
+            m[9] = (n_lo >> 24);
+        } else {
+            const uint32_t n_hi = static_cast<uint32_t>(nonce >> 32);
+            m[9] = (n_lo >> 24) | (n_hi << 8);
+            m[10] = (n_hi >> 24);
         }
 
-        uint64_t v[16];
-        v[0] = h0;
-        v[1] = d_BLAKE2B_IV[1];
-        v[2] = d_BLAKE2B_IV[2];
-        v[3] = d_BLAKE2B_IV[3];
-        v[4] = d_BLAKE2B_IV[4];
-        v[5] = d_BLAKE2B_IV[5];
-        v[6] = d_BLAKE2B_IV[6];
-        v[7] = d_BLAKE2B_IV[7];
-        v[8] = d_BLAKE2B_IV[0];
-        v[9] = d_BLAKE2B_IV[1];
-        v[10] = d_BLAKE2B_IV[2];
-        v[11] = d_BLAKE2B_IV[3];
-        v[12] = d_BLAKE2B_IV[4] ^ 41ULL;
-        v[13] = d_BLAKE2B_IV[5];
-        v[14] = d_BLAKE2B_IV[6] ^ ~0ULL;
-        v[15] = d_BLAKE2B_IV[7];
+        uint32_t s[16];
+        s[0] = kBlake3IV[0];
+        s[1] = kBlake3IV[1];
+        s[2] = kBlake3IV[2];
+        s[3] = kBlake3IV[3];
+        s[4] = kBlake3IV[4];
+        s[5] = kBlake3IV[5];
+        s[6] = kBlake3IV[6];
+        s[7] = kBlake3IV[7];
+        s[8] = kBlake3IV[0];
+        s[9] = kBlake3IV[1];
+        s[10] = kBlake3IV[2];
+        s[11] = kBlake3IV[3];
+        s[12] = 0U;   // counter_lo
+        s[13] = 0U;   // counter_hi
+        s[14] = 41U;  // block_len = 41 bytes (0x03 || 32B seed || 8B nonce)
+        s[15] = 11U;  // CHUNK_START(1) | CHUNK_END(2) | ROOT(8)
 
-        DEV_ROUND(v, m, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
-        DEV_ROUND(v, m, 14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3);
-        DEV_ROUND(v, m, 11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4);
-        DEV_ROUND(v, m, 7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8);
-        DEV_ROUND(v, m, 9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13);
-        DEV_ROUND(v, m, 2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9);
-        DEV_ROUND(v, m, 12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11);
-        DEV_ROUND(v, m, 13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10);
-        DEV_ROUND(v, m, 6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5);
-        DEV_ROUND(v, m, 10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0);
-        DEV_ROUND(v, m, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
-        DEV_ROUND(v, m, 14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3);
+        DEV_B3_ROUND(s, m, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+        DEV_B3_ROUND(s, m, 2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8);
+        DEV_B3_ROUND(s, m, 3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1);
+        DEV_B3_ROUND(s, m, 10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6);
+        DEV_B3_ROUND(s, m, 12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4);
+        DEV_B3_ROUND(s, m, 9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7);
+        DEV_B3_ROUND(s, m, 11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13);
 
-        const uint64_t out0 = h0 ^ v[0] ^ v[8];
-        const uint64_t top64 = dev_bswap64(out0);
-        const bool ok = (pow_bits < 64U) ? ((top64 >> shift) == 0ULL) : (top64 == 0ULL);
+        const uint32_t out0 = s[0] ^ s[8];
+        const uint32_t top32 = __byte_perm(out0, 0U, 0x0123U);
+        const bool ok = (pow_bits < 32U) ? ((top32 >> shift) == 0U) : (top32 == 0U);
         if (ok) {
             atomicMin(&d_state->winner, static_cast<unsigned long long>(nonce));
             atomicExch(&d_state->found, 1);
@@ -625,17 +579,13 @@ __global__ void pow_grind_kernel(uint64_t m0, uint64_t m1, uint64_t m2, uint64_t
     }
 }
 
-#undef DEV_ROUND
+#undef DEV_B3_ROUND
 
-inline uint64_t host_load_u64_le(const uint8_t* p) noexcept {
-    return static_cast<uint64_t>(p[0]) |
-           (static_cast<uint64_t>(p[1]) << 8) |
-           (static_cast<uint64_t>(p[2]) << 16) |
-           (static_cast<uint64_t>(p[3]) << 24) |
-           (static_cast<uint64_t>(p[4]) << 32) |
-           (static_cast<uint64_t>(p[5]) << 40) |
-           (static_cast<uint64_t>(p[6]) << 48) |
-           (static_cast<uint64_t>(p[7]) << 56);
+inline uint32_t host_load_u32_le(const uint8_t* p) noexcept {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
 }
 
 }  // namespace
@@ -812,37 +762,40 @@ uint64_t cuda_grind_pow(const Digest256& pow_seed, uint32_t pow_bits) {
         throw std::invalid_argument("cuda_grind_pow: pow_bits must be <= 32");
     }
 
-    const uint64_t s0 = host_load_u64_le(pow_seed.data() + 0);
-    const uint64_t s1 = host_load_u64_le(pow_seed.data() + 8);
-    const uint64_t s2 = host_load_u64_le(pow_seed.data() + 16);
-    const uint64_t s3 = host_load_u64_le(pow_seed.data() + 24);
+    uint32_t s[8];
+    for (int i = 0; i < 8; ++i) {
+        s[i] = host_load_u32_le(pow_seed.data() + 4 * i);
+    }
 
     // Pre-pack 41-byte message prefix: 0x03 || pow_seed[0..31] || LE64(nonce)
-    const uint64_t m0 = 0x03ULL | (s0 << 8);
-    const uint64_t m1 = (s0 >> 56) | (s1 << 8);
-    const uint64_t m2 = (s1 >> 56) | (s2 << 8);
-    const uint64_t m3 = (s2 >> 56) | (s3 << 8);
-    const uint64_t s3_hi = (s3 >> 56);
+    const uint32_t m0 = 0x03U | (s[0] << 8);
+    const uint32_t m1 = (s[0] >> 24) | (s[1] << 8);
+    const uint32_t m2 = (s[1] >> 24) | (s[2] << 8);
+    const uint32_t m3 = (s[2] >> 24) | (s[3] << 8);
+    const uint32_t m4 = (s[3] >> 24) | (s[4] << 8);
+    const uint32_t m5 = (s[4] >> 24) | (s[5] << 8);
+    const uint32_t m6 = (s[5] >> 24) | (s[6] << 8);
+    const uint32_t m7 = (s[6] >> 24) | (s[7] << 8);
+    const uint32_t s7_hi = (s[7] >> 24);
 
     DeviceBuf<PowState> d_state(1, "cudaMalloc d_pow_state");
 
-    // Launch a persistent single-wave grid matching active resident blocks so every block
-    // executes concurrently from t=0 with zero multi-wave tail stalls.
-    constexpr int kBlock = 256;
+    // Launch exactly 1 wide 512-thread block per SM (16 warps/SM = 4 warps/sub-partition) so
+    // pure-compute ARX loops never suffer Hopper cross-block warp starvation, while sizing
+    // kIters so Batch 0 covers ~2^32 nonces (16x expected 28-bit PoW) in a single <true> launch.
+    constexpr int kBlock = 512;
     int dev = 0;
     int num_sms = 132;
-    int blocks_per_sm = 4;
     if (cudaGetDevice(&dev) == cudaSuccess) {
         (void)cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, dev);
-        (void)cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-            &blocks_per_sm, pow_grind_kernel<true>, kBlock, 0);
     }
     if (num_sms < 1) num_sms = 132;
-    if (blocks_per_sm < 1) blocks_per_sm = 1;
-    const int kGrid = num_sms * blocks_per_sm;
-    constexpr uint32_t kIters = 65536U;
-    const uint64_t batch_size = static_cast<uint64_t>(kGrid) * kBlock * kIters;
-    constexpr uint64_t kMaxLowNonce = (1ULL << 56) - 1ULL;
+    const int kGrid = num_sms;
+    const uint64_t threads_total = static_cast<uint64_t>(kGrid) * static_cast<uint64_t>(kBlock);
+    constexpr uint64_t kLow32Limit = (1ULL << 32);
+    const uint32_t kIters = static_cast<uint32_t>(
+        std::max<uint64_t>(1024ULL, std::min<uint64_t>(65536ULL, kLow32Limit / threads_total)));
+    const uint64_t batch_size = threads_total * static_cast<uint64_t>(kIters);
 
     uint64_t base_nonce = 0ULL;
     PowState h_state{~0ULL, 0, 0};
@@ -852,13 +805,13 @@ uint64_t cuda_grind_pow(const Digest256& pow_seed, uint32_t pow_bits) {
         check_cuda(cudaMemcpy(d_state.ptr, &h_state, sizeof(PowState), cudaMemcpyHostToDevice),
                    "cudaMemcpy d_pow_state init");
 
-        const bool high_nonce_zero = (batch_size <= kMaxLowNonce) && (base_nonce <= kMaxLowNonce - batch_size);
+        const bool high_nonce_zero = (batch_size <= kLow32Limit) && (base_nonce <= kLow32Limit - batch_size);
         if (high_nonce_zero) {
             pow_grind_kernel<true><<<kGrid, kBlock>>>(
-                m0, m1, m2, m3, s3_hi, pow_bits, base_nonce, kIters, d_state.ptr);
+                m0, m1, m2, m3, m4, m5, m6, m7, s7_hi, pow_bits, base_nonce, kIters, d_state.ptr);
         } else {
             pow_grind_kernel<false><<<kGrid, kBlock>>>(
-                m0, m1, m2, m3, s3_hi, pow_bits, base_nonce, kIters, d_state.ptr);
+                m0, m1, m2, m3, m4, m5, m6, m7, s7_hi, pow_bits, base_nonce, kIters, d_state.ptr);
         }
         check_cuda(cudaGetLastError(), "pow_grind_kernel launch");
         check_cuda(cudaDeviceSynchronize(), "pow_grind_kernel sync");

@@ -85,6 +85,7 @@ private:
 Digest256 blake3_256(std::span<const uint8_t> data);
 Digest256 blake3_256_keyed(std::span<const uint8_t> key, std::span<const uint8_t> data);
 Digest512 blake3_xof_512(std::span<const uint8_t> data);
+Digest512 blake3_xof_512_keyed(std::span<const uint8_t> key, std::span<const uint8_t> data);
 
 // Domain-separated BLAKE3-256 Merkle tree leaf (prefix 0x00) and internal node (prefix 0x01) hashes.
 // Prevents second-preimage / tree-height confusion attacks.
@@ -150,7 +151,7 @@ private:
     Seed256 seed_;
 };
 
-// Domain-separated, length-prefixed Fiat-Shamir Transcript over BLAKE2b.
+// Domain-separated, length-prefixed Fiat-Shamir Transcript over BLAKE3-256 / BLAKE3-XOF-512.
 class Transcript {
 public:
     explicit Transcript(std::string_view domain_tag);
@@ -163,12 +164,12 @@ public:
     void absorb_fp_vec(std::string_view label, std::span<const Fp> values);
     void absorb_ext_vec(std::string_view label, std::span<const ExtField> values);
 
-    // Rejection-free 512-bit BLAKE2b mod P per limb (statistical bias < 2^-448).
+    // Rejection-free 512-bit BLAKE3-XOF mod P per limb (statistical bias < 2^-448).
     Fp squeeze_fp(std::string_view label);
     ExtField squeeze_ext(std::string_view label);
     std::vector<ExtField> squeeze_ext_vec(std::string_view label, size_t count);
 
-    // Exact zero-bias uniform 64-bit integer from 256-bit domain-separated BLAKE2b output.
+    // Exact zero-bias uniform 64-bit integer from 256-bit domain-separated BLAKE3 output.
     uint64_t squeeze_u64(std::string_view label);
 
     // Rejection-sampled uniform distinct indices in [0, n_code) without modulo bias.

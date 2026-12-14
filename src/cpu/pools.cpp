@@ -98,6 +98,39 @@ FlatPackPlan FlatPackPlan::build(std::span<const FlatSliceSpec> specs, uint64_t 
     return plan;
 }
 
+void FlatPackPlan::append_jagged_tail(uint64_t exact_elems,
+                                      uint32_t& chunk_idx_out,
+                                      uint64_t& offset_out,
+                                      uint64_t max_chunk_elems) {
+    ARCHZKP_CHECK(exact_elems >= 1ULL && is_pow2_u64(max_chunk_elems));
+    constexpr uint64_t kMaxDedicatedChunkElems = 1ULL << 46;
+    uint32_t best = UINT32_MAX;
+    uint64_t best_used = UINT64_MAX;
+    for (size_t c = 0; c < chunk_used.size(); ++c) {
+        if (chunk_used[c] + exact_elems <= max_chunk_elems && chunk_used[c] < best_used) {
+            best = static_cast<uint32_t>(c);
+            best_used = chunk_used[c];
+        }
+    }
+    if (best == UINT32_MAX) {
+        best = static_cast<uint32_t>(chunk_used.size());
+        chunk_used.push_back(0ULL);
+        chunk_lens.push_back(0ULL);
+    }
+    chunk_idx_out = best;
+    offset_out = chunk_used[best];
+    chunk_used[best] += exact_elems;
+    const uint64_t new_len = next_pow2_u64(chunk_used[best]);
+    ARCHZKP_CHECK(new_len <= kMaxDedicatedChunkElems);
+    chunk_lens[best] = new_len;
+    const uint32_t new_log2 = log2_exact_u64(new_len);
+    for (auto& pl : slices) {
+        if (pl.chunk_idx == best) {
+            pl.log2_chunk = new_log2;
+        }
+    }
+}
+
 namespace {
 
 // ============================================================================
@@ -197,11 +230,25 @@ inline bool ct_digest_eq_local(const Digest256& a, const Digest256& b) noexcept 
 }
 
 inline Seed256 derive_online_tree_seed(const Seed256& base, std::string_view tag) {
-    std::string msg("AZKP_ONLINE_TREE_KDF_V1:");
+    std::string msg("AZKP_ONLINE_TREE_KDF_V2:");
     msg.append(tag);
-    return blake2b_256_keyed(
+    return blake3_256_keyed(
         base,
         std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(msg.data()), msg.size()));
+}
+
+inline ExtField squeeze_ext_nonzero_local(Transcript& tr, std::string_view label) {
+    for (uint64_t attempt = 0;; ++attempt) {
+        std::string lbl(label);
+        if (attempt > 0ULL) {
+            lbl += "#";
+            lbl += std::to_string(attempt);
+        }
+        const ExtField e = tr.squeeze_ext(lbl);
+        if (!e.is_zero()) {
+            return e;
+        }
+    }
 }
 
 // 64-bit-safe power-of-2 chunk shape (avoids 32-bit shift/cast overflow for len in [2^31 .. 2^46])
@@ -228,6 +275,7 @@ inline uint64_t choose_tree1_k_data(uint64_t total_elems) noexcept {
 
 inline uint64_t choose_tree2_k_data(uint64_t total_elems) noexcept {
     if (total_elems <= (1ULL << 18)) return 1ULL << 14;
+    if (total_elems <= (1ULL << 20)) return 1ULL << 16;
     if (total_elems <= (1ULL << 22)) return 1ULL << 18;
     if (total_elems <= (1ULL << 26)) return 1ULL << 21;
     if (total_elems <= (1ULL << 30)) return 1ULL << 23;
@@ -240,26 +288,6 @@ inline uint64_t choose_tree3_k_data(uint64_t total_elems) noexcept {
     if (k < (1ULL << 12)) k = 1ULL << 12;
     if (k > (1ULL << 20)) k = 1ULL << 20;
     return k;
-}
-
-// Return a direct zero-copy pointer to contiguous slice [offset .. offset + len) inside
-// a committed Fp JointMasterTree's row-major data_fp_ buffer (valid since tables with
-// num_elems > k_data start at col_start == 0 and occupy contiguous rows of width k_data).
-const Fp* t1_slice_ptr_fp(const JointMasterTree& t1,
-                          uint32_t table_id,
-                          uint64_t offset,
-                          uint64_t len) {
-    const auto& lay = t1.layout();
-    ARCHZKP_CHECK(!lay.is_ext && table_id < lay.tables.size());
-    const auto& ent = lay.tables[table_id];
-    ARCHZKP_CHECK(offset + len <= ent.num_elems);
-
-    const auto data = t1.data_fp();
-    ARCHZKP_CHECK(lay.m_rows > 0 && data.size() == static_cast<size_t>(lay.m_rows * lay.k_data));
-    const uint64_t col_base = (ent.num_elems <= lay.k_data) ? ent.col_start : 0ULL;
-    const size_t base = static_cast<size_t>(ent.row_start * lay.k_data + col_base + offset);
-    ARCHZKP_CHECK(base + static_cast<size_t>(len) <= data.size());
-    return data.data() + base;
 }
 
 const ExtField* t2_table_ptr_ext(const JointMasterTree& t2, uint32_t table_id) {
@@ -815,12 +843,10 @@ void accumulate_hist_fp(std::span<const Fp> values,
 // ============================================================================
 
 std::vector<FlatSliceSpec> build_u16_slice_specs(const TierConfig& t,
-                                                 const TokenizerDims& tok_dims,
                                                  const SessionDims& sdims) {
     const uint64_t D = t.D;
     const uint64_t T = sdims.T;
     const uint64_t Th = T / 2ULL;
-    const uint64_t kv = static_cast<uint64_t>(sdims.K_pad) * tok_dims.V_pad;
     const uint64_t lin = static_cast<uint64_t>(t.N_lin) * T * D;
     const uint64_t n3 = static_cast<uint64_t>(t.B_norm) * T * D;
     const uint64_t g2 = static_cast<uint64_t>(t.G_norm) * T;
@@ -835,7 +861,6 @@ std::vector<FlatSliceSpec> build_u16_slice_specs(const TierConfig& t,
     std::vector<FlatSliceSpec> s(NUM_U16_SLICES);
     auto set = [&](U16SliceId id, uint64_t n) { s[id] = FlatSliceSpec{static_cast<uint32_t>(id), n}; };
 
-    set(U16_GREEDY_DG_L0, kv);
     set(U16_LIN_Q_YLO, lin);
     set(U16_LIN_Q_D0, lin);
     set(U16_LIN_Q_D1, lin);
@@ -900,7 +925,6 @@ std::vector<FlatSliceSpec> build_u12_slice_specs(const TierConfig& t, const Sess
 }
 
 std::vector<FlatSliceSpec> build_u8_slice_specs(const TierConfig& t,
-                                                const TokenizerDims& tok_dims,
                                                 const SessionDims& sdims) {
     const uint64_t D = t.D;
     const uint64_t T = sdims.T;
@@ -908,7 +932,6 @@ std::vector<FlatSliceSpec> build_u8_slice_specs(const TierConfig& t,
     std::vector<FlatSliceSpec> s(NUM_U8_SLICES);
     auto set = [&](U8SliceId id, uint64_t n) { s[id] = FlatSliceSpec{static_cast<uint32_t>(id), n}; };
 
-    set(U8_GREEDY_DG_L1, static_cast<uint64_t>(sdims.K_pad) * tok_dims.V_pad);
     set(U8_LIN_Q_YHI, static_cast<uint64_t>(t.N_lin) * T * D);
     set(U8_LIN_Y_HI, static_cast<uint64_t>(t.N_lin) * T * D);
     set(U8_NORM_NM_YHI, static_cast<uint64_t>(t.B_norm) * T * D);
@@ -927,129 +950,111 @@ std::vector<FlatSliceSpec> build_u8_slice_specs(const TierConfig& t,
     return s;
 }
 
-std::vector<FlatSliceSpec> build_fn_slice_specs(const TierConfig& t, const SessionDims& sdims) {
+std::vector<JaggedTableSpec> build_tree1_jagged_specs(const TierConfig& t,
+                                                      const TokenizerDims& tok_dims,
+                                                      const SessionDims& sdims,
+                                                      const OnlinePoolPlan& plan) {
     const uint64_t D = t.D;
+    const uint64_t Dh = D / 2ULL;
     const uint64_t T = sdims.T;
     const uint64_t Th = T / 2ULL;
-    std::vector<FlatSliceSpec> s(NUM_FN_SLICES);
-    auto set = [&](FnSliceId id, uint64_t n) { s[id] = FlatSliceSpec{static_cast<uint32_t>(id), n}; };
+    const uint64_t kv_exact = static_cast<uint64_t>(sdims.K_pad) * tok_dims.V_tok;
 
-    set(FN_SWI_SILU, static_cast<uint64_t>(t.B_swiglu) * T * D);
-    set(FN_ROPE_COS, static_cast<uint64_t>(t.B_rope) * T * (D / 2ULL));
-    set(FN_ROPE_SIN, static_cast<uint64_t>(t.B_rope) * T * (D / 2ULL));
-    set(FN_ATTN_EXP_TRI, static_cast<uint64_t>(t.B_attn) * Th * T);
-    set(FN_ATTN_EXP_DIAG, static_cast<uint64_t>(t.B_attn) * Th);
-    return s;
-}
-
-std::vector<TableRegistration> build_tree1_regs(const TierConfig& t,
-                                                const TokenizerDims& tok_dims,
-                                                const SessionDims& sdims,
-                                                const OnlinePoolPlan& plan) {
-    const uint32_t D = t.D;
-    const uint32_t T = sdims.T;
-    const uint32_t Th = T / 2U;
-
-    std::vector<TableRegistration> regs;
-    regs.reserve(plan.t1_total_tables);
-    auto add = [&](std::string name, std::vector<uint32_t> shp) {
-        regs.push_back(TableRegistration::make(std::move(name), std::move(shp)));
+    std::vector<JaggedTableSpec> specs;
+    specs.reserve(plan.t1_total_tables);
+    auto add = [&](std::string name, uint64_t exact_elems, uint32_t explicit_log2 = 0U) {
+        const uint32_t id = static_cast<uint32_t>(specs.size());
+        specs.push_back(JaggedTableSpec::make(id, std::move(name), exact_elems, explicit_log2));
     };
 
-    // 0..4: Step 1
-    add("o1/X", {t.S_cap, T, D});
-    add("o1/wid_emb", {t.B_emb_max, T});
-    add("o1/Y_emb", {t.B_emb_max, T, D});
-    add("o1/Z_logit_k", {sdims.K_pad, tok_dims.V_pad});
-    add("o1/z_star_k", {sdims.K_pad});
+    // 0..4: Step 1 (Z_logit_k shrunk to exact public K_pad * V_tok!)
+    add("o1/X", static_cast<uint64_t>(t.S_cap) * T * D);
+    add("o1/wid_emb", static_cast<uint64_t>(t.B_emb_max) * T);
+    add("o1/Y_emb", static_cast<uint64_t>(t.B_emb_max) * T * D);
+    add("o1/Z_logit_k", kv_exact);
+    add("o1/z_star_k", sdims.K_pad);
 
     // 5..8: Step 2
-    add("o1/Acc_lin", {t.N_lin, T, D});
-    add("o1/Res_lin", {t.N_lin, T, D});
-    add("o1/lin_q_s", {t.N_lin, T, D});
-    add("o1/lin_y_s", {t.N_lin, T, D});
+    add("o1/Acc_lin", static_cast<uint64_t>(t.N_lin) * T * D);
+    add("o1/Res_lin", static_cast<uint64_t>(t.N_lin) * T * D);
+    add("o1/lin_q_s", static_cast<uint64_t>(t.N_lin) * T * D);
+    add("o1/lin_y_s", static_cast<uint64_t>(t.N_lin) * T * D);
 
     // 9..17: Step 3A
-    add("o1/U_norm", {t.B_norm, T, D});
-    add("o1/U_eff", {t.B_norm, T, D});
-    add("o1/sigma_part", {t.B_norm, T});
-    add("o1/r_slot", {t.B_norm, T});
-    add("o1/Sigma_grp", {t.G_norm, T});
-    add("o1/b_odd", {t.G_norm, T});
-    add("o1/r_inv", {t.G_norm, T});
-    add("o1/norm_nm_s", {t.B_norm, T, D});
-    add("o1/norm_yn_s", {t.B_norm, T, D});
+    add("o1/U_norm", static_cast<uint64_t>(t.B_norm) * T * D);
+    add("o1/U_eff", static_cast<uint64_t>(t.B_norm) * T * D);
+    add("o1/sigma_part", static_cast<uint64_t>(t.B_norm) * T);
+    add("o1/r_slot", static_cast<uint64_t>(t.B_norm) * T);
+    add("o1/Sigma_grp", static_cast<uint64_t>(t.G_norm) * T);
+    add("o1/b_odd", static_cast<uint64_t>(t.G_norm) * T);
+    add("o1/r_inv", static_cast<uint64_t>(t.G_norm) * T);
+    add("o1/norm_nm_s", static_cast<uint64_t>(t.B_norm) * T * D);
+    add("o1/norm_yn_s", static_cast<uint64_t>(t.B_norm) * T * D);
 
     // 18..22: Step 3B
-    add("o1/U_rope", {t.B_rope, T, D});
-    add("o1/rope_cr_hi", {t.B_rope, T, D / 2U});
-    add("o1/rope_sr_hi", {t.B_rope, T, D / 2U});
-    add("o1/rope_ye_s", {t.B_rope, T, D / 2U});
-    add("o1/rope_yo_s", {t.B_rope, T, D / 2U});
+    add("o1/U_rope", static_cast<uint64_t>(t.B_rope) * T * D);
+    add("o1/rope_cr_hi", static_cast<uint64_t>(t.B_rope) * T * Dh);
+    add("o1/rope_sr_hi", static_cast<uint64_t>(t.B_rope) * T * Dh);
+    add("o1/rope_ye_s", static_cast<uint64_t>(t.B_rope) * T * Dh);
+    add("o1/rope_yo_s", static_cast<uint64_t>(t.B_rope) * T * Dh);
 
     // 23..28: Step 3C
-    add("o1/U_gate", {t.B_swiglu, T, D});
-    add("o1/V_up", {t.B_swiglu, T, D});
-    add("o1/swi_x_hi", {t.B_swiglu, T, D});
-    add("o1/swi_s_neg", {t.B_swiglu, T, D});
-    add("o1/swi_s_pos", {t.B_swiglu, T, D});
-    add("o1/swi_y_s", {t.B_swiglu, T, D});
+    add("o1/U_gate", static_cast<uint64_t>(t.B_swiglu) * T * D);
+    add("o1/V_up", static_cast<uint64_t>(t.B_swiglu) * T * D);
+    add("o1/swi_x_hi", static_cast<uint64_t>(t.B_swiglu) * T * D);
+    add("o1/swi_s_neg", static_cast<uint64_t>(t.B_swiglu) * T * D);
+    add("o1/swi_s_pos", static_cast<uint64_t>(t.B_swiglu) * T * D);
+    add("o1/swi_y_s", static_cast<uint64_t>(t.B_swiglu) * T * D);
 
     // 29..47: Step 4
-    add("o1/Q_attn", {t.B_attn, T, D});
-    add("o1/K_attn", {t.B_attn, T, D});
-    add("o1/V_attn", {t.B_attn, T, D});
-    add("o1/Acc_attn", {t.B_attn, T, D});
-    add("o1/attn_qh_s", {t.B_attn, T, D});
-    add("o1/attn_Mwin", {t.B_attn, Th, T});
-    add("o1/attn_Sqk", {t.B_attn, Th, T});
-    add("o1/attn_udiff", {t.B_attn, Th, T});
-    add("o1/attn_bbig", {t.B_attn, Th, T});
-    add("o1/attn_Etri", {t.B_attn, Th, T});
-    add("o1/attn_Sqk_d", {t.B_attn, Th});
-    add("o1/attn_bbig_d", {t.B_attn, Th});
-    add("o1/attn_Ediag", {t.B_attn, Th});
-    add("o1/attn_mmax", {t.B_attn, T});
-    add("o1/attn_jpeak", {t.B_attn, T});
-    add("o1/attn_Z", {t.B_attn, T});
-    add("o1/attn_bpk_tri", {t.B_attn, T});
-    add("o1/attn_apk", {t.B_attn, T});
-    add("o1/attn_bpk", {t.B_attn, T});
+    add("o1/Q_attn", static_cast<uint64_t>(t.B_attn) * T * D);
+    add("o1/K_attn", static_cast<uint64_t>(t.B_attn) * T * D);
+    add("o1/V_attn", static_cast<uint64_t>(t.B_attn) * T * D);
+    add("o1/Acc_attn", static_cast<uint64_t>(t.B_attn) * T * D);
+    add("o1/attn_qh_s", static_cast<uint64_t>(t.B_attn) * T * D);
+    add("o1/attn_Mwin", static_cast<uint64_t>(t.B_attn) * Th * T);
+    add("o1/attn_Sqk", static_cast<uint64_t>(t.B_attn) * Th * T);
+    add("o1/attn_udiff", static_cast<uint64_t>(t.B_attn) * Th * T);
+    add("o1/attn_bbig", static_cast<uint64_t>(t.B_attn) * Th * T);
+    add("o1/attn_Etri", static_cast<uint64_t>(t.B_attn) * Th * T);
+    add("o1/attn_Sqk_d", static_cast<uint64_t>(t.B_attn) * Th);
+    add("o1/attn_bbig_d", static_cast<uint64_t>(t.B_attn) * Th);
+    add("o1/attn_Ediag", static_cast<uint64_t>(t.B_attn) * Th);
+    add("o1/attn_mmax", static_cast<uint64_t>(t.B_attn) * T);
+    add("o1/attn_jpeak", static_cast<uint64_t>(t.B_attn) * T);
+    add("o1/attn_Z", static_cast<uint64_t>(t.B_attn) * T);
+    add("o1/attn_bpk_tri", static_cast<uint64_t>(t.B_attn) * T);
+    add("o1/attn_apk", static_cast<uint64_t>(t.B_attn) * T);
+    add("o1/attn_bpk", static_cast<uint64_t>(t.B_attn) * T);
 
-    // 48..58: Multiplicities
-    add("o1/m_emb", {t.R_cap, D});
-    add("o1/m_lin_src_x", {t.S_cap});
-    add("o1/m_lin_wid", {t.R_cap});
-    add("o1/m_lin_slot", {t.N_lin});
-    add("o1/m_norm_grp", {t.G_norm});
-    add("o1/m_attn_peak", {t.B_attn, Th, T});
-    add("o1/m_bus_reads", {t.S_cap});
-    add("o1/m_u16", {T_U16_SIZE});
-    add("o1/m_u12", {T_U12_SIZE});
-    add("o1/m_u8", {256U});
-    add("o1/m_fn", {T_FN_TOTAL_SIZE});
+    // 48..55: Multiplicities (unified T_u16 only; jagged K_pad * V_tok greedy limbs appended to u16/u8 chunks!)
+    add("o1/m_emb", static_cast<uint64_t>(t.R_cap) * D);
+    add("o1/m_lin_src_x", t.S_cap);
+    add("o1/m_lin_wid", t.R_cap);
+    add("o1/m_lin_slot", t.N_lin);
+    add("o1/m_norm_grp", t.G_norm);
+    add("o1/m_attn_peak", static_cast<uint64_t>(t.B_attn) * Th * T);
+    add("o1/m_bus_reads", t.S_cap);
+    add("o1/m_u16", T_U16_SIZE);
 
-    ARCHZKP_CHECK(regs.size() == T1_NUM_DIRECT_TABLES);
+    ARCHZKP_CHECK(specs.size() == T1_NUM_DIRECT_TABLES);
 
-    // Packed range & LUT chunks (64-bit-safe multi-axis shapes for chunks >= 2^31)
+    // Packed range chunks (exact chunk_used packed contiguously, zero power-of-2 chunk slack!)
     for (size_t c = 0; c < plan.u16_plan.num_chunks(); ++c) {
-        add("o1/u16_c" + std::to_string(c), flat_chunk_shape(plan.u16_plan.chunk_lens[c]));
+        add("o1/u16_c" + std::to_string(c), plan.u16_plan.chunk_used[c],
+            log2_exact_u64(plan.u16_plan.chunk_lens[c]));
     }
     for (size_t c = 0; c < plan.u12_plan.num_chunks(); ++c) {
-        add("o1/u12_c" + std::to_string(c), flat_chunk_shape(plan.u12_plan.chunk_lens[c]));
+        add("o1/u12_c" + std::to_string(c), plan.u12_plan.chunk_used[c],
+            log2_exact_u64(plan.u12_plan.chunk_lens[c]));
     }
     for (size_t c = 0; c < plan.u8_plan.num_chunks(); ++c) {
-        add("o1/u8_c" + std::to_string(c), flat_chunk_shape(plan.u8_plan.chunk_lens[c]));
-    }
-    for (size_t c = 0; c < plan.fn_plan.num_chunks(); ++c) {
-        add("o1/fn_idx_c" + std::to_string(c), flat_chunk_shape(plan.fn_plan.chunk_lens[c]));
-    }
-    for (size_t c = 0; c < plan.fn_plan.num_chunks(); ++c) {
-        add("o1/fn_val_c" + std::to_string(c), flat_chunk_shape(plan.fn_plan.chunk_lens[c]));
+        add("o1/u8_c" + std::to_string(c), plan.u8_plan.chunk_used[c],
+            log2_exact_u64(plan.u8_plan.chunk_lens[c]));
     }
 
-    ARCHZKP_CHECK(regs.size() == plan.t1_total_tables);
-    return regs;
+    ARCHZKP_CHECK(specs.size() == plan.t1_total_tables);
+    return specs;
 }
 
 std::vector<TableRegistration> build_tree2_regs(const TierConfig& t, const SessionDims& sdims) {
@@ -1093,6 +1098,8 @@ std::vector<TableRegistration> build_tree2_regs(const TierConfig& t, const Sessi
     add("o2/wr_y_swiglu", {t.B_swiglu});
     add("o2/wr_o_attn", {t.B_attn});
 
+    add("o2/m_fn_push", {T_FN_TOTAL_SIZE});
+
     ARCHZKP_CHECK(regs.size() == NUM_TREE2_TABLES);
     return regs;
 }
@@ -1123,10 +1130,12 @@ OnlinePoolPlan OnlinePoolPlan::build(const TierConfig& tier,
     ARCHZKP_CHECK(is_pow2_u64(sdims.K_pad) && sdims.K_pad >= 1U);
 
     OnlinePoolPlan plan;
-    plan.u16_plan = FlatPackPlan::build(build_u16_slice_specs(tier, tok_dims, sdims));
+    const uint64_t kv_exact = static_cast<uint64_t>(sdims.K_pad) * tok_dims.V_tok;
+    plan.u16_plan = FlatPackPlan::build(build_u16_slice_specs(tier, sdims));
+    plan.u16_plan.append_jagged_tail(kv_exact, plan.dg_l0_chunk, plan.dg_l0_offset);
     plan.u12_plan = FlatPackPlan::build(build_u12_slice_specs(tier, sdims));
-    plan.u8_plan = FlatPackPlan::build(build_u8_slice_specs(tier, tok_dims, sdims));
-    plan.fn_plan = FlatPackPlan::build(build_fn_slice_specs(tier, sdims));
+    plan.u8_plan = FlatPackPlan::build(build_u8_slice_specs(tier, sdims));
+    plan.u8_plan.append_jagged_tail(kv_exact, plan.dg_l1_chunk, plan.dg_l1_offset);
 
     uint32_t cur = T1_NUM_DIRECT_TABLES;
     plan.t1_u16_base = cur;
@@ -1135,10 +1144,6 @@ OnlinePoolPlan OnlinePoolPlan::build(const TierConfig& tier,
     cur += static_cast<uint32_t>(plan.u12_plan.num_chunks());
     plan.t1_u8_base = cur;
     cur += static_cast<uint32_t>(plan.u8_plan.num_chunks());
-    plan.t1_fn_idx_base = cur;
-    cur += static_cast<uint32_t>(plan.fn_plan.num_chunks());
-    plan.t1_fn_val_base = cur;
-    cur += static_cast<uint32_t>(plan.fn_plan.num_chunks());
     plan.t1_total_tables = cur;
 
     const uint32_t l_D = log2_exact_u64(tier.D);
@@ -1158,7 +1163,7 @@ OnlinePoolPlan OnlinePoolPlan::build(const TierConfig& tier,
     const uint32_t l_Bswi = log2_exact_u64(tier.B_swiglu);
     const uint32_t l_Battn = log2_exact_u64(tier.B_attn);
 
-    // Canonical 24 ZeroChecks
+    // Canonical 24 ZeroChecks (ZC[12/13/15/16] slimmed by removing committed fn_idx columns)
     plan.zc_metas = {{
         {ZeroCheckMode::POINTWISE, l_Bemb + l_T,                 1U, 1U,  3U},  // 0: s1/wid_emb
         {ZeroCheckMode::SUM,       l_K,                          2U, 2U,  2U},  // 1: s1/logit_br_lhs
@@ -1172,11 +1177,11 @@ OnlinePoolPlan OnlinePoolPlan::build(const TierConfig& tier,
         {ZeroCheckMode::SUM,       l_Bnorm,                      2U, 2U,  2U},  // 9: s3/norm_sig_agg
         {ZeroCheckMode::POINTWISE, l_Gnorm + l_T,                2U, 2U, 20U},  // 10: s3/norm_grp2_pw
         {ZeroCheckMode::POINTWISE, l_Bnorm + l_T + l_D,          3U, 3U, 18U},  // 11: s3/norm_slot3_pw
-        {ZeroCheckMode::POINTWISE, l_Brope + l_T + l_D2,         3U, 3U, 30U},  // 12: s3/rope_half_pw
-        {ZeroCheckMode::POINTWISE, l_Bswi + l_T + l_D,           3U, 3U, 17U},  // 13: s3/swiglu_pw
+        {ZeroCheckMode::POINTWISE, l_Brope + l_T + l_D2,         3U, 3U, 28U},  // 12: s3/rope_half_pw
+        {ZeroCheckMode::POINTWISE, l_Bswi + l_T + l_D,           3U, 3U, 16U},  // 13: s3/swiglu_pw
         {ZeroCheckMode::POINTWISE, l_Battn + l_T + l_D,          3U, 3U, 18U},  // 14: s4/attn_feat3_pw
-        {ZeroCheckMode::POINTWISE, l_Battn + l_Th + l_T,         3U, 3U, 22U},  // 15: s4/attn_tri_pw
-        {ZeroCheckMode::POINTWISE, l_Battn + l_Th,               2U, 2U, 13U},  // 16: s4/attn_diag_pw
+        {ZeroCheckMode::POINTWISE, l_Battn + l_Th + l_T,         3U, 3U, 21U},  // 15: s4/attn_tri_pw
+        {ZeroCheckMode::POINTWISE, l_Battn + l_Th,               2U, 2U, 12U},  // 16: s4/attn_diag_pw
         {ZeroCheckMode::POINTWISE, l_Battn + l_T,                3U, 3U,  9U},  // 17: s4/attn_row_pw
         {ZeroCheckMode::SUM,       l_Battn + l_Th + l_T + l_D,   3U, 3U,  5U},  // 18: s4/attn_qk_tri
         {ZeroCheckMode::SUM,       l_Battn + l_Th + l_D,         3U, 2U,  2U},  // 19: s4/attn_qk_diag
@@ -1186,14 +1191,22 @@ OnlinePoolPlan OnlinePoolPlan::build(const TierConfig& tier,
         {ZeroCheckMode::POINTWISE, l_S,                          2U, 2U,  3U},  // 23: s5/bus_inact
     }};
 
-    // Canonical 13 LogUp-GKRs
-    auto chunk_logs = [](const FlatPackPlan& fp) {
-        std::vector<uint32_t> out;
-        out.reserve(fp.num_chunks());
-        for (uint64_t len : fp.chunk_lens) out.push_back(log2_exact_u64(len));
-        return out;
-    };
+    // Unified T_u16 query log2 sizes (MSB-paired anti-wrap folds (x, s*x) into 1 tree of depth l+1;
+    // jagged K_pad * V_tok dg_l0 / dg_l1 are already packed inside u16_plan / u8_plan with 0 extra GKR trees!):
+    std::vector<uint32_t> u16_unified_logs;
+    u16_unified_logs.reserve(plan.u16_plan.num_chunks() +
+                             plan.u12_plan.num_chunks() + plan.u8_plan.num_chunks());
+    for (uint64_t len : plan.u16_plan.chunk_lens) {
+        u16_unified_logs.push_back(log2_exact_u64(len));
+    }
+    for (uint64_t len : plan.u12_plan.chunk_lens) {
+        u16_unified_logs.push_back(log2_exact_u64(len) + 1U);  // MSB-paired (x, 16*x)
+    }
+    for (uint64_t len : plan.u8_plan.chunk_lens) {
+        u16_unified_logs.push_back(log2_exact_u64(len) + 1U);  // MSB-paired (x, 256*x)
+    }
 
+    // Canonical 10 LogUp-GKRs (LU[0..8] structural + LU[9] unified T_u16)
     plan.logup_metas = {{
         {{l_Bemb + l_T}, l_R + l_D},                                                       // 0: lu_emb
         {{l_I}, l_S},                                                                      // 1: lu_lin_u
@@ -1204,21 +1217,27 @@ OnlinePoolPlan OnlinePoolPlan::build(const TierConfig& tier,
         {{l_Battn + l_T}, l_Battn + l_Th + l_T},                                           // 6: lu_attn_peak
         {{l_Nlin, l_Bnorm, l_Brope, l_Bswi, l_Bswi, l_Battn, l_Battn, l_Battn}, l_S},      // 7: lu_bus_reads
         {{l_Bemb, l_Nlin, l_Bnorm, l_Brope, l_Bswi, l_Battn, 0U}, l_S},                    // 8: lu_bus_writes
-        {chunk_logs(plan.fn_plan), log2_exact_u64(T_FN_TOTAL_SIZE)},                       // 9: lu_fn
-        {chunk_logs(plan.u12_plan), log2_exact_u64(T_U12_SIZE)},                           // 10: lu_u12
-        {chunk_logs(plan.u8_plan), 8U},                                                    // 11: lu_u8
-        {chunk_logs(plan.u16_plan), log2_exact_u64(T_U16_SIZE)},                           // 12: lu_u16
+        {std::move(u16_unified_logs), log2_exact_u64(T_U16_SIZE)},                         // 9: lu_u16_unified
     }};
 
-    // Build deterministic JointMatrixLayouts for Trees 0, 2, 3 and determine exact Tree 1 row count
-    // so the PCS 4-tree Row-Merge mask-slot budget is computed dynamically and exactly (no hardcoded slack).
+    // II.4 LogUp* pushforward indexed lookup metadata over T_fn (2^19):
+    //   SwiGLU SiLU + MSB-paired RoPE (cos, sin) + Attn tri exp18 + Attn diag exp18
+    plan.lu_fn_meta = {
+        {l_Bswi + l_T + l_D, 1U + l_Brope + l_T + l_D2,
+         l_Battn + l_Th + l_T, l_Battn + l_Th},
+        log2_exact_u64(T_FN_TOTAL_SIZE),
+    };
+
+    // Build deterministic JointMatrixLayouts for Trees 0, 1 (Jagged), 2, 3
     plan.tree0_layout = build_static_master_layout(tier, replica_max_openings, regime);
 
-    const uint64_t b_tail_onl = static_cast<uint64_t>(regime.q_pcs);
-    const auto t1_regs = build_tree1_regs(tier, tok_dims, sdims, plan);
+    const uint64_t b_tail_onl = static_cast<uint64_t>(regime.per_opening_blinding_slots());
+    const auto t1_specs = build_tree1_jagged_specs(tier, tok_dims, sdims, plan);
     uint64_t t1_elems = 0ULL;
-    for (const auto& r : t1_regs) t1_elems += r.num_elems;
+    for (const auto& sp : t1_specs) t1_elems += sp.exact_elems;
     const uint64_t t1_k_data = choose_tree1_k_data(t1_elems);
+    plan.jagged_t1 = JaggedPackPlan::build(t1_specs, t1_k_data);
+    const auto t1_block_regs = build_jagged_row_block_registrations(plan.jagged_t1.m_rows_packed, t1_k_data);
 
     const auto t2_regs = build_tree2_regs(tier, sdims);
     uint64_t t2_elems = 0ULL;
@@ -1234,10 +1253,10 @@ OnlinePoolPlan OnlinePoolPlan::build(const TierConfig& tier,
         /*tree_id=*/3U, /*is_ext=*/true, t3_regs, choose_tree3_k_data(t3_elems), b_tail_onl,
         regime, /*attach_periodic_mask=*/false, 0ULL);
 
-    // Tree 1's m_rows / log2_m_rows depend solely on (t1_regs, t1_k_data), never on min_mask_slots.
     const auto t1_probe = JointMatrixLayout::build(
-        /*tree_id=*/1U, /*is_ext=*/false, t1_regs, t1_k_data, b_tail_onl,
+        /*tree_id=*/1U, /*is_ext=*/false, t1_block_regs, t1_k_data, b_tail_onl,
         regime, /*attach_periodic_mask=*/false, 0ULL);
+    ARCHZKP_CHECK(t1_probe.m_rows == plan.jagged_t1.m_rows_packed);
 
     auto row_merge_slots_for = [](const JointMatrixLayout& lay) noexcept -> uint64_t {
         return (lay.log2_m_rows > 0U) ? (2ULL * static_cast<uint64_t>(lay.log2_m_rows) + 1ULL) : 0ULL;
@@ -1249,18 +1268,23 @@ OnlinePoolPlan OnlinePoolPlan::build(const TierConfig& tier,
         row_merge_slots_for(plan.tree2_layout) +
         row_merge_slots_for(plan.tree3_layout);
 
-    // Exact deterministic mask-slot budget (2 bridge scalars + all ZCs + all LogUps + exact PCS Row-Merge)
+    // Exact deterministic mask-slot budget (2 bridge scalars + 24 ZCs + 10 LogUps + LogUp* + JaggedReduction + PCS Row-Merge)
     uint64_t mask_slots = 2ULL;  // s_logit_bridge, s_attn_diag
     for (const auto& zm : plan.zc_metas) mask_slots += zc_mask_slots(zm);
     for (const auto& lm : plan.logup_metas) mask_slots += logup_mask_slots(lm);
+    mask_slots += logup_mask_slots(plan.lu_fn_meta);
+    mask_slots += zc_mask_slots({ZeroCheckMode::SUM, plan.lu_fn_meta.table_log2_size, 2U, 2U, 1U});
+    mask_slots += JaggedReductionProof::required_mask_slots(plan.jagged_t1.log2_dense_domain);
     mask_slots += pcs_row_merge_slots;
     plan.required_mask_slots = mask_slots;
 
     plan.tree1_layout = JointMatrixLayout::build(
-        /*tree_id=*/1U, /*is_ext=*/false, t1_regs, t1_k_data, b_tail_onl,
+        /*tree_id=*/1U, /*is_ext=*/false, t1_block_regs, t1_k_data, b_tail_onl,
         regime, /*attach_periodic_mask=*/true, plan.required_mask_slots);
+    ARCHZKP_CHECK(plan.tree1_layout.m_rows == plan.jagged_t1.m_rows_packed);
     ARCHZKP_CHECK(plan.tree1_layout.log2_m_rows == t1_probe.log2_m_rows);
-    ARCHZKP_CHECK(plan.required_mask_slots <= plan.tree1_layout.max_usable_mask_slots(regime.q_pcs));
+    ARCHZKP_CHECK(plan.required_mask_slots <=
+                  plan.tree1_layout.max_usable_mask_slots(regime.per_opening_blinding_slots()));
 
     return plan;
 }
@@ -1278,6 +1302,8 @@ size_t OnlinePoolsProof::exact_wire_bytes(const TierConfig& tier,
     for (const auto& lm : plan.logup_metas) {
         bytes += LogUpGkrProof::exact_wire_bytes(lm.query_log2_sizes, lm.table_log2_size);
     }
+    bytes += LogUpStarProof::exact_wire_bytes(plan.lu_fn_meta.query_log2_sizes, plan.lu_fn_meta.table_log2_size);
+    bytes += JaggedReductionProof::exact_wire_bytes(plan.jagged_t1.log2_dense_domain);
     const std::array<JointMatrixLayout, 4> layouts = {
         plan.tree0_layout, plan.tree1_layout, plan.tree2_layout, plan.tree3_layout,
     };
@@ -1296,6 +1322,8 @@ void OnlinePoolsProof::serialize(BinaryWriter& w) const {
     write_ext_le(w, s_attn_diag_shown);
     for (const auto& zp : zc_proofs) zp.serialize(w);
     for (const auto& lp : logup_proofs) lp.serialize(w);
+    lu_fn_proof.serialize(w);
+    tree1_jagged_proof.serialize(w);
     pcs_proof.serialize(w);
 }
 
@@ -1325,6 +1353,10 @@ OnlinePoolsProof OnlinePoolsProof::deserialize(BinaryReader& r,
         const auto& lm = plan.logup_metas[i];
         prf.logup_proofs[i] = LogUpGkrProof::deserialize(r, lm.query_log2_sizes, lm.table_log2_size);
     }
+
+    prf.lu_fn_proof = LogUpStarProof::deserialize(
+        r, plan.lu_fn_meta.query_log2_sizes, plan.lu_fn_meta.table_log2_size);
+    prf.tree1_jagged_proof = JaggedReductionProof::deserialize(r, plan.jagged_t1.log2_dense_domain);
 
     const std::array<JointMatrixLayout, 4> layouts = {
         plan.tree0_layout, plan.tree1_layout, plan.tree2_layout, plan.tree3_layout,
@@ -1380,22 +1412,24 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
         out.r_tok_fp[t] = Fp::from_raw_unchecked(bus.r_tok[t]);
     }
 
-    // Allocate flat table storage for Tree 1 in parallel (largest tables first to overlap page faults)
-    std::vector<std::vector<Fp>> tables(plan.t1_total_tables);
+    // Allocate 1 contiguous dense Fp buffer for Jagged Tree 1 (m_rows_packed * k_data) with parallel zero-init!
+    const size_t t1_total_cells =
+        static_cast<size_t>(plan.jagged_t1.m_rows_packed) * static_cast<size_t>(plan.jagged_t1.k_data);
+    std::vector<Fp> dense_fp(t1_total_cells);
     {
-        std::vector<uint32_t> alloc_order(plan.t1_total_tables);
-        std::iota(alloc_order.begin(), alloc_order.end(), 0U);
-        std::sort(alloc_order.begin(), alloc_order.end(), [&](uint32_t a, uint32_t b) {
-            return plan.tree1_layout.tables[a].num_elems > plan.tree1_layout.tables[b].num_elems;
-        });
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(dynamic, 1) if (plan.t1_total_tables >= 4U)
+#pragma omp parallel for schedule(static) if (t1_total_cells >= 65536ULL)
 #endif
-        for (int64_t idx = 0; idx < static_cast<int64_t>(plan.t1_total_tables); ++idx) {
-            const uint32_t id = alloc_order[static_cast<size_t>(idx)];
-            tables[id].assign(static_cast<size_t>(plan.tree1_layout.tables[id].num_elems), Fp::zero());
+        for (int64_t i = 0; i < static_cast<int64_t>(t1_total_cells); ++i) {
+            dense_fp[static_cast<size_t>(i)] = Fp::zero();
         }
     }
+
+    auto tbl_span = [&](uint32_t tid) -> std::span<Fp> {
+        const auto& sl = plan.jagged_t1.slices[tid];
+        return std::span<Fp>(dense_fp.data() + static_cast<size_t>(sl.start_offset),
+                             static_cast<size_t>(sl.exact_elems));
+    };
 
     const bool use_cuda =
 #if defined(ARCHZKP_CUDA_ENABLED)
@@ -1407,26 +1441,18 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
 
     auto u16_ptr = [&](U16SliceId sid) -> Fp* {
         const auto& pl = plan.u16_plan.slice(sid);
-        return tables[plan.t1_u16_base + pl.chunk_idx].data() + pl.offset;
+        return tbl_span(plan.t1_u16_base + pl.chunk_idx).data() + pl.offset;
     };
     auto u12_ptr = [&](U12SliceId sid) -> Fp* {
         const auto& pl = plan.u12_plan.slice(sid);
-        return tables[plan.t1_u12_base + pl.chunk_idx].data() + pl.offset;
+        return tbl_span(plan.t1_u12_base + pl.chunk_idx).data() + pl.offset;
     };
     auto u8_ptr = [&](U8SliceId sid) -> Fp* {
         const auto& pl = plan.u8_plan.slice(sid);
-        return tables[plan.t1_u8_base + pl.chunk_idx].data() + pl.offset;
-    };
-    auto fn_idx_ptr = [&](FnSliceId sid) -> Fp* {
-        const auto& pl = plan.fn_plan.slice(sid);
-        return tables[plan.t1_fn_idx_base + pl.chunk_idx].data() + pl.offset;
-    };
-    auto fn_val_ptr = [&](FnSliceId sid) -> Fp* {
-        const auto& pl = plan.fn_plan.slice(sid);
-        return tables[plan.t1_fn_val_base + pl.chunk_idx].data() + pl.offset;
+        return tbl_span(plan.t1_u8_base + pl.chunk_idx).data() + pl.offset;
     };
 
-    auto copy_i32_to_fp = [&](const std::vector<int32_t>& src, std::vector<Fp>& dst) {
+    auto copy_i32_to_fp = [&](const std::vector<int32_t>& src, std::span<Fp> dst) {
         ARCHZKP_CHECK(src.size() == dst.size());
 #if defined(ARCHZKP_CUDA_ENABLED)
         if (use_cuda && src.size() >= (1ULL << 20) && cuda::cuda_convert_i32_to_fp(src, dst)) {
@@ -1440,7 +1466,7 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
             dst[static_cast<size_t>(i)] = Fp::from_signed(src[static_cast<size_t>(i)]);
         }
     };
-    auto copy_i64_to_fp = [&](const std::vector<int64_t>& src, std::vector<Fp>& dst) {
+    auto copy_i64_to_fp = [&](const std::vector<int64_t>& src, std::span<Fp> dst) {
         ARCHZKP_CHECK(src.size() == dst.size());
 #if defined(ARCHZKP_CUDA_ENABLED)
         if (use_cuda && src.size() >= (1ULL << 20) && cuda::cuda_convert_i64_to_fp(src, dst)) {
@@ -1454,7 +1480,7 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
             dst[static_cast<size_t>(i)] = Fp::from_signed(src[static_cast<size_t>(i)]);
         }
     };
-    auto copy_u32_to_fp = [&](const std::vector<uint32_t>& src, std::vector<Fp>& dst) {
+    auto copy_u32_to_fp = [&](const std::vector<uint32_t>& src, std::span<Fp> dst) {
         ARCHZKP_CHECK(src.size() == dst.size());
 #if defined(ARCHZKP_CUDA_ENABLED)
         if (use_cuda && src.size() >= (1ULL << 20) && cuda::cuda_convert_u32_to_fp(src, dst)) {
@@ -1468,7 +1494,7 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
             dst[static_cast<size_t>(i)] = Fp::from_raw_unchecked(src[static_cast<size_t>(i)]);
         }
     };
-    auto copy_u64_to_fp = [&](const std::vector<uint64_t>& src, std::vector<Fp>& dst) {
+    auto copy_u64_to_fp = [&](const std::vector<uint64_t>& src, std::span<Fp> dst) {
         ARCHZKP_CHECK(src.size() == dst.size());
 #if defined(ARCHZKP_CUDA_ENABLED)
         if (use_cuda && src.size() >= (1ULL << 20) && cuda::cuda_convert_u64_to_fp(src, dst)) {
@@ -1483,52 +1509,59 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
         }
     };
 
-    // --- Step 1: Global Bus, EmbedPool & Output-Only K_pad Greedy ---
-    copy_i32_to_fp(bus.X, tables[T1_X]);
-    copy_u32_to_fp(bus.wid_emb, tables[T1_WID_EMB]);
-    copy_i32_to_fp(bus.Y_emb, tables[T1_Y_EMB]);
+    // --- Step 1: Global Bus, EmbedPool & Output-Only K_pad * V_tok Jagged Greedy ---
+    copy_i32_to_fp(bus.X, tbl_span(T1_X));
+    copy_u32_to_fp(bus.wid_emb, tbl_span(T1_WID_EMB));
+    copy_i32_to_fp(bus.Y_emb, tbl_span(T1_Y_EMB));
 
-    out.z_logit_k_i32.assign(static_cast<size_t>(K_pad) * V_pad, 0);
-    Fp* dg_l0_p = u16_ptr(U16_GREEDY_DG_L0);
-    Fp* dg_l1_p = u8_ptr(U8_GREEDY_DG_L1);
+    const uint32_t V_tok = tok.V_tok;
+    out.z_logit_k_i32.assign(static_cast<size_t>(K_pad) * V_tok, 0);
+    auto z_logit_sp = tbl_span(T1_Z_LOGIT_K);
+    auto z_star_sp = tbl_span(T1_Z_STAR_K);
+    const size_t kv_exact_sz = static_cast<size_t>(K_pad) * V_tok;
+    auto dg_l0_sp = tbl_span(plan.t1_u16_base + plan.dg_l0_chunk)
+                        .subspan(static_cast<size_t>(plan.dg_l0_offset), kv_exact_sz);
+    auto dg_l1_sp = tbl_span(plan.t1_u8_base + plan.dg_l1_chunk)
+                        .subspan(static_cast<size_t>(plan.dg_l1_offset), kv_exact_sz);
     {
         for (uint32_t k = 0; k < R_len; ++k) {
             const uint32_t t_pos = P_len - 1U + k;
-            tables[T1_Z_STAR_K][k] = Fp::from_signed(bus.z_star[t_pos]);
+            z_star_sp[k] = Fp::from_signed(bus.z_star[t_pos]);
         }
-        const size_t rv_tot = static_cast<size_t>(R_len) * V_pad;
+        const size_t rv_tot = static_cast<size_t>(R_len) * V_tok;
         std::atomic<int> greedy_err{0};
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) if (rv_tot >= 16384ULL)
 #endif
         for (int64_t idx = 0; idx < static_cast<int64_t>(rv_tot); ++idx) {
             const size_t uidx = static_cast<size_t>(idx);
-            const uint32_t k = static_cast<uint32_t>(uidx / V_pad);
-            const uint32_t v = static_cast<uint32_t>(uidx - static_cast<size_t>(k) * V_pad);
+            const uint32_t k = static_cast<uint32_t>(uidx / V_tok);
+            const uint32_t v = static_cast<uint32_t>(uidx - static_cast<size_t>(k) * V_tok);
             const size_t src_pos = static_cast<size_t>(P_len - 1U + k) * V_pad + v;
             const int32_t zv = bus.Z_logit[src_pos];
             out.z_logit_k_i32[uidx] = zv;
-            tables[T1_Z_LOGIT_K][uidx] = Fp::from_signed(zv);
+            z_logit_sp[uidx] = Fp::from_signed(zv);
             const int64_t dg = bus.delta_greedy[src_pos];
             if (dg < 0LL || dg >= (1LL << 24)) {
                 greedy_err.store(1, std::memory_order_relaxed);
             } else {
                 const uint64_t udg = static_cast<uint64_t>(dg);
-                dg_l0_p[uidx] = Fp::from_raw_unchecked(udg & 0xFFFFULL);
-                dg_l1_p[uidx] = Fp::from_raw_unchecked((udg >> 16) & 0xFFULL);
+                dg_l0_sp[uidx] = Fp::from_raw_unchecked(udg & 0xFFFFULL);
+                dg_l1_sp[uidx] = Fp::from_raw_unchecked((udg >> 16) & 0xFFULL);
             }
         }
         ARCHZKP_CHECK(greedy_err.load(std::memory_order_relaxed) == 0);
     }
 
     // --- Step 2: LinearPool ---
-    copy_i32_to_fp(bus.Res_lin, tables[T1_RES_LIN]);
+    copy_i32_to_fp(bus.Res_lin, tbl_span(T1_RES_LIN));
     {
         const size_t n = bus.Acc_lin.size();
+        auto acc_lin_sp = tbl_span(T1_ACC_LIN);
         Fp* q_ylo = u16_ptr(U16_LIN_Q_YLO);
         Fp* q_yhi = u8_ptr(U8_LIN_Q_YHI);
         Fp* q_r = u12_ptr(U12_LIN_Q_R);
-        Fp* q_s = tables[T1_LIN_Q_S].data();
+        Fp* q_s = tbl_span(T1_LIN_Q_S).data();
         Fp* q_d0 = u16_ptr(U16_LIN_Q_D0);
         Fp* q_d1 = u16_ptr(U16_LIN_Q_D1);
         Fp* q_d2 = u16_ptr(U16_LIN_Q_D2);
@@ -1536,14 +1569,14 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
 #if defined(ARCHZKP_CUDA_ENABLED)
         if (use_cuda && n >= 65536ULL) {
             did_gpu_srs = cuda::cuda_lin_srs12_and_fp_witness(
-                bus.Acc_lin, tables[T1_ACC_LIN],
+                bus.Acc_lin, acc_lin_sp,
                 std::span<Fp>(q_ylo, n), std::span<Fp>(q_yhi, n), std::span<Fp>(q_r, n),
                 std::span<Fp>(q_s, n), std::span<Fp>(q_d0, n), std::span<Fp>(q_d1, n),
                 std::span<Fp>(q_d2, n));
         }
 #endif
         if (!did_gpu_srs) {
-            Fp* acc_fp = tables[T1_ACC_LIN].data();
+            Fp* acc_fp = acc_lin_sp.data();
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) if (n >= 16384)
 #endif
@@ -1558,7 +1591,7 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
 
         Fp* y_lo = u16_ptr(U16_LIN_Y_LO);
         Fp* y_hi = u8_ptr(U8_LIN_Y_HI);
-        Fp* y_s = tables[T1_LIN_Y_S].data();
+        Fp* y_s = tbl_span(T1_LIN_Y_S).data();
         Fp* y_d0 = u16_ptr(U16_LIN_Y_D0);
         Fp* y_d1 = u16_ptr(U16_LIN_Y_D1);
         bool did_gpu_clp = false;
@@ -1582,13 +1615,13 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
     }
 
     // --- Step 3A: RMSNorm ---
-    copy_i32_to_fp(bus.U_norm, tables[T1_U_NORM]);
-    copy_i32_to_fp(bus.U_eff, tables[T1_U_EFF]);
-    copy_u64_to_fp(bus.sigma_part, tables[T1_SIGMA_PART]);
-    copy_u64_to_fp(bus.r_slot, tables[T1_R_SLOT]);
-    copy_u64_to_fp(bus.Sigma_grp, tables[T1_SIGMA_GRP]);
-    copy_u64_to_fp(bus.b_odd, tables[T1_B_ODD]);
-    copy_u64_to_fp(bus.r_inv, tables[T1_NORM_R_INV]);
+    copy_i32_to_fp(bus.U_norm, tbl_span(T1_U_NORM));
+    copy_i32_to_fp(bus.U_eff, tbl_span(T1_U_EFF));
+    copy_u64_to_fp(bus.sigma_part, tbl_span(T1_SIGMA_PART));
+    copy_u64_to_fp(bus.r_slot, tbl_span(T1_R_SLOT));
+    copy_u64_to_fp(bus.Sigma_grp, tbl_span(T1_SIGMA_GRP));
+    copy_u64_to_fp(bus.b_odd, tbl_span(T1_B_ODD));
+    copy_u64_to_fp(bus.r_inv, tbl_span(T1_NORM_R_INV));
     {
         const size_t g2 = static_cast<size_t>(tier.G_norm) * T;
         Fp* sg0 = u16_ptr(U16_NORM_SG_L0);
@@ -1654,7 +1687,7 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
         Fp* nm_ylo = u16_ptr(U16_NORM_NM_YLO);
         Fp* nm_yhi = u8_ptr(U8_NORM_NM_YHI);
         Fp* nm_r = u12_ptr(U12_NORM_NM_R);
-        Fp* nm_s = tables[T1_NORM_NM_S].data();
+        Fp* nm_s = tbl_span(T1_NORM_NM_S).data();
         Fp* nm_d0 = u16_ptr(U16_NORM_NM_D0);
         Fp* nm_d1 = u16_ptr(U16_NORM_NM_D1);
         Fp* nm_d2 = u16_ptr(U16_NORM_NM_D2);
@@ -1662,7 +1695,7 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
         Fp* yn_ylo = u16_ptr(U16_NORM_YN_YLO);
         Fp* yn_yhi = u8_ptr(U8_NORM_YN_YHI);
         Fp* yn_r = u12_ptr(U12_NORM_YN_R);
-        Fp* yn_s = tables[T1_NORM_YN_S].data();
+        Fp* yn_s = tbl_span(T1_NORM_YN_S).data();
         Fp* yn_d0 = u16_ptr(U16_NORM_YN_D0);
         Fp* yn_d1 = u16_ptr(U16_NORM_YN_D1);
 
@@ -1709,8 +1742,8 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
         }
     }
 
-    // --- Step 3B: RoPE (LSB-Parity Optimization #11) ---
-    copy_i32_to_fp(bus.U_rope, tables[T1_U_ROPE]);
+    // --- Step 3B: RoPE (LSB-Parity Optimization #11; zero committed cos/sin fn_idx/fn_val!) ---
+    copy_i32_to_fp(bus.U_rope, tbl_span(T1_U_ROPE));
     {
         Fp* yr_lo = u16_ptr(U16_ROPE_Y_LO);
         Fp* yr_hi = u8_ptr(U8_ROPE_Y_HI);
@@ -1738,23 +1771,19 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
         Fp* phi_p = u16_ptr(U16_ROPE_PHI);
         Fp* lo_p = u16_ptr(U16_ROPE_LOROT);
         Fp* cr_lo = u16_ptr(U16_ROPE_CR_LO);
-        Fp* cr_hi = tables[T1_ROPE_CR_HI].data();
+        Fp* cr_hi = tbl_span(T1_ROPE_CR_HI).data();
         Fp* sr_lo = u16_ptr(U16_ROPE_SR_LO);
-        Fp* sr_hi = tables[T1_ROPE_SR_HI].data();
+        Fp* sr_hi = tbl_span(T1_ROPE_SR_HI).data();
         Fp* r_crot = u12_ptr(U12_ROPE_R_CROT);
         Fp* r_srot = u12_ptr(U12_ROPE_R_SROT);
-        Fp* ye_s = tables[T1_ROPE_YE_S].data();
+        Fp* ye_s = tbl_span(T1_ROPE_YE_S).data();
         Fp* ye_d0 = u16_ptr(U16_ROPE_YE_D0);
         Fp* ye_d1 = u16_ptr(U16_ROPE_YE_D1);
         Fp* r_ye = u12_ptr(U12_ROPE_R_YE);
-        Fp* yo_s = tables[T1_ROPE_YO_S].data();
+        Fp* yo_s = tbl_span(T1_ROPE_YO_S).data();
         Fp* yo_d0 = u16_ptr(U16_ROPE_YO_D0);
         Fp* yo_d1 = u16_ptr(U16_ROPE_YO_D1);
         Fp* r_yo = u12_ptr(U12_ROPE_R_YO);
-        Fp* cos_idx = fn_idx_ptr(FN_ROPE_COS);
-        Fp* cos_val = fn_val_ptr(FN_ROPE_COS);
-        Fp* sin_idx = fn_idx_ptr(FN_ROPE_SIN);
-        Fp* sin_val = fn_val_ptr(FN_ROPE_SIN);
 
         const size_t rh = static_cast<size_t>(tier.B_rope) * T * Dh;
         bool did_gpu_rh = false;
@@ -1766,7 +1795,7 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
                 {r_crot, rh}, {r_srot, rh},
                 {ye_s, rh}, {ye_d0, rh}, {ye_d1, rh}, {r_ye, rh},
                 {yo_s, rh}, {yo_d0, rh}, {yo_d1, rh}, {r_yo, rh},
-                {cos_idx, rh}, {cos_val, rh}, {sin_idx, rh}, {sin_val, rh},
+                {}, {}, {}, {},
             };
             did_gpu_rh = cuda::cuda_rope_half_witness(
                 tier.B_rope, T, D, bus.U_rope, model.rope_amp, bus.q_rot, bus.phi_rot, bus.lo_rot,
@@ -1794,11 +1823,6 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
                         qrot_hi[ih] = Fp::from_raw_unchecked((qr >> 16) & 0xFFULL);
                         phi_p[ih] = Fp::from_raw_unchecked(pr);
                         lo_p[ih] = Fp::from_raw_unchecked(lr);
-
-                        cos_idx[ih] = Fp::from_raw_unchecked(T_FN_COS_OFFSET + pr);
-                        cos_val[ih] = Fp::from_signed(bus.c_raw[ih]);
-                        sin_idx[ih] = Fp::from_raw_unchecked(T_FN_SIN_OFFSET + pr);
-                        sin_val[ih] = Fp::from_signed(bus.s_raw[ih]);
 
                         const int64_t acc_c = static_cast<int64_t>(bus.c_raw[ih]) * amp + Q12_HALF;
                         const int64_t cr = acc_c >> Q12_SHIFT;
@@ -1838,21 +1862,21 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
         }
     }
 
-    // --- Step 3C: SwiGLU ---
+    // --- Step 3C: SwiGLU (zero committed fn_idx/fn_val!) ---
     {
         const size_t n = bus.U_gate.size();
+        auto ug_sp = tbl_span(T1_U_GATE);
+        auto vu_sp = tbl_span(T1_V_UP);
         Fp* x_lo = u16_ptr(U16_SWI_X_LO);
-        Fp* x_hi = tables[T1_SWI_X_HI].data();
-        Fp* s_neg = tables[T1_SWI_S_NEG].data();
-        Fp* s_pos = tables[T1_SWI_S_POS].data();
+        Fp* x_hi = tbl_span(T1_SWI_X_HI).data();
+        Fp* s_neg = tbl_span(T1_SWI_S_NEG).data();
+        Fp* s_pos = tbl_span(T1_SWI_S_POS).data();
         Fp* sd0 = u16_ptr(U16_SWI_SD0);
         Fp* sd1 = u16_ptr(U16_SWI_SD1);
-        Fp* f_idx = fn_idx_ptr(FN_SWI_SILU);
-        Fp* f_val = fn_val_ptr(FN_SWI_SILU);
         Fp* y_lo = u16_ptr(U16_SWI_YLO);
         Fp* y_hi = u8_ptr(U8_SWI_YHI);
         Fp* r_p = u12_ptr(U12_SWI_R);
-        Fp* y_s = tables[T1_SWI_Y_S].data();
+        Fp* y_s = tbl_span(T1_SWI_Y_S).data();
         Fp* d0 = u16_ptr(U16_SWI_D0);
         Fp* d1 = u16_ptr(U16_SWI_D1);
         Fp* d2 = u8_ptr(U8_SWI_D2);
@@ -1861,9 +1885,9 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
 #if defined(ARCHZKP_CUDA_ENABLED)
         if (use_cuda && n >= 65536ULL) {
             const cuda::SwigluOutSpans sout{
-                tables[T1_U_GATE], tables[T1_V_UP],
+                ug_sp, vu_sp,
                 {x_lo, n}, {x_hi, n}, {s_neg, n}, {s_pos, n}, {sd0, n}, {sd1, n},
-                {f_idx, n}, {f_val, n},
+                {}, {},
                 {y_lo, n}, {y_hi, n}, {r_p, n}, {y_s, n}, {d0, n}, {d1, n}, {d2, n},
             };
             did_gpu_swi = cuda::cuda_swiglu_witness(
@@ -1873,8 +1897,8 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
         }
 #endif
         if (!did_gpu_swi) {
-            Fp* ug_fp = tables[T1_U_GATE].data();
-            Fp* vu_fp = tables[T1_V_UP].data();
+            Fp* ug_fp = ug_sp.data();
+            Fp* vu_fp = vu_sp.data();
             std::atomic<int> swi_err{0};
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) if (n >= 16384)
@@ -1906,8 +1930,6 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
                 s_pos[ui] = Fp::from_raw_unchecked(sp);
                 sd0[ui] = Fp::from_raw_unchecked(ds & 0xFFFFULL);
                 sd1[ui] = Fp::from_raw_unchecked((ds >> 16) & 0xFFFFULL);
-                f_idx[ui] = Fp::from_raw_unchecked(xi);
-                f_val[ui] = Fp::from_signed(luts.t_fn_out[T_FN_SILU_OFFSET + xi]);
 
                 const int64_t prod = static_cast<int64_t>(bus.S_silu[ui]) * static_cast<int64_t>(vu);
                 Fp d2_fp;
@@ -1919,19 +1941,32 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
         }
     }
 
-    // --- Step 4: Folded Lower-Triangular (T^2/2) + Diagonal (T/2) AttentionPool ---
-    copy_i32_to_fp(bus.Q_attn, tables[T1_Q_ATTN]);
-    copy_i32_to_fp(bus.K_attn, tables[T1_K_ATTN]);
-    copy_i32_to_fp(bus.V_attn, tables[T1_V_ATTN]);
-    copy_i64_to_fp(bus.Acc_attn, tables[T1_ACC_ATTN]);
-    copy_i64_to_fp(bus.m_max, tables[T1_ATTN_MMAX]);
-    copy_u32_to_fp(bus.j_peak, tables[T1_ATTN_JPEAK]);
-    copy_i64_to_fp(bus.Z_attn, tables[T1_ATTN_Z]);
+    // --- Step 4: Folded Lower-Triangular (T^2/2) + Diagonal (T/2) AttentionPool (zero committed exp fn_idx/fn_val!) ---
+    copy_i32_to_fp(bus.Q_attn, tbl_span(T1_Q_ATTN));
+    copy_i32_to_fp(bus.K_attn, tbl_span(T1_K_ATTN));
+    copy_i32_to_fp(bus.V_attn, tbl_span(T1_V_ATTN));
+    copy_i64_to_fp(bus.Acc_attn, tbl_span(T1_ACC_ATTN));
+    copy_i64_to_fp(bus.m_max, tbl_span(T1_ATTN_MMAX));
+    copy_u32_to_fp(bus.j_peak, tbl_span(T1_ATTN_JPEAK));
+    copy_i64_to_fp(bus.Z_attn, tbl_span(T1_ATTN_Z));
     {
+        auto mwin_sp = tbl_span(T1_ATTN_MWIN);
+        auto sqk_sp = tbl_span(T1_ATTN_SQK);
+        auto udiff_sp = tbl_span(T1_ATTN_UDIFF);
+        auto bbig_sp = tbl_span(T1_ATTN_BBIG);
+        auto etri_sp = tbl_span(T1_ATTN_E_TRI);
+        auto sqkd_sp = tbl_span(T1_ATTN_SQK_DIAG);
+        auto bbigd_sp = tbl_span(T1_ATTN_BBIG_DIAG);
+        auto ediag_sp = tbl_span(T1_ATTN_E_DIAG);
+        auto bpktri_sp = tbl_span(T1_ATTN_BPK_TRI);
+        auto apk_sp = tbl_span(T1_ATTN_APK);
+        auto bpk_sp = tbl_span(T1_ATTN_BPK);
+        auto mpeak_sp = tbl_span(T1_M_ATTN_PEAK);
+
         Fp* qh_ylo = u16_ptr(U16_ATTN_QH_YLO);
         Fp* qh_yhi = u8_ptr(U8_ATTN_QH_YHI);
         Fp* qh_r = u12_ptr(U12_ATTN_QH_R);
-        Fp* qh_s = tables[T1_ATTN_QH_S].data();
+        Fp* qh_s = tbl_span(T1_ATTN_QH_S).data();
         Fp* qh_d0 = u16_ptr(U16_ATTN_QH_D0);
         Fp* qh_d1 = u16_ptr(U16_ATTN_QH_D1);
         Fp* oa_ylo = u16_ptr(U16_ATTN_OA_YLO);
@@ -1955,8 +1990,6 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
         Fp* db0 = u16_ptr(U16_ATTN_DBIG_L0);
         Fp* db1 = u16_ptr(U16_ATTN_DBIG_L1);
         Fp* db2 = u16_ptr(U16_ATTN_DBIG_L2);
-        Fp* exp_idx = fn_idx_ptr(FN_ATTN_EXP_TRI);
-        Fp* exp_val = fn_val_ptr(FN_ATTN_EXP_TRI);
 
         Fp* sqkd0 = u16_ptr(U16_ATTN_SQKD_L0);
         Fp* sqkd1 = u16_ptr(U16_ATTN_SQKD_L1);
@@ -1966,8 +1999,6 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
         Fp* dbd0 = u16_ptr(U16_ATTN_DBIGD_L0);
         Fp* dbd1 = u16_ptr(U16_ATTN_DBIGD_L1);
         Fp* dbd2 = u16_ptr(U16_ATTN_DBIGD_L2);
-        Fp* expd_idx = fn_idx_ptr(FN_ATTN_EXP_DIAG);
-        Fp* expd_val = fn_val_ptr(FN_ATTN_EXP_DIAG);
 
         Fp* dpk0 = u16_ptr(U16_ATTN_DPK_L0);
         Fp* dpk1 = u8_ptr(U8_ATTN_DPK_L1);
@@ -1997,20 +2028,19 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
                 bus.S_qk, bus.u_diff, bus.r_qk, bus.d_big,
             };
             const cuda::AttnTriOutSpans tout{
-                tables[T1_ATTN_MWIN], tables[T1_ATTN_SQK], tables[T1_ATTN_UDIFF],
-                tables[T1_ATTN_BBIG], tables[T1_ATTN_E_TRI],
+                mwin_sp, sqk_sp, udiff_sp, bbig_sp, etri_sp,
                 {din0, atri}, {din1, atri}, {dout0, atri}, {dout1, atri},
                 {sqk0, atri}, {sqk1, atri}, {sqk2, atri}, {rqk_p, atri},
-                {uidx_p, atri}, {exp_idx, atri}, {exp_val, atri},
+                {uidx_p, atri}, {}, {},
                 {db0, atri}, {db1, atri}, {db2, atri},
             };
             did_gpu_atri = cuda::cuda_attn_tri_fold_witness(tier.B_attn, T, tin, tout);
         }
         if (use_cuda && adiag >= 32768ULL) {
             const cuda::AttnDiagOutSpans dout{
-                tables[T1_ATTN_SQK_DIAG], tables[T1_ATTN_BBIG_DIAG], tables[T1_ATTN_E_DIAG],
+                sqkd_sp, bbigd_sp, ediag_sp,
                 {sqkd0, adiag}, {sqkd1, adiag}, {sqkd2, adiag}, {rqkd_p, adiag},
-                {uidxd_p, adiag}, {expd_idx, adiag}, {expd_val, adiag},
+                {uidxd_p, adiag}, {}, {},
                 {dbd0, adiag}, {dbd1, adiag}, {dbd2, adiag},
             };
             did_gpu_adiag = cuda::cuda_attn_diag_witness(
@@ -2019,8 +2049,8 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
         if (use_cuda && arow >= 32768ULL) {
             did_gpu_apk = cuda::cuda_attn_peak_route_witness(
                 tier.B_attn, T, bus.j_peak,
-                tables[T1_ATTN_BPK_TRI], tables[T1_ATTN_APK], tables[T1_ATTN_BPK],
-                {dpk0, arow}, {dpk1, arow}, tables[T1_M_ATTN_PEAK]);
+                bpktri_sp, apk_sp, bpk_sp,
+                {dpk0, arow}, {dpk1, arow}, mpeak_sp);
         }
 #endif
         (void)a3;
@@ -2082,11 +2112,11 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
                             const size_t src_ij = (static_cast<size_t>(h) * T + t_orig) * T + j_orig;
                             const size_t dst_ab = (static_cast<size_t>(h) * Th + a) * T + b;
 
-                            tables[T1_ATTN_MWIN][dst_ab] = Fp::from_raw_unchecked(bus.M_win[src_ij]);
-                            tables[T1_ATTN_SQK][dst_ab] = Fp::from_signed(bus.S_qk[src_ij]);
-                            tables[T1_ATTN_UDIFF][dst_ab] = Fp::from_signed(bus.u_diff[src_ij]);
-                            tables[T1_ATTN_BBIG][dst_ab] = Fp::from_raw_unchecked(bus.b_big[src_ij]);
-                            tables[T1_ATTN_E_TRI][dst_ab] = Fp::from_raw_unchecked(bus.E_attn[src_ij]);
+                            mwin_sp[dst_ab] = Fp::from_raw_unchecked(bus.M_win[src_ij]);
+                            sqk_sp[dst_ab] = Fp::from_signed(bus.S_qk[src_ij]);
+                            udiff_sp[dst_ab] = Fp::from_signed(bus.u_diff[src_ij]);
+                            bbig_sp[dst_ab] = Fp::from_raw_unchecked(bus.b_big[src_ij]);
+                            etri_sp[dst_ab] = Fp::from_raw_unchecked(bus.E_attn[src_ij]);
 
                             const uint32_t di = bus.d_in[src_ij];
                             const uint32_t do_ = bus.d_out[src_ij];
@@ -2109,11 +2139,7 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
                                 attn_err.store(6, std::memory_order_relaxed);
                             }
                             rqk_p[dst_ab] = Fp::from_raw_unchecked(static_cast<uint64_t>(bus.r_qk[src_ij]));
-
-                            const uint32_t ui = bus.u_idx[src_ij];
-                            uidx_p[dst_ab] = Fp::from_raw_unchecked(ui);
-                            exp_idx[dst_ab] = Fp::from_raw_unchecked(T_FN_EXP18_OFFSET + ui);
-                            exp_val[dst_ab] = Fp::from_raw_unchecked(bus.raw_exp[src_ij]);
+                            uidx_p[dst_ab] = Fp::from_raw_unchecked(bus.u_idx[src_ij]);
 
                             if (bus.d_big[src_ij] < 0LL || static_cast<uint64_t>(bus.d_big[src_ij]) >= (1ULL << 48)) {
                                 attn_err.store(7, std::memory_order_relaxed);
@@ -2133,9 +2159,9 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
                         const size_t src_ij = (static_cast<size_t>(h) * T + t_orig) * T + t_orig;
                         const size_t dst_d = static_cast<size_t>(h) * Th + a;
 
-                        tables[T1_ATTN_SQK_DIAG][dst_d] = Fp::from_signed(bus.S_qk[src_ij]);
-                        tables[T1_ATTN_BBIG_DIAG][dst_d] = Fp::from_raw_unchecked(bus.b_big[src_ij]);
-                        tables[T1_ATTN_E_DIAG][dst_d] = Fp::from_raw_unchecked(bus.E_attn[src_ij]);
+                        sqkd_sp[dst_d] = Fp::from_signed(bus.S_qk[src_ij]);
+                        bbigd_sp[dst_d] = Fp::from_raw_unchecked(bus.b_big[src_ij]);
+                        ediag_sp[dst_d] = Fp::from_raw_unchecked(bus.E_attn[src_ij]);
 
                         const int64_t sqk_sh_i = bus.S_qk[src_ij] + static_cast<int64_t>(kShift47);
                         if (sqk_sh_i < 0LL || static_cast<uint64_t>(sqk_sh_i) >= (1ULL << 48)) {
@@ -2147,10 +2173,7 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
                         sqkd2[dst_d] = Fp::from_raw_unchecked((sqk_sh >> 32) & 0xFFFFULL);
 
                         rqkd_p[dst_d] = Fp::from_raw_unchecked(static_cast<uint64_t>(bus.r_qk[src_ij]));
-                        const uint32_t ui = bus.u_idx[src_ij];
-                        uidxd_p[dst_d] = Fp::from_raw_unchecked(ui);
-                        expd_idx[dst_d] = Fp::from_raw_unchecked(T_FN_EXP18_OFFSET + ui);
-                        expd_val[dst_d] = Fp::from_raw_unchecked(bus.raw_exp[src_ij]);
+                        uidxd_p[dst_d] = Fp::from_raw_unchecked(bus.u_idx[src_ij]);
 
                         const uint64_t dbg = static_cast<uint64_t>(bus.d_big[src_ij]);
                         dbd0[dst_d] = Fp::from_raw_unchecked(dbg & 0xFFFFULL);
@@ -2166,7 +2189,7 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
                         const uint32_t jp = bus.j_peak[ht];
                         const uint32_t b_t_hi = (t >= Th) ? 1U : 0U;
                         const uint32_t b_tri = (b_t_hi == 1U && jp == t) ? 0U : 1U;
-                        tables[T1_ATTN_BPK_TRI][ht] = Fp::from_raw_unchecked(b_tri);
+                        bpktri_sp[ht] = Fp::from_raw_unchecked(b_tri);
                         if (b_tri == 1U) {
                             const uint32_t apk = (b_t_hi == 0U) ? t : (T - 1U - t);
                             const uint32_t bpk = (b_t_hi == 0U) ? jp : (T - 1U - jp);
@@ -2175,15 +2198,15 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
                                 continue;
                             }
                             const uint32_t dpk = t - jp - b_t_hi;
-                            tables[T1_ATTN_APK][ht] = Fp::from_raw_unchecked(apk);
-                            tables[T1_ATTN_BPK][ht] = Fp::from_raw_unchecked(bpk);
+                            apk_sp[ht] = Fp::from_raw_unchecked(apk);
+                            bpk_sp[ht] = Fp::from_raw_unchecked(bpk);
                             dpk0[ht] = Fp::from_raw_unchecked(dpk & 0xFFFFU);
                             dpk1[ht] = Fp::from_raw_unchecked((dpk >> 16) & 0xFFU);
                             const size_t dst_ab = (static_cast<size_t>(h) * Th + apk) * T + bpk;
-                            tables[T1_M_ATTN_PEAK][dst_ab] += Fp::one();
+                            mpeak_sp[dst_ab] += Fp::one();
                         } else {
-                            tables[T1_ATTN_APK][ht] = Fp::zero();
-                            tables[T1_ATTN_BPK][ht] = Fp::zero();
+                            apk_sp[ht] = Fp::zero();
+                            bpk_sp[ht] = Fp::zero();
                             dpk0[ht] = Fp::zero();
                             dpk1[ht] = Fp::zero();
                         }
@@ -2195,62 +2218,810 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
     }
 
     // --- Pre-Challenge Multiplicity Columns ---
-    for (uint32_t u = 0; u < tier.B_emb_max; ++u) {
-        for (uint32_t t = 0; t < T; ++t) {
-            const uint32_t we = bus.wid_emb[static_cast<size_t>(u) * T + t];
-            const uint32_t rt = bus.r_tok[t];
-            tables[T1_M_EMB][static_cast<size_t>(we) * D + rt] += Fp::one();
+    {
+        auto m_emb = tbl_span(T1_M_EMB);
+        for (uint32_t u = 0; u < tier.B_emb_max; ++u) {
+            for (uint32_t t = 0; t < T; ++t) {
+                const uint32_t we = bus.wid_emb[static_cast<size_t>(u) * T + t];
+                const uint32_t rt = bus.r_tok[t];
+                m_emb[static_cast<size_t>(we) * D + rt] += Fp::one();
+            }
         }
-    }
-    for (uint32_t i = 0; i < tier.I_mm; ++i) {
-        tables[T1_M_LIN_SRC_X][model.src_X[i]] += Fp::one();
-        tables[T1_M_LIN_WID][model.wid[i]] += Fp::one();
-        tables[T1_M_LIN_SLOT][model.acc_slot[i]] += Fp::one();
-    }
-    for (uint32_t u = 0; u < tier.B_norm; ++u) {
-        tables[T1_M_NORM_GRP][model.grp_id[u]] += Fp::one();
-    }
-    for (uint32_t u = 0; u < tier.N_lin; ++u) tables[T1_M_BUS_READS][model.src_res[u]] += Fp::one();
-    for (uint32_t u = 0; u < tier.B_norm; ++u) tables[T1_M_BUS_READS][model.src_norm[u]] += Fp::one();
-    for (uint32_t u = 0; u < tier.B_rope; ++u) tables[T1_M_BUS_READS][model.src_rope[u]] += Fp::one();
-    for (uint32_t u = 0; u < tier.B_swiglu; ++u) {
-        tables[T1_M_BUS_READS][model.src_gate[u]] += Fp::one();
-        tables[T1_M_BUS_READS][model.src_up[u]] += Fp::one();
-    }
-    for (uint32_t h = 0; h < tier.B_attn; ++h) {
-        tables[T1_M_BUS_READS][model.src_Q[h]] += Fp::one();
-        tables[T1_M_BUS_READS][model.src_K[h]] += Fp::one();
-        tables[T1_M_BUS_READS][model.src_V[h]] += Fp::one();
+        auto m_srcx = tbl_span(T1_M_LIN_SRC_X);
+        auto m_wid = tbl_span(T1_M_LIN_WID);
+        auto m_slot = tbl_span(T1_M_LIN_SLOT);
+        for (uint32_t i = 0; i < tier.I_mm; ++i) {
+            m_srcx[model.src_X[i]] += Fp::one();
+            m_wid[model.wid[i]] += Fp::one();
+            m_slot[model.acc_slot[i]] += Fp::one();
+        }
+        auto m_ngrp = tbl_span(T1_M_NORM_GRP);
+        for (uint32_t u = 0; u < tier.B_norm; ++u) {
+            m_ngrp[model.grp_id[u]] += Fp::one();
+        }
+        auto m_bread = tbl_span(T1_M_BUS_READS);
+        for (uint32_t u = 0; u < tier.N_lin; ++u) m_bread[model.src_res[u]] += Fp::one();
+        for (uint32_t u = 0; u < tier.B_norm; ++u) m_bread[model.src_norm[u]] += Fp::one();
+        for (uint32_t u = 0; u < tier.B_rope; ++u) m_bread[model.src_rope[u]] += Fp::one();
+        for (uint32_t u = 0; u < tier.B_swiglu; ++u) {
+            m_bread[model.src_gate[u]] += Fp::one();
+            m_bread[model.src_up[u]] += Fp::one();
+        }
+        for (uint32_t h = 0; h < tier.B_attn; ++h) {
+            m_bread[model.src_Q[h]] += Fp::one();
+            m_bread[model.src_K[h]] += Fp::one();
+            m_bread[model.src_V[h]] += Fp::one();
+        }
     }
 
-    // Batched range/LUT histograms across all packed chunks (including zero-padded tails!)
-    auto build_hist = [&](uint32_t chunk_base, size_t n_chunks, uint32_t n_bins, uint32_t mult_tid) {
-        std::vector<uint64_t> counts(n_bins, 0ULL);
-        for (size_t c = 0; c < n_chunks; ++c) {
-            accumulate_hist_fp(tables[chunk_base + static_cast<uint32_t>(c)], n_bins, counts, prefer_cuda);
-        }
-        for (uint32_t b = 0; b < n_bins; ++b) {
-            tables[mult_tid][b] = Fp(counts[b]);
-        }
-    };
-    build_hist(plan.t1_u16_base, plan.u16_plan.num_chunks(), T_U16_SIZE, T1_M_U16);
-    build_hist(plan.t1_u12_base, plan.u12_plan.num_chunks(), T_U12_SIZE, T1_M_U12);
-    build_hist(plan.t1_u8_base, plan.u8_plan.num_chunks(), 256U, T1_M_U8);
-    build_hist(plan.t1_fn_idx_base, plan.fn_plan.num_chunks(), T_FN_TOTAL_SIZE, T1_M_FN);
+    // Unified T_u16 histogram (II.4): u16 (incl. dg_l0) + (u12, 16*u12) + (u8, 256*u8 incl. dg_l1)
+    // including exact implicit zero-padding counts (pow2_domain - exact_elems) per query segment!
+    {
+        std::vector<uint64_t> counts_u16(T_U16_SIZE, 0ULL);
+        std::vector<uint64_t> counts_u12(T_U12_SIZE, 0ULL);
+        std::vector<uint64_t> counts_u8(256ULL, 0ULL);
 
-    std::vector<std::span<const Fp>> spans(plan.t1_total_tables);
-    for (uint32_t id = 0; id < plan.t1_total_tables; ++id) {
-        spans[id] = tables[id];
+        for (size_t c = 0; c < plan.u16_plan.num_chunks(); ++c) {
+            accumulate_hist_fp(tbl_span(plan.t1_u16_base + static_cast<uint32_t>(c)),
+                               T_U16_SIZE, counts_u16, prefer_cuda);
+            counts_u16[0] += (plan.u16_plan.chunk_lens[c] - plan.u16_plan.chunk_used[c]);
+        }
+
+        for (size_t c = 0; c < plan.u12_plan.num_chunks(); ++c) {
+            accumulate_hist_fp(tbl_span(plan.t1_u12_base + static_cast<uint32_t>(c)),
+                               T_U12_SIZE, counts_u12, prefer_cuda);
+            counts_u12[0] += (plan.u12_plan.chunk_lens[c] - plan.u12_plan.chunk_used[c]);
+        }
+        for (uint32_t v = 0U; v < T_U12_SIZE; ++v) {
+            const uint64_t cnt = counts_u12[v];
+            counts_u16[v] += cnt;
+            counts_u16[16U * v] += cnt;
+        }
+
+        for (size_t c = 0; c < plan.u8_plan.num_chunks(); ++c) {
+            accumulate_hist_fp(tbl_span(plan.t1_u8_base + static_cast<uint32_t>(c)),
+                               256U, counts_u8, prefer_cuda);
+            counts_u8[0] += (plan.u8_plan.chunk_lens[c] - plan.u8_plan.chunk_used[c]);
+        }
+        for (uint32_t v = 0U; v < 256U; ++v) {
+            const uint64_t cnt = counts_u8[v];
+            counts_u16[v] += cnt;
+            counts_u16[256U * v] += cnt;
+        }
+
+        auto m_u16 = tbl_span(T1_M_U16);
+        for (uint32_t b = 0U; b < T_U16_SIZE; ++b) {
+            m_u16[b] = Fp(counts_u16[b]);
+        }
+    }
+
+    // Slice dense_fp directly into the descending power-of-2 row-blocks of plan.tree1_layout (ZERO extra copy!)
+    const size_t n_blks = plan.tree1_layout.tables.size();
+    std::vector<std::span<const Fp>> spans(n_blks);
+    const uint64_t k_data = plan.jagged_t1.k_data;
+    for (size_t b = 0; b < n_blks; ++b) {
+        const auto& ent = plan.tree1_layout.tables[b];
+        spans[b] = std::span<const Fp>(
+            dense_fp.data() + static_cast<size_t>(ent.row_start * k_data),
+            static_cast<size_t>(ent.num_elems));
     }
 
     out.tree1 = JointMasterTree::commit_fp(plan.tree1_layout, online_prf_seed, spans, prefer_cuda);
     release_vec(spans);
-    for (auto& tbl : tables) {
-        release_vec(tbl);
-    }
-    release_vec(tables);
+    release_vec(dense_fp);
     trim_host_heap();
     return out;
+}
+
+// ============================================================================
+// 6B. Tree 1 Jagged Sink Setup & Pre-Tree-2 LogUp* Endpoint ZeroChecks
+// ============================================================================
+
+struct Tree1JaggedAliases {
+    uint32_t dg_l0_2d = 0;
+    uint32_t dg_l1_2d = 0;
+    uint32_t rope_phi = 0;
+    uint32_t swi_xlo = 0;
+    uint32_t attn_uidx = 0;
+    uint32_t attn_uidx_d = 0;
+};
+
+struct FnEvalTarget {
+    std::vector<ExtField> eval_point;
+    HiddenScalarRef val_ref;
+};
+
+Tree1JaggedAliases configure_tree1_jagged_sink(JaggedTreeClaimSink& sink,
+                                               const TokenizerDims& tok_dims,
+                                               const SessionDims& sdims,
+                                               const OnlinePoolPlan& plan) {
+    const uint32_t l_V = log2_exact_u64(tok_dims.V_pad);
+    const uint32_t l_K = log2_exact_u64(sdims.K_pad);
+    const uint64_t kv_exact = static_cast<uint64_t>(sdims.K_pad) * tok_dims.V_tok;
+
+    sink.set_2d_strided(T1_Z_LOGIT_K, sdims.K_pad, tok_dims.V_tok, l_V);
+
+    Tree1JaggedAliases al;
+    al.dg_l0_2d = sink.add_subslice_alias(
+        plan.t1_u16_base + plan.dg_l0_chunk, plan.dg_l0_offset, kv_exact, l_K + l_V);
+    sink.set_2d_strided(al.dg_l0_2d, sdims.K_pad, tok_dims.V_tok, l_V);
+    al.dg_l1_2d = sink.add_subslice_alias(
+        plan.t1_u8_base + plan.dg_l1_chunk, plan.dg_l1_offset, kv_exact, l_K + l_V);
+    sink.set_2d_strided(al.dg_l1_2d, sdims.K_pad, tok_dims.V_tok, l_V);
+
+    auto reg_u16_alias = [&](U16SliceId sid) -> uint32_t {
+        const auto& pl = plan.u16_plan.slice(sid);
+        return sink.add_subslice_alias(plan.t1_u16_base + pl.chunk_idx, pl.offset, pl.num_elems, pl.log2_elems);
+    };
+    al.rope_phi = reg_u16_alias(U16_ROPE_PHI);
+    al.swi_xlo = reg_u16_alias(U16_SWI_X_LO);
+    al.attn_uidx = reg_u16_alias(U16_ATTN_UIDX);
+    al.attn_uidx_d = reg_u16_alias(U16_ATTN_UIDX_D);
+    return al;
+}
+
+inline std::array<ExtField, 4> eval_srs12_local(const ExtField& acc,
+                                                const ExtField& y_lo,
+                                                const ExtField& y_hi,
+                                                const ExtField& r,
+                                                const ExtField& s,
+                                                const ExtField& d0,
+                                                const ExtField& d1,
+                                                const ExtField& d2) noexcept {
+    const ExtField ext_one = ExtField::one();
+    const ExtField ext_two(Fp::from_raw_unchecked(2ULL));
+    const ExtField ext_16(Fp::from_raw_unchecked(kShift16));
+    const ExtField ext_23(Fp::from_raw_unchecked(kShift23));
+    const ExtField y = y_lo + ext_16 * y_hi - ext_23;
+    const ExtField d = d0 + ext_16 * d1 + ExtField(Fp::from_raw_unchecked(kShift32)) * d2;
+    const ExtField om_s = ext_one - s;
+    const ExtField sgn = ext_one - ext_two * s;
+    return {
+        s * om_s,
+        acc + ExtField(Fp::from_raw_unchecked(2048ULL)) - (ExtField(Fp::from_raw_unchecked(4096ULL)) * (y + sgn * d) + r),
+        om_s * d * (ExtField(Fp::from_raw_unchecked(kShift23 - 1ULL)) - y),
+        s * d * (y + ext_23),
+    };
+}
+
+// Run ZC[12], ZC[13], ZC[15], ZC[16] right after Tree 1 commitment (they depend ONLY on Tree 0 & Tree 1!)
+// so their 5 LogUp* evaluation endpoints (r_s, val_ref_s) are fixed BEFORE Tree 2 commits T2_M_FN_PUSH!
+template <bool IsProver, typename PcsSession>
+std::array<FnEvalTarget, NUM_FN_SLICES> run_pre_tree2_fn_zcs(const TierConfig& tier,
+                                                             const SessionDims& sdims,
+                                                             const OnlinePoolPlan& plan,
+                                                             PcsSession& pcs,
+                                                             JaggedTreeClaimSink& t1_sink,
+                                                             Transcript& tr,
+                                                             OnlinePoolsProof& proof_inout,
+                                                             const BatchWitnessBus* bus_opt) {
+    const uint32_t D = tier.D;
+    const uint32_t Dh = D / 2U;
+    const uint32_t T = sdims.T;
+    const uint32_t Th = T / 2U;
+
+    const Fp fp_16 = Fp::from_raw_unchecked(kShift16);
+    const Fp fp_32 = Fp::from_raw_unchecked(kShift32);
+    const Fp fp_47 = Fp::from_raw_unchecked(kShift47);
+    const Fp fp_2048 = Fp::from_raw_unchecked(2048ULL);
+    const Fp fp_4096 = Fp::from_raw_unchecked(4096ULL);
+    const Fp fp_131071 = Fp::from_raw_unchecked(131071ULL);
+    const ExtField ext_one = ExtField::one();
+    const ExtField ext_two(Fp::from_raw_unchecked(2ULL));
+    const ExtField ext_16(fp_16);
+
+    auto add_claim_t1 = [&](LinearForm lf) {
+        if (!t1_sink.try_intercept_claim(lf)) {
+            pcs.add_claim(std::move(lf));
+        }
+    };
+    auto bind_u16 = [&](const HiddenScalarRef& href, U16SliceId sid, std::span<const ExtField> sub_pt) {
+        const auto& pl = plan.u16_plan.slice(sid);
+        LinearForm lf;
+        lf.add_hidden(href, ext_one);
+        lf.add_table_eval(1U, plan.t1_u16_base + pl.chunk_idx, pl.extend_point(sub_pt), -ext_one);
+        add_claim_t1(std::move(lf));
+    };
+    auto bind_u12 = [&](const HiddenScalarRef& href, U12SliceId sid, std::span<const ExtField> sub_pt) {
+        const auto& pl = plan.u12_plan.slice(sid);
+        LinearForm lf;
+        lf.add_hidden(href, ext_one);
+        lf.add_table_eval(1U, plan.t1_u12_base + pl.chunk_idx, pl.extend_point(sub_pt), -ext_one);
+        add_claim_t1(std::move(lf));
+    };
+    auto bind_u8 = [&](const HiddenScalarRef& href, U8SliceId sid, std::span<const ExtField> sub_pt) {
+        const auto& pl = plan.u8_plan.slice(sid);
+        LinearForm lf;
+        lf.add_hidden(href, ext_one);
+        lf.add_table_eval(1U, plan.t1_u8_base + pl.chunk_idx, pl.extend_point(sub_pt), -ext_one);
+        add_claim_t1(std::move(lf));
+    };
+    auto get_u16_fp = [&](U16SliceId sid) -> VirtualExtColData {
+        if constexpr (IsProver) {
+            const auto& pl = plan.u16_plan.slice(sid);
+            return VirtualExtColData{
+                {},
+                t1_sink.raw_slice_fp(plan.t1_u16_base + pl.chunk_idx)
+                    .subspan(static_cast<size_t>(pl.offset), static_cast<size_t>(pl.num_elems))};
+        } else {
+            return {};
+        }
+    };
+    auto get_u12_fp = [&](U12SliceId sid) -> VirtualExtColData {
+        if constexpr (IsProver) {
+            const auto& pl = plan.u12_plan.slice(sid);
+            return VirtualExtColData{
+                {},
+                t1_sink.raw_slice_fp(plan.t1_u12_base + pl.chunk_idx)
+                    .subspan(static_cast<size_t>(pl.offset), static_cast<size_t>(pl.num_elems))};
+        } else {
+            return {};
+        }
+    };
+    auto get_u8_fp = [&](U8SliceId sid) -> VirtualExtColData {
+        if constexpr (IsProver) {
+            const auto& pl = plan.u8_plan.slice(sid);
+            return VirtualExtColData{
+                {},
+                t1_sink.raw_slice_fp(plan.t1_u8_base + pl.chunk_idx)
+                    .subspan(static_cast<size_t>(pl.offset), static_cast<size_t>(pl.num_elems))};
+        } else {
+            return {};
+        }
+    };
+    auto run_zc = [&](size_t zc_idx,
+                      std::string_view stmt_id,
+                      ZeroCheckMode mode,
+                      std::span<const uint32_t> shp,
+                      std::span<const PcsColRef> priv_cols,
+                      std::span<const PublicCol> pub_cols,
+                      const PointwisePolyCallback& poly,
+                      std::span<const VirtualExtColData> virt_data = {}) -> ZeroCheckOutput {
+        if constexpr (IsProver) {
+            auto [zp, zout] = prove_gruen_zerocheck(
+                stmt_id, mode, shp, priv_cols, pub_cols, poly, pcs, tr, nullptr, {}, virt_data, &t1_sink);
+            proof_inout.zc_proofs[zc_idx] = std::move(zp);
+            return std::move(zout);
+        } else {
+            (void)virt_data;
+            return verify_gruen_zerocheck(
+                stmt_id, mode, shp, priv_cols, pub_cols, poly, proof_inout.zc_proofs[zc_idx],
+                pcs, tr, nullptr, {}, &t1_sink);
+        }
+    };
+
+    std::array<FnEvalTarget, NUM_FN_SLICES> targets;
+
+    // ZC[12]: s3/rope_half_pw (28 priv cols, 13 rels; c_raw & s_raw bridged via LogUp*!)
+    {
+        const ExtField eta = tr.squeeze_ext("s3/rope_half_eta");
+        const std::vector<uint32_t> shp = {tier.B_rope, T, Dh};
+        const std::array<PcsColRef, 28> priv = {
+            mk_ref("Omega", 0, ST_OMEGA, shp, {0U, 2U}),
+            mk_ref("rope_amp", 0, ST_ROPE_AMP, shp, {0U}),
+            mk_ref("cr_hi", 1, T1_ROPE_CR_HI, shp),
+            mk_ref("sr_hi", 1, T1_ROPE_SR_HI, shp),
+            mk_ref("ye_s", 1, T1_ROPE_YE_S, shp),
+            mk_ref("yo_s", 1, T1_ROPE_YO_S, shp),
+            // 6..11: LSB-parity virtuals
+            mk_virt_ref("u_even", shp), mk_virt_ref("u_odd", shp),
+            mk_virt_ref("ye_lo", shp), mk_virt_ref("ye_hi", shp),
+            mk_virt_ref("yo_lo", shp), mk_virt_ref("yo_hi", shp),
+            // 12..25: 14 packed range slices
+            mk_virt_ref("qrot_lo", shp), mk_virt_ref("qrot_hi", shp),
+            mk_virt_ref("phi", shp), mk_virt_ref("lo_rot", shp),
+            mk_virt_ref("cr_lo", shp), mk_virt_ref("sr_lo", shp),
+            mk_virt_ref("r_crot", shp), mk_virt_ref("r_srot", shp),
+            mk_virt_ref("ye_d0", shp), mk_virt_ref("ye_d1", shp), mk_virt_ref("r_ye", shp),
+            mk_virt_ref("yo_d0", shp), mk_virt_ref("yo_d1", shp), mk_virt_ref("r_yo", shp),
+            // 26..27: transient LogUp* LUT outputs (uncommitted!)
+            mk_virt_ref("c_raw", shp), mk_virt_ref("s_raw", shp),
+        };
+        const std::array<PublicCol, 1> pub = {PublicCol::physical_index(shp, {1U}, "t_idx")};
+
+        std::array<std::vector<Fp>, 8> virt_fp;
+        std::vector<VirtualExtColData> vd;
+        if constexpr (IsProver) {
+            const size_t rh = static_cast<size_t>(tier.B_rope) * T * Dh;
+            for (size_t k = 0; k < 8; ++k) virt_fp[k].resize(rh);
+            const auto& pl_ylo = plan.u16_plan.slice(U16_ROPE_Y_LO);
+            const auto& pl_yhi = plan.u8_plan.slice(U8_ROPE_Y_HI);
+            const Fp* yr_lo_fp =
+                t1_sink.raw_slice_fp(plan.t1_u16_base + pl_ylo.chunk_idx).data() + pl_ylo.offset;
+            const Fp* yr_hi_fp =
+                t1_sink.raw_slice_fp(plan.t1_u8_base + pl_yhi.chunk_idx).data() + pl_yhi.offset;
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (rh >= 16384ULL)
+#endif
+            for (int64_t ii = 0; ii < static_cast<int64_t>(rh); ++ii) {
+                const size_t i = static_cast<size_t>(ii);
+                virt_fp[0][i] = Fp::from_signed(bus_opt->U_rope[2 * i]);
+                virt_fp[1][i] = Fp::from_signed(bus_opt->U_rope[2 * i + 1]);
+                virt_fp[2][i] = yr_lo_fp[2 * i];
+                virt_fp[3][i] = yr_hi_fp[2 * i];
+                virt_fp[4][i] = yr_lo_fp[2 * i + 1];
+                virt_fp[5][i] = yr_hi_fp[2 * i + 1];
+                virt_fp[6][i] = Fp::from_signed(bus_opt->c_raw[i]);
+                virt_fp[7][i] = Fp::from_signed(bus_opt->s_raw[i]);
+            }
+            vd = {
+                VirtualExtColData{{}, virt_fp[0]}, VirtualExtColData{{}, virt_fp[1]},
+                VirtualExtColData{{}, virt_fp[2]}, VirtualExtColData{{}, virt_fp[3]},
+                VirtualExtColData{{}, virt_fp[4]}, VirtualExtColData{{}, virt_fp[5]},
+                get_u16_fp(U16_ROPE_QROT_LO), get_u8_fp(U8_ROPE_QROT_HI),
+                get_u16_fp(U16_ROPE_PHI), get_u16_fp(U16_ROPE_LOROT),
+                get_u16_fp(U16_ROPE_CR_LO), get_u16_fp(U16_ROPE_SR_LO),
+                get_u12_fp(U12_ROPE_R_CROT), get_u12_fp(U12_ROPE_R_SROT),
+                get_u16_fp(U16_ROPE_YE_D0), get_u16_fp(U16_ROPE_YE_D1), get_u12_fp(U12_ROPE_R_YE),
+                get_u16_fp(U16_ROPE_YO_D0), get_u16_fp(U16_ROPE_YO_D1), get_u12_fp(U12_ROPE_R_YO),
+                VirtualExtColData{{}, virt_fp[6]}, VirtualExtColData{{}, virt_fp[7]},
+            };
+        }
+        PointwisePolyCallback poly;
+        poly.degree = 3U;
+        poly.priv_degree = 3U;
+        poly.eval_ext = [eta, ext_one, ext_16, fp_32, fp_2048, fp_4096](
+                            const ExtField* p, const ExtField* b) -> ExtField {
+            const ExtField qrot = p[12] + ext_16 * p[13];
+            const ExtField c_rot = p[16] + ext_16 * p[2] - ext_16;
+            const ExtField s_rot = p[17] + ext_16 * p[3] - ext_16;
+            const auto r_ye = eval_srs12_local(p[6] * c_rot - p[7] * s_rot, p[8], p[9], p[22], p[4], p[20], p[21], ExtField::zero());
+            const auto r_yo = eval_srs12_local(p[6] * s_rot + p[7] * c_rot, p[10], p[11], p[25], p[5], p[23], p[24], ExtField::zero());
+            const std::array<ExtField, 13> rels = {
+                b[0] * p[0] - (ExtField(fp_32) * qrot + ext_16 * p[14] + p[15]),
+                p[2] * (ext_one - p[2]),
+                p[3] * (ext_one - p[3]),
+                p[26] * p[1] + ExtField(fp_2048) - ExtField(fp_4096) * c_rot - p[18],
+                p[27] * p[1] + ExtField(fp_2048) - ExtField(fp_4096) * s_rot - p[19],
+                r_ye[0], r_ye[1], r_ye[2], r_ye[3],
+                r_yo[0], r_yo[1], r_yo[2], r_yo[3],
+            };
+            return horner_batch_ext(rels, eta);
+        };
+        if constexpr (IsProver) {
+            GpuPolyBuilder b;
+            bool has_acc = false;
+            b.load_priv(16U).load_priv(2U).scale_fp(fp_16).add().add_fp(-fp_16).store_tmp(2U);
+            b.load_priv(17U).load_priv(3U).scale_fp(fp_16).add().add_fp(-fp_16).store_tmp(3U);
+            emit_srs12_gpu_prog_rev(
+                b, has_acc, eta,
+                [](GpuPolyBuilder& gb) {
+                    gb.load_priv(6U).load_tmp(3U).mul().load_priv(7U).load_tmp(2U).mul().add();
+                },
+                10U, 11U, 25U, 5U, 23U, 24U, -1);
+            emit_srs12_gpu_prog_rev(
+                b, has_acc, eta,
+                [](GpuPolyBuilder& gb) {
+                    gb.load_priv(6U).load_tmp(2U).mul().load_priv(7U).load_tmp(3U).mul().sub();
+                },
+                8U, 9U, 22U, 4U, 20U, 21U, -1);
+            b.load_priv(27U).load_priv(1U).mul().add_fp(fp_2048)
+                .load_tmp(3U).scale_fp(fp_4096).sub().load_priv(19U).sub().horner_step(eta);
+            b.load_priv(26U).load_priv(1U).mul().add_fp(fp_2048)
+                .load_tmp(2U).scale_fp(fp_4096).sub().load_priv(18U).sub().horner_step(eta);
+            b.load_priv(3U).dup().one_minus().mul().horner_step(eta);
+            b.load_priv(2U).dup().one_minus().mul().horner_step(eta);
+            b.load_pub(0U).load_priv(0U).mul()
+                .load_priv(12U).load_priv(13U).scale_fp(fp_16).add().scale_fp(fp_32)
+                .load_priv(14U).scale_fp(fp_16).add()
+                .load_priv(15U).add()
+                .sub().horner_step(eta);
+            poly.gpu_prog = std::move(b).build();
+        }
+        const auto zout = run_zc(12, "s3/rope_half_pw", ZeroCheckMode::POINTWISE, shp, priv, pub, poly, vd);
+        release_vec(vd);
+        for (auto& v : virt_fp) release_vec(v);
+
+        std::vector<ExtField> pt_even, pt_odd;
+        pt_even.reserve(zout.endpoint.size() + 1U);
+        pt_odd.reserve(zout.endpoint.size() + 1U);
+        pt_even.push_back(ExtField::zero());
+        pt_even.insert(pt_even.end(), zout.endpoint.begin(), zout.endpoint.end());
+        pt_odd.push_back(ExtField::one());
+        pt_odd.insert(pt_odd.end(), zout.endpoint.begin(), zout.endpoint.end());
+
+        {
+            LinearForm l0;
+            l0.add_hidden(zout.end_refs[6], ext_one);
+            l0.add_table_eval(1U, T1_U_ROPE, pt_even, -ext_one);
+            add_claim_t1(std::move(l0));
+            LinearForm l1;
+            l1.add_hidden(zout.end_refs[7], ext_one);
+            l1.add_table_eval(1U, T1_U_ROPE, pt_odd, -ext_one);
+            add_claim_t1(std::move(l1));
+        }
+        bind_u16(zout.end_refs[8], U16_ROPE_Y_LO, pt_even);
+        bind_u8(zout.end_refs[9], U8_ROPE_Y_HI, pt_even);
+        bind_u16(zout.end_refs[10], U16_ROPE_Y_LO, pt_odd);
+        bind_u8(zout.end_refs[11], U8_ROPE_Y_HI, pt_odd);
+
+        bind_u16(zout.end_refs[12], U16_ROPE_QROT_LO, zout.endpoint);
+        bind_u8(zout.end_refs[13], U8_ROPE_QROT_HI, zout.endpoint);
+        bind_u16(zout.end_refs[14], U16_ROPE_PHI, zout.endpoint);
+        bind_u16(zout.end_refs[15], U16_ROPE_LOROT, zout.endpoint);
+        bind_u16(zout.end_refs[16], U16_ROPE_CR_LO, zout.endpoint);
+        bind_u16(zout.end_refs[17], U16_ROPE_SR_LO, zout.endpoint);
+        bind_u12(zout.end_refs[18], U12_ROPE_R_CROT, zout.endpoint);
+        bind_u12(zout.end_refs[19], U12_ROPE_R_SROT, zout.endpoint);
+        bind_u16(zout.end_refs[20], U16_ROPE_YE_D0, zout.endpoint);
+        bind_u16(zout.end_refs[21], U16_ROPE_YE_D1, zout.endpoint);
+        bind_u12(zout.end_refs[22], U12_ROPE_R_YE, zout.endpoint);
+        bind_u16(zout.end_refs[23], U16_ROPE_YO_D0, zout.endpoint);
+        bind_u16(zout.end_refs[24], U16_ROPE_YO_D1, zout.endpoint);
+        bind_u12(zout.end_refs[25], U12_ROPE_R_YO, zout.endpoint);
+
+        targets[FN_ROPE_COS] = {zout.endpoint, zout.end_refs[26]};
+        targets[FN_ROPE_SIN] = {zout.endpoint, zout.end_refs[27]};
+    }
+
+    // ZC[13]: s3/swiglu_pw (16 priv cols, 11 rels; v_tab bridged via LogUp*!)
+    {
+        const ExtField eta = tr.squeeze_ext("s3/swi_eta");
+        const std::vector<uint32_t> shp = {tier.B_swiglu, T, D};
+        const std::array<PcsColRef, 16> priv = {
+            mk_ref("U_gate", 1, T1_U_GATE, shp),
+            mk_ref("V_up", 1, T1_V_UP, shp),
+            mk_ref("x_hi", 1, T1_SWI_X_HI, shp),
+            mk_ref("s_neg", 1, T1_SWI_S_NEG, shp),
+            mk_ref("s_pos", 1, T1_SWI_S_POS, shp),
+            mk_ref("ys_s", 1, T1_SWI_Y_S, shp),
+            mk_virt_ref("x_lo", shp), mk_virt_ref("sd0", shp), mk_virt_ref("sd1", shp),
+            mk_virt_ref("v_tab", shp),
+            mk_virt_ref("ys_ylo", shp), mk_virt_ref("ys_yhi", shp), mk_virt_ref("ys_r", shp),
+            mk_virt_ref("ys_d0", shp), mk_virt_ref("ys_d1", shp), mk_virt_ref("ys_d2", shp),
+        };
+        std::vector<Fp> v_tab_fp;
+        std::vector<VirtualExtColData> vd;
+        if constexpr (IsProver) {
+            const auto& luts = PublicLuts::instance();
+            const size_t n = static_cast<size_t>(tier.B_swiglu) * T * D;
+            v_tab_fp.resize(n);
+            const auto x_lo_sp = get_u16_fp(U16_SWI_X_LO).fp_data;
+            const auto x_hi_sp = t1_sink.raw_slice_fp(T1_SWI_X_HI);
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (n >= 16384ULL)
+#endif
+            for (int64_t ii = 0; ii < static_cast<int64_t>(n); ++ii) {
+                const size_t i = static_cast<size_t>(ii);
+                const uint32_t xi = static_cast<uint32_t>(x_lo_sp[i].v + (x_hi_sp[i].v << 16));
+                v_tab_fp[i] = Fp::from_signed(luts.t_fn_out[T_FN_SILU_OFFSET + xi]);
+            }
+            vd = {
+                get_u16_fp(U16_SWI_X_LO), get_u16_fp(U16_SWI_SD0), get_u16_fp(U16_SWI_SD1),
+                VirtualExtColData{{}, v_tab_fp},
+                get_u16_fp(U16_SWI_YLO), get_u8_fp(U8_SWI_YHI), get_u12_fp(U12_SWI_R),
+                get_u16_fp(U16_SWI_D0), get_u16_fp(U16_SWI_D1), get_u8_fp(U8_SWI_D2),
+            };
+        }
+        PointwisePolyCallback poly;
+        poly.degree = 3U;
+        poly.priv_degree = 3U;
+        poly.eval_ext = [eta, ext_one, ext_16, fp_131071](const ExtField* p, const ExtField*) -> ExtField {
+            const ExtField x_idx = p[6] + ext_16 * p[2];
+            const ExtField d_silu = p[7] + ext_16 * p[8];
+            const ExtField s_silu = (ext_one - p[3] - p[4]) * p[9] + p[4] * p[0];
+            const auto r_srs = eval_srs12_local(s_silu * p[1], p[10], p[11], p[12], p[5], p[13], p[14], p[15]);
+            const std::array<ExtField, 11> rels = {
+                p[2] * (ext_one - p[2]),
+                p[3] * (ext_one - p[3]),
+                p[4] * (ext_one - p[4]),
+                p[3] * p[4],
+                p[3] * x_idx,
+                p[4] * (ExtField(fp_131071) - x_idx),
+                p[0] - (x_idx - ext_16) + (p[3] - p[4]) * (ext_one + d_silu),
+                r_srs[0], r_srs[1], r_srs[2], r_srs[3],
+            };
+            return horner_batch_ext(rels, eta);
+        };
+        if constexpr (IsProver) {
+            GpuPolyBuilder b;
+            bool has_acc = false;
+            b.load_priv(6U).load_priv(2U).scale_fp(fp_16).add().store_tmp(2U);
+            b.load_priv(3U).one_minus().load_priv(4U).sub().load_priv(9U).mul()
+                .load_priv(4U).load_priv(0U).mul().add().store_tmp(3U);
+            emit_srs12_gpu_prog_rev(
+                b, has_acc, eta,
+                [](GpuPolyBuilder& gb) { gb.load_tmp(3U).load_priv(1U).mul(); },
+                10U, 11U, 12U, 5U, 13U, 14U, 15);
+            b.load_priv(0U).load_tmp(2U).add_fp(-fp_16).sub()
+                .load_priv(3U).load_priv(4U).sub()
+                .load_priv(7U).load_priv(8U).scale_fp(fp_16).add().add_fp(Fp::one()).mul()
+                .add().horner_step(eta);
+            b.load_priv(4U).const_fp(fp_131071).load_tmp(2U).sub().mul().horner_step(eta);
+            b.load_priv(3U).load_tmp(2U).mul().horner_step(eta);
+            b.load_priv(3U).load_priv(4U).mul().horner_step(eta);
+            b.load_priv(4U).dup().one_minus().mul().horner_step(eta);
+            b.load_priv(3U).dup().one_minus().mul().horner_step(eta);
+            b.load_priv(2U).dup().one_minus().mul().horner_step(eta);
+            poly.gpu_prog = std::move(b).build();
+        }
+        const auto zout = run_zc(13, "s3/swiglu_pw", ZeroCheckMode::POINTWISE, shp, priv, {}, poly, vd);
+        release_vec(vd);
+        release_vec(v_tab_fp);
+        bind_u16(zout.end_refs[6], U16_SWI_X_LO, zout.endpoint);
+        bind_u16(zout.end_refs[7], U16_SWI_SD0, zout.endpoint);
+        bind_u16(zout.end_refs[8], U16_SWI_SD1, zout.endpoint);
+        bind_u16(zout.end_refs[10], U16_SWI_YLO, zout.endpoint);
+        bind_u8(zout.end_refs[11], U8_SWI_YHI, zout.endpoint);
+        bind_u12(zout.end_refs[12], U12_SWI_R, zout.endpoint);
+        bind_u16(zout.end_refs[13], U16_SWI_D0, zout.endpoint);
+        bind_u16(zout.end_refs[14], U16_SWI_D1, zout.endpoint);
+        bind_u8(zout.end_refs[15], U8_SWI_D2, zout.endpoint);
+
+        targets[FN_SWI_SILU] = {zout.endpoint, zout.end_refs[9]};
+    }
+
+    // ZC[15]: s4/attn_tri_pw (21 priv cols, 10 rels; raw_exp bridged via LogUp*!)
+    {
+        const ExtField eta = tr.squeeze_ext("s4/tri_eta");
+        const std::vector<uint32_t> shp = {tier.B_attn, Th, T};
+        const std::array<PcsColRef, 21> priv = {
+            mk_ref("M_win", 1, T1_ATTN_MWIN, shp),
+            mk_ref("S_qk", 1, T1_ATTN_SQK, shp),
+            mk_ref("u_diff", 1, T1_ATTN_UDIFF, shp),
+            mk_ref("b_big", 1, T1_ATTN_BBIG, shp),
+            mk_ref("E_tri", 1, T1_ATTN_E_TRI, shp),
+            mk_ref("W_swa", 0, ST_W_SWA, shp, {0U}),
+            mk_virt_ref("I_le", shp, {1U, 2U}),
+            mk_virt_ref("mmax_lo", shp, {0U, 1U}),
+            mk_virt_ref("mmax_hirev", shp, {0U, 1U}),
+            mk_virt_ref("din_l0", shp), mk_virt_ref("din_l1", shp),
+            mk_virt_ref("dout_l0", shp), mk_virt_ref("dout_l1", shp),
+            mk_virt_ref("sqk_l0", shp), mk_virt_ref("sqk_l1", shp), mk_virt_ref("sqk_l2", shp),
+            mk_virt_ref("u_idx", shp),
+            mk_virt_ref("dbig_l0", shp), mk_virt_ref("dbig_l1", shp), mk_virt_ref("dbig_l2", shp),
+            mk_virt_ref("raw_exp", shp),
+        };
+        const std::array<PublicCol, 2> pub = {
+            PublicCol::physical_index(shp, {1U}, "a_idx"),
+            PublicCol::physical_index(shp, {2U}, "b_idx"),
+        };
+        std::vector<Fp> i_le_fp, mmax_lo_fp, mmax_hr_fp, raw_exp_tri_fp;
+        std::vector<VirtualExtColData> vd;
+        if constexpr (IsProver) {
+            const size_t tht = static_cast<size_t>(Th) * T;
+            i_le_fp.assign(tht, Fp::zero());
+            for (uint32_t a = 0; a < Th; ++a) {
+                Fp* row = i_le_fp.data() + static_cast<size_t>(a) * T;
+                for (uint32_t b = 0; b <= a; ++b) row[b] = Fp::one();
+            }
+            const size_t hth = static_cast<size_t>(tier.B_attn) * Th;
+            mmax_lo_fp.resize(hth);
+            mmax_hr_fp.resize(hth);
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (hth >= 16384ULL)
+#endif
+            for (int64_t idx = 0; idx < static_cast<int64_t>(hth); ++idx) {
+                const size_t uidx = static_cast<size_t>(idx);
+                const uint32_t h = static_cast<uint32_t>(uidx / Th);
+                const uint32_t a = static_cast<uint32_t>(uidx - static_cast<size_t>(h) * Th);
+                mmax_lo_fp[uidx] = Fp::from_signed(bus_opt->m_max[static_cast<size_t>(h) * T + a]);
+                mmax_hr_fp[uidx] = Fp::from_signed(bus_opt->m_max[static_cast<size_t>(h) * T + (T - 1U - a)]);
+            }
+            const size_t atri = static_cast<size_t>(tier.B_attn) * tht;
+            raw_exp_tri_fp.resize(atri);
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (tier.B_attn >= 4U)
+#endif
+            for (int64_t h_i = 0; h_i < static_cast<int64_t>(tier.B_attn); ++h_i) {
+                const uint32_t h = static_cast<uint32_t>(h_i);
+                for (uint32_t a = 0; a < Th; ++a) {
+                    for (uint32_t b = 0; b < T; ++b) {
+                        const bool is_le = (b <= a);
+                        const uint32_t t_orig = is_le ? a : (T - 1U - a);
+                        const uint32_t j_orig = is_le ? b : (T - 1U - b);
+                        const size_t src_ij = (static_cast<size_t>(h) * T + t_orig) * T + j_orig;
+                        const size_t dst_ab = (static_cast<size_t>(h) * Th + a) * T + b;
+                        raw_exp_tri_fp[dst_ab] = Fp::from_raw_unchecked(bus_opt->raw_exp[src_ij]);
+                    }
+                }
+            }
+            vd = {
+                VirtualExtColData{{}, i_le_fp},
+                VirtualExtColData{{}, mmax_lo_fp},
+                VirtualExtColData{{}, mmax_hr_fp},
+                get_u16_fp(U16_ATTN_DIN_L0), get_u8_fp(U8_ATTN_DIN_L1),
+                get_u16_fp(U16_ATTN_DOUT_L0), get_u8_fp(U8_ATTN_DOUT_L1),
+                get_u16_fp(U16_ATTN_SQK_L0), get_u16_fp(U16_ATTN_SQK_L1), get_u16_fp(U16_ATTN_SQK_L2),
+                get_u16_fp(U16_ATTN_UIDX),
+                get_u16_fp(U16_ATTN_DBIG_L0), get_u16_fp(U16_ATTN_DBIG_L1), get_u16_fp(U16_ATTN_DBIG_L2),
+                VirtualExtColData{{}, raw_exp_tri_fp},
+            };
+        }
+        PointwisePolyCallback poly;
+        poly.degree = 3U;
+        poly.priv_degree = 3U;
+        poly.eval_ext = [eta, ext_one, ext_two, ext_16, fp_32, fp_47](
+                            const ExtField* p, const ExtField* b) -> ExtField {
+            const ExtField mwin = p[0];
+            const ExtField sqk = p[1];
+            const ExtField udiff = p[2];
+            const ExtField bbig = p[3];
+            const ExtField ile = p[6];
+            const ExtField diff_tj = (ext_two * ile - ext_one) * (b[0] - b[1]);
+            const ExtField din = p[9] + ext_16 * p[10];
+            const ExtField dout = p[11] + ext_16 * p[12];
+            const ExtField sqk_u = p[13] + ext_16 * p[14] + ExtField(fp_32) * p[15];
+            const ExtField dbig = p[17] + ext_16 * p[18] + ExtField(fp_32) * p[19];
+            const ExtField mmax_tri = ile * p[7] + (ext_one - ile) * p[8];
+            const std::array<ExtField, 10> rels = {
+                mwin * (ext_one - mwin),
+                bbig * (ext_one - bbig),
+                din - mwin * (p[5] - ext_one - diff_tj),
+                dout - (ext_one - mwin) * (diff_tj - p[5]),
+                (sqk + ExtField(fp_47)) - sqk_u,
+                udiff - mwin * (mmax_tri - sqk),
+                (ext_one - bbig) * (udiff - p[16]),
+                bbig * p[16],
+                dbig - bbig * (udiff - ext_16),
+                p[4] - mwin * (ext_one - bbig) * p[20],
+            };
+            return horner_batch_ext(rels, eta);
+        };
+        if constexpr (IsProver) {
+            const Fp fp_2 = Fp::from_raw_unchecked(2ULL);
+            GpuPolyBuilder b;
+            b.load_priv(6U).scale_fp(fp_2).add_fp(-Fp::one()).load_pub(0U).load_pub(1U).sub().mul().store_tmp(0U);
+            b.load_priv(6U).load_priv(7U).mul().load_priv(6U).one_minus().load_priv(8U).mul().add().store_tmp(1U);
+            b.load_priv(4U).load_priv(0U).load_priv(3U).one_minus().mul().load_priv(20U).mul().sub();
+            b.load_priv(17U).load_priv(18U).scale_fp(fp_16).add().load_priv(19U).scale_fp(fp_32).add()
+                .load_priv(3U).load_priv(2U).add_fp(-fp_16).mul().sub().horner_step(eta);
+            b.load_priv(3U).load_priv(16U).mul().horner_step(eta);
+            b.load_priv(3U).one_minus().load_priv(2U).load_priv(16U).sub().mul().horner_step(eta);
+            b.load_priv(2U).load_priv(0U).load_tmp(1U).load_priv(1U).sub().mul().sub().horner_step(eta);
+            b.load_priv(1U).add_fp(fp_47)
+                .load_priv(13U).load_priv(14U).scale_fp(fp_16).add().load_priv(15U).scale_fp(fp_32).add()
+                .sub().horner_step(eta);
+            b.load_priv(11U).load_priv(12U).scale_fp(fp_16).add()
+                .load_priv(0U).one_minus().load_tmp(0U).load_priv(5U).sub().mul().sub().horner_step(eta);
+            b.load_priv(9U).load_priv(10U).scale_fp(fp_16).add()
+                .load_priv(0U).load_priv(5U).add_fp(-Fp::one()).load_tmp(0U).sub().mul().sub().horner_step(eta);
+            b.load_priv(3U).dup().one_minus().mul().horner_step(eta);
+            b.load_priv(0U).dup().one_minus().mul().horner_step(eta);
+            poly.gpu_prog = std::move(b).build();
+        }
+        const auto zout = run_zc(15, "s4/attn_tri_pw", ZeroCheckMode::POINTWISE, shp, priv, pub, poly, vd);
+        release_vec(vd);
+        release_vec(i_le_fp);
+        release_vec(mmax_lo_fp);
+        release_vec(mmax_hr_fp);
+        release_vec(raw_exp_tri_fp);
+        const auto ax = split_axis_points(zout.endpoint, shp);
+        {
+            LinearForm l_ile;
+            l_ile.add_hidden(zout.end_refs[6], ext_one);
+            l_ile.add_const(-eval_i_le_mle(ax[1], ax[2]));
+            add_claim_t1(std::move(l_ile));
+
+            std::vector<ExtField> rt_lo = ax[1];
+            rt_lo.push_back(ExtField::zero());
+            const std::array<std::vector<ExtField>, 2> p_lo = {ax[0], rt_lo};
+            LinearForm l_mlo;
+            l_mlo.add_hidden(zout.end_refs[7], ext_one);
+            l_mlo.add_table_eval(1U, T1_ATTN_MMAX, join_axis_points(p_lo), -ext_one);
+            add_claim_t1(std::move(l_mlo));
+
+            std::vector<ExtField> rt_hr = complement_point(ax[1]);
+            rt_hr.push_back(ExtField::one());
+            const std::array<std::vector<ExtField>, 2> p_hr = {ax[0], rt_hr};
+            LinearForm l_mhr;
+            l_mhr.add_hidden(zout.end_refs[8], ext_one);
+            l_mhr.add_table_eval(1U, T1_ATTN_MMAX, join_axis_points(p_hr), -ext_one);
+            add_claim_t1(std::move(l_mhr));
+        }
+        bind_u16(zout.end_refs[9], U16_ATTN_DIN_L0, zout.endpoint);
+        bind_u8(zout.end_refs[10], U8_ATTN_DIN_L1, zout.endpoint);
+        bind_u16(zout.end_refs[11], U16_ATTN_DOUT_L0, zout.endpoint);
+        bind_u8(zout.end_refs[12], U8_ATTN_DOUT_L1, zout.endpoint);
+        bind_u16(zout.end_refs[13], U16_ATTN_SQK_L0, zout.endpoint);
+        bind_u16(zout.end_refs[14], U16_ATTN_SQK_L1, zout.endpoint);
+        bind_u16(zout.end_refs[15], U16_ATTN_SQK_L2, zout.endpoint);
+        bind_u16(zout.end_refs[16], U16_ATTN_UIDX, zout.endpoint);
+        bind_u16(zout.end_refs[17], U16_ATTN_DBIG_L0, zout.endpoint);
+        bind_u16(zout.end_refs[18], U16_ATTN_DBIG_L1, zout.endpoint);
+        bind_u16(zout.end_refs[19], U16_ATTN_DBIG_L2, zout.endpoint);
+
+        targets[FN_ATTN_EXP_TRI] = {zout.endpoint, zout.end_refs[20]};
+    }
+
+    // ZC[16]: s4/attn_diag_pw (12 priv cols, 6 rels; raw_exp_d bridged via LogUp*!)
+    {
+        const ExtField eta = tr.squeeze_ext("s4/diag_eta");
+        const std::vector<uint32_t> shp = {tier.B_attn, Th};
+        const std::array<PcsColRef, 12> priv = {
+            mk_ref("Sqk_d", 1, T1_ATTN_SQK_DIAG, shp),
+            mk_ref("bbig_d", 1, T1_ATTN_BBIG_DIAG, shp),
+            mk_ref("Ediag", 1, T1_ATTN_E_DIAG, shp),
+            mk_virt_ref("mmax_hi", shp),
+            mk_virt_ref("sqkd_l0", shp), mk_virt_ref("sqkd_l1", shp), mk_virt_ref("sqkd_l2", shp),
+            mk_virt_ref("uidx_d", shp),
+            mk_virt_ref("dbigd_l0", shp), mk_virt_ref("dbigd_l1", shp), mk_virt_ref("dbigd_l2", shp),
+            mk_virt_ref("raw_exp_d", shp),
+        };
+        std::vector<Fp> mmax_hi_fp, raw_exp_d_fp;
+        std::vector<VirtualExtColData> vd;
+        if constexpr (IsProver) {
+            const size_t hth = static_cast<size_t>(tier.B_attn) * Th;
+            mmax_hi_fp.resize(hth);
+            raw_exp_d_fp.resize(hth);
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (hth >= 16384ULL)
+#endif
+            for (int64_t idx = 0; idx < static_cast<int64_t>(hth); ++idx) {
+                const size_t uidx = static_cast<size_t>(idx);
+                const uint32_t h = static_cast<uint32_t>(uidx / Th);
+                const uint32_t a = static_cast<uint32_t>(uidx - static_cast<size_t>(h) * Th);
+                const uint32_t t_orig = Th + a;
+                mmax_hi_fp[uidx] = Fp::from_signed(bus_opt->m_max[static_cast<size_t>(h) * T + t_orig]);
+                const size_t src_ij = (static_cast<size_t>(h) * T + t_orig) * T + t_orig;
+                raw_exp_d_fp[uidx] = Fp::from_raw_unchecked(bus_opt->raw_exp[src_ij]);
+            }
+            vd = {
+                VirtualExtColData{{}, mmax_hi_fp},
+                get_u16_fp(U16_ATTN_SQKD_L0), get_u16_fp(U16_ATTN_SQKD_L1), get_u16_fp(U16_ATTN_SQKD_L2),
+                get_u16_fp(U16_ATTN_UIDX_D),
+                get_u16_fp(U16_ATTN_DBIGD_L0), get_u16_fp(U16_ATTN_DBIGD_L1), get_u16_fp(U16_ATTN_DBIGD_L2),
+                VirtualExtColData{{}, raw_exp_d_fp},
+            };
+        }
+        PointwisePolyCallback poly;
+        poly.degree = 2U;
+        poly.priv_degree = 2U;
+        poly.eval_ext = [eta, ext_one, ext_16, fp_32, fp_47](
+                            const ExtField* p, const ExtField*) -> ExtField {
+            const ExtField sqkd_u = p[4] + ext_16 * p[5] + ExtField(fp_32) * p[6];
+            const ExtField u_d = p[3] - p[0];
+            const ExtField db_d = p[8] + ext_16 * p[9] + ExtField(fp_32) * p[10];
+            const std::array<ExtField, 6> rels = {
+                p[1] * (ext_one - p[1]),
+                (p[0] + ExtField(fp_47)) - sqkd_u,
+                (ext_one - p[1]) * (u_d - p[7]),
+                p[1] * p[7],
+                db_d - p[1] * (u_d - ext_16),
+                p[2] - (ext_one - p[1]) * p[11],
+            };
+            return horner_batch_ext(rels, eta);
+        };
+        if constexpr (IsProver) {
+            GpuPolyBuilder b;
+            b.load_priv(3U).load_priv(0U).sub().store_tmp(0U);
+            b.load_priv(2U).load_priv(1U).one_minus().load_priv(11U).mul().sub();
+            b.load_priv(8U).load_priv(9U).scale_fp(fp_16).add().load_priv(10U).scale_fp(fp_32).add()
+                .load_priv(1U).load_tmp(0U).add_fp(-fp_16).mul().sub().horner_step(eta);
+            b.load_priv(1U).load_priv(7U).mul().horner_step(eta);
+            b.load_priv(1U).one_minus().load_tmp(0U).load_priv(7U).sub().mul().horner_step(eta);
+            b.load_priv(0U).add_fp(fp_47)
+                .load_priv(4U).load_priv(5U).scale_fp(fp_16).add().load_priv(6U).scale_fp(fp_32).add()
+                .sub().horner_step(eta);
+            b.load_priv(1U).dup().one_minus().mul().horner_step(eta);
+            poly.gpu_prog = std::move(b).build();
+        }
+        const auto zout = run_zc(16, "s4/attn_diag_pw", ZeroCheckMode::POINTWISE, shp, priv, {}, poly, vd);
+        release_vec(vd);
+        release_vec(mmax_hi_fp);
+        release_vec(raw_exp_d_fp);
+        const auto ax = split_axis_points(zout.endpoint, shp);
+        {
+            std::vector<ExtField> rt_hi = ax[1];
+            rt_hi.push_back(ExtField::one());
+            const std::array<std::vector<ExtField>, 2> p_hi = {ax[0], rt_hi};
+            LinearForm lf;
+            lf.add_hidden(zout.end_refs[3], ext_one);
+            lf.add_table_eval(1U, T1_ATTN_MMAX, join_axis_points(p_hi), -ext_one);
+            add_claim_t1(std::move(lf));
+        }
+        bind_u16(zout.end_refs[4], U16_ATTN_SQKD_L0, zout.endpoint);
+        bind_u16(zout.end_refs[5], U16_ATTN_SQKD_L1, zout.endpoint);
+        bind_u16(zout.end_refs[6], U16_ATTN_SQKD_L2, zout.endpoint);
+        bind_u16(zout.end_refs[7], U16_ATTN_UIDX_D, zout.endpoint);
+        bind_u16(zout.end_refs[8], U16_ATTN_DBIGD_L0, zout.endpoint);
+        bind_u16(zout.end_refs[9], U16_ATTN_DBIGD_L1, zout.endpoint);
+        bind_u16(zout.end_refs[10], U16_ATTN_DBIGD_L2, zout.endpoint);
+
+        targets[FN_ATTN_EXP_DIAG] = {zout.endpoint, zout.end_refs[11]};
+    }
+
+    return targets;
 }
 
 // ============================================================================
@@ -2258,7 +3029,7 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
 // ============================================================================
 
 struct OnlineRoundChallenges {
-    // Round 1 (squeezed AFTER Tree 1 root absorbed)
+    // Round 1 (squeezed AFTER Tree 1 root & pre-Tree-2 LogUp* ZCs are absorbed)
     std::vector<ExtField> alpha_x0_t;
     std::vector<ExtField> alpha_x0_c;
     std::vector<ExtField> alpha_emb_c;
@@ -2272,10 +3043,21 @@ struct OnlineRoundChallenges {
     std::vector<ExtField> alpha_av_c;
     std::vector<ExtField> zeta_t;
     std::vector<ExtField> zeta_c;
+    ExtField beta_fn = ExtField::one();
 
     // Round 2 (squeezed AFTER Tree 2 root absorbed)
     std::vector<ExtField> tau_i;
     std::vector<ExtField> alpha_mm_k;
+
+    std::array<ExtField, NUM_FN_SLICES> fn_betas() const noexcept {
+        std::array<ExtField, NUM_FN_SLICES> out;
+        ExtField p = ExtField::one();
+        for (size_t i = 0; i < NUM_FN_SLICES; ++i) {
+            out[i] = p;
+            p *= beta_fn;
+        }
+        return out;
+    }
 
     static OnlineRoundChallenges squeeze_round1(const TierConfig& tier,
                                                 const TokenizerDims& tok_dims,
@@ -2297,6 +3079,7 @@ struct OnlineRoundChallenges {
         ch.alpha_av_c = tr.squeeze_ext_vec("onl/r1/av_c", l_D);
         ch.zeta_t = tr.squeeze_ext_vec("onl/r1/zeta_t", l_T);
         ch.zeta_c = tr.squeeze_ext_vec("onl/r1/zeta_c", l_D);
+        ch.beta_fn = squeeze_ext_nonzero_local(tr, "onl/r1/beta_fn");
         return ch;
     }
 
@@ -2316,6 +3099,9 @@ Tree2And3BuildOutput build_and_commit_tree2_and_tree3(const StaticModelBundle& m
                                                       const BatchWitnessBus& bus,
                                                       std::span<const int32_t> z_logit_k_i32,
                                                       const OnlinePoolPlan& plan,
+                                                      const JaggedTreeClaimSink& t1_sink,
+                                                      const Tree1JaggedAliases& t1_aliases,
+                                                      const std::array<FnEvalTarget, NUM_FN_SLICES>& fn_targets,
                                                       OnlineRoundChallenges& ch,
                                                       const Seed256& online_prf_seed,
                                                       ProverPcsSession& pcs,
@@ -2325,10 +3111,11 @@ Tree2And3BuildOutput build_and_commit_tree2_and_tree3(const StaticModelBundle& m
     const uint32_t D = tier.D;
     const uint32_t T = bus.T;
     const uint32_t K_pad = bus.K_pad;
+    const uint32_t V_tok = tok.V_tok;
 
-    // Derive domain-separated sub-seeds for Tree 2 & Tree 3 via BLAKE2b-256 KDF
-    const Seed256 seed2 = derive_online_tree_seed(online_prf_seed, "AZKP_ONL_TREE2_V1");
-    const Seed256 seed3 = derive_online_tree_seed(online_prf_seed, "AZKP_ONL_TREE3_V1");
+    // Derive domain-separated sub-seeds for Tree 2 & Tree 3 via BLAKE3-256 KDF
+    const Seed256 seed2 = derive_online_tree_seed(online_prf_seed, "AZKP_ONL_TREE2_V2");
+    const Seed256 seed3 = derive_online_tree_seed(online_prf_seed, "AZKP_ONL_TREE3_V2");
 
     const auto eq_emb_c = build_eq_table_local(ch.alpha_emb_c);
     const auto eq_bv = build_eq_table_local(ch.alpha_bv);
@@ -2344,15 +3131,42 @@ Tree2And3BuildOutput build_and_commit_tree2_and_tree3(const StaticModelBundle& m
 
     std::vector<std::vector<ExtField>> t2(NUM_TREE2_TABLES);
 
-    // Step 1 folds
+    // Step 1 folds (strictly over valid public range v in [0, V_tok) for Jagged Z_logit_k & X_logit_t!)
     t2[T2_W_STAR_EMB] = fold_w_packed_1axis(model, ch.alpha_emb_c, prefer_cuda);
     t2[T2_Y_STAR_EMB] = fold_i32_c(bus.Y_emb, tier.B_emb_max, T, D, eq_emb_c, prefer_cuda);
-    t2[T2_Z_LOGIT_K_FOLD] = fold_i32_bc(z_logit_k_i32, K_pad, tok.B_V, D, eq_bv, eq_lc, prefer_cuda);
 
-    // X_logit_t_fold[t] = sum_{b_v, c} eq(alpha_bv, b_v)*eq(alpha_lc, c)*X[S_cap - B_V + b_v, t, c]
+    t2[T2_Z_LOGIT_K_FOLD].assign(K_pad, ExtField::zero());
+    {
+        const uint32_t l_D = log2_exact_u64(D);
+        const uint32_t d_mask = D - 1U;
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (K_pad >= 4U)
+#endif
+        for (int64_t k_i = 0; k_i < static_cast<int64_t>(K_pad); ++k_i) {
+            const uint32_t k = static_cast<uint32_t>(k_i);
+            const int32_t* z_row = z_logit_k_i32.data() + static_cast<size_t>(k) * V_tok;
+            ExtField acc_k = ExtField::zero();
+            for (uint32_t b = 0; b < tok.B_V; ++b) {
+                const uint32_t v_base = b << l_D;
+                if (v_base >= V_tok) break;
+                const uint32_t c_lim = std::min<uint32_t>(D, V_tok - v_base);
+                ExtField acc_b = ExtField::zero();
+                for (uint32_t c = 0; c < c_lim; ++c) {
+                    const int32_t zv = z_row[v_base + c];
+                    if (zv != 0) acc_b += eq_lc[c] * Fp::from_signed(zv);
+                }
+                acc_k += eq_bv[b] * acc_b;
+            }
+            t2[T2_Z_LOGIT_K_FOLD][k] = acc_k;
+        }
+        (void)d_mask;
+    }
+
+    // X_logit_t_fold[t] = sum_{v=0}^{V_tok - 1} eq(alpha_bv, v/D) * eq(alpha_lc, v%D) * X[S_cap - B_V + v/D, t, v%D]
     t2[T2_X_LOGIT_T_FOLD].assign(T, ExtField::zero());
     {
         const uint32_t s_base = tier.S_cap - tok.B_V;
+        const uint32_t l_D = log2_exact_u64(D);
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) if (T >= 4U)
 #endif
@@ -2360,9 +3174,12 @@ Tree2And3BuildOutput build_and_commit_tree2_and_tree3(const StaticModelBundle& m
             const uint32_t t = static_cast<uint32_t>(t_i);
             ExtField acc_t = ExtField::zero();
             for (uint32_t b = 0; b < tok.B_V; ++b) {
+                const uint32_t v_base = b << l_D;
+                if (v_base >= V_tok) break;
+                const uint32_t c_lim = std::min<uint32_t>(D, V_tok - v_base);
                 const int32_t* x_row = bus.X.data() + (static_cast<size_t>(s_base + b) * T + t) * D;
                 ExtField acc_b = ExtField::zero();
-                for (uint32_t c = 0; c < D; ++c) {
+                for (uint32_t c = 0; c < c_lim; ++c) {
                     if (x_row[c] != 0) acc_b += eq_lc[c] * Fp::from_signed(x_row[c]);
                 }
                 acc_t += eq_bv[b] * acc_b;
@@ -2444,6 +3261,29 @@ Tree2And3BuildOutput build_and_commit_tree2_and_tree3(const StaticModelBundle& m
     t2[T2_WR_Y_SWIGLU] = fold_i32_bc(bus.Y_swiglu, tier.B_swiglu, T, D, eq_zeta_t, eq_zeta_c, prefer_cuda);
     t2[T2_WR_O_ATTN] = fold_i32_bc(bus.O_attn, tier.B_attn, T, D, eq_zeta_t, eq_zeta_c, prefer_cuda);
 
+    // II.4 LogUp* pushforward multiplicity column T2_M_FN_PUSH (2^19 ExtField elems over T_fn)
+    {
+        const auto fn_betas = ch.fn_betas();
+        const std::array<LogUpStarPushforwardInput, NUM_FN_SLICES> push_inputs = {{
+            {t1_sink.raw_slice_fp(t1_aliases.swi_xlo), Fp::one(), Fp::zero(),
+             t1_sink.raw_slice_fp(T1_SWI_X_HI), Fp::from_raw_unchecked(65536ULL),
+             fn_targets[FN_SWI_SILU].eval_point, fn_betas[FN_SWI_SILU]},
+            {t1_sink.raw_slice_fp(t1_aliases.rope_phi), Fp::one(), Fp::from_raw_unchecked(T_FN_COS_OFFSET),
+             {}, Fp::zero(),
+             fn_targets[FN_ROPE_COS].eval_point, fn_betas[FN_ROPE_COS]},
+            {t1_sink.raw_slice_fp(t1_aliases.rope_phi), Fp::one(), Fp::from_raw_unchecked(T_FN_SIN_OFFSET),
+             {}, Fp::zero(),
+             fn_targets[FN_ROPE_SIN].eval_point, fn_betas[FN_ROPE_SIN]},
+            {t1_sink.raw_slice_fp(t1_aliases.attn_uidx), Fp::one(), Fp::from_raw_unchecked(T_FN_EXP18_OFFSET),
+             {}, Fp::zero(),
+             fn_targets[FN_ATTN_EXP_TRI].eval_point, fn_betas[FN_ATTN_EXP_TRI]},
+            {t1_sink.raw_slice_fp(t1_aliases.attn_uidx_d), Fp::one(), Fp::from_raw_unchecked(T_FN_EXP18_OFFSET),
+             {}, Fp::zero(),
+             fn_targets[FN_ATTN_EXP_DIAG].eval_point, fn_betas[FN_ATTN_EXP_DIAG]},
+        }};
+        t2[T2_M_FN_PUSH] = compute_logup_star_pushforward(T_FN_TOTAL_SIZE, push_inputs, prefer_cuda);
+    }
+
     Tree2And3BuildOutput out;
     {
         std::vector<std::span<const ExtField>> t2_spans(NUM_TREE2_TABLES);
@@ -2492,20 +3332,6 @@ Tree2And3BuildOutput build_and_commit_tree2_and_tree3(const StaticModelBundle& m
 // 8. Exact O(B_attn * T * D) Prefix/Suffix Contraction Prover for ZC[18]
 // ============================================================================
 
-inline ExtField squeeze_ext_nonzero_local(Transcript& tr, std::string_view label) {
-    for (uint64_t attempt = 0;; ++attempt) {
-        std::string lbl(label);
-        if (attempt > 0ULL) {
-            lbl += "#";
-            lbl += std::to_string(attempt);
-        }
-        const ExtField e = tr.squeeze_ext(lbl);
-        if (!e.is_zero()) {
-            return e;
-        }
-    }
-}
-
 // Wire-, transcript-, and claim-identical O(B_attn * T * D) prover for ZC[18] (s4/attn_qk_tri),
 // exploiting LSB-first axis order {B_attn, T/2, T, D} (c -> b -> a -> h) and the block-triangular
 // recurrence of I_le(a, b) = 1[b <= a]. Verified directly by unmodified verify_gruen_zerocheck!
@@ -2519,6 +3345,7 @@ std::pair<ZeroCheckProof, ZeroCheckOutput> prove_attn_qk_tri_contracted(
     const LinearForm& start_f,
     const BatchWitnessBus& bus,
     ProverPcsSession& pcs,
+    JaggedTreeClaimSink& t1_sink,
     Transcript& tr) {
     const uint32_t H = tier.B_attn;
     const uint32_t Th = T / 2U;
@@ -2596,55 +3423,11 @@ std::pair<ZeroCheckProof, ZeroCheckOutput> prove_attn_qk_tri_contracted(
         diff_pub_minus_c -= coeff * pcs.get_mask_value(slot);
     }
     for (const auto& tm : start_f.table_terms) {
-        const auto& tr_obj = pcs.tree(tm.tree_idx);
         ExtField val = ExtField::zero();
-        if (!tr_obj.layout().is_ext) {
-            size_t rem_bits = tm.point.size();
-            uint64_t slice_off = 0ULL;
-            while (rem_bits > 0U) {
-                const ExtField& bit_v = tm.point[rem_bits - 1U];
-                if (bit_v.is_zero()) {
-                    --rem_bits;
-                } else if (bit_v == ExtField::one()) {
-                    --rem_bits;
-                    slice_off += (1ULL << rem_bits);
-                } else {
-                    break;
-                }
-            }
-            const uint64_t sub_len = 1ULL << rem_bits;
-            const Fp* ptr = t1_slice_ptr_fp(tr_obj, tm.table_id, slice_off, sub_len);
-            const auto eq_sub = build_eq_table_local(std::span<const ExtField>(tm.point.data(), rem_bits));
-            const int n_threads =
-#if defined(_OPENMP)
-                (sub_len >= 16384ULL) ? omp_get_max_threads() : 1;
-#else
-                1;
-#endif
-            std::vector<ExtField> parts(static_cast<size_t>(n_threads), ExtField::zero());
-#if defined(_OPENMP)
-#pragma omp parallel num_threads(n_threads) if (n_threads > 1)
-#endif
-            {
-                const int tid =
-#if defined(_OPENMP)
-                    omp_get_thread_num();
-#else
-                    0;
-#endif
-                ExtField loc = ExtField::zero();
-#if defined(_OPENMP)
-#pragma omp for schedule(static)
-#endif
-                for (int64_t i = 0; i < static_cast<int64_t>(sub_len); ++i) {
-                    const Fp v = ptr[static_cast<size_t>(i)];
-                    if (v.v != 0ULL) loc += eq_sub[static_cast<size_t>(i)] * v;
-                }
-                parts[static_cast<size_t>(tid)] = loc;
-            }
-            for (const auto& p : parts) val += p;
+        if (tm.tree_idx == t1_sink.tree_idx) {
+            val = t1_sink.eval_logical_mle(tm.table_id, tm.point);
         } else {
-            val = tr_obj.eval_table_mle(tm.table_id, tm.point);
+            val = pcs.tree(tm.tree_idx).eval_table_mle(tm.table_id, tm.point);
         }
         diff_pub_minus_c -= tm.coeff * val;
     }
@@ -3445,7 +4228,9 @@ std::pair<ZeroCheckProof, ZeroCheckOutput> prove_attn_qk_tri_contracted(
         }
     }
     claim0.add_const(eps * s0_eval - cur);
-    pcs.add_claim(std::move(claim0));
+    if (!t1_sink.try_intercept_claim(claim0)) {
+        pcs.add_claim(std::move(claim0));
+    }
 
     // 5. Record leaf claim for PCS-backed private column priv_cols[3] (K_attn)
     for (size_t c = 0; c < n_priv; ++c) {
@@ -3455,7 +4240,9 @@ std::pair<ZeroCheckProof, ZeroCheckOutput> prove_attn_qk_tri_contracted(
             leaf_cl.add_table_eval(priv_cols[c].tree_idx, priv_cols[c].table_id, sub_pt, ExtField::one());
             leaf_cl.add_mask(end_slot_base + static_cast<uint32_t>(c), beta);
             leaf_cl.add_const(-prf.end_values[c]);
-            pcs.add_claim(std::move(leaf_cl));
+            if (!t1_sink.try_intercept_claim(leaf_cl)) {
+                pcs.add_claim(std::move(leaf_cl));
+            }
         }
     }
 
@@ -3475,9 +4262,11 @@ void run_online_constraints(const TierConfig& tier,
                             const std::vector<uint32_t>& prompt,
                             const std::vector<uint32_t>& response,
                             PcsSession& pcs,
+                            JaggedTreeClaimSink& t1_sink,
+                            const Tree1JaggedAliases& t1_aliases,
+                            const std::array<FnEvalTarget, NUM_FN_SLICES>& fn_targets,
                             Transcript& tr,
                             OnlinePoolsProof& proof_inout,
-                            const JointMasterTree* tree1_opt,
                             const JointMasterTree* tree2_opt,
                             const BatchWitnessBus* bus_opt) {
     const uint32_t D = tier.D;
@@ -3494,10 +4283,8 @@ void run_online_constraints(const TierConfig& tier,
     const Fp fp_23m1 = Fp::from_raw_unchecked(kShift23 - 1ULL);
     const Fp fp_24p1 = Fp::from_raw_unchecked(kShift24 + 1ULL);
     const Fp fp_32 = Fp::from_raw_unchecked(kShift32);
-    const Fp fp_47 = Fp::from_raw_unchecked(kShift47);
     const Fp fp_2048 = Fp::from_raw_unchecked(2048ULL);
     const Fp fp_4096 = Fp::from_raw_unchecked(4096ULL);
-    const Fp fp_131071 = Fp::from_raw_unchecked(131071ULL);
     const Fp fp_exp_off = Fp::from_raw_unchecked(T_FN_EXP18_OFFSET);
     const Fp fp_cos_off = Fp::from_raw_unchecked(T_FN_COS_OFFSET);
     const Fp fp_sin_off = Fp::from_raw_unchecked(T_FN_SIN_OFFSET);
@@ -3522,51 +4309,43 @@ void run_online_constraints(const TierConfig& tier,
         }
     }
 
-    // Helpers to bind virtual packed range/LUT slices at ZeroCheck endpoints
+    auto add_claim_t1 = [&](LinearForm lf) {
+        if (!t1_sink.try_intercept_claim(lf)) {
+            pcs.add_claim(std::move(lf));
+        }
+    };
+
+    // Helpers to bind virtual packed range slices at ZeroCheck endpoints (routed via Tree 1 Jagged sink!)
     auto bind_u16 = [&](const HiddenScalarRef& href, U16SliceId sid, std::span<const ExtField> sub_pt) {
         const auto& pl = plan.u16_plan.slice(sid);
         LinearForm lf;
         lf.add_hidden(href, ext_one);
         lf.add_table_eval(1U, plan.t1_u16_base + pl.chunk_idx, pl.extend_point(sub_pt), -ext_one);
-        pcs.add_claim(std::move(lf));
+        add_claim_t1(std::move(lf));
     };
     auto bind_u12 = [&](const HiddenScalarRef& href, U12SliceId sid, std::span<const ExtField> sub_pt) {
         const auto& pl = plan.u12_plan.slice(sid);
         LinearForm lf;
         lf.add_hidden(href, ext_one);
         lf.add_table_eval(1U, plan.t1_u12_base + pl.chunk_idx, pl.extend_point(sub_pt), -ext_one);
-        pcs.add_claim(std::move(lf));
+        add_claim_t1(std::move(lf));
     };
     auto bind_u8 = [&](const HiddenScalarRef& href, U8SliceId sid, std::span<const ExtField> sub_pt) {
         const auto& pl = plan.u8_plan.slice(sid);
         LinearForm lf;
         lf.add_hidden(href, ext_one);
         lf.add_table_eval(1U, plan.t1_u8_base + pl.chunk_idx, pl.extend_point(sub_pt), -ext_one);
-        pcs.add_claim(std::move(lf));
-    };
-    auto bind_fn_idx = [&](const HiddenScalarRef& href, FnSliceId sid, std::span<const ExtField> sub_pt) {
-        const auto& pl = plan.fn_plan.slice(sid);
-        LinearForm lf;
-        lf.add_hidden(href, ext_one);
-        lf.add_table_eval(1U, plan.t1_fn_idx_base + pl.chunk_idx, pl.extend_point(sub_pt), -ext_one);
-        pcs.add_claim(std::move(lf));
-    };
-    auto bind_fn_val = [&](const HiddenScalarRef& href, FnSliceId sid, std::span<const ExtField> sub_pt) {
-        const auto& pl = plan.fn_plan.slice(sid);
-        LinearForm lf;
-        lf.add_hidden(href, ext_one);
-        lf.add_table_eval(1U, plan.t1_fn_val_base + pl.chunk_idx, pl.extend_point(sub_pt), -ext_one);
-        pcs.add_claim(std::move(lf));
+        add_claim_t1(std::move(lf));
     };
 
-    // Zero-copy base-field virtual spans directly into Tree 1's contiguous data_fp_ buffer!
+    // Zero-copy base-field virtual spans directly into Tree 1's contiguous jagged data_fp_ buffer!
     auto get_u16_fp = [&](U16SliceId sid) -> VirtualExtColData {
         if constexpr (IsProver) {
             const auto& pl = plan.u16_plan.slice(sid);
             return VirtualExtColData{
                 {},
-                std::span<const Fp>(t1_slice_ptr_fp(*tree1_opt, plan.t1_u16_base + pl.chunk_idx, pl.offset, pl.num_elems),
-                                    static_cast<size_t>(pl.num_elems))};
+                t1_sink.raw_slice_fp(plan.t1_u16_base + pl.chunk_idx)
+                    .subspan(static_cast<size_t>(pl.offset), static_cast<size_t>(pl.num_elems))};
         } else {
             return {};
         }
@@ -3576,8 +4355,8 @@ void run_online_constraints(const TierConfig& tier,
             const auto& pl = plan.u12_plan.slice(sid);
             return VirtualExtColData{
                 {},
-                std::span<const Fp>(t1_slice_ptr_fp(*tree1_opt, plan.t1_u12_base + pl.chunk_idx, pl.offset, pl.num_elems),
-                                    static_cast<size_t>(pl.num_elems))};
+                t1_sink.raw_slice_fp(plan.t1_u12_base + pl.chunk_idx)
+                    .subspan(static_cast<size_t>(pl.offset), static_cast<size_t>(pl.num_elems))};
         } else {
             return {};
         }
@@ -3587,32 +4366,8 @@ void run_online_constraints(const TierConfig& tier,
             const auto& pl = plan.u8_plan.slice(sid);
             return VirtualExtColData{
                 {},
-                std::span<const Fp>(t1_slice_ptr_fp(*tree1_opt, plan.t1_u8_base + pl.chunk_idx, pl.offset, pl.num_elems),
-                                    static_cast<size_t>(pl.num_elems))};
-        } else {
-            return {};
-        }
-    };
-    auto get_fn_idx_fp = [&](FnSliceId sid) -> VirtualExtColData {
-        if constexpr (IsProver) {
-            const auto& pl = plan.fn_plan.slice(sid);
-            return VirtualExtColData{
-                {},
-                std::span<const Fp>(
-                    t1_slice_ptr_fp(*tree1_opt, plan.t1_fn_idx_base + pl.chunk_idx, pl.offset, pl.num_elems),
-                    static_cast<size_t>(pl.num_elems))};
-        } else {
-            return {};
-        }
-    };
-    auto get_fn_val_fp = [&](FnSliceId sid) -> VirtualExtColData {
-        if constexpr (IsProver) {
-            const auto& pl = plan.fn_plan.slice(sid);
-            return VirtualExtColData{
-                {},
-                std::span<const Fp>(
-                    t1_slice_ptr_fp(*tree1_opt, plan.t1_fn_val_base + pl.chunk_idx, pl.offset, pl.num_elems),
-                    static_cast<size_t>(pl.num_elems))};
+                t1_sink.raw_slice_fp(plan.t1_u8_base + pl.chunk_idx)
+                    .subspan(static_cast<size_t>(pl.offset), static_cast<size_t>(pl.num_elems))};
         } else {
             return {};
         }
@@ -3630,14 +4385,14 @@ void run_online_constraints(const TierConfig& tier,
                       std::span<const VirtualExtColData> virt_data = {}) -> ZeroCheckOutput {
         if constexpr (IsProver) {
             auto [zp, zout] = prove_gruen_zerocheck(
-                stmt_id, mode, shp, priv_cols, pub_cols, poly, pcs, tr, start_form, tau_given, virt_data);
+                stmt_id, mode, shp, priv_cols, pub_cols, poly, pcs, tr, start_form, tau_given, virt_data, &t1_sink);
             proof_inout.zc_proofs[zc_idx] = std::move(zp);
             return std::move(zout);
         } else {
             (void)virt_data;
             return verify_gruen_zerocheck(
                 stmt_id, mode, shp, priv_cols, pub_cols, poly, proof_inout.zc_proofs[zc_idx],
-                pcs, tr, start_form, tau_given);
+                pcs, tr, start_form, tau_given, &t1_sink);
         }
     };
 
@@ -3646,9 +4401,9 @@ void run_online_constraints(const TierConfig& tier,
                          std::span<const LogUpQuerySpec> queries,
                          const LogUpTableSpec& table) {
         if constexpr (IsProver) {
-            proof_inout.logup_proofs[lu_idx] = prove_logup_gkr(stmt_id, queries, table, pcs, tr);
+            proof_inout.logup_proofs[lu_idx] = prove_logup_gkr(stmt_id, queries, table, pcs, tr, &t1_sink);
         } else {
-            verify_logup_gkr(stmt_id, queries, table, proof_inout.logup_proofs[lu_idx], pcs, tr);
+            verify_logup_gkr(stmt_id, queries, table, proof_inout.logup_proofs[lu_idx], pcs, tr, &t1_sink);
         }
     };
 
@@ -3659,9 +4414,9 @@ void run_online_constraints(const TierConfig& tier,
                              std::span<const uint32_t> fold_axes,
                              std::span<const ExtField> alpha_fold) {
         if constexpr (IsProver) {
-            prove_auth_fold(stmt_id, src_ref, folded_ref, full_shape, fold_axes, alpha_fold, pcs, tr);
+            prove_auth_fold(stmt_id, src_ref, folded_ref, full_shape, fold_axes, alpha_fold, pcs, tr, &t1_sink);
         } else {
-            verify_auth_fold(stmt_id, src_ref, folded_ref, full_shape, fold_axes, alpha_fold, pcs, tr);
+            verify_auth_fold(stmt_id, src_ref, folded_ref, full_shape, fold_axes, alpha_fold, pcs, tr, &t1_sink);
         }
     };
 
@@ -3681,10 +4436,10 @@ void run_online_constraints(const TierConfig& tier,
         lf.add_table_eval(1U, plan.t1_u16_base + pl_lo.chunk_idx, pl_lo.extend_point(full_pt), -ext_one);
         lf.add_table_eval(1U, plan.t1_u8_base + pl_hi.chunk_idx, pl_hi.extend_point(full_pt), -ext_16);
         lf.add_const(ext_23);
-        pcs.add_claim(std::move(lf));
+        add_claim_t1(std::move(lf));
     };
 
-    // Deferred 2D base-field I_le(a, b) virtual vector (allocated only for AttentionPool ZC[15..22], then freed!)
+    // Deferred 2D base-field I_le(a, b) virtual vector (allocated only for ZC[20..22], then freed!)
     std::vector<Fp> i_le_fp;
 
     // ------------------------------------------------------------------------
@@ -3693,10 +4448,12 @@ void run_online_constraints(const TierConfig& tier,
     {
         const std::vector<ExtField> zero_s(log2_exact_u64(tier.S_cap), ExtField::zero());
         const std::array<std::vector<ExtField>, 3> ax = {zero_s, ch.alpha_x0_t, ch.alpha_x0_c};
-        pcs.add_open_public_claim(1U, T1_X, join_axis_points(ax), ExtField::zero());
+        LinearForm lf_x0;
+        lf_x0.add_table_eval(1U, T1_X, join_axis_points(ax), ext_one);
+        add_claim_t1(std::move(lf_x0));
     }
 
-    // AuthFolds for Step 1
+    // AuthFolds for Step 1 (X_logit_t uses exact popcount(V_tok) binary sub-cube decomposition over [0, V_tok)!)
     {
         const std::array<uint32_t, 3> shp_w = {tier.R_cap, D, D};
         const std::array<uint32_t, 1> fa_c = {2U};
@@ -3719,17 +4476,41 @@ void run_online_constraints(const TierConfig& tier,
                       mk_ref("z_logit_k_fold", 2, T2_Z_LOGIT_K_FOLD, {K_pad}, {}, true),
                       shp_zk, fa_12, join_axis_points(a_bvc));
 
-        // X[S_cap - B_V .. S_cap - 1] folded along {0, 2} at s_pt = [alpha_bv, 1..1], alpha_lc
-        std::vector<ExtField> s_logit_pt = ch.alpha_bv;
-        const uint32_t hi_bits = log2_exact_u64(tier.S_cap) - log2_exact_u64(tok.B_V);
-        for (uint32_t b = 0; b < hi_bits; ++b) s_logit_pt.push_back(ExtField::one());
-        const std::array<uint32_t, 3> shp_x = {tier.S_cap, T, D};
-        const std::array<uint32_t, 2> fa_02 = {0U, 2U};
-        const std::array<std::vector<ExtField>, 2> a_slc = {s_logit_pt, ch.alpha_lc};
-        run_auth_fold("s1/fold_x_logit_t",
-                      mk_ref("X", 1, T1_X, {tier.S_cap, T, D}),
-                      mk_ref("x_logit_t_fold", 2, T2_X_LOGIT_T_FOLD, {T}, {}, true),
-                      shp_x, fa_02, join_axis_points(a_slc));
+        // Exact [0, V_tok) binary sub-cube decomposition for X_logit_t_fold (0 wire bytes, 0 mask slots!):
+        // T2_X_LOGIT_T_FOLD(tau_t) == sum_{v=0}^{V_tok-1} eq(alpha_v, v) * X(S_cap - B_V + v/D, tau_t, v%D).
+        {
+            const uint32_t l_D = log2_exact_u64(D);
+            const uint32_t l_BV = log2_exact_u64(tok.B_V);
+            const uint32_t l_V = l_BV + l_D;
+            const uint32_t hi_bits = log2_exact_u64(tier.S_cap) - l_BV;
+            const auto alpha_v = join_axis_points(a_bvc);  // len l_V: low l_D = alpha_lc, high l_BV = alpha_bv
+            tr.absorb_u64("s1/fold_x_logit_t/v_tok", tok.V_tok);
+            const auto tau_t = tr.squeeze_ext_vec("s1/fold_x_logit_t/tau", log2_exact_u64(T));
+
+            LinearForm lf;
+            lf.add_table_eval(2U, T2_X_LOGIT_T_FOLD, tau_t, ext_one);
+            const uint64_t v_tok = tok.V_tok;
+            for (uint32_t p = 0U; p <= l_V; ++p) {
+                if (((v_tok >> p) & 1ULL) == 0ULL) continue;
+                const uint64_t pref = (p == l_V) ? 0ULL : (v_tok & ~((1ULL << (p + 1U)) - 1ULL));
+                ExtField wp = ExtField::one();
+                std::vector<ExtField> v_pt(l_V);
+                for (uint32_t k = 0U; k < p; ++k) {
+                    v_pt[k] = alpha_v[k];
+                }
+                for (uint32_t k = p; k < l_V; ++k) {
+                    const bool bit_one = (((pref >> k) & 1ULL) != 0ULL);
+                    wp *= bit_one ? alpha_v[k] : (ext_one - alpha_v[k]);
+                    v_pt[k] = bit_one ? ext_one : ExtField::zero();
+                }
+                std::vector<ExtField> c_pt(v_pt.begin(), v_pt.begin() + static_cast<ptrdiff_t>(l_D));
+                std::vector<ExtField> s_pt(v_pt.begin() + static_cast<ptrdiff_t>(l_D), v_pt.end());
+                for (uint32_t hb = 0U; hb < hi_bits; ++hb) s_pt.push_back(ext_one);
+                const std::array<std::vector<ExtField>, 3> full_ax = {std::move(s_pt), tau_t, std::move(c_pt)};
+                lf.add_table_eval(1U, T1_X, join_axis_points(full_ax), -wp);
+            }
+            add_claim_t1(std::move(lf));
+        }
     }
 
     // ZC[0]: s1/wid_emb
@@ -3823,15 +4604,15 @@ void run_online_constraints(const TierConfig& tier,
         }
     }
 
-    // ZC[3]: s1/greedy_pw over Output-Only (K_pad, V_pad)
+    // ZC[3]: s1/greedy_pw over Output-Only (K_pad, V_pad) with 2D-strided Jagged K_pad*V_tok tables!
     {
         const ExtField eta = tr.squeeze_ext("s1/greedy_eta");
         const std::vector<uint32_t> shp = {K_pad, V_pad};
         const std::array<PcsColRef, 7> priv = {
             mk_ref("Z_logit_k", 1, T1_Z_LOGIT_K, shp),
             mk_ref("z_star_k", 1, T1_Z_STAR_K, shp, {0U}),
-            mk_virt_ref("dg_l0", shp),
-            mk_virt_ref("dg_l1", shp),
+            mk_ref("dg_l0", 1, t1_aliases.dg_l0_2d, shp),
+            mk_ref("dg_l1", 1, t1_aliases.dg_l1_2d, shp),
             mk_virt_ref("v_iwin", shp),
             mk_virt_ref("v_mchk", shp),
             mk_virt_ref("v_mchk_tie", shp),
@@ -3862,8 +4643,7 @@ void run_online_constraints(const TierConfig& tier,
                     }
                 }
             }
-            vd = {get_u16_fp(U16_GREEDY_DG_L0), get_u8_fp(U8_GREEDY_DG_L1),
-                  VirtualExtColData{{}, iwin_fp}, VirtualExtColData{{}, mchk_fp},
+            vd = {VirtualExtColData{{}, iwin_fp}, VirtualExtColData{{}, mchk_fp},
                   VirtualExtColData{{}, mchktie_fp}};
         }
         PointwisePolyCallback poly;
@@ -3890,8 +4670,6 @@ void run_online_constraints(const TierConfig& tier,
         release_vec(iwin_fp);
         release_vec(mchk_fp);
         release_vec(mchktie_fp);
-        bind_u16(zout.end_refs[2], U16_GREEDY_DG_L0, zout.endpoint);
-        bind_u8(zout.end_refs[3], U8_GREEDY_DG_L1, zout.endpoint);
 
         // O(R_len + V_pad) Verifier MLEs for I_win, M_chk, M_chk_I_tie
         const auto ax_pts = split_axis_points(zout.endpoint, shp);
@@ -3917,7 +4695,7 @@ void run_online_constraints(const TierConfig& tier,
             LinearForm lf;
             lf.add_hidden(hr, ext_one);
             lf.add_const(-val);
-            pcs.add_claim(std::move(lf));
+            add_claim_t1(std::move(lf));
         };
         bind_const(zout.end_refs[4], mle_iwin);
         bind_const(zout.end_refs[5], mle_mchk);
@@ -3993,23 +4771,6 @@ void run_online_constraints(const TierConfig& tier,
         run_zc(5, "s2/mm_agg", ZeroCheckMode::SUM, shp, priv, {}, poly, &start_f);
     }
 
-    // Helper for inline SatRoundShift12 relations (degree 3)
-    auto eval_srs12 = [ext_one, ext_two, ext_16, ext_23, fp_23m1, fp_32, fp_2048, fp_4096](
-                          const ExtField& acc, const ExtField& y_lo, const ExtField& y_hi,
-                          const ExtField& r, const ExtField& s, const ExtField& d0,
-                          const ExtField& d1, const ExtField& d2) noexcept -> std::array<ExtField, 4> {
-        const ExtField y = y_lo + ext_16 * y_hi - ext_23;
-        const ExtField d = d0 + ext_16 * d1 + ExtField(fp_32) * d2;
-        const ExtField om_s = ext_one - s;
-        const ExtField sgn = ext_one - ext_two * s;
-        return {
-            s * om_s,
-            acc + ExtField(fp_2048) - (ExtField(fp_4096) * (y + sgn * d) + r),
-            om_s * d * (ExtField(fp_23m1) - y),
-            s * d * (y + ext_23),
-        };
-    };
-
     // ZC[6]: s2/lin_q_srs
     {
         const ExtField eta = tr.squeeze_ext("s2/lin_q_eta");
@@ -4028,8 +4789,8 @@ void run_online_constraints(const TierConfig& tier,
         PointwisePolyCallback poly;
         poly.degree = 3U;
         poly.priv_degree = 3U;
-        poly.eval_ext = [eta, eval_srs12](const ExtField* p, const ExtField*) -> ExtField {
-            const auto rels = eval_srs12(p[0], p[2], p[3], p[4], p[1], p[5], p[6], p[7]);
+        poly.eval_ext = [eta](const ExtField* p, const ExtField*) -> ExtField {
+            const auto rels = eval_srs12_local(p[0], p[2], p[3], p[4], p[1], p[5], p[6], p[7]);
             return horner_batch_ext(rels, eta);
         };
         if constexpr (IsProver) {
@@ -4272,11 +5033,11 @@ void run_online_constraints(const TierConfig& tier,
         PointwisePolyCallback poly;
         poly.degree = 3U;
         poly.priv_degree = 3U;
-        poly.eval_ext = [eta, eval_srs12, ext_16, ext_23](const ExtField* p, const ExtField*) -> ExtField {
+        poly.eval_ext = [eta, ext_16, ext_23](const ExtField* p, const ExtField*) -> ExtField {
             const ExtField r0 = p[1] - p[2] * p[0];
-            const auto r_nm = eval_srs12(p[1] * p[3], p[7], p[8], p[9], p[5], p[10], p[11], p[12]);
+            const auto r_nm = eval_srs12_local(p[1] * p[3], p[7], p[8], p[9], p[5], p[10], p[11], p[12]);
             const ExtField n_mid = p[7] + ext_16 * p[8] - ext_23;
-            const auto r_yn = eval_srs12(n_mid * p[4], p[13], p[14], p[15], p[6], p[16], p[17], ExtField::zero());
+            const auto r_yn = eval_srs12_local(n_mid * p[4], p[13], p[14], p[15], p[6], p[16], p[17], ExtField::zero());
             const std::array<ExtField, 9> rels = {
                 r0, r_nm[0], r_nm[1], r_nm[2], r_nm[3], r_yn[0], r_yn[1], r_yn[2], r_yn[3],
             };
@@ -4313,276 +5074,7 @@ void run_online_constraints(const TierConfig& tier,
         bind_u16(zout.end_refs[17], U16_NORM_YN_D1, zout.endpoint);
     }
 
-    // ZC[12]: s3/rope_half_pw (LSB-Parity Optimization #11: zero u_even/u_odd/y_even/y_odd tables!)
-    {
-        const ExtField eta = tr.squeeze_ext("s3/rope_half_eta");
-        const std::vector<uint32_t> shp = {tier.B_rope, T, Dh};
-        const std::array<PcsColRef, 30> priv = {
-            mk_ref("Omega", 0, ST_OMEGA, shp, {0U, 2U}),
-            mk_ref("rope_amp", 0, ST_ROPE_AMP, shp, {0U}),
-            mk_ref("cr_hi", 1, T1_ROPE_CR_HI, shp),
-            mk_ref("sr_hi", 1, T1_ROPE_SR_HI, shp),
-            mk_ref("ye_s", 1, T1_ROPE_YE_S, shp),
-            mk_ref("yo_s", 1, T1_ROPE_YO_S, shp),
-            // 6..11: LSB-parity virtuals
-            mk_virt_ref("u_even", shp), mk_virt_ref("u_odd", shp),
-            mk_virt_ref("ye_lo", shp), mk_virt_ref("ye_hi", shp),
-            mk_virt_ref("yo_lo", shp), mk_virt_ref("yo_hi", shp),
-            // 12..29: 18 packed slices
-            mk_virt_ref("qrot_lo", shp), mk_virt_ref("qrot_hi", shp),
-            mk_virt_ref("phi", shp), mk_virt_ref("lo_rot", shp),
-            mk_virt_ref("cr_lo", shp), mk_virt_ref("sr_lo", shp),
-            mk_virt_ref("r_crot", shp), mk_virt_ref("r_srot", shp),
-            mk_virt_ref("ye_d0", shp), mk_virt_ref("ye_d1", shp), mk_virt_ref("r_ye", shp),
-            mk_virt_ref("yo_d0", shp), mk_virt_ref("yo_d1", shp), mk_virt_ref("r_yo", shp),
-            mk_virt_ref("cos_idx", shp), mk_virt_ref("c_raw", shp),
-            mk_virt_ref("sin_idx", shp), mk_virt_ref("s_raw", shp),
-        };
-        const std::array<PublicCol, 1> pub = {PublicCol::physical_index(shp, {1U}, "t_idx")};
-
-        std::array<std::vector<Fp>, 6> lsb_fp;
-        std::vector<VirtualExtColData> vd;
-        if constexpr (IsProver) {
-            const size_t rh = static_cast<size_t>(tier.B_rope) * T * Dh;
-            for (size_t k = 0; k < 6; ++k) lsb_fp[k].resize(rh);
-            const auto& pl_ylo = plan.u16_plan.slice(U16_ROPE_Y_LO);
-            const auto& pl_yhi = plan.u8_plan.slice(U8_ROPE_Y_HI);
-            const Fp* yr_lo_fp = t1_slice_ptr_fp(
-                *tree1_opt, plan.t1_u16_base + pl_ylo.chunk_idx, pl_ylo.offset, pl_ylo.num_elems);
-            const Fp* yr_hi_fp = t1_slice_ptr_fp(
-                *tree1_opt, plan.t1_u8_base + pl_yhi.chunk_idx, pl_yhi.offset, pl_yhi.num_elems);
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (rh >= 16384ULL)
-#endif
-            for (int64_t ii = 0; ii < static_cast<int64_t>(rh); ++ii) {
-                const size_t i = static_cast<size_t>(ii);
-                lsb_fp[0][i] = Fp::from_signed(bus_opt->U_rope[2 * i]);
-                lsb_fp[1][i] = Fp::from_signed(bus_opt->U_rope[2 * i + 1]);
-                lsb_fp[2][i] = yr_lo_fp[2 * i];
-                lsb_fp[3][i] = yr_hi_fp[2 * i];
-                lsb_fp[4][i] = yr_lo_fp[2 * i + 1];
-                lsb_fp[5][i] = yr_hi_fp[2 * i + 1];
-            }
-            vd = {
-                VirtualExtColData{{}, lsb_fp[0]}, VirtualExtColData{{}, lsb_fp[1]},
-                VirtualExtColData{{}, lsb_fp[2]}, VirtualExtColData{{}, lsb_fp[3]},
-                VirtualExtColData{{}, lsb_fp[4]}, VirtualExtColData{{}, lsb_fp[5]},
-                get_u16_fp(U16_ROPE_QROT_LO), get_u8_fp(U8_ROPE_QROT_HI),
-                get_u16_fp(U16_ROPE_PHI), get_u16_fp(U16_ROPE_LOROT),
-                get_u16_fp(U16_ROPE_CR_LO), get_u16_fp(U16_ROPE_SR_LO),
-                get_u12_fp(U12_ROPE_R_CROT), get_u12_fp(U12_ROPE_R_SROT),
-                get_u16_fp(U16_ROPE_YE_D0), get_u16_fp(U16_ROPE_YE_D1), get_u12_fp(U12_ROPE_R_YE),
-                get_u16_fp(U16_ROPE_YO_D0), get_u16_fp(U16_ROPE_YO_D1), get_u12_fp(U12_ROPE_R_YO),
-                get_fn_idx_fp(FN_ROPE_COS), get_fn_val_fp(FN_ROPE_COS),
-                get_fn_idx_fp(FN_ROPE_SIN), get_fn_val_fp(FN_ROPE_SIN),
-            };
-        }
-        PointwisePolyCallback poly;
-        poly.degree = 3U;
-        poly.priv_degree = 3U;
-        poly.eval_ext = [eta, eval_srs12, ext_one, ext_16, fp_32, fp_2048, fp_4096, fp_cos_off, fp_sin_off](
-                            const ExtField* p, const ExtField* b) -> ExtField {
-            const ExtField qrot = p[12] + ext_16 * p[13];
-            const ExtField c_rot = p[16] + ext_16 * p[2] - ext_16;
-            const ExtField s_rot = p[17] + ext_16 * p[3] - ext_16;
-            const auto r_ye = eval_srs12(p[6] * c_rot - p[7] * s_rot, p[8], p[9], p[22], p[4], p[20], p[21], ExtField::zero());
-            const auto r_yo = eval_srs12(p[6] * s_rot + p[7] * c_rot, p[10], p[11], p[25], p[5], p[23], p[24], ExtField::zero());
-            const std::array<ExtField, 15> rels = {
-                b[0] * p[0] - (ExtField(fp_32) * qrot + ext_16 * p[14] + p[15]),
-                p[26] - (ExtField(fp_cos_off) + p[14]),
-                p[28] - (ExtField(fp_sin_off) + p[14]),
-                p[2] * (ext_one - p[2]),
-                p[3] * (ext_one - p[3]),
-                p[27] * p[1] + ExtField(fp_2048) - ExtField(fp_4096) * c_rot - p[18],
-                p[29] * p[1] + ExtField(fp_2048) - ExtField(fp_4096) * s_rot - p[19],
-                r_ye[0], r_ye[1], r_ye[2], r_ye[3],
-                r_yo[0], r_yo[1], r_yo[2], r_yo[3],
-            };
-            return horner_batch_ext(rels, eta);
-        };
-        if constexpr (IsProver) {
-            GpuPolyBuilder b;
-            bool has_acc = false;
-            // tmp[2] = c_rot, tmp[3] = s_rot
-            b.load_priv(16U).load_priv(2U).scale_fp(fp_16).add().add_fp(-fp_16).store_tmp(2U);
-            b.load_priv(17U).load_priv(3U).scale_fp(fp_16).add().add_fp(-fp_16).store_tmp(3U);
-            // r_yo[3..0]
-            emit_srs12_gpu_prog_rev(
-                b, has_acc, eta,
-                [](GpuPolyBuilder& gb) {
-                    gb.load_priv(6U).load_tmp(3U).mul().load_priv(7U).load_tmp(2U).mul().add();
-                },
-                10U, 11U, 25U, 5U, 23U, 24U, -1);
-            // r_ye[3..0]
-            emit_srs12_gpu_prog_rev(
-                b, has_acc, eta,
-                [](GpuPolyBuilder& gb) {
-                    gb.load_priv(6U).load_tmp(2U).mul().load_priv(7U).load_tmp(3U).mul().sub();
-                },
-                8U, 9U, 22U, 4U, 20U, 21U, -1);
-            // r6 = p[29]*p[1] + 2048 - 4096*s_rot - p[19]
-            b.load_priv(29U).load_priv(1U).mul().add_fp(fp_2048)
-                .load_tmp(3U).scale_fp(fp_4096).sub().load_priv(19U).sub().horner_step(eta);
-            // r5 = p[27]*p[1] + 2048 - 4096*c_rot - p[18]
-            b.load_priv(27U).load_priv(1U).mul().add_fp(fp_2048)
-                .load_tmp(2U).scale_fp(fp_4096).sub().load_priv(18U).sub().horner_step(eta);
-            // r4 = p[3]*(1 - p[3])
-            b.load_priv(3U).dup().one_minus().mul().horner_step(eta);
-            // r3 = p[2]*(1 - p[2])
-            b.load_priv(2U).dup().one_minus().mul().horner_step(eta);
-            // r2 = p[28] - (fp_sin_off + p[14])
-            b.load_priv(28U).load_priv(14U).add_fp(fp_sin_off).sub().horner_step(eta);
-            // r1 = p[26] - (fp_cos_off + p[14])
-            b.load_priv(26U).load_priv(14U).add_fp(fp_cos_off).sub().horner_step(eta);
-            // r0 = b[0]*p[0] - (2^32*(p[12] + 2^16*p[13]) + 2^16*p[14] + p[15])
-            b.load_pub(0U).load_priv(0U).mul()
-                .load_priv(12U).load_priv(13U).scale_fp(fp_16).add().scale_fp(fp_32)
-                .load_priv(14U).scale_fp(fp_16).add()
-                .load_priv(15U).add()
-                .sub().horner_step(eta);
-            poly.gpu_prog = std::move(b).build();
-        }
-        const auto zout = run_zc(12, "s3/rope_half_pw", ZeroCheckMode::POINTWISE, shp, priv, pub, poly, nullptr, {}, vd);
-        release_vec(vd);
-        for (auto& b : lsb_fp) release_vec(b);
-
-        // Bind LSB-parity virtuals at [0, gammas] and [1, gammas]!
-        std::vector<ExtField> pt_even, pt_odd;
-        pt_even.reserve(zout.endpoint.size() + 1U);
-        pt_odd.reserve(zout.endpoint.size() + 1U);
-        pt_even.push_back(ExtField::zero());
-        pt_even.insert(pt_even.end(), zout.endpoint.begin(), zout.endpoint.end());
-        pt_odd.push_back(ExtField::one());
-        pt_odd.insert(pt_odd.end(), zout.endpoint.begin(), zout.endpoint.end());
-
-        {
-            LinearForm l0;
-            l0.add_hidden(zout.end_refs[6], ext_one);
-            l0.add_table_eval(1U, T1_U_ROPE, pt_even, -ext_one);
-            pcs.add_claim(std::move(l0));
-            LinearForm l1;
-            l1.add_hidden(zout.end_refs[7], ext_one);
-            l1.add_table_eval(1U, T1_U_ROPE, pt_odd, -ext_one);
-            pcs.add_claim(std::move(l1));
-        }
-        bind_u16(zout.end_refs[8], U16_ROPE_Y_LO, pt_even);
-        bind_u8(zout.end_refs[9], U8_ROPE_Y_HI, pt_even);
-        bind_u16(zout.end_refs[10], U16_ROPE_Y_LO, pt_odd);
-        bind_u8(zout.end_refs[11], U8_ROPE_Y_HI, pt_odd);
-
-        bind_u16(zout.end_refs[12], U16_ROPE_QROT_LO, zout.endpoint);
-        bind_u8(zout.end_refs[13], U8_ROPE_QROT_HI, zout.endpoint);
-        bind_u16(zout.end_refs[14], U16_ROPE_PHI, zout.endpoint);
-        bind_u16(zout.end_refs[15], U16_ROPE_LOROT, zout.endpoint);
-        bind_u16(zout.end_refs[16], U16_ROPE_CR_LO, zout.endpoint);
-        bind_u16(zout.end_refs[17], U16_ROPE_SR_LO, zout.endpoint);
-        bind_u12(zout.end_refs[18], U12_ROPE_R_CROT, zout.endpoint);
-        bind_u12(zout.end_refs[19], U12_ROPE_R_SROT, zout.endpoint);
-        bind_u16(zout.end_refs[20], U16_ROPE_YE_D0, zout.endpoint);
-        bind_u16(zout.end_refs[21], U16_ROPE_YE_D1, zout.endpoint);
-        bind_u12(zout.end_refs[22], U12_ROPE_R_YE, zout.endpoint);
-        bind_u16(zout.end_refs[23], U16_ROPE_YO_D0, zout.endpoint);
-        bind_u16(zout.end_refs[24], U16_ROPE_YO_D1, zout.endpoint);
-        bind_u12(zout.end_refs[25], U12_ROPE_R_YO, zout.endpoint);
-        bind_fn_idx(zout.end_refs[26], FN_ROPE_COS, zout.endpoint);
-        bind_fn_val(zout.end_refs[27], FN_ROPE_COS, zout.endpoint);
-        bind_fn_idx(zout.end_refs[28], FN_ROPE_SIN, zout.endpoint);
-        bind_fn_val(zout.end_refs[29], FN_ROPE_SIN, zout.endpoint);
-    }
-
-    // ZC[13]: s3/swiglu_pw
-    {
-        const ExtField eta = tr.squeeze_ext("s3/swi_eta");
-        const std::vector<uint32_t> shp = {tier.B_swiglu, T, D};
-        const std::array<PcsColRef, 17> priv = {
-            mk_ref("U_gate", 1, T1_U_GATE, shp),
-            mk_ref("V_up", 1, T1_V_UP, shp),
-            mk_ref("x_hi", 1, T1_SWI_X_HI, shp),
-            mk_ref("s_neg", 1, T1_SWI_S_NEG, shp),
-            mk_ref("s_pos", 1, T1_SWI_S_POS, shp),
-            mk_ref("ys_s", 1, T1_SWI_Y_S, shp),
-            mk_virt_ref("x_lo", shp), mk_virt_ref("sd0", shp), mk_virt_ref("sd1", shp),
-            mk_virt_ref("fn_idx", shp), mk_virt_ref("v_tab", shp),
-            mk_virt_ref("ys_ylo", shp), mk_virt_ref("ys_yhi", shp), mk_virt_ref("ys_r", shp),
-            mk_virt_ref("ys_d0", shp), mk_virt_ref("ys_d1", shp), mk_virt_ref("ys_d2", shp),
-        };
-        std::vector<VirtualExtColData> vd;
-        if constexpr (IsProver) {
-            vd = {
-                get_u16_fp(U16_SWI_X_LO), get_u16_fp(U16_SWI_SD0), get_u16_fp(U16_SWI_SD1),
-                get_fn_idx_fp(FN_SWI_SILU), get_fn_val_fp(FN_SWI_SILU),
-                get_u16_fp(U16_SWI_YLO), get_u8_fp(U8_SWI_YHI), get_u12_fp(U12_SWI_R),
-                get_u16_fp(U16_SWI_D0), get_u16_fp(U16_SWI_D1), get_u8_fp(U8_SWI_D2),
-            };
-        }
-        PointwisePolyCallback poly;
-        poly.degree = 3U;
-        poly.priv_degree = 3U;
-        poly.eval_ext = [eta, eval_srs12, ext_one, ext_16, fp_131071](const ExtField* p, const ExtField*) -> ExtField {
-            const ExtField x_idx = p[6] + ext_16 * p[2];
-            const ExtField d_silu = p[7] + ext_16 * p[8];
-            const ExtField s_silu = (ext_one - p[3] - p[4]) * p[10] + p[4] * p[0];
-            const auto r_srs = eval_srs12(s_silu * p[1], p[11], p[12], p[13], p[5], p[14], p[15], p[16]);
-            const std::array<ExtField, 12> rels = {
-                p[2] * (ext_one - p[2]),
-                p[3] * (ext_one - p[3]),
-                p[4] * (ext_one - p[4]),
-                p[3] * p[4],
-                p[9] - x_idx,
-                p[3] * x_idx,
-                p[4] * (ExtField(fp_131071) - x_idx),
-                p[0] - (x_idx - ext_16) + (p[3] - p[4]) * (ext_one + d_silu),
-                r_srs[0], r_srs[1], r_srs[2], r_srs[3],
-            };
-            return horner_batch_ext(rels, eta);
-        };
-        if constexpr (IsProver) {
-            GpuPolyBuilder b;
-            bool has_acc = false;
-            // tmp[2] = x_idx, tmp[3] = s_silu
-            b.load_priv(6U).load_priv(2U).scale_fp(fp_16).add().store_tmp(2U);
-            b.load_priv(3U).one_minus().load_priv(4U).sub().load_priv(10U).mul()
-                .load_priv(4U).load_priv(0U).mul().add().store_tmp(3U);
-            // r_srs[3..0]
-            emit_srs12_gpu_prog_rev(
-                b, has_acc, eta,
-                [](GpuPolyBuilder& gb) { gb.load_tmp(3U).load_priv(1U).mul(); },
-                11U, 12U, 13U, 5U, 14U, 15U, 16);
-            // r7 = p[0] - (x_idx - 2^16) + (p[3] - p[4]) * (1 + p[7] + 2^16*p[8])
-            b.load_priv(0U).load_tmp(2U).add_fp(-fp_16).sub()
-                .load_priv(3U).load_priv(4U).sub()
-                .load_priv(7U).load_priv(8U).scale_fp(fp_16).add().add_fp(Fp::one()).mul()
-                .add().horner_step(eta);
-            // r6 = p[4] * (131071 - x_idx)
-            b.load_priv(4U).const_fp(fp_131071).load_tmp(2U).sub().mul().horner_step(eta);
-            // r5 = p[3] * x_idx
-            b.load_priv(3U).load_tmp(2U).mul().horner_step(eta);
-            // r4 = p[9] - x_idx
-            b.load_priv(9U).load_tmp(2U).sub().horner_step(eta);
-            // r3 = p[3] * p[4]
-            b.load_priv(3U).load_priv(4U).mul().horner_step(eta);
-            // r2 = p[4]*(1 - p[4])
-            b.load_priv(4U).dup().one_minus().mul().horner_step(eta);
-            // r1 = p[3]*(1 - p[3])
-            b.load_priv(3U).dup().one_minus().mul().horner_step(eta);
-            // r0 = p[2]*(1 - p[2])
-            b.load_priv(2U).dup().one_minus().mul().horner_step(eta);
-            poly.gpu_prog = std::move(b).build();
-        }
-        const auto zout = run_zc(13, "s3/swiglu_pw", ZeroCheckMode::POINTWISE, shp, priv, {}, poly, nullptr, {}, vd);
-        release_vec(vd);
-        bind_u16(zout.end_refs[6], U16_SWI_X_LO, zout.endpoint);
-        bind_u16(zout.end_refs[7], U16_SWI_SD0, zout.endpoint);
-        bind_u16(zout.end_refs[8], U16_SWI_SD1, zout.endpoint);
-        bind_fn_idx(zout.end_refs[9], FN_SWI_SILU, zout.endpoint);
-        bind_fn_val(zout.end_refs[10], FN_SWI_SILU, zout.endpoint);
-        bind_u16(zout.end_refs[11], U16_SWI_YLO, zout.endpoint);
-        bind_u8(zout.end_refs[12], U8_SWI_YHI, zout.endpoint);
-        bind_u12(zout.end_refs[13], U12_SWI_R, zout.endpoint);
-        bind_u16(zout.end_refs[14], U16_SWI_D0, zout.endpoint);
-        bind_u16(zout.end_refs[15], U16_SWI_D1, zout.endpoint);
-        bind_u8(zout.end_refs[16], U8_SWI_D2, zout.endpoint);
-    }
+    // (ZC[12] s3/rope_half_pw & ZC[13] s3/swiglu_pw already executed pre-Tree-2 in run_pre_tree2_fn_zcs!)
 
     // ------------------------------------------------------------------------
     // D. Step 4: Folded Lower-Triangular (T^2/2) + Diagonal (T/2) AttentionPool
@@ -4629,9 +5121,9 @@ void run_online_constraints(const TierConfig& tier,
         PointwisePolyCallback poly;
         poly.degree = 3U;
         poly.priv_degree = 3U;
-        poly.eval_ext = [eta, eval_srs12, ext_one, ext_two, ext_16, fp_24p1, fp_32](
+        poly.eval_ext = [eta, ext_one, ext_two, ext_16, fp_24p1, fp_32](
                             const ExtField* p, const ExtField*) -> ExtField {
-            const auto r_qh = eval_srs12(p[0] * p[1], p[5], p[6], p[7], p[2], p[8], p[9], ExtField::zero());
+            const auto r_qh = eval_srs12_local(p[0] * p[1], p[5], p[6], p[7], p[2], p[8], p[9], ExtField::zero());
             const ExtField o_tilde = p[10] + ext_16 * p[11];
             const ExtField rem = p[12] + ext_16 * p[13] + ExtField(fp_32) * p[14];
             const ExtField rg = p[15] + ext_16 * p[16] + ExtField(fp_32) * p[17];
@@ -4679,7 +5171,9 @@ void run_online_constraints(const TierConfig& tier,
         bind_u8(zout.end_refs[17], U8_ATTN_RG_L2, zout.endpoint);
     }
 
-    // Materialize 2D base-field I_le(a, b) virtual vector right before ZC[15..22] (and release immediately after ZC[22])
+    // (ZC[15] s4/attn_tri_pw & ZC[16] s4/attn_diag_pw already executed pre-Tree-2 in run_pre_tree2_fn_zcs!)
+
+    // Materialize 2D base-field I_le(a, b) virtual vector for ZC[20..22] (and release right after ZC[22])
     if constexpr (IsProver) {
         const size_t tht = static_cast<size_t>(Th) * T;
         i_le_fp.assign(tht, Fp::zero());
@@ -4693,270 +5187,6 @@ void run_online_constraints(const TierConfig& tier,
                 row[b] = Fp::one();
             }
         }
-    }
-
-    // ZC[15]: s4/attn_tri_pw over Triangle (B_attn, T/2, T)
-    {
-        const ExtField eta = tr.squeeze_ext("s4/tri_eta");
-        const std::vector<uint32_t> shp = {tier.B_attn, Th, T};
-        const std::array<PcsColRef, 22> priv = {
-            mk_ref("M_win", 1, T1_ATTN_MWIN, shp),
-            mk_ref("S_qk", 1, T1_ATTN_SQK, shp),
-            mk_ref("u_diff", 1, T1_ATTN_UDIFF, shp),
-            mk_ref("b_big", 1, T1_ATTN_BBIG, shp),
-            mk_ref("E_tri", 1, T1_ATTN_E_TRI, shp),
-            mk_ref("W_swa", 0, ST_W_SWA, shp, {0U}),
-            mk_virt_ref("I_le", shp, {1U, 2U}),
-            mk_virt_ref("mmax_lo", shp, {0U, 1U}),
-            mk_virt_ref("mmax_hirev", shp, {0U, 1U}),
-            mk_virt_ref("din_l0", shp), mk_virt_ref("din_l1", shp),
-            mk_virt_ref("dout_l0", shp), mk_virt_ref("dout_l1", shp),
-            mk_virt_ref("sqk_l0", shp), mk_virt_ref("sqk_l1", shp), mk_virt_ref("sqk_l2", shp),
-            mk_virt_ref("u_idx", shp),
-            mk_virt_ref("dbig_l0", shp), mk_virt_ref("dbig_l1", shp), mk_virt_ref("dbig_l2", shp),
-            mk_virt_ref("exp_idx", shp), mk_virt_ref("raw_exp", shp),
-        };
-        const std::array<PublicCol, 2> pub = {
-            PublicCol::physical_index(shp, {1U}, "a_idx"),
-            PublicCol::physical_index(shp, {2U}, "b_idx"),
-        };
-        std::vector<Fp> mmax_lo_fp, mmax_hr_fp;
-        std::vector<VirtualExtColData> vd;
-        if constexpr (IsProver) {
-            const size_t hth = static_cast<size_t>(tier.B_attn) * Th;
-            mmax_lo_fp.resize(hth);
-            mmax_hr_fp.resize(hth);
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (hth >= 16384ULL)
-#endif
-            for (int64_t idx = 0; idx < static_cast<int64_t>(hth); ++idx) {
-                const size_t uidx = static_cast<size_t>(idx);
-                const uint32_t h = static_cast<uint32_t>(uidx / Th);
-                const uint32_t a = static_cast<uint32_t>(uidx - static_cast<size_t>(h) * Th);
-                mmax_lo_fp[uidx] = Fp::from_signed(bus_opt->m_max[static_cast<size_t>(h) * T + a]);
-                mmax_hr_fp[uidx] = Fp::from_signed(bus_opt->m_max[static_cast<size_t>(h) * T + (T - 1U - a)]);
-            }
-            vd = {
-                VirtualExtColData{{}, i_le_fp},
-                VirtualExtColData{{}, mmax_lo_fp},
-                VirtualExtColData{{}, mmax_hr_fp},
-                get_u16_fp(U16_ATTN_DIN_L0), get_u8_fp(U8_ATTN_DIN_L1),
-                get_u16_fp(U16_ATTN_DOUT_L0), get_u8_fp(U8_ATTN_DOUT_L1),
-                get_u16_fp(U16_ATTN_SQK_L0), get_u16_fp(U16_ATTN_SQK_L1), get_u16_fp(U16_ATTN_SQK_L2),
-                get_u16_fp(U16_ATTN_UIDX),
-                get_u16_fp(U16_ATTN_DBIG_L0), get_u16_fp(U16_ATTN_DBIG_L1), get_u16_fp(U16_ATTN_DBIG_L2),
-                get_fn_idx_fp(FN_ATTN_EXP_TRI), get_fn_val_fp(FN_ATTN_EXP_TRI),
-            };
-        }
-        PointwisePolyCallback poly;
-        poly.degree = 3U;
-        poly.priv_degree = 3U;
-        poly.eval_ext = [eta, ext_one, ext_two, ext_16, fp_32, fp_47, fp_exp_off](
-                            const ExtField* p, const ExtField* b) -> ExtField {
-            const ExtField mwin = p[0];
-            const ExtField sqk = p[1];
-            const ExtField udiff = p[2];
-            const ExtField bbig = p[3];
-            const ExtField ile = p[6];
-            const ExtField diff_tj = (ext_two * ile - ext_one) * (b[0] - b[1]);
-            const ExtField din = p[9] + ext_16 * p[10];
-            const ExtField dout = p[11] + ext_16 * p[12];
-            const ExtField sqk_u = p[13] + ext_16 * p[14] + ExtField(fp_32) * p[15];
-            const ExtField dbig = p[17] + ext_16 * p[18] + ExtField(fp_32) * p[19];
-            const ExtField mmax_tri = ile * p[7] + (ext_one - ile) * p[8];
-            const std::array<ExtField, 11> rels = {
-                mwin * (ext_one - mwin),
-                bbig * (ext_one - bbig),
-                din - mwin * (p[5] - ext_one - diff_tj),
-                dout - (ext_one - mwin) * (diff_tj - p[5]),
-                (sqk + ExtField(fp_47)) - sqk_u,
-                udiff - mwin * (mmax_tri - sqk),
-                (ext_one - bbig) * (udiff - p[16]),
-                bbig * p[16],
-                dbig - bbig * (udiff - ext_16),
-                p[20] - (ExtField(fp_exp_off) + p[16]),
-                p[4] - mwin * (ext_one - bbig) * p[21],
-            };
-            return horner_batch_ext(rels, eta);
-        };
-        if constexpr (IsProver) {
-            const Fp fp_2 = Fp::from_raw_unchecked(2ULL);
-            GpuPolyBuilder b;
-            // tmp[0] = diff_tj = (2*ile - 1)*(b[0] - b[1])
-            b.load_priv(6U).scale_fp(fp_2).add_fp(-Fp::one()).load_pub(0U).load_pub(1U).sub().mul().store_tmp(0U);
-            // tmp[1] = mmax_tri = ile*p[7] + (1 - ile)*p[8]
-            b.load_priv(6U).load_priv(7U).mul().load_priv(6U).one_minus().load_priv(8U).mul().add().store_tmp(1U);
-            // r10 = p[4] - p[0]*(1 - p[3])*p[21]
-            b.load_priv(4U).load_priv(0U).load_priv(3U).one_minus().mul().load_priv(21U).mul().sub();
-            // r9 = p[20] - (fp_exp_off + p[16])
-            b.load_priv(20U).load_priv(16U).add_fp(fp_exp_off).sub().horner_step(eta);
-            // r8 = (p[17] + 2^16*p[18] + 2^32*p[19]) - p[3]*(p[2] - 2^16)
-            b.load_priv(17U).load_priv(18U).scale_fp(fp_16).add().load_priv(19U).scale_fp(fp_32).add()
-                .load_priv(3U).load_priv(2U).add_fp(-fp_16).mul().sub().horner_step(eta);
-            // r7 = p[3]*p[16]
-            b.load_priv(3U).load_priv(16U).mul().horner_step(eta);
-            // r6 = (1 - p[3])*(p[2] - p[16])
-            b.load_priv(3U).one_minus().load_priv(2U).load_priv(16U).sub().mul().horner_step(eta);
-            // r5 = p[2] - p[0]*(mmax_tri - p[1])
-            b.load_priv(2U).load_priv(0U).load_tmp(1U).load_priv(1U).sub().mul().sub().horner_step(eta);
-            // r4 = (p[1] + 2^47) - (p[13] + 2^16*p[14] + 2^32*p[15])
-            b.load_priv(1U).add_fp(fp_47)
-                .load_priv(13U).load_priv(14U).scale_fp(fp_16).add().load_priv(15U).scale_fp(fp_32).add()
-                .sub().horner_step(eta);
-            // r3 = (p[11] + 2^16*p[12]) - (1 - p[0])*(diff_tj - p[5])
-            b.load_priv(11U).load_priv(12U).scale_fp(fp_16).add()
-                .load_priv(0U).one_minus().load_tmp(0U).load_priv(5U).sub().mul().sub().horner_step(eta);
-            // r2 = (p[9] + 2^16*p[10]) - p[0]*(p[5] - 1 - diff_tj)
-            b.load_priv(9U).load_priv(10U).scale_fp(fp_16).add()
-                .load_priv(0U).load_priv(5U).add_fp(-Fp::one()).load_tmp(0U).sub().mul().sub().horner_step(eta);
-            // r1 = p[3]*(1 - p[3])
-            b.load_priv(3U).dup().one_minus().mul().horner_step(eta);
-            // r0 = p[0]*(1 - p[0])
-            b.load_priv(0U).dup().one_minus().mul().horner_step(eta);
-            poly.gpu_prog = std::move(b).build();
-        }
-        const auto zout = run_zc(15, "s4/attn_tri_pw", ZeroCheckMode::POINTWISE, shp, priv, pub, poly, nullptr, {}, vd);
-        release_vec(vd);
-        release_vec(mmax_lo_fp);
-        release_vec(mmax_hr_fp);
-        const auto ax = split_axis_points(zout.endpoint, shp);  // [r_h, r_a, r_b]
-        {
-            LinearForm l_ile;
-            l_ile.add_hidden(zout.end_refs[6], ext_one);
-            l_ile.add_const(-eval_i_le_mle(ax[1], ax[2]));
-            pcs.add_claim(std::move(l_ile));
-
-            std::vector<ExtField> rt_lo = ax[1];
-            rt_lo.push_back(ExtField::zero());
-            const std::array<std::vector<ExtField>, 2> p_lo = {ax[0], rt_lo};
-            LinearForm l_mlo;
-            l_mlo.add_hidden(zout.end_refs[7], ext_one);
-            l_mlo.add_table_eval(1U, T1_ATTN_MMAX, join_axis_points(p_lo), -ext_one);
-            pcs.add_claim(std::move(l_mlo));
-
-            std::vector<ExtField> rt_hr = complement_point(ax[1]);
-            rt_hr.push_back(ExtField::one());
-            const std::array<std::vector<ExtField>, 2> p_hr = {ax[0], rt_hr};
-            LinearForm l_mhr;
-            l_mhr.add_hidden(zout.end_refs[8], ext_one);
-            l_mhr.add_table_eval(1U, T1_ATTN_MMAX, join_axis_points(p_hr), -ext_one);
-            pcs.add_claim(std::move(l_mhr));
-        }
-        bind_u16(zout.end_refs[9], U16_ATTN_DIN_L0, zout.endpoint);
-        bind_u8(zout.end_refs[10], U8_ATTN_DIN_L1, zout.endpoint);
-        bind_u16(zout.end_refs[11], U16_ATTN_DOUT_L0, zout.endpoint);
-        bind_u8(zout.end_refs[12], U8_ATTN_DOUT_L1, zout.endpoint);
-        bind_u16(zout.end_refs[13], U16_ATTN_SQK_L0, zout.endpoint);
-        bind_u16(zout.end_refs[14], U16_ATTN_SQK_L1, zout.endpoint);
-        bind_u16(zout.end_refs[15], U16_ATTN_SQK_L2, zout.endpoint);
-        bind_u16(zout.end_refs[16], U16_ATTN_UIDX, zout.endpoint);
-        bind_u16(zout.end_refs[17], U16_ATTN_DBIG_L0, zout.endpoint);
-        bind_u16(zout.end_refs[18], U16_ATTN_DBIG_L1, zout.endpoint);
-        bind_u16(zout.end_refs[19], U16_ATTN_DBIG_L2, zout.endpoint);
-        bind_fn_idx(zout.end_refs[20], FN_ATTN_EXP_TRI, zout.endpoint);
-        bind_fn_val(zout.end_refs[21], FN_ATTN_EXP_TRI, zout.endpoint);
-    }
-
-    // ZC[16]: s4/attn_diag_pw over Diagonal (B_attn, T/2)
-    {
-        const ExtField eta = tr.squeeze_ext("s4/diag_eta");
-        const std::vector<uint32_t> shp = {tier.B_attn, Th};
-        const std::array<PcsColRef, 13> priv = {
-            mk_ref("Sqk_d", 1, T1_ATTN_SQK_DIAG, shp),
-            mk_ref("bbig_d", 1, T1_ATTN_BBIG_DIAG, shp),
-            mk_ref("Ediag", 1, T1_ATTN_E_DIAG, shp),
-            mk_virt_ref("mmax_hi", shp),
-            mk_virt_ref("sqkd_l0", shp), mk_virt_ref("sqkd_l1", shp), mk_virt_ref("sqkd_l2", shp),
-            mk_virt_ref("uidx_d", shp),
-            mk_virt_ref("dbigd_l0", shp), mk_virt_ref("dbigd_l1", shp), mk_virt_ref("dbigd_l2", shp),
-            mk_virt_ref("expd_idx", shp), mk_virt_ref("raw_exp_d", shp),
-        };
-        std::vector<Fp> mmax_hi_fp;
-        std::vector<VirtualExtColData> vd;
-        if constexpr (IsProver) {
-            const size_t hth = static_cast<size_t>(tier.B_attn) * Th;
-            mmax_hi_fp.resize(hth);
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (hth >= 16384ULL)
-#endif
-            for (int64_t idx = 0; idx < static_cast<int64_t>(hth); ++idx) {
-                const size_t uidx = static_cast<size_t>(idx);
-                const uint32_t h = static_cast<uint32_t>(uidx / Th);
-                const uint32_t a = static_cast<uint32_t>(uidx - static_cast<size_t>(h) * Th);
-                mmax_hi_fp[uidx] = Fp::from_signed(bus_opt->m_max[static_cast<size_t>(h) * T + (Th + a)]);
-            }
-            vd = {
-                VirtualExtColData{{}, mmax_hi_fp},
-                get_u16_fp(U16_ATTN_SQKD_L0), get_u16_fp(U16_ATTN_SQKD_L1), get_u16_fp(U16_ATTN_SQKD_L2),
-                get_u16_fp(U16_ATTN_UIDX_D),
-                get_u16_fp(U16_ATTN_DBIGD_L0), get_u16_fp(U16_ATTN_DBIGD_L1), get_u16_fp(U16_ATTN_DBIGD_L2),
-                get_fn_idx_fp(FN_ATTN_EXP_DIAG), get_fn_val_fp(FN_ATTN_EXP_DIAG),
-            };
-        }
-        PointwisePolyCallback poly;
-        poly.degree = 2U;
-        poly.priv_degree = 2U;
-        poly.eval_ext = [eta, ext_one, ext_16, fp_32, fp_47, fp_exp_off](
-                            const ExtField* p, const ExtField*) -> ExtField {
-            const ExtField sqkd_u = p[4] + ext_16 * p[5] + ExtField(fp_32) * p[6];
-            const ExtField u_d = p[3] - p[0];
-            const ExtField db_d = p[8] + ext_16 * p[9] + ExtField(fp_32) * p[10];
-            const std::array<ExtField, 7> rels = {
-                p[1] * (ext_one - p[1]),
-                (p[0] + ExtField(fp_47)) - sqkd_u,
-                (ext_one - p[1]) * (u_d - p[7]),
-                p[1] * p[7],
-                db_d - p[1] * (u_d - ext_16),
-                p[11] - (ExtField(fp_exp_off) + p[7]),
-                p[2] - (ext_one - p[1]) * p[12],
-            };
-            return horner_batch_ext(rels, eta);
-        };
-        if constexpr (IsProver) {
-            GpuPolyBuilder b;
-            // tmp[0] = u_d = p[3] - p[0]
-            b.load_priv(3U).load_priv(0U).sub().store_tmp(0U);
-            // r6 = p[2] - (1 - p[1])*p[12]
-            b.load_priv(2U).load_priv(1U).one_minus().load_priv(12U).mul().sub();
-            // r5 = p[11] - (fp_exp_off + p[7])
-            b.load_priv(11U).load_priv(7U).add_fp(fp_exp_off).sub().horner_step(eta);
-            // r4 = (p[8] + 2^16*p[9] + 2^32*p[10]) - p[1]*(u_d - 2^16)
-            b.load_priv(8U).load_priv(9U).scale_fp(fp_16).add().load_priv(10U).scale_fp(fp_32).add()
-                .load_priv(1U).load_tmp(0U).add_fp(-fp_16).mul().sub().horner_step(eta);
-            // r3 = p[1]*p[7]
-            b.load_priv(1U).load_priv(7U).mul().horner_step(eta);
-            // r2 = (1 - p[1])*(u_d - p[7])
-            b.load_priv(1U).one_minus().load_tmp(0U).load_priv(7U).sub().mul().horner_step(eta);
-            // r1 = (p[0] + 2^47) - (p[4] + 2^16*p[5] + 2^32*p[6])
-            b.load_priv(0U).add_fp(fp_47)
-                .load_priv(4U).load_priv(5U).scale_fp(fp_16).add().load_priv(6U).scale_fp(fp_32).add()
-                .sub().horner_step(eta);
-            // r0 = p[1]*(1 - p[1])
-            b.load_priv(1U).dup().one_minus().mul().horner_step(eta);
-            poly.gpu_prog = std::move(b).build();
-        }
-        const auto zout = run_zc(16, "s4/attn_diag_pw", ZeroCheckMode::POINTWISE, shp, priv, {}, poly, nullptr, {}, vd);
-        release_vec(vd);
-        release_vec(mmax_hi_fp);
-        const auto ax = split_axis_points(zout.endpoint, shp);  // [r_h, r_a]
-        {
-            std::vector<ExtField> rt_hi = ax[1];
-            rt_hi.push_back(ExtField::one());
-            const std::array<std::vector<ExtField>, 2> p_hi = {ax[0], rt_hi};
-            LinearForm lf;
-            lf.add_hidden(zout.end_refs[3], ext_one);
-            lf.add_table_eval(1U, T1_ATTN_MMAX, join_axis_points(p_hi), -ext_one);
-            pcs.add_claim(std::move(lf));
-        }
-        bind_u16(zout.end_refs[4], U16_ATTN_SQKD_L0, zout.endpoint);
-        bind_u16(zout.end_refs[5], U16_ATTN_SQKD_L1, zout.endpoint);
-        bind_u16(zout.end_refs[6], U16_ATTN_SQKD_L2, zout.endpoint);
-        bind_u16(zout.end_refs[7], U16_ATTN_UIDX_D, zout.endpoint);
-        bind_u16(zout.end_refs[8], U16_ATTN_DBIGD_L0, zout.endpoint);
-        bind_u16(zout.end_refs[9], U16_ATTN_DBIGD_L1, zout.endpoint);
-        bind_u16(zout.end_refs[10], U16_ATTN_DBIGD_L2, zout.endpoint);
-        bind_fn_idx(zout.end_refs[11], FN_ATTN_EXP_DIAG, zout.endpoint);
-        bind_fn_val(zout.end_refs[12], FN_ATTN_EXP_DIAG, zout.endpoint);
     }
 
     // ZC[17]: s4/attn_row_pw over Per-Row (B_attn, T)
@@ -4982,8 +5212,7 @@ void run_online_constraints(const TierConfig& tier,
             for (uint32_t t = 0; t < T; ++t) bthi_fp[t] = (t >= Th) ? Fp::one() : Fp::zero();
             const size_t ht_tot = static_cast<size_t>(tier.B_attn) * T;
             sqkd_ext_fp.resize(ht_tot);
-            const Fp* sqkd_fp = t1_slice_ptr_fp(
-                *tree1_opt, T1_ATTN_SQK_DIAG, 0ULL, static_cast<uint64_t>(tier.B_attn) * Th);
+            const Fp* sqkd_fp = t1_sink.raw_slice_fp(T1_ATTN_SQK_DIAG).data();
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) if (ht_tot >= 16384ULL)
 #endif
@@ -5055,14 +5284,14 @@ void run_online_constraints(const TierConfig& tier,
             LinearForm l_bthi;
             l_bthi.add_hidden(zout.end_refs[5], ext_one);
             l_bthi.add_const(-ax[1].back());
-            pcs.add_claim(std::move(l_bthi));
+            add_claim_t1(std::move(l_bthi));
 
             std::vector<ExtField> rt_lo(ax[1].begin(), ax[1].end() - 1);
             const std::array<std::vector<ExtField>, 2> p_d = {ax[0], rt_lo};
             LinearForm l_sd;
             l_sd.add_hidden(zout.end_refs[6], ext_one);
             l_sd.add_table_eval(1U, T1_ATTN_SQK_DIAG, join_axis_points(p_d), -ext_one);
-            pcs.add_claim(std::move(l_sd));
+            add_claim_t1(std::move(l_sd));
         }
         bind_u16(zout.end_refs[7], U16_ATTN_DPK_L0, zout.endpoint);
         bind_u8(zout.end_refs[8], U8_ATTN_DPK_L1, zout.endpoint);
@@ -5097,7 +5326,7 @@ void run_online_constraints(const TierConfig& tier,
         ZeroCheckOutput zout;
         if constexpr (IsProver) {
             auto [zp, zo] = prove_attn_qk_tri_contracted(
-                tier, T, tau_qk, priv, pub, poly, start_f, *bus_opt, pcs, tr);
+                tier, T, tau_qk, priv, pub, poly, start_f, *bus_opt, pcs, t1_sink, tr);
             proof_inout.zc_proofs[18] = std::move(zp);
             zout = std::move(zo);
         } else {
@@ -5108,7 +5337,7 @@ void run_online_constraints(const TierConfig& tier,
             LinearForm l_ile;
             l_ile.add_hidden(zout.end_refs[0], ext_one);
             l_ile.add_const(-eval_i_le_mle(ax[1], ax[2]));
-            pcs.add_claim(std::move(l_ile));
+            add_claim_t1(std::move(l_ile));
 
             auto bind_qhat = [&](const HiddenScalarRef& hr, std::vector<ExtField> rt_pt) {
                 const std::array<std::vector<ExtField>, 3> qp = {ax[0], std::move(rt_pt), ax[3]};
@@ -5120,7 +5349,7 @@ void run_online_constraints(const TierConfig& tier,
                 lf.add_table_eval(1U, plan.t1_u16_base + pl_lo.chunk_idx, pl_lo.extend_point(pt3), -ext_one);
                 lf.add_table_eval(1U, plan.t1_u8_base + pl_hi.chunk_idx, pl_hi.extend_point(pt3), -ext_16);
                 lf.add_const(ext_23);
-                pcs.add_claim(std::move(lf));
+                add_claim_t1(std::move(lf));
             };
             std::vector<ExtField> rt_lo = ax[1];
             rt_lo.push_back(ExtField::zero());
@@ -5134,7 +5363,7 @@ void run_online_constraints(const TierConfig& tier,
             LinearForm l_kr;
             l_kr.add_hidden(zout.end_refs[4], ext_one);
             l_kr.add_table_eval(1U, T1_K_ATTN, join_axis_points(kp), -ext_one);
-            pcs.add_claim(std::move(l_kr));
+            add_claim_t1(std::move(l_kr));
         }
     }
 
@@ -5202,12 +5431,12 @@ void run_online_constraints(const TierConfig& tier,
             lq.add_table_eval(1U, plan.t1_u16_base + pl_lo.chunk_idx, pl_lo.extend_point(pt3), -ext_one);
             lq.add_table_eval(1U, plan.t1_u8_base + pl_hi.chunk_idx, pl_hi.extend_point(pt3), -ext_16);
             lq.add_const(ext_23);
-            pcs.add_claim(std::move(lq));
+            add_claim_t1(std::move(lq));
 
             LinearForm lk;
             lk.add_hidden(zout.end_refs[1], ext_one);
             lk.add_table_eval(1U, T1_K_ATTN, pt3, -ext_one);
-            pcs.add_claim(std::move(lk));
+            add_claim_t1(std::move(lk));
         }
     }
 
@@ -5258,7 +5487,7 @@ void run_online_constraints(const TierConfig& tier,
         LinearForm l_ile;
         l_ile.add_hidden(zout.end_refs[0], ext_one);
         l_ile.add_const(-eval_i_le_mle(ax[1], ax[2]));
-        pcs.add_claim(std::move(l_ile));
+        add_claim_t1(std::move(l_ile));
     }
 
     // ZC[21] & ZC[22]: s4/attn_av_diag & s4/attn_av_tri
@@ -5278,7 +5507,7 @@ void run_online_constraints(const TierConfig& tier,
             const ExtField* vs_ext = t2_table_ptr_ext(*tree2_opt, T2_V_STAR_ATTN);
             const size_t hth = static_cast<size_t>(tier.B_attn) * Th;
             const size_t ht = static_cast<size_t>(tier.B_attn) * T;
-            const Fp* ed_fp = t1_slice_ptr_fp(*tree1_opt, T1_ATTN_E_DIAG, 0ULL, hth);
+            const Fp* ed_fp = t1_sink.raw_slice_fp(T1_ATTN_E_DIAG).data();
             const auto eq_d = build_eq_table_local(tau_diag);
             vstar_hi_v.resize(hth);
             vstar_rev_v.resize(ht);
@@ -5754,102 +5983,136 @@ void run_online_constraints(const TierConfig& tier,
         run_logup(8, "s5/lu_bus_writes", qs, tbl);
     }
 
-    // LU[9]: s5/lu_fn (All T_fn chunks -> T_fn)
+    // LU[9]: s5/lu_u16_unified (II.4: u16 (incl. dg_l0) + MSB-paired u12 (x, 16*x) + MSB-paired u8 (x, 256*x incl. dg_l1) -> T_u16)
     {
         std::vector<LogUpQuerySpec> qs;
-        qs.reserve(plan.fn_plan.num_chunks());
-        for (size_t c = 0; c < plan.fn_plan.num_chunks(); ++c) {
-            const auto shp = flat_chunk_shape(plan.fn_plan.chunk_lens[c]);
+        qs.reserve(plan.u16_plan.num_chunks() +
+                   plan.u12_plan.num_chunks() + plan.u8_plan.num_chunks());
+
+        auto push_range_q = [&](std::string lbl, uint32_t tid, const std::vector<uint32_t>& shp) {
             LogUpQuerySpec q;
-            q.label = "fn_c" + std::to_string(c);
+            q.label = std::move(lbl);
             q.full_shape = shp;
-            q.cols = {
-                LookupAffineCol::from_priv(mk_ref("fn_i" + std::to_string(c), 1, plan.t1_fn_idx_base + static_cast<uint32_t>(c), shp)),
-                LookupAffineCol::from_priv(mk_ref("fn_v" + std::to_string(c), 1, plan.t1_fn_val_base + static_cast<uint32_t>(c), shp)),
-            };
+            q.cols = {LookupAffineCol::from_priv(mk_ref(q.label + "_col", 1, tid, shp), Fp::one(), Fp::zero())};
             q.mu_is_public = true;
             q.mu_pub = PublicCol::const_one(shp);
             qs.push_back(std::move(q));
-        }
-        LogUpTableSpec tbl;
-        tbl.label = "T_fn";
-        tbl.full_shape = {T_FN_TOTAL_SIZE};
-        tbl.cols = {
-            LookupAffineCol::from_pub(PublicCol::physical_index({T_FN_TOTAL_SIZE}, {}, "fn_idx")),
-            LookupAffineCol::from_pub(PublicCol::lut_fn_val()),
         };
-        tbl.mult_is_public = false;
-        tbl.mult_priv = mk_ref("m_fn", 1, T1_M_FN, {T_FN_TOTAL_SIZE});
-        run_logup(9, "s5/lu_fn", qs, tbl);
-    }
 
-    // LU[10]: s5/lu_u12 (All T_u12 chunks -> T_u12)
-    {
-        std::vector<LogUpQuerySpec> qs;
-        qs.reserve(plan.u12_plan.num_chunks());
-        for (size_t c = 0; c < plan.u12_plan.num_chunks(); ++c) {
-            const auto shp = flat_chunk_shape(plan.u12_plan.chunk_lens[c]);
+        auto push_range_pair_q = [&](std::string lbl, uint32_t tid, const std::vector<uint32_t>& sub_shp, Fp scale1) {
+            std::vector<uint32_t> pair_shp;
+            pair_shp.reserve(sub_shp.size() + 1U);
+            pair_shp.push_back(2U);
+            pair_shp.insert(pair_shp.end(), sub_shp.begin(), sub_shp.end());
+            std::vector<uint32_t> kept;
+            kept.reserve(sub_shp.size());
+            for (size_t i = 0; i < sub_shp.size(); ++i) kept.push_back(static_cast<uint32_t>(i + 1U));
+
             LogUpQuerySpec q;
-            q.label = "u12_c" + std::to_string(c);
-            q.full_shape = shp;
-            q.cols = {LookupAffineCol::from_priv(mk_ref("u12_" + std::to_string(c), 1, plan.t1_u12_base + static_cast<uint32_t>(c), shp))};
+            q.label = std::move(lbl);
+            q.full_shape = pair_shp;
+            q.cols = {LookupAffineCol::from_priv_msb_pair(
+                mk_ref(q.label + "_col", 1, tid, pair_shp, std::move(kept)),
+                Fp::one(), Fp::zero(), scale1, Fp::zero())};
             q.mu_is_public = true;
-            q.mu_pub = PublicCol::const_one(shp);
+            q.mu_pub = PublicCol::const_one(pair_shp);
             qs.push_back(std::move(q));
-        }
-        LogUpTableSpec tbl;
-        tbl.label = "T_u12";
-        tbl.full_shape = {T_U12_SIZE};
-        tbl.cols = {LookupAffineCol::from_pub(PublicCol::physical_index({T_U12_SIZE}, {}, "u12_idx"))};
-        tbl.mult_is_public = false;
-        tbl.mult_priv = mk_ref("m_u12", 1, T1_M_U12, {T_U12_SIZE});
-        run_logup(10, "s5/lu_u12", qs, tbl);
-    }
+        };
 
-    // LU[11]: s5/lu_u8 (All T_u8 chunks -> T_u8)
-    {
-        std::vector<LogUpQuerySpec> qs;
-        qs.reserve(plan.u8_plan.num_chunks());
-        for (size_t c = 0; c < plan.u8_plan.num_chunks(); ++c) {
-            const auto shp = flat_chunk_shape(plan.u8_plan.chunk_lens[c]);
-            LogUpQuerySpec q;
-            q.label = "u8_c" + std::to_string(c);
-            q.full_shape = shp;
-            q.cols = {LookupAffineCol::from_priv(mk_ref("u8_" + std::to_string(c), 1, plan.t1_u8_base + static_cast<uint32_t>(c), shp))};
-            q.mu_is_public = true;
-            q.mu_pub = PublicCol::const_one(shp);
-            qs.push_back(std::move(q));
-        }
-        LogUpTableSpec tbl;
-        tbl.label = "T_u8";
-        tbl.full_shape = {256U};
-        tbl.cols = {LookupAffineCol::from_pub(PublicCol::physical_index({256U}, {}, "u8_idx"))};
-        tbl.mult_is_public = false;
-        tbl.mult_priv = mk_ref("m_u8", 1, T1_M_U8, {256U});
-        run_logup(11, "s5/lu_u8", qs, tbl);
-    }
-
-    // LU[12]: s5/lu_u16 (All T_u16 chunks -> T_u16)
-    {
-        std::vector<LogUpQuerySpec> qs;
-        qs.reserve(plan.u16_plan.num_chunks());
         for (size_t c = 0; c < plan.u16_plan.num_chunks(); ++c) {
             const auto shp = flat_chunk_shape(plan.u16_plan.chunk_lens[c]);
-            LogUpQuerySpec q;
-            q.label = "u16_c" + std::to_string(c);
-            q.full_shape = shp;
-            q.cols = {LookupAffineCol::from_priv(mk_ref("u16_" + std::to_string(c), 1, plan.t1_u16_base + static_cast<uint32_t>(c), shp))};
-            q.mu_is_public = true;
-            q.mu_pub = PublicCol::const_one(shp);
-            qs.push_back(std::move(q));
+            push_range_q("u16_c" + std::to_string(c), plan.t1_u16_base + static_cast<uint32_t>(c), shp);
         }
+        for (size_t c = 0; c < plan.u12_plan.num_chunks(); ++c) {
+            const auto shp = flat_chunk_shape(plan.u12_plan.chunk_lens[c]);
+            const uint32_t tid = plan.t1_u12_base + static_cast<uint32_t>(c);
+            push_range_pair_q("u12_c" + std::to_string(c), tid, shp, Fp::from_raw_unchecked(16ULL));
+        }
+        for (size_t c = 0; c < plan.u8_plan.num_chunks(); ++c) {
+            const auto shp = flat_chunk_shape(plan.u8_plan.chunk_lens[c]);
+            const uint32_t tid = plan.t1_u8_base + static_cast<uint32_t>(c);
+            push_range_pair_q("u8_c" + std::to_string(c), tid, shp, Fp::from_raw_unchecked(256ULL));
+        }
+
         LogUpTableSpec tbl;
         tbl.label = "T_u16";
         tbl.full_shape = {T_U16_SIZE};
         tbl.cols = {LookupAffineCol::from_pub(PublicCol::lut_u16())};
         tbl.mult_is_public = false;
         tbl.mult_priv = mk_ref("m_u16", 1, T1_M_U16, {T_U16_SIZE});
-        run_logup(12, "s5/lu_u16", qs, tbl);
+        run_logup(9, "s5/lu_u16_unified", qs, tbl);
+    }
+
+    // II.4 LogUp* Pushforward Evaluation Proof for T_fn (2^19): proves all 5 LUT output claims without committing fn_idx/fn_val!
+    {
+        const std::vector<uint32_t> shp_swi = {tier.B_swiglu, T, D};
+        const std::vector<uint32_t> shp_rope_pair = {2U, tier.B_rope, T, Dh};
+        const std::vector<uint32_t> shp_tri = {tier.B_attn, Th, T};
+        const std::vector<uint32_t> shp_diag = {tier.B_attn, Th};
+
+        const std::array<LogUpStarQuerySpec, 4> fn_qs = {{
+            {
+                "fn_swi_silu",
+                shp_swi,
+                LookupAffineCol::from_priv2(
+                    mk_ref("swi_xlo", 1, t1_aliases.swi_xlo, shp_swi), Fp::one(),
+                    mk_ref("swi_xhi", 1, T1_SWI_X_HI, shp_swi), fp_16, Fp::zero()),
+                fn_targets[FN_SWI_SILU].eval_point,
+                fn_targets[FN_SWI_SILU].val_ref,
+                false,
+                {},
+            },
+            {
+                "fn_rope_cos_sin",
+                shp_rope_pair,
+                LookupAffineCol::from_priv_msb_pair(
+                    mk_ref("rope_phi_cs", 1, t1_aliases.rope_phi, shp_rope_pair, {1U, 2U, 3U}),
+                    Fp::one(), fp_cos_off, Fp::one(), fp_sin_off),
+                fn_targets[FN_ROPE_COS].eval_point,
+                fn_targets[FN_ROPE_COS].val_ref,
+                true,
+                fn_targets[FN_ROPE_SIN].val_ref,
+            },
+            {
+                "fn_attn_exp_tri",
+                shp_tri,
+                LookupAffineCol::from_priv(
+                    mk_ref("attn_uidx", 1, t1_aliases.attn_uidx, shp_tri), Fp::one(), fp_exp_off),
+                fn_targets[FN_ATTN_EXP_TRI].eval_point,
+                fn_targets[FN_ATTN_EXP_TRI].val_ref,
+                false,
+                {},
+            },
+            {
+                "fn_attn_exp_diag",
+                shp_diag,
+                LookupAffineCol::from_priv(
+                    mk_ref("attn_uidx_d", 1, t1_aliases.attn_uidx_d, shp_diag), Fp::one(), fp_exp_off),
+                fn_targets[FN_ATTN_EXP_DIAG].eval_point,
+                fn_targets[FN_ATTN_EXP_DIAG].val_ref,
+                false,
+                {},
+            },
+        }};
+
+        const auto fn_betas = ch.fn_betas();
+        const PcsColRef m_push_ref = mk_ref("m_fn_push", 2, T2_M_FN_PUSH, {T_FN_TOTAL_SIZE}, {}, true);
+        const PublicCol t_fn_pub = PublicCol::lut_fn_val();
+        if constexpr (IsProver) {
+            proof_inout.lu_fn_proof = prove_logup_star(
+                "s5/lu_fn_star", fn_qs, fn_betas, m_push_ref, t_fn_pub, pcs, tr, &t1_sink);
+        } else {
+            verify_logup_star(
+                "s5/lu_fn_star", fn_qs, fn_betas, m_push_ref, t_fn_pub,
+                proof_inout.lu_fn_proof, pcs, tr, &t1_sink);
+        }
+    }
+
+    // II.3 Public-Shape Jagged PCS Reduction for Tree 1 (collapses ALL Tree 1 claims into 1 dense claim!)
+    if constexpr (IsProver) {
+        proof_inout.tree1_jagged_proof = prove_jagged_reduction("onl/tree1_jagged", t1_sink, pcs, tr);
+    } else {
+        verify_jagged_reduction("onl/tree1_jagged", t1_sink, proof_inout.tree1_jagged_proof, pcs, tr);
     }
 
     // Finalize unified 4-tree BAT-sigma + Code-Switch PCS!
@@ -5863,7 +6126,7 @@ void run_online_constraints(const TierConfig& tier,
 }  // namespace
 
 // ============================================================================
-// 9. Public Prover & Standalone CPU Verifier Entrypoints
+// 10. Public Prover & Standalone CPU Verifier Entrypoints
 // ============================================================================
 
 OnlinePoolsProof prove_online_pools(const StaticModelBundle& model,
@@ -5917,30 +6180,39 @@ OnlinePoolsProof prove_online_pools(const StaticModelBundle& model,
     const uint32_t tid0 = pcs.register_tree(&static_tree, &tr);
     ARCHZKP_CHECK(tid0 == 0U);
 
-    // Commit & register Tree 1 (primary online witnesses + packed range/LUT chunks + multiplicities)
+    // Commit & register Tree 1 (Jagged-packed online witnesses + unified T_u16 multiplicities + periodic mask!)
     auto t1_out = build_and_commit_tree1(model, tok, bus, prompt, response, plan, online_prf_seed, prefer_cuda);
     const uint32_t tid1 = pcs.register_tree(&t1_out.tree1, &tr);
     ARCHZKP_CHECK(tid1 == 1U);
 
-    // Squeeze Round-1 challenges AFTER Tree 1 root is absorbed
-    auto ch = OnlineRoundChallenges::squeeze_round1(model.tier, tok_dims, sdims, tr);
-
-    // Commit & register Tree 2 -> squeeze Round-2 challenges -> commit & register Tree 3
-    auto t23_out = build_and_commit_tree2_and_tree3(
-        model, tok, bus, t1_out.z_logit_k_i32, plan, ch, online_prf_seed, pcs, tr, prefer_cuda);
-    t1_out.z_logit_k_i32.clear();
-    t1_out.z_logit_k_i32.shrink_to_fit();
-
     OnlinePoolsProof prf;
     prf.tree1_root = t1_out.tree1.root();
-    prf.tree2_root = t23_out.tree2.root();
-    prf.tree3_root = t23_out.tree3.root();
     prf.zc_proofs.resize(NUM_ONLINE_ZEROCHECKS);
     prf.logup_proofs.resize(NUM_ONLINE_LOGUPS);
 
+    JaggedTreeClaimSink t1_sink = JaggedTreeClaimSink::create(1U, plan.jagged_t1, &t1_out.tree1);
+    const Tree1JaggedAliases t1_aliases = configure_tree1_jagged_sink(t1_sink, tok_dims, sdims, plan);
+
+    // Run pre-Tree-2 ZeroChecks (ZC[12], ZC[13], ZC[15], ZC[16]) to fix LogUp* evaluation endpoints BEFORE Tree 2!
+    const auto fn_targets = run_pre_tree2_fn_zcs<true>(
+        model.tier, sdims, plan, pcs, t1_sink, tr, prf, &bus);
+
+    // Squeeze Round-1 challenges (including LogUp* beta_fn) AFTER Tree 1 & pre-Tree-2 endpoints are absorbed!
+    auto ch = OnlineRoundChallenges::squeeze_round1(model.tier, tok_dims, sdims, tr);
+
+    // Commit & register Tree 2 (including T2_M_FN_PUSH) -> squeeze Round-2 -> commit & register Tree 3
+    auto t23_out = build_and_commit_tree2_and_tree3(
+        model, tok, bus, t1_out.z_logit_k_i32, plan, t1_sink, t1_aliases, fn_targets,
+        ch, online_prf_seed, pcs, tr, prefer_cuda);
+    t1_out.z_logit_k_i32.clear();
+    t1_out.z_logit_k_i32.shrink_to_fit();
+
+    prf.tree2_root = t23_out.tree2.root();
+    prf.tree3_root = t23_out.tree3.root();
+
     run_online_constraints<true>(
-        model.tier, tok, sdims, plan, ch, prompt, response, pcs, tr, prf,
-        &t1_out.tree1, &t23_out.tree2, &bus);
+        model.tier, tok, sdims, plan, ch, prompt, response, pcs, t1_sink, t1_aliases, fn_targets,
+        tr, prf, &t23_out.tree2, &bus);
 
     return prf;
 }
@@ -5994,6 +6266,13 @@ void verify_online_pools(const PublicStaticCommitment& replica_cm,
     const uint32_t tid1 = pcs.register_tree(MasterTreeCommitment{plan.tree1_layout, proof.tree1_root}, &tr);
     ARCHZKP_CHECK(tid1 == 1U);
 
+    JaggedTreeClaimSink t1_sink = JaggedTreeClaimSink::create(1U, plan.jagged_t1, nullptr);
+    const Tree1JaggedAliases t1_aliases = configure_tree1_jagged_sink(t1_sink, tok_dims, sdims, plan);
+
+    OnlinePoolsProof& prf_ref = const_cast<OnlinePoolsProof&>(proof);
+    const auto fn_targets = run_pre_tree2_fn_zcs<false>(
+        tier, sdims, plan, pcs, t1_sink, tr, prf_ref, nullptr);
+
     auto ch = OnlineRoundChallenges::squeeze_round1(tier, tok_dims, sdims, tr);
 
     const uint32_t tid2 = pcs.register_tree(MasterTreeCommitment{plan.tree2_layout, proof.tree2_root}, &tr);
@@ -6004,10 +6283,9 @@ void verify_online_pools(const PublicStaticCommitment& replica_cm,
     const uint32_t tid3 = pcs.register_tree(MasterTreeCommitment{plan.tree3_layout, proof.tree3_root}, &tr);
     ARCHZKP_CHECK(tid3 == 3U);
 
-    OnlinePoolsProof& prf_ref = const_cast<OnlinePoolsProof&>(proof);
     run_online_constraints<false>(
-        tier, tok, sdims, plan, ch, prompt, response, pcs, tr, prf_ref,
-        nullptr, nullptr, nullptr);
+        tier, tok, sdims, plan, ch, prompt, response, pcs, t1_sink, t1_aliases, fn_targets,
+        tr, prf_ref, nullptr, nullptr);
 }
 
 }  // namespace archzkp

@@ -530,13 +530,13 @@ __global__ __launch_bounds__(256) void rope_half_witness_kernel(
     out.qrot_hi[ih] = Fp::from_raw_unchecked((qr >> 16) & 0xFFULL);
     out.phi[ih] = Fp::from_raw_unchecked(pr);
     out.lo[ih] = Fp::from_raw_unchecked(lr);
-    out.cos_idx[ih] = Fp::from_raw_unchecked(static_cast<uint64_t>(T_FN_COS_OFFSET) + pr);
-    out.sin_idx[ih] = Fp::from_raw_unchecked(static_cast<uint64_t>(T_FN_SIN_OFFSET) + pr);
+    if (out.cos_idx != nullptr) out.cos_idx[ih] = Fp::from_raw_unchecked(static_cast<uint64_t>(T_FN_COS_OFFSET) + pr);
+    if (out.sin_idx != nullptr) out.sin_idx[ih] = Fp::from_raw_unchecked(static_cast<uint64_t>(T_FN_SIN_OFFSET) + pr);
 
     int64_t cr = 0LL;
     {
         const int32_t craw = in.c_raw[ih];
-        out.cos_val[ih] = dev_fp_from_signed(static_cast<int64_t>(craw));
+        if (out.cos_val != nullptr) out.cos_val[ih] = dev_fp_from_signed(static_cast<int64_t>(craw));
         const int64_t acc_c = static_cast<int64_t>(craw) * amp + Q12_HALF;
         cr = acc_c >> Q12_SHIFT;
         const uint64_t rc = static_cast<uint64_t>(acc_c - (cr << Q12_SHIFT));
@@ -552,7 +552,7 @@ __global__ __launch_bounds__(256) void rope_half_witness_kernel(
     int64_t sr = 0LL;
     {
         const int32_t sraw = in.s_raw[ih];
-        out.sin_val[ih] = dev_fp_from_signed(static_cast<int64_t>(sraw));
+        if (out.sin_val != nullptr) out.sin_val[ih] = dev_fp_from_signed(static_cast<int64_t>(sraw));
         const int64_t acc_s = static_cast<int64_t>(sraw) * amp + Q12_HALF;
         sr = acc_s >> Q12_SHIFT;
         const uint64_t rs = static_cast<uint64_t>(acc_s - (sr << Q12_SHIFT));
@@ -631,8 +631,8 @@ __global__ __launch_bounds__(256) void swiglu_witness_kernel(
     out.s_pos[i] = Fp::from_raw_unchecked(sp);
     out.sd0[i] = Fp::from_raw_unchecked(ds & 0xFFFFULL);
     out.sd1[i] = Fp::from_raw_unchecked((ds >> 16) & 0xFFFFULL);
-    out.f_idx[i] = Fp::from_raw_unchecked(xi);
-    out.f_val[i] = dev_fp_from_signed(static_cast<int64_t>(t_fn_silu[xi]));
+    if (out.f_idx != nullptr) out.f_idx[i] = Fp::from_raw_unchecked(xi);
+    if (out.f_val != nullptr) out.f_val[i] = dev_fp_from_signed(static_cast<int64_t>(t_fn_silu[xi]));
 
     const int64_t prod = static_cast<int64_t>(s_silu[i]) * static_cast<int64_t>(vu);
     Fp ylo, yhi, rp, ys, d0, d1, d2;
@@ -780,8 +780,12 @@ __global__ __launch_bounds__(256) void attn_tri_fold_witness_kernel(
     {
         const uint32_t ui = in.u_idx[src_ij];
         out.u_idx[dst_ab] = Fp::from_raw_unchecked(ui);
-        out.exp_idx[dst_ab] = Fp::from_raw_unchecked(static_cast<uint64_t>(T_FN_EXP18_OFFSET) + ui);
-        out.exp_val[dst_ab] = Fp::from_raw_unchecked(in.raw_exp[src_ij]);
+        if (out.exp_idx != nullptr) {
+            out.exp_idx[dst_ab] = Fp::from_raw_unchecked(static_cast<uint64_t>(T_FN_EXP18_OFFSET) + ui);
+        }
+        if (out.exp_val != nullptr) {
+            out.exp_val[dst_ab] = Fp::from_raw_unchecked(in.raw_exp[src_ij]);
+        }
     }
 
     {
@@ -842,8 +846,12 @@ __global__ __launch_bounds__(256) void attn_diag_witness_kernel(
     out.r_qkd[dst_d] = Fp::from_raw_unchecked(static_cast<uint64_t>(r_qk[src_ij]));
     const uint32_t ui = u_idx[src_ij];
     out.uidx_d[dst_d] = Fp::from_raw_unchecked(ui);
-    out.expd_idx[dst_d] = Fp::from_raw_unchecked(static_cast<uint64_t>(T_FN_EXP18_OFFSET) + ui);
-    out.expd_val[dst_d] = Fp::from_raw_unchecked(raw_exp[src_ij]);
+    if (out.expd_idx != nullptr) {
+        out.expd_idx[dst_d] = Fp::from_raw_unchecked(static_cast<uint64_t>(T_FN_EXP18_OFFSET) + ui);
+    }
+    if (out.expd_val != nullptr) {
+        out.expd_val[dst_d] = Fp::from_raw_unchecked(raw_exp[src_ij]);
+    }
 
     const uint64_t dbg = static_cast<uint64_t>(d_big[src_ij]);
     out.dbd0[dst_d] = Fp::from_raw_unchecked(dbg & 0xFFFFULL);
@@ -1580,8 +1588,10 @@ bool cuda_rope_half_witness(uint32_t B_rope,
                   d_o9(nh_alloc, "rope/o"), d_o10(nh_alloc, "rope/o"), d_o11(nh_alloc, "rope/o"),
                   d_o12(nh_alloc, "rope/o"), d_o13(nh_alloc, "rope/o"), d_o14(nh_alloc, "rope/o"),
                   d_o15(nh_alloc, "rope/o"), d_o16(nh_alloc, "rope/o"), d_o17(nh_alloc, "rope/o"),
-                  d_o18(nh_alloc, "rope/o"), d_o19(nh_alloc, "rope/o"), d_o20(nh_alloc, "rope/o"),
-                  d_o21(nh_alloc, "rope/o");
+                  d_o18(out.cos_idx.empty() ? 0ULL : nh_alloc, "rope/o"),
+                  d_o19(out.cos_val.empty() ? 0ULL : nh_alloc, "rope/o"),
+                  d_o20(out.sin_idx.empty() ? 0ULL : nh_alloc, "rope/o"),
+                  d_o21(out.sin_val.empty() ? 0ULL : nh_alloc, "rope/o");
     DeviceBuf<uint32_t> d_err(1, "rope/err");
     check_cuda(cudaMemset(d_err.get(), 0, sizeof(uint32_t)), "rope/zero err");
 
@@ -1637,10 +1647,10 @@ bool cuda_rope_half_witness(uint32_t B_rope,
         check_cuda(cudaMemcpy(out.yo_d0.data() + off, d_o15.get(), bytes, cudaMemcpyDeviceToHost), "rope/D2H");
         check_cuda(cudaMemcpy(out.yo_d1.data() + off, d_o16.get(), bytes, cudaMemcpyDeviceToHost), "rope/D2H");
         check_cuda(cudaMemcpy(out.r_yo.data() + off, d_o17.get(), bytes, cudaMemcpyDeviceToHost), "rope/D2H");
-        check_cuda(cudaMemcpy(out.cos_idx.data() + off, d_o18.get(), bytes, cudaMemcpyDeviceToHost), "rope/D2H");
-        check_cuda(cudaMemcpy(out.cos_val.data() + off, d_o19.get(), bytes, cudaMemcpyDeviceToHost), "rope/D2H");
-        check_cuda(cudaMemcpy(out.sin_idx.data() + off, d_o20.get(), bytes, cudaMemcpyDeviceToHost), "rope/D2H");
-        check_cuda(cudaMemcpy(out.sin_val.data() + off, d_o21.get(), bytes, cudaMemcpyDeviceToHost), "rope/D2H");
+        if (!out.cos_idx.empty()) check_cuda(cudaMemcpy(out.cos_idx.data() + off, d_o18.get(), bytes, cudaMemcpyDeviceToHost), "rope/D2H");
+        if (!out.cos_val.empty()) check_cuda(cudaMemcpy(out.cos_val.data() + off, d_o19.get(), bytes, cudaMemcpyDeviceToHost), "rope/D2H");
+        if (!out.sin_idx.empty()) check_cuda(cudaMemcpy(out.sin_idx.data() + off, d_o20.get(), bytes, cudaMemcpyDeviceToHost), "rope/D2H");
+        if (!out.sin_val.empty()) check_cuda(cudaMemcpy(out.sin_val.data() + off, d_o21.get(), bytes, cudaMemcpyDeviceToHost), "rope/D2H");
     }
 
     uint32_t err = 0U;
@@ -1664,15 +1674,20 @@ bool cuda_swiglu_witness(std::span<const int32_t> u_gate,
     const size_t chunk = std::min<size_t>(n, (budget - T_FN_SILU_SIZE * sizeof(int32_t)) / per_elem);
     if (chunk == 0ULL) return false;
 
-    DeviceBuf<int32_t> d_lut(T_FN_SILU_SIZE, "swi/lut");
-    check_cuda(cudaMemcpy(d_lut.get(), t_fn_silu.data(),
-                          static_cast<size_t>(T_FN_SILU_SIZE) * sizeof(int32_t), cudaMemcpyHostToDevice),
-               "swi/H2D lut");
+    const bool need_fval = !out.f_val.empty();
+    DeviceBuf<int32_t> d_lut(need_fval ? T_FN_SILU_SIZE : 0ULL, "swi/lut");
+    if (need_fval) {
+        check_cuda(cudaMemcpy(d_lut.get(), t_fn_silu.data(),
+                              static_cast<size_t>(T_FN_SILU_SIZE) * sizeof(int32_t), cudaMemcpyHostToDevice),
+                   "swi/H2D lut");
+    }
 
     DeviceBuf<int32_t> d_ug(chunk, "swi/ug"), d_vu(chunk, "swi/vu"), d_ss(chunk, "swi/ss");
     DeviceBuf<Fp> d_o0(chunk, "swi/o"), d_o1(chunk, "swi/o"), d_o2(chunk, "swi/o"), d_o3(chunk, "swi/o"),
                   d_o4(chunk, "swi/o"), d_o5(chunk, "swi/o"), d_o6(chunk, "swi/o"), d_o7(chunk, "swi/o"),
-                  d_o8(chunk, "swi/o"), d_o9(chunk, "swi/o"), d_o10(chunk, "swi/o"), d_o11(chunk, "swi/o"),
+                  d_o8(out.f_idx.empty() ? 0ULL : chunk, "swi/o"),
+                  d_o9(need_fval ? chunk : 0ULL, "swi/o"),
+                  d_o10(chunk, "swi/o"), d_o11(chunk, "swi/o"),
                   d_o12(chunk, "swi/o"), d_o13(chunk, "swi/o"), d_o14(chunk, "swi/o"), d_o15(chunk, "swi/o"),
                   d_o16(chunk, "swi/o");
     DeviceBuf<uint32_t> d_err(1, "swi/err");
@@ -1704,8 +1719,8 @@ bool cuda_swiglu_witness(std::span<const int32_t> u_gate,
         check_cuda(cudaMemcpy(out.s_pos.data() + off, d_o5.get(), bytes, cudaMemcpyDeviceToHost), "swi/D2H");
         check_cuda(cudaMemcpy(out.sd0.data() + off, d_o6.get(), bytes, cudaMemcpyDeviceToHost), "swi/D2H");
         check_cuda(cudaMemcpy(out.sd1.data() + off, d_o7.get(), bytes, cudaMemcpyDeviceToHost), "swi/D2H");
-        check_cuda(cudaMemcpy(out.f_idx.data() + off, d_o8.get(), bytes, cudaMemcpyDeviceToHost), "swi/D2H");
-        check_cuda(cudaMemcpy(out.f_val.data() + off, d_o9.get(), bytes, cudaMemcpyDeviceToHost), "swi/D2H");
+        if (!out.f_idx.empty()) check_cuda(cudaMemcpy(out.f_idx.data() + off, d_o8.get(), bytes, cudaMemcpyDeviceToHost), "swi/D2H");
+        if (!out.f_val.empty()) check_cuda(cudaMemcpy(out.f_val.data() + off, d_o9.get(), bytes, cudaMemcpyDeviceToHost), "swi/D2H");
         check_cuda(cudaMemcpy(out.y_lo.data() + off, d_o10.get(), bytes, cudaMemcpyDeviceToHost), "swi/D2H");
         check_cuda(cudaMemcpy(out.y_hi.data() + off, d_o11.get(), bytes, cudaMemcpyDeviceToHost), "swi/D2H");
         check_cuda(cudaMemcpy(out.r_p.data() + off, d_o12.get(), bytes, cudaMemcpyDeviceToHost), "swi/D2H");
@@ -1815,8 +1830,10 @@ bool cuda_attn_tri_fold_witness(uint32_t B_attn,
     const size_t in_alloc = static_cast<size_t>(h_alloc) * tt;
     const size_t out_alloc = static_cast<size_t>(h_alloc) * tht;
 
+    const bool need_rexp = !out.exp_val.empty();
     DeviceBuf<uint32_t> d_mwin(in_alloc, "atri/i"), d_din(in_alloc, "atri/i"), d_dout(in_alloc, "atri/i"),
-                        d_bbig(in_alloc, "atri/i"), d_uidx(in_alloc, "atri/i"), d_rexp(in_alloc, "atri/i"),
+                        d_bbig(in_alloc, "atri/i"), d_uidx(in_alloc, "atri/i"),
+                        d_rexp(need_rexp ? in_alloc : 0ULL, "atri/i"),
                         d_ea(in_alloc, "atri/i");
     DeviceBuf<int64_t> d_sqk(in_alloc, "atri/i"), d_udiff(in_alloc, "atri/i"),
                        d_rqk(in_alloc, "atri/i"), d_dbig(in_alloc, "atri/i");
@@ -1824,8 +1841,10 @@ bool cuda_attn_tri_fold_witness(uint32_t B_attn,
                   d_o3(out_alloc, "atri/o"), d_o4(out_alloc, "atri/o"), d_o5(out_alloc, "atri/o"),
                   d_o6(out_alloc, "atri/o"), d_o7(out_alloc, "atri/o"), d_o8(out_alloc, "atri/o"),
                   d_o9(out_alloc, "atri/o"), d_o10(out_alloc, "atri/o"), d_o11(out_alloc, "atri/o"),
-                  d_o12(out_alloc, "atri/o"), d_o13(out_alloc, "atri/o"), d_o14(out_alloc, "atri/o"),
-                  d_o15(out_alloc, "atri/o"), d_o16(out_alloc, "atri/o"), d_o17(out_alloc, "atri/o"),
+                  d_o12(out_alloc, "atri/o"), d_o13(out_alloc, "atri/o"),
+                  d_o14(out.exp_idx.empty() ? 0ULL : out_alloc, "atri/o"),
+                  d_o15(need_rexp ? out_alloc : 0ULL, "atri/o"),
+                  d_o16(out_alloc, "atri/o"), d_o17(out_alloc, "atri/o"),
                   d_o18(out_alloc, "atri/o");
     DeviceBuf<uint32_t> d_err(1, "atri/err");
     check_cuda(cudaMemset(d_err.get(), 0, sizeof(uint32_t)), "atri/zero err");
@@ -1857,7 +1876,9 @@ bool cuda_attn_tri_fold_witness(uint32_t B_attn,
         check_cuda(cudaMemcpy(d_dout.get(), in.d_out.data() + ioff, icnt * sizeof(uint32_t), cudaMemcpyHostToDevice), "atri/H2D");
         check_cuda(cudaMemcpy(d_bbig.get(), in.b_big.data() + ioff, icnt * sizeof(uint32_t), cudaMemcpyHostToDevice), "atri/H2D");
         check_cuda(cudaMemcpy(d_uidx.get(), in.u_idx.data() + ioff, icnt * sizeof(uint32_t), cudaMemcpyHostToDevice), "atri/H2D");
-        check_cuda(cudaMemcpy(d_rexp.get(), in.raw_exp.data() + ioff, icnt * sizeof(uint32_t), cudaMemcpyHostToDevice), "atri/H2D");
+        if (need_rexp) {
+            check_cuda(cudaMemcpy(d_rexp.get(), in.raw_exp.data() + ioff, icnt * sizeof(uint32_t), cudaMemcpyHostToDevice), "atri/H2D");
+        }
         check_cuda(cudaMemcpy(d_ea.get(), in.e_attn.data() + ioff, icnt * sizeof(uint32_t), cudaMemcpyHostToDevice), "atri/H2D");
         check_cuda(cudaMemcpy(d_sqk.get(), in.s_qk.data() + ioff, icnt * sizeof(int64_t), cudaMemcpyHostToDevice), "atri/H2D");
         check_cuda(cudaMemcpy(d_udiff.get(), in.u_diff.data() + ioff, icnt * sizeof(int64_t), cudaMemcpyHostToDevice), "atri/H2D");
@@ -1883,8 +1904,8 @@ bool cuda_attn_tri_fold_witness(uint32_t B_attn,
         check_cuda(cudaMemcpy(out.sqk2.data() + ooff, d_o11.get(), bytes, cudaMemcpyDeviceToHost), "atri/D2H");
         check_cuda(cudaMemcpy(out.r_qk.data() + ooff, d_o12.get(), bytes, cudaMemcpyDeviceToHost), "atri/D2H");
         check_cuda(cudaMemcpy(out.u_idx.data() + ooff, d_o13.get(), bytes, cudaMemcpyDeviceToHost), "atri/D2H");
-        check_cuda(cudaMemcpy(out.exp_idx.data() + ooff, d_o14.get(), bytes, cudaMemcpyDeviceToHost), "atri/D2H");
-        check_cuda(cudaMemcpy(out.exp_val.data() + ooff, d_o15.get(), bytes, cudaMemcpyDeviceToHost), "atri/D2H");
+        if (!out.exp_idx.empty()) check_cuda(cudaMemcpy(out.exp_idx.data() + ooff, d_o14.get(), bytes, cudaMemcpyDeviceToHost), "atri/D2H");
+        if (need_rexp) check_cuda(cudaMemcpy(out.exp_val.data() + ooff, d_o15.get(), bytes, cudaMemcpyDeviceToHost), "atri/D2H");
         check_cuda(cudaMemcpy(out.db0.data() + ooff, d_o16.get(), bytes, cudaMemcpyDeviceToHost), "atri/D2H");
         check_cuda(cudaMemcpy(out.db1.data() + ooff, d_o17.get(), bytes, cudaMemcpyDeviceToHost), "atri/D2H");
         check_cuda(cudaMemcpy(out.db2.data() + ooff, d_o18.get(), bytes, cudaMemcpyDeviceToHost), "atri/D2H");
@@ -1917,13 +1938,16 @@ bool cuda_attn_diag_witness(uint32_t B_attn,
     const size_t in_alloc = static_cast<size_t>(h_alloc) * tt;
     const size_t out_alloc = static_cast<size_t>(h_alloc) * Th;
 
+    const bool need_rexp = !out.expd_val.empty();
     DeviceBuf<int64_t> d_sqk(in_alloc, "adiag/i"), d_rqk(in_alloc, "adiag/i"), d_dbig(in_alloc, "adiag/i");
     DeviceBuf<uint32_t> d_bbig(in_alloc, "adiag/i"), d_ea(in_alloc, "adiag/i"),
-                        d_uidx(in_alloc, "adiag/i"), d_rexp(in_alloc, "adiag/i");
+                        d_uidx(in_alloc, "adiag/i"), d_rexp(need_rexp ? in_alloc : 0ULL, "adiag/i");
     DeviceBuf<Fp> d_o0(out_alloc, "adiag/o"), d_o1(out_alloc, "adiag/o"), d_o2(out_alloc, "adiag/o"),
                   d_o3(out_alloc, "adiag/o"), d_o4(out_alloc, "adiag/o"), d_o5(out_alloc, "adiag/o"),
-                  d_o6(out_alloc, "adiag/o"), d_o7(out_alloc, "adiag/o"), d_o8(out_alloc, "adiag/o"),
-                  d_o9(out_alloc, "adiag/o"), d_o10(out_alloc, "adiag/o"), d_o11(out_alloc, "adiag/o"),
+                  d_o6(out_alloc, "adiag/o"), d_o7(out_alloc, "adiag/o"),
+                  d_o8(out.expd_idx.empty() ? 0ULL : out_alloc, "adiag/o"),
+                  d_o9(need_rexp ? out_alloc : 0ULL, "adiag/o"),
+                  d_o10(out_alloc, "adiag/o"), d_o11(out_alloc, "adiag/o"),
                   d_o12(out_alloc, "adiag/o");
     DeviceBuf<uint32_t> d_err(1, "adiag/err");
     check_cuda(cudaMemset(d_err.get(), 0, sizeof(uint32_t)), "adiag/zero err");
@@ -1948,7 +1972,9 @@ bool cuda_attn_diag_witness(uint32_t B_attn,
         check_cuda(cudaMemcpy(d_ea.get(), e_attn.data() + ioff, icnt * sizeof(uint32_t), cudaMemcpyHostToDevice), "adiag/H2D");
         check_cuda(cudaMemcpy(d_rqk.get(), r_qk.data() + ioff, icnt * sizeof(int64_t), cudaMemcpyHostToDevice), "adiag/H2D");
         check_cuda(cudaMemcpy(d_uidx.get(), u_idx.data() + ioff, icnt * sizeof(uint32_t), cudaMemcpyHostToDevice), "adiag/H2D");
-        check_cuda(cudaMemcpy(d_rexp.get(), raw_exp.data() + ioff, icnt * sizeof(uint32_t), cudaMemcpyHostToDevice), "adiag/H2D");
+        if (need_rexp) {
+            check_cuda(cudaMemcpy(d_rexp.get(), raw_exp.data() + ioff, icnt * sizeof(uint32_t), cudaMemcpyHostToDevice), "adiag/H2D");
+        }
         check_cuda(cudaMemcpy(d_dbig.get(), d_big.data() + ioff, icnt * sizeof(int64_t), cudaMemcpyHostToDevice), "adiag/H2D");
 
         const unsigned grid = static_cast<unsigned>((ocnt + kBlock - 1ULL) / kBlock);
@@ -1966,8 +1992,8 @@ bool cuda_attn_diag_witness(uint32_t B_attn,
         check_cuda(cudaMemcpy(out.sqkd2.data() + ooff, d_o5.get(), bytes, cudaMemcpyDeviceToHost), "adiag/D2H");
         check_cuda(cudaMemcpy(out.r_qkd.data() + ooff, d_o6.get(), bytes, cudaMemcpyDeviceToHost), "adiag/D2H");
         check_cuda(cudaMemcpy(out.uidx_d.data() + ooff, d_o7.get(), bytes, cudaMemcpyDeviceToHost), "adiag/D2H");
-        check_cuda(cudaMemcpy(out.expd_idx.data() + ooff, d_o8.get(), bytes, cudaMemcpyDeviceToHost), "adiag/D2H");
-        check_cuda(cudaMemcpy(out.expd_val.data() + ooff, d_o9.get(), bytes, cudaMemcpyDeviceToHost), "adiag/D2H");
+        if (!out.expd_idx.empty()) check_cuda(cudaMemcpy(out.expd_idx.data() + ooff, d_o8.get(), bytes, cudaMemcpyDeviceToHost), "adiag/D2H");
+        if (need_rexp) check_cuda(cudaMemcpy(out.expd_val.data() + ooff, d_o9.get(), bytes, cudaMemcpyDeviceToHost), "adiag/D2H");
         check_cuda(cudaMemcpy(out.dbd0.data() + ooff, d_o10.get(), bytes, cudaMemcpyDeviceToHost), "adiag/D2H");
         check_cuda(cudaMemcpy(out.dbd1.data() + ooff, d_o11.get(), bytes, cudaMemcpyDeviceToHost), "adiag/D2H");
         check_cuda(cudaMemcpy(out.dbd2.data() + ooff, d_o12.get(), bytes, cudaMemcpyDeviceToHost), "adiag/D2H");

@@ -895,7 +895,7 @@ void print_usage(const char* prog) {
         << "  " << prog << "                          # Fast <2s CTest smoke mode (TINY --fast-test)\n"
         << "  " << prog << " --bench --tier <TINY|SMALL|1B|8B>\n"
         << "      [--model <path.azkp_model> --tokenizer <path.azkp_tok>]\n"
-        << "      [--cases <P1:R1,P2:R2,...>] [--regime ca|d3] [--pow-bits 28]\n"
+        << "      [--cases <P1:R1,P2:R2,...>] [--regime ca|d3|johnson] [--pow-bits 28]\n"
         << "      [--active-mm <N>] [--gen-witness-only] [--fast-test] [--cpu-only]\n";
 }
 
@@ -1059,6 +1059,7 @@ void run_full_benchmark(const BenchConfig& cfg, const HardwareSpec& hw, const fs
               << ", active_drawers=" << cnt.active_drawers << "/" << tier.S_cap << "\n"
               << "  Regime        : " << regime_to_string(regime.regime)
               << " (pow_bits=" << regime.pow_bits << ", q_pcs=" << regime.q_pcs
+              << ", cap_depth=" << regime.cap_depth << ", ood=" << regime.num_ood_samples
               << ", fast_test=" << (cfg.fast_test ? "true" : "false")
               << ", gen_witness_only=" << (cfg.gen_witness_only ? "true" : "false") << ")\n";
     if (hw.has_cuda) {

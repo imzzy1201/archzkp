@@ -447,6 +447,45 @@ void test_crypto_blake2b_merkle_prf_transcript() {
         ARCHZKP_CHECK(blinders[i] == prf1.derive_fp_blinder(3, 9, i));
     }
 
+    // Verify PrfDeriver keyed BLAKE3-256 / BLAKE3-XOF-512 bit-exactness against Blake3State::init_keyed
+    {
+        Blake3State ks;
+        ks.init_keyed(seed1);
+        static constexpr uint8_t kSlTag[12] = {'A', 'Z', 'K', 'P', '_', 'P', 'R', 'F', '_', 'S', 'L', '2'};
+        ks.update(kSlTag);
+        ks.update_u32_le(5U);
+        ks.update_u64_le(12345ULL);
+        const Digest256 ref_sl = ks.finalize_256();
+        const Salt128 got_sl = prf1.derive_column_salt(5U, 12345ULL);
+        for (size_t b = 0; b < 16; ++b) ARCHZKP_CHECK(got_sl[b] == ref_sl[b]);
+
+        std::array<uint8_t, 32> fp_msg{};
+        static constexpr uint8_t kFpTag[12] = {'A', 'Z', 'K', 'P', '_', 'P', 'R', 'F', '_', 'F', 'P', '2'};
+        std::copy(std::begin(kFpTag), std::end(kFpTag), fp_msg.begin());
+        const uint32_t tid = 3U;
+        const uint64_t ridx = 9ULL;
+        const uint64_t bidx = 77ULL;
+        for (int b = 0; b < 4; ++b) fp_msg[12 + b] = static_cast<uint8_t>((tid >> (8 * b)) & 0xFFU);
+        for (int b = 0; b < 8; ++b) fp_msg[16 + b] = static_cast<uint8_t>((ridx >> (8 * b)) & 0xFFULL);
+        for (int b = 0; b < 8; ++b) fp_msg[24 + b] = static_cast<uint8_t>((bidx >> (8 * b)) & 0xFFULL);
+        ARCHZKP_CHECK(reduce_512_mod_p(blake3_xof_512_keyed(seed1, fp_msg)) == prf1.derive_fp_blinder(tid, ridx, bidx));
+
+        Blake3State ex_st;
+        ex_st.init_keyed(seed1);
+        static constexpr uint8_t kExTag[12] = {'A', 'Z', 'K', 'P', '_', 'P', 'R', 'F', '_', 'E', 'X', '2'};
+        ex_st.update(kExTag);
+        ex_st.update_u32_le(11U);
+        ex_st.update_u64_le(42ULL);
+        std::array<uint8_t, 192> xof192{};
+        ex_st.finalize(xof192);
+        Digest512 d0{}, d1{}, d2{};
+        std::copy(xof192.begin() + 0, xof192.begin() + 64, d0.begin());
+        std::copy(xof192.begin() + 64, xof192.begin() + 128, d1.begin());
+        std::copy(xof192.begin() + 128, xof192.begin() + 192, d2.begin());
+        const ExtField ref_ex(reduce_512_mod_p(d0), reduce_512_mod_p(d1), reduce_512_mod_p(d2));
+        ARCHZKP_CHECK(prf1.derive_ext_blinder(11U, 42ULL) == ref_ex);
+    }
+
     // 4. Transcript determinism, domain separation, distinct indices, CPU PoW
     Transcript tr_a(DOMAIN_INFER_TRANSCRIPT);
     Transcript tr_b(DOMAIN_INFER_TRANSCRIPT);
@@ -484,21 +523,21 @@ void test_crypto_blake2b_merkle_prf_transcript() {
     ARCHZKP_CHECK(su2 == tr_b.squeeze_u64("lift_u64"));
     ARCHZKP_CHECK(tr_a.state() == tr_b.state());
 
-    // Disjoint 0x02 leading byte check on Transcript init vs unprefixed legacy init
+    // Disjoint 0x02 leading byte check on BLAKE3 Transcript init vs unprefixed & legacy V1 init
     {
         Transcript tr_dom("DOM_CHECK");
-        Blake2bState legacy;
-        legacy.init(32);
-        static constexpr const char kInitTag[16] = "AZKP_FS_INIT_V1";
-        legacy.update(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(kInitTag), 15));
-        legacy.update_u64_le(9ULL);
-        legacy.update(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>("DOM_CHECK"), 9));
-        ARCHZKP_CHECK(tr_dom.state() != legacy.finalize_256());
+        static constexpr const char kInitTagV2[16] = "AZKP_FS_INIT_V2";
+        Blake3State unprefixed;
+        unprefixed.init();
+        unprefixed.update(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(kInitTagV2), 15));
+        unprefixed.update_u64_le(9ULL);
+        unprefixed.update(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>("DOM_CHECK"), 9));
+        ARCHZKP_CHECK(tr_dom.state() != unprefixed.finalize_256());
 
-        Blake2bState prefixed;
-        prefixed.init(32);
+        Blake3State prefixed;
+        prefixed.init();
         prefixed.update_u8(0x02U);
-        prefixed.update(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(kInitTag), 15));
+        prefixed.update(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(kInitTagV2), 15));
         prefixed.update_u64_le(9ULL);
         prefixed.update(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>("DOM_CHECK"), 9));
         ARCHZKP_CHECK(tr_dom.state() == prefixed.finalize_256());
@@ -527,9 +566,9 @@ void test_crypto_blake2b_merkle_prf_transcript() {
         ARCHZKP_CHECK(tr_p.state() == tr_v.state());
 
         if (bits == 8U) {
-            // Recompute 0x02-prefixed pow_seed and verify winning nonce hashes under 0x03 || pow_seed || LE64(nonce)
-            Blake2bState ps_st;
-            ps_st.init(32);
+            // Recompute 0x02-prefixed BLAKE3 pow_seed and verify winning nonce hashes under 0x03 || pow_seed || LE64(nonce)
+            Blake3State ps_st;
+            ps_st.init();
             ps_st.update_u8(0x02U);
             ps_st.update(tr_a.state());
             ps_st.update_u8(0x20U);  // OP_POW_SEED
@@ -544,7 +583,7 @@ void test_crypto_blake2b_merkle_prf_transcript() {
             for (int b = 0; b < 8; ++b) {
                 msg41[33 + b] = static_cast<uint8_t>((nonce >> (8 * b)) & 0xFFULL);
             }
-            ARCHZKP_CHECK(count_leading_zero_bits(blake2b_256(msg41)) >= bits);
+            ARCHZKP_CHECK(count_leading_zero_bits(blake3_256(msg41)) >= bits);
         }
 
         if (bits == 0U) {
@@ -1003,14 +1042,14 @@ void test_cuda_parity_and_benchmarks() {
             }
             const uint64_t gpu_nonce = cuda::cuda_grind_pow(pseed, 12U);
 
-            // Verify GPU winning nonce hashes to >= 12 leading zero bits under CPU 41-byte 0x03 || pseed || LE64(nonce)
+            // Verify GPU winning nonce hashes to >= 12 leading zero bits under CPU 41-byte BLAKE3(0x03 || pseed || LE64(nonce))
             std::array<uint8_t, 41> msg41{};
             msg41[0] = 0x03U;
             std::copy(pseed.begin(), pseed.end(), msg41.begin() + 1);
             for (int b = 0; b < 8; ++b) {
                 msg41[33 + b] = static_cast<uint8_t>((gpu_nonce >> (8 * b)) & 0xFFULL);
             }
-            ARCHZKP_CHECK(count_leading_zero_bits(blake2b_256(msg41)) >= 12U);
+            ARCHZKP_CHECK(count_leading_zero_bits(blake3_256(msg41)) >= 12U);
 
             // Confirm disjointness from legacy 40-byte unprefixed pseed || LE64(nonce) (chance all 8 hit = 2^-96)
             std::array<uint8_t, 40> legacy40{};
@@ -1018,7 +1057,7 @@ void test_cuda_parity_and_benchmarks() {
             for (int b = 0; b < 8; ++b) {
                 legacy40[32 + b] = static_cast<uint8_t>((gpu_nonce >> (8 * b)) & 0xFFULL);
             }
-            if (count_leading_zero_bits(blake2b_256(legacy40)) >= 12U) {
+            if (count_leading_zero_bits(blake3_256(legacy40)) >= 12U) {
                 ++legacy_40b_accidental_hits;
             }
         }

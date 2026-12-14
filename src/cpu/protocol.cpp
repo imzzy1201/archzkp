@@ -43,6 +43,7 @@ void absorb_inference_public_statement(Transcript& tr,
     tr.absorb_u64("in/regime", static_cast<uint64_t>(regime.regime));
     tr.absorb_u64("in/pow_bits", regime.pow_bits);
     tr.absorb_u64("in/q_pcs", regime.q_pcs);
+    tr.absorb_u64("in/num_ood_samples", regime.num_ood_samples);
     tr.absorb_u64("in/replica_max_openings", replica_cm.max_openings);
 
     // Bind authenticated public tokenizer parameters
@@ -108,7 +109,7 @@ Seed256 derive_hedged_online_seed(const Seed256& caller_seed,
     w.write_u64_le(query_idx);
     w.write_bytes(client_nonce);
     w.write_bytes(tr_state);
-    return blake2b_256_keyed(caller_seed, w.data());
+    return blake3_256_keyed(caller_seed, w.data());
 }
 
 uint64_t query_free_vram_bytes_safe() noexcept {
@@ -248,7 +249,7 @@ InferenceProof InferenceProof::deserialize(BinaryReader& r,
         throw std::runtime_error("InferenceProof tier_id mismatch: " + prf.tier_id);
     }
     const uint8_t reg_u8 = r.read_u8();
-    if (reg_u8 > 1U || static_cast<SecurityRegime>(reg_u8) != expected_regime.regime) {
+    if (reg_u8 > 2U || static_cast<SecurityRegime>(reg_u8) != expected_regime.regime) {
         throw std::runtime_error("InferenceProof security regime mismatch");
     }
     prf.regime = static_cast<SecurityRegime>(reg_u8);
@@ -442,10 +443,10 @@ ProveInferenceResult prove_inference(const StaticModelBundle& model,
         max_new_tokens, sdims, client_nonce, regime);
 
     const Seed256 eff_online_prf_seed = derive_hedged_online_seed(
-        online_prf_seed, "AZKP_ONLINE_PRF_HEDGE_V1",
+        online_prf_seed, "AZKP_ONLINE_PRF_HEDGE_V2",
         vhdr.prf_seed, replica_cm.static_master_root, query_idx, client_nonce, tr.state());
     const Seed256 eff_session_seed = derive_hedged_online_seed(
-        session_seed, "AZKP_ONLINE_SESS_HEDGE_V1",
+        session_seed, "AZKP_ONLINE_SESS_HEDGE_V2",
         vhdr.prf_seed, replica_cm.static_master_root, query_idx, client_nonce, tr.state());
 
     InferenceProof proof;
