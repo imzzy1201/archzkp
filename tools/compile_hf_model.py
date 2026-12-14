@@ -406,6 +406,7 @@ def compute_static_rope_omega_and_amp(
     rope_theta: float,
     rope_type: str = "default",
     rope_scaling: Optional[Dict[str, Any]] = None,
+    max_position_embeddings: Optional[float] = None,
 ) -> Tuple[np.ndarray, int]:
     if head_dim < 2 or (head_dim % 2) != 0 or head_dim > D_tile:
         raise ValueError(f"Invalid head_dim={head_dim} for D={D_tile}")
@@ -466,7 +467,15 @@ def compute_static_rope_omega_and_amp(
             raise ValueError(f"Invalid YaRN factor={factor}")
         if not (math.isfinite(float(rope_theta)) and float(rope_theta) > 1.0):
             raise ValueError(f"Invalid YaRN rope_theta={rope_theta} (must be > 1.0)")
-        orig_max = float(rope_scaling["original_max_position_embeddings"])
+        raw_orig_max = rope_scaling.get("original_max_position_embeddings")
+        if raw_orig_max is None:
+            raw_orig_max = max_position_embeddings
+        if raw_orig_max is None or isinstance(raw_orig_max, (bool, np.bool_)):
+            raise ValueError(
+                "YaRN RoPE requires original_max_position_embeddings in rope_scaling "
+                "or top-level max_position_embeddings"
+            )
+        orig_max = float(raw_orig_max)
         beta_fast = float(rope_scaling.get("beta_fast", 32.0))
         beta_slow = float(rope_scaling.get("beta_slow", 1.0))
         if not (math.isfinite(orig_max) and orig_max > 0.0 and
@@ -924,7 +933,13 @@ def open_hf_checkpoint_source(
     d_model = int(cfg.get("hidden_size") or cfg["embed_dim"])
     d_ff = int(cfg.get("intermediate_size") or cfg["inter_dim"])
     n_q = int(cfg["num_attention_heads"])
-    n_kv = int(cfg.get("num_key_value_heads", n_q))
+    raw_n_kv = cfg.get("num_key_value_heads")
+    if raw_n_kv is None:
+        n_kv = n_q
+    else:
+        if isinstance(raw_n_kv, (bool, np.bool_)):
+            raise ValueError(f"Invalid boolean num_key_value_heads={raw_n_kv!r}")
+        n_kv = int(raw_n_kv)
     head_dim = int(cfg.get("head_dim") or (d_model // n_q))
 
     emb_key = "model.embed_tokens.weight" if reader.has("model.embed_tokens.weight") else "embed.weight"
@@ -1023,6 +1038,15 @@ def open_hf_checkpoint_source(
     rope_type = "default"
     if isinstance(rope_scaling, dict):
         rope_type = str(rope_scaling.get("rope_type") or rope_scaling.get("type") or "default").lower()
+        if rope_type == "yarn" and rope_scaling.get("original_max_position_embeddings") is None:
+            top_max_pos = cfg.get("max_position_embeddings")
+            if top_max_pos is not None:
+                if isinstance(top_max_pos, (bool, np.bool_)):
+                    raise ValueError(f"Invalid boolean config.max_position_embeddings={top_max_pos!r}")
+                rope_scaling = dict(rope_scaling)
+                rope_scaling["original_max_position_embeddings"] = _parse_positive_finite_float(
+                    top_max_pos, "config.max_position_embeddings"
+                )
 
     layer_types = cfg.get("layer_types")
     if layer_types is not None:
@@ -1696,8 +1720,9 @@ def compile_streaming_model(
         raise ValueError("num_layers must be >= 1")
     if src.head_dim < 2 or (src.head_dim % 2) != 0 or src.head_dim > D:
         raise ValueError(f"head_dim={src.head_dim} incompatible with D={D}")
-    if src.n_q_heads < 1 or src.n_kv_heads < 1 or (src.n_q_heads % src.n_kv_heads) != 0:
-        raise ValueError(f"Invalid GQA n_q={src.n_q_heads}, n_kv={src.n_kv_heads}")
+    n_kv_eff = src.n_q_heads if src.n_kv_heads is None else src.n_kv_heads
+    if src.n_q_heads < 1 or n_kv_eff < 1 or (src.n_q_heads % n_kv_eff) != 0:
+        raise ValueError(f"Invalid GQA n_q={src.n_q_heads}, n_kv={n_kv_eff}")
 
     tokenizer = PublicTokenizerSpec.from_vocab(
         V_tok=src.vocab_size, D=D, eos_token_ids=src.eos_token_ids, valid_token_mask=src.valid_token_mask
@@ -1705,7 +1730,7 @@ def compile_streaming_model(
     tokenizer.validate_for_tier(tier)
 
     nq = src.n_q_heads
-    nkv = src.n_kv_heads
+    nkv = n_kv_eff
     hd = src.head_dim
     gqa_group = nq // nkv
     n_dm_tiles = (src.d_model + D - 1) // D
@@ -2401,6 +2426,69 @@ def _parse_shuffle_seed(raw: Optional[str]) -> Optional[int]:
     return int(s, 10)
 
 
+def _normalize_cli_path(raw: str) -> Path:
+    return Path(os.path.abspath(raw)).resolve(strict=False)
+
+
+def _cli_paths_alias(a: Path, b: Path) -> bool:
+    if os.path.normcase(str(a)) == os.path.normcase(str(b)):
+        return True
+    try:
+        if a.exists() and b.exists() and a.samefile(b):
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def _validate_cli_io_paths(
+    out_model: str,
+    out_tok: str,
+    hf_dir: Optional[str],
+    tinyllamas_bin: Optional[str],
+    tokenizer_dir: Optional[str],
+) -> None:
+    outputs: List[Tuple[str, Path]] = [
+        ("--out-model", _normalize_cli_path(out_model)),
+        ("--out-tok", _normalize_cli_path(out_tok)),
+    ]
+    for flag, op in outputs:
+        if op.exists() and op.is_dir():
+            raise ValueError(f"Output path {flag} points to an existing directory: {op}")
+    if _cli_paths_alias(outputs[0][1], outputs[1][1]):
+        raise ValueError("Output paths --out-model and --out-tok must be distinct")
+
+    input_files: List[Tuple[str, Path]] = []
+    if tinyllamas_bin:
+        input_files.append(("--tinyllamas-bin", _normalize_cli_path(tinyllamas_bin)))
+    if hf_dir:
+        hdir = _normalize_cli_path(hf_dir)
+        input_files.append(("--hf-dir", hdir))
+        if hdir.is_dir():
+            for fname in (
+                "config.json",
+                "generation_config.json",
+                "tokenizer.json",
+                "tokenizer_config.json",
+                "model.safetensors.index.json",
+                "model.safetensors",
+            ):
+                input_files.append((f"--hf-dir/{fname}", _normalize_cli_path(str(hdir / fname))))
+            for sf in sorted(hdir.glob("*.safetensors")):
+                input_files.append((f"--hf-dir/{sf.name}", _normalize_cli_path(str(sf))))
+    if tokenizer_dir:
+        tdir = _normalize_cli_path(tokenizer_dir)
+        input_files.append(("--tokenizer-dir", tdir))
+        if tdir.is_dir():
+            for fname in ("tokenizer.json", "tokenizer_config.json", "generation_config.json"):
+                input_files.append((f"--tokenizer-dir/{fname}", _normalize_cli_path(str(tdir / fname))))
+
+    for oflag, op in outputs:
+        for iflag, ip in input_files:
+            if _cli_paths_alias(op, ip):
+                raise ValueError(f"Output path {oflag} must not alias input path {iflag}")
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="ArchZKP Offline HF/.bin/Synthetic Model Compiler -> .azkp_model & .azkp_tok")
     src_grp = ap.add_mutually_exclusive_group(required=True)
@@ -2428,6 +2516,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     ap.add_argument("--verbose", action="store_true", help="Print progress and occupancy")
     args = ap.parse_args(argv)
+
+    _validate_cli_io_paths(args.out_model, args.out_tok, args.hf_dir, args.tinyllamas_bin, args.tokenizer_dir)
 
     eos_ids = tuple(int(x.strip()) for x in args.eos_token_ids.split(",") if x.strip()) if args.eos_token_ids else None
     shuf = _parse_shuffle_seed(args.shuffle_seed)

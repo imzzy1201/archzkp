@@ -224,8 +224,14 @@ __global__ void pow_grind_kernel(uint64_t m0, uint64_t m1, uint64_t m2, uint64_t
 
     uint64_t nonce = base_nonce + tid;
     for (uint32_t it = 0; it < iters_per_thread; ++it) {
-        if ((it & 0x1FU) == 0U && __ldcg(&d_state->found) != 0) {
-            return;
+        if ((it & 0x1FU) == 0U) {
+            int found_flag = 0;
+            asm volatile("ld.global.relaxed.gpu.s32 %0, [%1];"
+                         : "=r"(found_flag)
+                         : "l"(&d_state->found));
+            if (found_flag != 0) {
+                return;
+            }
         }
         m[4] = s3_hi | (nonce << 8);
         if constexpr (!kHighNonceZero) {

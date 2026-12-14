@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -83,13 +84,14 @@ std::string format_id_list(const std::vector<uint32_t>& ids) {
 std::filesystem::path normalize_cli_path(const std::string& raw) {
     std::error_code ec;
     const std::filesystem::path p(raw);
-    std::filesystem::path norm = std::filesystem::weakly_canonical(p, ec);
+    std::filesystem::path abs_p = std::filesystem::absolute(p, ec);
     if (ec) {
         ec.clear();
-        norm = std::filesystem::absolute(p, ec).lexically_normal();
-        if (ec) {
-            norm = p.lexically_normal();
-        }
+        abs_p = p;
+    }
+    std::filesystem::path norm = std::filesystem::weakly_canonical(abs_p, ec);
+    if (ec) {
+        norm = abs_p.lexically_normal();
     }
     if (!norm.has_filename() && norm != norm.root_path()) {
         norm = norm.parent_path();
@@ -191,7 +193,7 @@ uint64_t query_free_vram_bytes_cli() noexcept {
 }
 
 bool cuda_vm_fits_free_vram_cli(const archzkp::StaticModelBundle& model, uint32_t max_seq_len) noexcept {
-    constexpr uint64_t kScratchBytes = 512ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kScratchBytes = 1024ULL * 1024ULL * 1024ULL;
     const uint64_t eff_len = std::max<uint64_t>(2ULL, std::min<uint64_t>(max_seq_len, model.tier.T_max));
     const uint64_t w_bytes = static_cast<uint64_t>(model.W_packed.size());
     const uint64_t s_rows = static_cast<uint64_t>(model.tier.S_cap) + 1ULL;
@@ -403,11 +405,20 @@ int main(int argc, char** argv) {
             const uint64_t need_len = static_cast<uint64_t>(prompt.size()) + static_cast<uint64_t>(eff_max_new);
             const uint32_t max_len = static_cast<uint32_t>(
                 std::min<uint64_t>(archzkp::next_pow2_u64(need_len), static_cast<uint64_t>(model.tier.T_max)));
+            bool ran_cuda = false;
             if (prefer_cuda && archzkp::cuda_vm_available() && cuda_vm_fits_free_vram_cli(model, max_len)) {
-                archzkp::CudaVmEngine eng(model, tok, max_len);
-                const auto gen = eng.generate_greedy(prompt, eff_max_new);
-                response = gen.response_tokens;
-            } else {
+                try {
+                    archzkp::CudaVmEngine eng(model, tok, max_len);
+                    const auto gen = eng.generate_greedy(prompt, eff_max_new);
+                    response = gen.response_tokens;
+                    ran_cuda = true;
+                } catch (const std::exception& ex) {
+                    if (std::strstr(ex.what(), "cuda") == nullptr && std::strstr(ex.what(), "CUDA") == nullptr) {
+                        throw;
+                    }
+                }
+            }
+            if (!ran_cuda) {
                 const auto gen = archzkp::generate_greedy_cpu(model, tok, prompt, eff_max_new);
                 response = gen.response_tokens;
             }

@@ -427,7 +427,117 @@ def _run_compiler_negative_tests(tmpdir: Path, serve_bin: Optional[Path], valid_
     except ValueError:
         pass
 
-    print("[PASS] M-4 / L-2 / L-3 / OS-CSPRNG / strict tensor-shape compiler & CLI negative security checks", flush=True)
+    # Round-3 polish regressions:
+    # 6) HF YaRN fallback to top-level config.max_position_embeddings (omitted & None) + preserve explicit nested value
+    yarn_dir = tmpdir / "hf_yarn_fallback"
+    yarn_dir.mkdir(exist_ok=True)
+    write_safetensors(
+        yarn_dir / "model.safetensors",
+        {"model.embed_tokens.weight": {"dtype": "F32", "shape": [4, 16], "data_offsets": [0, 256]}},
+        b"\x00" * 256,
+    )
+    (yarn_dir / "tokenizer.json").write_text(
+        json.dumps({"model": {"vocab": {"a": 0, "b": 1, "c": 2, "d": 3}}}), encoding="utf-8"
+    )
+    base_hf_cfg = {
+        "model_type": "llama",
+        "vocab_size": 4,
+        "hidden_size": 16,
+        "intermediate_size": 16,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 2,
+        "num_key_value_heads": None,  # explicit null must default to num_attention_heads
+        "max_position_embeddings": 8192,
+        "tie_word_embeddings": True,
+        "eos_token_id": 0,
+        "rope_theta": 10000.0,
+    }
+    # 6a) Omitted original_max_position_embeddings + num_key_value_heads: null
+    cfg_omit = {**base_hf_cfg, "rope_scaling": {"rope_type": "yarn", "factor": 4.0}}
+    (yarn_dir / "config.json").write_text(json.dumps(cfg_omit), encoding="utf-8")
+    src_omit = prod_compiler.open_hf_checkpoint_source(yarn_dir)
+    if src_omit.n_kv_heads != 2:
+        raise AssertionError(f"Expected num_key_value_heads=None to default to n_q=2, got {src_omit.n_kv_heads}")
+    if not src_omit.rope_scaling or float(src_omit.rope_scaling["original_max_position_embeddings"]) != 8192.0:
+        raise AssertionError(f"Expected YaRN fallback original_max_position_embeddings=8192, got {src_omit.rope_scaling}")
+    om_omit, amp_omit = prod_compiler.compute_static_rope_omega_and_amp(
+        src_omit.head_dim, 16, src_omit.rope_theta, src_omit.rope_type, src_omit.rope_scaling
+    )
+    om_ref, amp_ref = prod_compiler.compute_static_rope_omega_and_amp(
+        src_omit.head_dim, 16, 10000.0, "yarn", {"rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 8192}
+    )
+    if not np.array_equal(om_omit, om_ref) or amp_omit != amp_ref:
+        raise AssertionError("YaRN fallback to config.max_position_embeddings did not match explicit original_max_position_embeddings")
+
+    # 6b) Explicit null original_max_position_embeddings falls back to config.max_position_embeddings
+    cfg_null = {
+        **base_hf_cfg,
+        "rope_scaling": {"rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": None},
+    }
+    (yarn_dir / "config.json").write_text(json.dumps(cfg_null), encoding="utf-8")
+    src_null = prod_compiler.open_hf_checkpoint_source(yarn_dir)
+    if not src_null.rope_scaling or float(src_null.rope_scaling["original_max_position_embeddings"]) != 8192.0:
+        raise AssertionError(f"Expected YaRN null original_max_position_embeddings fallback=8192, got {src_null.rope_scaling}")
+
+    # 6c) Explicit nested original_max_position_embeddings is preserved over top-level max_position_embeddings
+    cfg_explicit = {
+        **base_hf_cfg,
+        "max_position_embeddings": 32768,
+        "rope_scaling": {"rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 4096},
+    }
+    (yarn_dir / "config.json").write_text(json.dumps(cfg_explicit), encoding="utf-8")
+    src_explicit = prod_compiler.open_hf_checkpoint_source(yarn_dir)
+    if not src_explicit.rope_scaling or float(src_explicit.rope_scaling["original_max_position_embeddings"]) != 4096.0:
+        raise AssertionError(
+            f"Expected explicit nested original_max_position_embeddings=4096 to be preserved, got {src_explicit.rope_scaling}"
+        )
+
+    # 6d) Direct compute_static_rope_omega_and_amp max_position_embeddings fallback
+    om_dir, amp_dir = prod_compiler.compute_static_rope_omega_and_amp(
+        8, 16, 10000.0, "yarn", {"rope_type": "yarn", "factor": 4.0}, max_position_embeddings=8192
+    )
+    if not np.array_equal(om_dir, om_ref) or amp_dir != amp_ref:
+        raise AssertionError("Direct compute_static_rope_omega_and_amp max_position_embeddings fallback mismatch")
+
+    # 7) compile_hf_model.py CLI rejects --out-tok colliding with --out-model or input files
+    coll_path = tmpdir / "collide.azkp"
+    try:
+        prod_compiler.main([
+            "--synthetic", "llama", "--tier", "TINY",
+            "--out-model", str(coll_path), "--out-tok", str(coll_path),
+        ])
+        raise AssertionError("Expected compile_hf_model.main to reject identical --out-model and --out-tok")
+    except ValueError:
+        pass
+    try:
+        prod_compiler.main([
+            "--hf-dir", str(yarn_dir), "--tier", "TINY",
+            "--out-model", str(yarn_dir / "config.json"), "--out-tok", str(tmpdir / "ok.tok"),
+        ])
+        raise AssertionError("Expected compile_hf_model.main to reject --out-model aliasing config.json")
+    except ValueError:
+        pass
+
+    # 8) archzkp_serve_q12 CLI rejects output/input path aliasing
+    if serve_bin is not None and valid_model is not None and valid_tok is not None:
+        alias_out = tmpdir / "serve_alias.out"
+        for bad_path_args in (
+            ["--dump-witness-bin", str(alias_out), "--async-job-json", str(alias_out)],
+            ["--async-job-json", str(valid_model)],
+            ["--dump-witness-bin", str(valid_tok)],
+        ):
+            proc = subprocess.run(
+                [
+                    str(serve_bin), "--model", str(valid_model), "--tokenizer", str(valid_tok),
+                    "--prompt-ids", "2,3", "--max-new-tokens", "1", "--backend", "cpu",
+                    *bad_path_args,
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            if proc.returncode == 0:
+                raise AssertionError(f"Expected archzkp_serve_q12 to reject aliasing {bad_path_args}, got 0")
+
+    print("[PASS] M-4 / L-2 / L-3 / OS-CSPRNG / strict tensor-shape / R3 YaRN+KV+path-collision checks", flush=True)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

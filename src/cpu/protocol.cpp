@@ -120,7 +120,7 @@ uint64_t query_free_vram_bytes_safe() noexcept {
 }
 
 bool cuda_vm_fits_free_vram(const StaticModelBundle& model, uint32_t max_seq_len) noexcept {
-    constexpr uint64_t kScratchBytes = 512ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kScratchBytes = 1024ULL * 1024ULL * 1024ULL;
     const uint64_t eff_len = std::max<uint64_t>(2ULL, std::min<uint64_t>(max_seq_len, model.tier.T_max));
     const uint64_t w_bytes = static_cast<uint64_t>(model.W_packed.size());
     const uint64_t s_rows = static_cast<uint64_t>(model.tier.S_cap) + 1ULL;
@@ -406,13 +406,22 @@ ProveInferenceResult prove_inference(const StaticModelBundle& model,
     double vm_ms = 0.0;
     if (bus_ptr == nullptr) {
         const auto t0 = std::chrono::steady_clock::now();
+        bool ran_cuda = false;
         if (prefer_cuda && cuda_vm_available() && cuda_vm_fits_free_vram(model, sdims.T)) {
-            CudaVmEngine engine(model, tok, sdims.T);
-            const auto kmode = (model.tier.D == 128U)
-                                   ? CudaLinearKernelMode::PTX_IMMA_3X3
-                                   : CudaLinearKernelMode::DENSE_SCALAR;
-            owned_bus = engine.run_batch_witness(prompt, response, max_new_tokens, kmode, true);
-        } else {
+            try {
+                CudaVmEngine engine(model, tok, sdims.T);
+                const auto kmode = (model.tier.D == 128U)
+                                       ? CudaLinearKernelMode::PTX_IMMA_3X3
+                                       : CudaLinearKernelMode::DENSE_SCALAR;
+                owned_bus = engine.run_batch_witness(prompt, response, max_new_tokens, kmode, true);
+                ran_cuda = true;
+            } catch (const std::exception& ex) {
+                if (std::strstr(ex.what(), "cuda") == nullptr && std::strstr(ex.what(), "CUDA") == nullptr) {
+                    throw;
+                }
+            }
+        }
+        if (!ran_cuda) {
             owned_bus = run_batch_witness_cpu(model, tok, prompt, response, max_new_tokens, true);
         }
         const auto t1 = std::chrono::steady_clock::now();

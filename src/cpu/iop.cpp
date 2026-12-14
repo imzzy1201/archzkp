@@ -458,8 +458,10 @@ void compute_logup_gkr_layer_round_evals(std::span<const ExtField> p0,
     const size_t half = p0.size() >> 1;
     ARCHZKP_CHECK(half == eq_lo.size() * eq_hi.size());
 #if defined(ARCHZKP_CUDA_ENABLED)
-    // Chunked GPU strip kernel caps VRAM <= 768 MiB whenever eq_lo.size() <= 2^22
-    if (prefer_cuda && half >= 4096 && eq_lo.size() <= (1ULL << 22) && is_cuda_available()) {
+    // Chunked GPU strip kernel caps VRAM <= 768 MiB whenever eq_lo.size() <= 2^22;
+    // require >= 1 GiB free VRAM so constrained GPUs fall back cleanly to CPU.
+    if (prefer_cuda && half >= 4096 && eq_lo.size() <= (1ULL << 22) && is_cuda_available() &&
+        cuda::cuda_query_free_vram_bytes() >= (1024ULL << 20)) {
         cuda::cuda_logup_gkr_round_evals(p0, q0, p1, q1, eq_lo, eq_hi, lambda_k, evals_out);
         return;
     }
@@ -2592,8 +2594,7 @@ LogUpGkrProof prove_logup_gkr(std::string_view stmt_id,
     std::vector<LinearForm> seg_root_a(K), seg_root_b(K);
     if (K > 1) {
         prf.root_merge_gates.resize(K - 1);
-        for (int s = static_cast<int>(K) - 1; s >= 1; --s) {
-            const size_t us = static_cast<size_t>(s);
+        for (size_t us = K - 1; us >= 1; --us) {
             const std::string mpref = sid + "/rmerge" + std::to_string(us);
             const ExtField lam_m = tr.squeeze_ext(mpref + "/lam");
             LinearForm start_m = cur_acc_a;
@@ -2790,8 +2791,7 @@ void verify_logup_gkr(std::string_view stmt_id,
 
     std::vector<LinearForm> seg_root_a(K), seg_root_b(K);
     if (K > 1) {
-        for (int s = static_cast<int>(K) - 1; s >= 1; --s) {
-            const size_t us = static_cast<size_t>(s);
+        for (size_t us = K - 1; us >= 1; --us) {
             const std::string mpref = sid + "/rmerge" + std::to_string(us);
             const ExtField lam_m = tr.squeeze_ext(mpref + "/lam");
             LinearForm start_m = cur_acc_a;

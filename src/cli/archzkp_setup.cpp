@@ -64,13 +64,14 @@ archzkp::Seed256 parse_hex_seed(const std::string& hex, const char* flag) {
 std::filesystem::path normalize_cli_path(const std::string& raw) {
     std::error_code ec;
     const std::filesystem::path p(raw);
-    std::filesystem::path norm = std::filesystem::weakly_canonical(p, ec);
+    std::filesystem::path abs_p = std::filesystem::absolute(p, ec);
     if (ec) {
         ec.clear();
-        norm = std::filesystem::absolute(p, ec).lexically_normal();
-        if (ec) {
-            norm = p.lexically_normal();
-        }
+        abs_p = p;
+    }
+    std::filesystem::path norm = std::filesystem::weakly_canonical(abs_p, ec);
+    if (ec) {
+        norm = abs_p.lexically_normal();
     }
     if (!norm.has_filename() && norm != norm.root_path()) {
         norm = norm.parent_path();

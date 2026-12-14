@@ -4,13 +4,19 @@
 #include <cctype>
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
+
+#if defined(_WIN32)
+#include <cwctype>
+#endif
 
 namespace {
 
@@ -150,6 +156,89 @@ void write_witness_dump(
     }
 }
 
+std::filesystem::path normalize_cli_path(const std::string& raw) {
+    std::error_code ec;
+    const std::filesystem::path p(raw);
+    std::filesystem::path abs_p = std::filesystem::absolute(p, ec);
+    if (ec) {
+        ec.clear();
+        abs_p = p;
+    }
+    std::filesystem::path norm = std::filesystem::weakly_canonical(abs_p, ec);
+    if (ec) {
+        norm = abs_p.lexically_normal();
+    }
+    if (!norm.has_filename() && norm != norm.root_path()) {
+        norm = norm.parent_path();
+    }
+    return norm;
+}
+
+bool cli_paths_equal_lex(const std::filesystem::path& a, const std::filesystem::path& b) {
+    if (a == b) return true;
+#if defined(_WIN32)
+    const std::wstring wa = a.wstring();
+    const std::wstring wb = b.wstring();
+    if (wa.size() != wb.size()) return false;
+    for (size_t i = 0; i < wa.size(); ++i) {
+        if (std::towlower(static_cast<wint_t>(wa[i])) != std::towlower(static_cast<wint_t>(wb[i]))) {
+            return false;
+        }
+    }
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool cli_paths_alias(const std::filesystem::path& a_norm, const std::filesystem::path& b_norm) {
+    if (cli_paths_equal_lex(a_norm, b_norm)) {
+        return true;
+    }
+    std::error_code ec1, ec2, ec3;
+    if (std::filesystem::exists(a_norm, ec1) && !ec1 && std::filesystem::exists(b_norm, ec2) && !ec2) {
+        if (std::filesystem::equivalent(a_norm, b_norm, ec3) && !ec3) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void validate_cli_io_paths(const std::vector<std::pair<const char*, std::string>>& inputs,
+                           const std::vector<std::pair<const char*, std::string>>& outputs) {
+    std::vector<std::pair<const char*, std::filesystem::path>> in_norm, out_norm;
+    in_norm.reserve(inputs.size());
+    out_norm.reserve(outputs.size());
+    for (const auto& [flag, p] : inputs) in_norm.emplace_back(flag, normalize_cli_path(p));
+    for (const auto& [flag, p] : outputs) out_norm.emplace_back(flag, normalize_cli_path(p));
+
+    if (in_norm.size() >= 2 && cli_paths_alias(in_norm[0].second, in_norm[1].second)) {
+        throw std::invalid_argument(std::string("Input paths ") + in_norm[0].first +
+                                    " and " + in_norm[1].first + " must be distinct");
+    }
+    for (size_t i = 0; i < out_norm.size(); ++i) {
+        std::error_code ec;
+        if (std::filesystem::is_directory(out_norm[i].second, ec) && !ec) {
+            throw std::invalid_argument(std::string("Output path ") + out_norm[i].first +
+                                        " points to an existing directory");
+        }
+        for (size_t j = i + 1; j < out_norm.size(); ++j) {
+            if (cli_paths_alias(out_norm[i].second, out_norm[j].second)) {
+                throw std::invalid_argument(std::string("Output paths ") + out_norm[i].first +
+                                            " and " + out_norm[j].first + " must be distinct");
+            }
+        }
+    }
+    for (const auto& [oflag, op] : out_norm) {
+        for (const auto& [iflag, ip] : in_norm) {
+            if (cli_paths_alias(op, ip)) {
+                throw std::invalid_argument(std::string("Output path ") + oflag +
+                                            " must not alias input file " + iflag);
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -240,6 +329,22 @@ int main(int argc, char** argv) {
         if (prompt_ids_str.empty() && prompt_file.empty()) {
             print_usage(argv[0]);
             return 2;
+        }
+        {
+            std::vector<std::pair<const char*, std::string>> inputs = {
+                {"--model", model_path}, {"--tokenizer", tok_path}
+            };
+            if (!prompt_file.empty()) {
+                inputs.emplace_back("--prompt-file", prompt_file);
+            }
+            std::vector<std::pair<const char*, std::string>> outputs;
+            if (!dump_witness_bin.empty()) {
+                outputs.emplace_back("--dump-witness-bin", dump_witness_bin);
+            }
+            if (!async_job_json.empty()) {
+                outputs.emplace_back("--async-job-json", async_job_json);
+            }
+            validate_cli_io_paths(inputs, outputs);
         }
         if (!prompt_file.empty()) {
             std::ifstream pfs(prompt_file);

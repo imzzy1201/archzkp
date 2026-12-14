@@ -258,6 +258,13 @@ struct LookupAffineCol {
     void absorb_into(Transcript& tr, std::string_view prefix) const;
 };
 
+// Specification of one query segment for ZK-Masked LogUp-GKR.
+// Note: prove_logup_gkr / verify_logup_gkr verifies the weighted rational identity
+//   sum_i mu_i / (gamma - Q*_i) == sum_t m_t / (gamma - T*_t).
+// It does NOT internally constrain private query weights `mu_priv` to {0, 1}.
+// Callers proving set membership with private `mu_priv` (`mu_is_public == false`)
+// must constrain `mu_priv * (1 - mu_priv) == 0` via ZeroCheck (as Setup and
+// Online already do).
 struct LogUpQuerySpec {
     std::string label;
     std::vector<uint32_t> full_shape;
