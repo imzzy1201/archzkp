@@ -33,12 +33,12 @@ inline constexpr uint64_t GOLDILOCKS_EPS = 0xFFFFFFFFULL;
 inline constexpr uint64_t GOLDILOCKS_GEN = 7ULL;
 inline constexpr uint64_t GOLDILOCKS_TWO_ADICITY = 32ULL;
 
-// Protocol domain-separation & container format tags
-inline constexpr const char* PROTOCOL_VERSION = "ARCHZKP-PROD-V1";
-inline constexpr const char* DOMAIN_SETUP_TRANSCRIPT = "AZKP_PROD_SU1";
-inline constexpr const char* DOMAIN_LINK_TRANSCRIPT  = "AZKP_PROD_LK1";
-inline constexpr const char* DOMAIN_INFER_TRANSCRIPT = "AZKP_PROD_IN1";
-inline constexpr const char* DOMAIN_CM_DIGEST        = "AZKP_PROD_CMDIG1";
+// Protocol domain-separation & container format tags (ARCHZKP-PROD-V2)
+inline constexpr const char* PROTOCOL_VERSION = "ARCHZKP-PROD-V2";
+inline constexpr const char* DOMAIN_SETUP_TRANSCRIPT = "AZKP_PROD_SU2";
+inline constexpr const char* DOMAIN_LINK_TRANSCRIPT  = "AZKP_PROD_LK2";
+inline constexpr const char* DOMAIN_INFER_TRANSCRIPT = "AZKP_PROD_IN2";
+inline constexpr const char* DOMAIN_CM_DIGEST        = "AZKP_PROD_CMDIG2";
 
 // Q12.12 fixed-point constants & saturating integer bounds
 inline constexpr int32_t Q12_SHIFT = 12;
@@ -64,12 +64,16 @@ enum class SecurityRegime : uint8_t {
     CA_D2 = 0,
     // [AHIV17] / Ligerito Elementary Unconditional Distance Bound: delta = (1 - rho) / 3
     STRICT_D3 = 1,
+    // [BCHKS25] Theorem 4.6 Johnson List-Decoding Proximity Gap + 1 Masked OOD Sample:
+    //   delta = 1 - sqrt(rho) - eta (with eta = sqrt(rho) / 20 => delta = 1 - 1.05 * sqrt(rho))
+    JOHNSON_OOD = 2,
 };
 
 inline const char* regime_to_string(SecurityRegime r) {
     switch (r) {
-        case SecurityRegime::CA_D2:     return "ca";
-        case SecurityRegime::STRICT_D3: return "d3";
+        case SecurityRegime::CA_D2:       return "ca";
+        case SecurityRegime::STRICT_D3:   return "d3";
+        case SecurityRegime::JOHNSON_OOD: return "johnson";
     }
     throw std::invalid_argument("Unknown SecurityRegime");
 }
@@ -77,7 +81,8 @@ inline const char* regime_to_string(SecurityRegime r) {
 inline SecurityRegime parse_regime(const std::string& s) {
     if (s == "ca" || s == "CA" || s == "d2") return SecurityRegime::CA_D2;
     if (s == "d3" || s == "D3" || s == "strict") return SecurityRegime::STRICT_D3;
-    throw std::invalid_argument("Unsupported SecurityRegime: " + s + " (expected 'ca' or 'd3')");
+    if (s == "johnson" || s == "JOHNSON" || s == "johnson_ood" || s == "ood") return SecurityRegime::JOHNSON_OOD;
+    throw std::invalid_argument("Unsupported SecurityRegime: " + s + " (expected 'ca', 'd3', or 'johnson')");
 }
 
 ARCHZKP_HOST_DEV ARCHZKP_FORCE_INLINE int64_t clamp_int24(int64_t v) {

@@ -298,21 +298,83 @@ void test_crypto_blake2b_merkle_prf_transcript() {
         ARCHZKP_CHECK(st.finalize_256() == blake2b_256(seq256));
     }
 
-    // 2. Domain-separated Merkle tree (0x00 leaf vs 0x01 node)
-    const Digest256 dL = blake2b_256(abc);
-    const Digest256 dR = blake2b_256(seq256);
+    // 2. Official BLAKE3-256 test vectors (input[i] = i % 251), keyed hash, XOF-512, streaming == one-shot
+    {
+        const std::vector<std::pair<size_t, std::string>> b3_vectors = {
+            {0, "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"},
+            {1, "2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213"},
+            {3, "e1be4d7a8ab5560aa4199eea339849ba8e293d55ca0a81006726d184519e647f"},
+            {63, "e9bc37a594daad83be9470df7f7b3798297c3d834ce80ba85d6e207627b7db7b"},
+            {64, "4eed7141ea4a5cd4b788606bd23f46e212af9cacebacdc7d1f4c6dc7f2511b98"},
+            {65, "de1e5fa0be70df6d2be8fffd0e99ceaa8eb6e8c93a63f2d8d1c30ecb6b263dee"},
+            {128, "f17e570564b26578c33bb7f44643f539624b05df1a76c81f30acd548c44b45ef"},
+            {1023, "10108970eeda3eb932baac1428c7a2163b0e924c9a9e25b35bba72b28f70bd11"},
+            {1024, "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7"},
+            {1025, "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444"},
+            {2048, "e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a"},
+            {4097, "9b4052b38f1c5fc8b1f9ff7ac7b27cd242487b3d890d15c96a1c25b8aa0fb995"},
+        };
+        for (const auto& [len, expected_hex] : b3_vectors) {
+            std::vector<uint8_t> inp(len);
+            for (size_t i = 0; i < len; ++i) {
+                inp[i] = static_cast<uint8_t>(i % 251);
+            }
+            const Digest256 d = blake3_256(inp);
+            ARCHZKP_CHECK(to_hex(d) == expected_hex);
+
+            // Chunked streaming update must match one-shot bit-for-bit
+            Blake3State st;
+            st.init();
+            size_t pos = 0;
+            size_t step = 13;
+            while (pos < len) {
+                const size_t take = std::min(step, len - pos);
+                st.update(std::span<const uint8_t>(inp.data() + pos, take));
+                pos += take;
+                step = (step * 3 + 7) % 311 + 1;
+            }
+            ARCHZKP_CHECK(st.finalize_256() == d);
+        }
+
+        // Official keyed BLAKE3-256 & 512-bit XOF vectors
+        static constexpr char kTestKey[33] = "whats the Elvish word for friend";
+        const std::span<const uint8_t> b3_key(reinterpret_cast<const uint8_t*>(kTestKey), 32);
+        ARCHZKP_CHECK(to_hex(blake3_256_keyed(b3_key, empty_span)) ==
+                      "92b2b75604ed3c761f9d6f62392c8a9227ad0ea3f09573e783f1498a4ed60d26");
+        std::vector<uint8_t> inp1025(1025);
+        for (size_t i = 0; i < 1025; ++i) inp1025[i] = static_cast<uint8_t>(i % 251);
+        ARCHZKP_CHECK(to_hex(blake3_256_keyed(b3_key, inp1025)) ==
+                      "357dc55de0c7e382c900fd6e320acc04146be01db6a8ce7210b7189bd664ea69");
+        std::vector<uint8_t> inp3 = {0, 1, 2};
+        ARCHZKP_CHECK(to_hex(blake3_xof_512(inp3)) ==
+                      "e1be4d7a8ab5560aa4199eea339849ba8e293d55ca0a81006726d184519e647f"
+                      "5b49b82f805a538c68915c1ae8035c900fd1d4b13902920fd05e1450822f36de");
+    }
+
+    // 3. Domain-separated BLAKE3-256 Merkle tree (0x00 leaf vs 0x01 node) & SIMD batching
+    const Digest256 dL = blake3_256(abc);
+    const Digest256 dR = blake3_256(seq256);
     std::array<uint8_t, 64> concatLR{};
     std::copy(dL.begin(), dL.end(), concatLR.begin());
     std::copy(dR.begin(), dR.end(), concatLR.begin() + 32);
-    ARCHZKP_CHECK(blake2b_merkle_leaf(concatLR) != blake2b_merkle_node(dL, dR));
+    std::array<uint8_t, 65> node_msg{};
+    node_msg[0] = 0x01U;
+    std::copy(dL.begin(), dL.end(), node_msg.begin() + 1);
+    std::copy(dR.begin(), dR.end(), node_msg.begin() + 33);
+    ARCHZKP_CHECK(blake3_merkle_node(dL, dR) == blake3_256(node_msg));
+    ARCHZKP_CHECK(merkle_node_hash(dL, dR) == blake3_merkle_node(dL, dR));
+    ARCHZKP_CHECK(blake2b_merkle_node(dL, dR) == blake3_merkle_node(dL, dR));
+    ARCHZKP_CHECK(merkle_leaf_hash(concatLR) == blake3_merkle_leaf(concatLR));
+    ARCHZKP_CHECK(blake2b_merkle_leaf(concatLR) == blake3_merkle_leaf(concatLR));
+    ARCHZKP_CHECK(blake3_merkle_leaf(concatLR) != blake3_merkle_node(dL, dR));
 
-    // CPU Merkle tree build check
+    // CPU Merkle tree build check (exercises AVX-512 / AVX2 + scalar fallback)
     for (size_t n : {size_t(1), size_t(2), size_t(16), size_t(1024)}) {
         std::vector<Digest256> leaves(n);
         for (size_t i = 0; i < n; ++i) {
             uint8_t tmp[8];
             for (int b = 0; b < 8; ++b) tmp[b] = static_cast<uint8_t>((i >> (8 * b)) & 0xFF);
-            leaves[i] = blake2b_merkle_leaf(tmp);
+            leaves[i] = blake3_merkle_leaf(tmp);
         }
         std::vector<Digest256> tree;
         build_merkle_tree_from_leaves(leaves, tree, /*prefer_cuda=*/false);
@@ -321,8 +383,48 @@ void test_crypto_blake2b_merkle_prf_transcript() {
             ARCHZKP_CHECK(tree[n + i] == leaves[i]);
         }
         for (size_t idx = n - 1; idx >= 1; --idx) {
-            ARCHZKP_CHECK(tree[idx] == blake2b_merkle_node(tree[2 * idx], tree[2 * idx + 1]));
+            ARCHZKP_CHECK(tree[idx] == blake3_merkle_node(tree[2 * idx], tree[2 * idx + 1]));
             if (idx == 1) break;
+        }
+    }
+
+    // CPU salted & unsalted Fp column-leaf batch hashing vs reference streaming Blake3State
+    {
+        std::mt19937_64 col_rng(0xB1A3E301ULL);
+        for (size_t m_rows : {size_t(0), size_t(1), size_t(7), size_t(8), size_t(9),
+                              size_t(127), size_t(128), size_t(129), size_t(257)}) {
+            for (size_t n_cols : {size_t(1), size_t(7), size_t(8), size_t(17), size_t(65)}) {
+                std::vector<Fp> cw(m_rows * n_cols);
+                for (size_t i = 0; i < cw.size(); ++i) cw[i] = rand_fp(col_rng);
+                std::vector<Salt128> salts(n_cols);
+                for (size_t j = 0; j < n_cols; ++j) {
+                    for (size_t b = 0; b < 16; ++b) {
+                        salts[j][b] = static_cast<uint8_t>((col_rng() >> (8 * (b % 8))) & 0xFFULL);
+                    }
+                }
+
+                for (bool with_salt : {false, true}) {
+                    std::vector<Digest256> batch_leaves;
+                    blake3_hash_salted_fp_columns(
+                        cw, m_rows, n_cols,
+                        with_salt ? std::span<const Salt128>(salts) : std::span<const Salt128>{},
+                        batch_leaves, /*prefer_cuda=*/false);
+                    ARCHZKP_CHECK(batch_leaves.size() == n_cols);
+
+                    for (size_t j = 0; j < n_cols; ++j) {
+                        Blake3State ref_st;
+                        ref_st.init();
+                        ref_st.update_u8(0x00U);
+                        if (with_salt) {
+                            ref_st.update(salts[j]);
+                        }
+                        for (size_t r = 0; r < m_rows; ++r) {
+                            ref_st.update_u64_le(cw[r * n_cols + j].v);
+                        }
+                        ARCHZKP_CHECK(batch_leaves[j] == ref_st.finalize_256());
+                    }
+                }
+            }
         }
     }
 
@@ -479,7 +581,7 @@ void test_crypto_blake2b_merkle_prf_transcript() {
         ARCHZKP_CHECK(!tr_over.verify_pow("pcs_pow", 33U, 0ULL));
     }
 
-    std::cout << "[PASS] RFC 7693 BLAKE2b, Merkle domain-sep, PrfDeriver, Transcript & CPU PoW\n";
+    std::cout << "[PASS] RFC 7693 BLAKE2b, BLAKE3-256 vectors/SIMD Merkle/columns, PrfDeriver, Transcript & CPU PoW\n";
 }
 
 void test_cpu_ntt_and_rs_encode() {
@@ -731,7 +833,87 @@ void test_cuda_parity_and_benchmarks() {
             }
         }
     }
-    std::cout << "[PASS] CUDA == CPU bit-exact Merkle tree parity (monolithic & multi-pass subtree-tiled)\n";
+    std::cout << "[PASS] CUDA == CPU bit-exact BLAKE3-256 Merkle tree parity (fused 5-level & multi-pass subtree-tiled)\n";
+
+    // 2b. BLAKE3-256 salted & unsalted column-leaf hashing CPU == CUDA bit-exact parity (multi-chunk CV stack)
+    {
+        for (size_t m_rows : {size_t(0), size_t(1), size_t(7), size_t(8), size_t(31),
+                              size_t(32), size_t(33), size_t(127), size_t(128), size_t(129),
+                              size_t(256), size_t(513), size_t(1025)}) {
+            for (size_t n_cols : {size_t(1), size_t(31), size_t(32), size_t(33), size_t(129)}) {
+                std::vector<Fp> cw(m_rows * n_cols);
+                for (size_t i = 0; i < cw.size(); ++i) cw[i] = rand_fp(rng);
+                std::vector<Salt128> salts(n_cols);
+                for (size_t j = 0; j < n_cols; ++j) {
+                    const uint64_t r0 = rng(), r1 = rng();
+                    for (int b = 0; b < 8; ++b) {
+                        salts[j][b] = static_cast<uint8_t>((r0 >> (8 * b)) & 0xFFULL);
+                        salts[j][8 + b] = static_cast<uint8_t>((r1 >> (8 * b)) & 0xFFULL);
+                    }
+                }
+                for (bool with_salt : {false, true}) {
+                    const std::span<const Salt128> salt_span =
+                        with_salt ? std::span<const Salt128>(salts) : std::span<const Salt128>{};
+                    std::vector<Digest256> cpu_leaves, gpu_leaves;
+                    blake3_hash_salted_fp_columns(cw, m_rows, n_cols, salt_span, cpu_leaves, /*prefer_cuda=*/false);
+                    blake3_hash_salted_fp_columns(cw, m_rows, n_cols, salt_span, gpu_leaves, /*prefer_cuda=*/true);
+                    ARCHZKP_CHECK(cpu_leaves == gpu_leaves);
+                }
+            }
+        }
+        std::cout << "[PASS] CUDA == CPU bit-exact BLAKE3-256 multi-chunk salted/unsalted column-leaf parity\n";
+    }
+
+    // 2c. H100 BLAKE3-256 Merkle & Salted Column-Leaf throughput benchmarks
+    {
+        constexpr size_t kBenchLeaves = 1ULL << 20;  // 1,048,576 leaves -> 1,048,575 internal nodes
+        std::vector<Digest256> leaves(kBenchLeaves);
+        for (size_t i = 0; i < kBenchLeaves; ++i) {
+            const uint64_t x = (i * 0x9E3779B97F4A7C15ULL) ^ 0xA5A5A5A55A5A5A5AULL;
+            for (int b = 0; b < 8; ++b) {
+                leaves[i][b] = static_cast<uint8_t>((x >> (8 * b)) & 0xFFULL);
+                leaves[i][8 + b] = static_cast<uint8_t>(((x ^ 0xFFULL) >> (8 * b)) & 0xFFULL);
+                leaves[i][16 + b] = static_cast<uint8_t>(((x + i) >> (8 * b)) & 0xFFULL);
+                leaves[i][24 + b] = static_cast<uint8_t>(((x >> 1) >> (8 * b)) & 0xFFULL);
+            }
+        }
+        std::vector<Digest256> tree;
+        // Warmup
+        cuda::cuda_build_merkle_tree_from_leaves(leaves, tree);
+        const auto mt0 = std::chrono::steady_clock::now();
+        cuda::cuda_build_merkle_tree_from_leaves(leaves, tree);
+        const auto mt1 = std::chrono::steady_clock::now();
+        const double merkle_ms = std::chrono::duration<double, std::milli>(mt1 - mt0).count();
+        const double m_nodes_per_s = (static_cast<double>(kBenchLeaves - 1ULL) / 1e6) / (merkle_ms / 1e3);
+        std::cout << "[BENCH] H100 BLAKE3-256 2^20-leaf fused Merkle tree (incl. H2D+D2H): "
+                  << std::fixed << std::setprecision(2) << merkle_ms << " ms ("
+                  << m_nodes_per_s << " M nodes/s)\n";
+
+        constexpr size_t kBenchRows = 256;
+        constexpr size_t kBenchCols = 65536;  // 256 * 65536 * 8B = 128 MiB + 1 MiB salts
+        std::vector<Fp> cw(kBenchRows * kBenchCols);
+        for (size_t i = 0; i < cw.size(); ++i) {
+            cw[i] = Fp::from_raw_unchecked((i * 0x9E3779B97F4A7C15ULL) % GOLDILOCKS_P);
+        }
+        std::vector<Salt128> salts(kBenchCols);
+        for (size_t j = 0; j < kBenchCols; ++j) {
+            salts[j][0] = static_cast<uint8_t>(j & 0xFFU);
+            salts[j][1] = static_cast<uint8_t>((j >> 8) & 0xFFU);
+        }
+        std::vector<Digest256> col_leaves;
+        // Warmup
+        cuda::cuda_blake3_hash_salted_fp_columns_host(cw, kBenchRows, kBenchCols, salts, col_leaves);
+        const auto ct0 = std::chrono::steady_clock::now();
+        cuda::cuda_blake3_hash_salted_fp_columns_host(cw, kBenchRows, kBenchCols, salts, col_leaves);
+        const auto ct1 = std::chrono::steady_clock::now();
+        const double col_ms = std::chrono::duration<double, std::milli>(ct1 - ct0).count();
+        const double total_gib =
+            static_cast<double>(kBenchCols * (1ULL + 16ULL + kBenchRows * 8ULL)) / (1024.0 * 1024.0 * 1024.0);
+        const double gib_per_s = total_gib / (col_ms / 1e3);
+        std::cout << "[BENCH] H100 BLAKE3-256 salted column-leaf (256x65536, incl. H2D+D2H): "
+                  << std::fixed << std::setprecision(2) << col_ms << " ms ("
+                  << gib_per_s << " GiB/s)\n";
+    }
 
     // 3. NTT CPU == CUDA bit-exact parity up to 2^22+
     for (uint32_t log_n : {1U, 4U, 6U, 8U, 12U, 14U, 16U, 20U, 22U}) {

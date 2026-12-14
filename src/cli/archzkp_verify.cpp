@@ -33,7 +33,7 @@ void print_usage(const char* prog) {
         << "    --max-new-tokens <N> --nonce-hex <64-hex>\n"
         << "    [--expected-digest-hex <master-64-hex>]\n"
         << "  common flags:\n"
-        << "    [--regime ca|d3] [--pow-bits <N>] [--fast-test]\n";
+        << "    [--regime ca|d3|johnson] [--pow-bits <N>] [--fast-test]\n";
 }
 
 uint64_t parse_u64_strict(const std::string& s, const char* flag) {
@@ -148,6 +148,9 @@ int main(int argc, char** argv) {
                 has_expected_digest = true;
             } else if (arg == "--regime") {
                 regime_str = need_arg(i, "--regime");
+                has_regime = true;
+            } else if (arg.rfind("--regime=", 0) == 0) {
+                regime_str = arg.substr(9);
                 has_regime = true;
             } else if (arg == "--pow-bits") {
                 const uint64_t pb = parse_u64_strict(need_arg(i, "--pow-bits"), "--pow-bits");

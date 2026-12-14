@@ -22,7 +22,7 @@ void print_usage(const char* prog) {
         << "Usage: " << prog << " --model <file.azkp_model> --tokenizer <file.azkp_tok>\n"
         << "       --out-cm <master.azkp_cm> --out-proof <setup.azkp_setup>\n"
         << "       --vault-dir <master_vault_dir>\n"
-        << "       [--max-links <N>] [--regime ca|d3] [--pow-bits <N>]\n"
+        << "       [--max-links <N>] [--regime ca|d3|johnson] [--pow-bits <N>]\n"
         << "       [--fast-test] [--verify] [--cpu-only]\n"
         << "       [--seed-hex <64-hex>] [--session-seed-hex <64-hex>]\n";
 }
@@ -212,6 +212,8 @@ int main(int argc, char** argv) {
                 has_max_links = true;
             } else if (arg == "--regime") {
                 regime_str = need_arg(i, "--regime");
+            } else if (arg.rfind("--regime=", 0) == 0) {
+                regime_str = arg.substr(9);
             } else if (arg == "--pow-bits") {
                 const uint64_t pb = parse_u64_strict(need_arg(i, "--pow-bits"), "--pow-bits");
                 if (pb > 32ULL) {
@@ -281,7 +283,8 @@ int main(int argc, char** argv) {
                   << "archzkp_setup: OK\n"
                   << "  tier_id         = " << res.master_cm.tier_id << "\n"
                   << "  regime          = " << archzkp::regime_to_string(regime.regime)
-                  << " (q_pcs=" << regime.q_pcs << ", pow_bits=" << regime.pow_bits << ")\n"
+                  << " (q_pcs=" << regime.q_pcs << ", ood=" << regime.num_ood_samples
+                  << ", pow_bits=" << regime.pow_bits << ")\n"
                   << "  max_links       = " << max_links << " (max_openings=" << res.master_cm.max_openings << ")\n"
                   << "  |C_{M,0}|       = " << cm_w.size() << " B\n"
                   << "  |pi_setup|      = " << prf_w.size() << " B\n"

@@ -25,7 +25,7 @@ void print_usage(const char* prog) {
         << "Usage: " << prog << " --model <file.azkp_model> --tokenizer <file.azkp_tok>\n"
         << "       (--prompt-ids <id0,id1,...> | --prompt-file <path>)\n"
         << "       [--max-new-tokens <N>] [--backend imma|cuda|cpu]\n"
-        << "       [--max-seq-len <N>] [--warmup <N>]\n"
+        << "       [--regime ca|d3|johnson] [--max-seq-len <N>] [--warmup <N>]\n"
         << "       [--async-job-json <path>] [--dump-witness-bin <path>]\n"
         << "       [--no-validate]\n";
 }
@@ -248,6 +248,7 @@ int main(int argc, char** argv) {
         std::string prompt_ids_str;
         std::string prompt_file;
         std::string backend = archzkp::cuda_vm_available() ? "imma" : "cpu";
+        std::string regime_str = "ca";
         std::string async_job_json;
         std::string dump_witness_bin;
         uint32_t max_new_tokens = 16U;
@@ -299,6 +300,10 @@ int main(int argc, char** argv) {
                 backend = next_arg(i, "--backend");
             } else if (split_eq("--backend", val)) {
                 backend = val;
+            } else if (arg == "--regime") {
+                regime_str = next_arg(i, "--regime");
+            } else if (split_eq("--regime", val)) {
+                regime_str = val;
             } else if (arg == "--max-seq-len") {
                 max_seq_len = parse_u32_strict(next_arg(i, "--max-seq-len"), "--max-seq-len");
             } else if (split_eq("--max-seq-len", val)) {
@@ -360,6 +365,7 @@ int main(int argc, char** argv) {
         if (backend != "imma" && backend != "cuda" && backend != "cpu") {
             throw std::invalid_argument("Invalid --backend: " + backend + " (expected imma, cuda, or cpu)");
         }
+        const archzkp::SecurityRegime parsed_regime = archzkp::parse_regime(regime_str);
 
         const auto t_load0 = std::chrono::steady_clock::now();
         const auto tok = archzkp::TokenizerSpec::load_from_file(tok_path);
@@ -432,6 +438,7 @@ int main(int argc, char** argv) {
             jfs << "{\n"
                 << "  \"protocol_version\": \"" << archzkp::PROTOCOL_VERSION << "\",\n"
                 << "  \"tier_id\": \"" << model.tier.tier_id << "\",\n"
+                << "  \"regime\": \"" << archzkp::regime_to_string(parsed_regime) << "\",\n"
                 << "  \"backend\": \"" << backend << "\",\n"
                 << "  \"model_path\": \"" << json_escape(model_path) << "\",\n"
                 << "  \"tokenizer_path\": \"" << json_escape(tok_path) << "\",\n"

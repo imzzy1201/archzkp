@@ -152,24 +152,123 @@ struct RegimeParams {
     uint32_t periodic_mask_n_zk;      // Minimum periodic mask message width k_zk (e.g., 8192 -> n_zk_code >= 8 * 8192)
     uint32_t code_switch_fold;        // Row folding factor per recursive round (16)
     uint32_t code_switch_base_limit;  // Stop recursion when message length <= 4096
+    uint32_t num_ood_samples;         // 0 for OOD-free CA_D2 / STRICT_D3; 1 for JOHNSON_OOD ([BCHKS25] + 1 masked OOD sample)
+
+    // Total per-row blinding slots consumed by a single PCS opening (q_pcs opened columns + num_ood_samples OOD points).
+    // At rho = 1/8, pow_bits = 28:
+    //   CA_D2:       128 + 0 = 128 slots/opening
+    //   STRICT_D3:   214 + 0 = 214 slots/opening
+    //   JOHNSON_OOD:  75 + 1 =  76 slots/opening (1.68x blinding/quota headroom vs CA_D2!)
+    ARCHZKP_HOST_DEV constexpr uint32_t per_opening_blinding_slots() const noexcept {
+        return q_pcs + num_ood_samples;
+    }
+
+    // Exact per-row blinding tail length B_tail needed for `max_openings` zero-knowledge PCS openings.
+    ARCHZKP_HOST_DEV constexpr uint64_t blinding_tail_for_openings(uint64_t max_openings) const noexcept {
+        return max_openings * static_cast<uint64_t>(per_opening_blinding_slots());
+    }
+
+    // Effective online replica query capacity preserving the same B_tail budget as CA_D2 (128 slots/opening).
+    // For JOHNSON_OOD (76 slots/opening), this scales Q_rep_default by ~1.68x (e.g., 4096 -> 6899 on 1B/8B).
+    static uint32_t effective_q_rep_for_budget(uint32_t base_q_rep_ca, const RegimeParams& rp) noexcept {
+        constexpr uint64_t kCaSlotsPerOpening = 128ULL;
+        const uint64_t base_openings = static_cast<uint64_t>(base_q_rep_ca) + 1ULL;  // 1 link + Q_rep online
+        const uint64_t slots = static_cast<uint64_t>(rp.per_opening_blinding_slots());
+        if (slots == 0ULL) return base_q_rep_ca;
+        const uint64_t budget = base_openings * kCaSlotsPerOpening;
+        const uint64_t eff_openings = budget / slots;
+        return (eff_openings > 1ULL) ? static_cast<uint32_t>(eff_openings - 1ULL) : 1U;
+    }
+
+    // Proven continuous proximity radius delta(regime, rate_inv):
+    //   - CA_D2:       (1 - rho) / 2                           [BCIKS20] Thm 1.2 (unique decoding)
+    //   - STRICT_D3:   (1 - rho) / 3                           [AHIV17] / Ligerito elementary bound
+    //   - JOHNSON_OOD: 1 - sqrt(rho) - eta, eta = sqrt(rho)/20 [BCHKS25] Thm 4.6 Johnson list decoding
+    static double proximity_delta(SecurityRegime reg, uint32_t rate_inv = 8U) {
+        if (rate_inv < 2U) {
+            throw std::invalid_argument("rs_rate_inv must be >= 2");
+        }
+        const double rho = 1.0 / static_cast<double>(rate_inv);
+        switch (reg) {
+            case SecurityRegime::CA_D2:
+                return (1.0 - rho) / 2.0;          // 7/16 = 0.43750000 -> 0.83007 bits/col
+            case SecurityRegime::STRICT_D3:
+                return (1.0 - rho) / 3.0;          // 7/24 = 0.29166667 -> 0.49750 bits/col
+            case SecurityRegime::JOHNSON_OOD: {
+                // Match whir/src/decoding.rs & LITERATURE_SURVEY.md §II.1:
+                //   eta = sqrt(rho) / 20 => delta = 1 - 1.05 * sqrt(rho)
+                //   At rho = 1/8: sqrt(rho) = 0.35355339, eta = 0.01767767,
+                //   delta = 0.62876894, -log2(1 - delta) = 1.42961067 bits/col.
+                const double sqrt_rho = std::sqrt(rho);
+                const double eta = sqrt_rho / 20.0;
+                return 1.0 - sqrt_rho - eta;
+            }
+        }
+        throw std::invalid_argument("Unknown SecurityRegime");
+    }
+
+    // Johnson slack parameter eta = sqrt(rho) / 20 (0.0 for OOD-free regimes).
+    static double johnson_eta(SecurityRegime reg, uint32_t rate_inv = 8U) {
+        if (reg != SecurityRegime::JOHNSON_OOD) return 0.0;
+        if (rate_inv < 2U) throw std::invalid_argument("rs_rate_inv must be >= 2");
+        return std::sqrt(1.0 / static_cast<double>(rate_inv)) / 20.0;
+    }
+
+    // Proven [BCHKS25] / Guruswami-Sudan Johnson list-size upper bound L <= ceil(1 / (2 * eta * sqrt(rho)))
+    // (at eta = sqrt(rho)/20: L <= ceil(10 / rho) = 80 for rho = 1/8; 1 for unique-decoding regimes).
+    static uint32_t johnson_list_size_bound(SecurityRegime reg, uint32_t rate_inv = 8U) {
+        if (reg != SecurityRegime::JOHNSON_OOD) return 1U;
+        if (rate_inv < 2U) throw std::invalid_argument("rs_rate_inv must be >= 2");
+        const double rho = 1.0 / static_cast<double>(rate_inv);
+        const double eta = std::sqrt(rho) / 20.0;
+        return static_cast<uint32_t>(std::ceil(1.0 / (2.0 * eta * std::sqrt(rho))));
+    }
+
+    // Exact log2 upper bound on [BCHKS25] Theorem 4.6 algebraic Mutual Correlated Agreement (MCA) error
+    // over E = F_{P^3} (|E| = P^3 ~= 2^192) for domain size n_code <= 2^32:
+    //   eps_MCA <= ((2 * (1 / (2 * eta * sqrt(rho)))^5) / 3) * n_code / |E|
+    //            = (2 / 3) * (10.5^5) * n_code * rho^(-2.5) / P^3  (matching whir/src/decoding.rs)
+    // Plus 1 masked OOD deep-algebraic collision bound: L^2 * k_msg / (2 * (|E| - n_code)).
+    // Returns negative log2 error (bits of algebraic soundness), strictly > 135 bits at n_code = 2^32!
+    static double johnson_algebraic_soundness_bits(uint64_t max_n_code, uint32_t rate_inv = 8U) {
+        if (max_n_code == 0ULL || rate_inv < 2U) {
+            throw std::invalid_argument("Invalid max_n_code or rate_inv");
+        }
+        const double rho = 1.0 / static_cast<double>(rate_inv);
+        const double log2_E = 3.0 * std::log2(static_cast<double>(GOLDILOCKS_P));  // ~192.000 bits
+        const double log2_n = std::log2(static_cast<double>(max_n_code));
+        // [BCHKS25] Thm 4.6 / whir/src/decoding.rs: eps_MCA <= (2/3) * (10.5^5) * n * rho^(-2.5) / |E|
+        const double log2_mca_num =
+            std::log2(2.0 / 3.0) + 5.0 * std::log2(10.5) + log2_n - 2.5 * std::log2(rho);
+        const double mca_bits = log2_E - log2_mca_num;
+
+        // 1 masked OOD sample pairwise list collision bound: L^2 * k_msg / (2 * (|E| - n_code))
+        const double L = static_cast<double>(johnson_list_size_bound(SecurityRegime::JOHNSON_OOD, rate_inv));
+        const double k_msg = static_cast<double>(max_n_code) * rho;
+        const double log2_ood_num = 2.0 * std::log2(L) + std::log2(k_msg) - 1.0;
+        const double ood_bits = log2_E - log2_ood_num;
+
+        // Combined algebraic error eps_alg = 2^(-mca_bits) + 2^(-ood_bits)
+        const double min_b = (mca_bits < ood_bits) ? mca_bits : ood_bits;
+        const double max_b = (mca_bits < ood_bits) ? ood_bits : mca_bits;
+        return min_b - std::log2(1.0 + std::pow(2.0, min_b - max_b));
+    }
 
     static RegimeParams make_production(SecurityRegime reg, uint32_t pow_bits = 28) {
         if (pow_bits > 32) {
             throw std::invalid_argument("pow_bits must be <= 32");
         }
         const uint32_t rate_inv = 8U;  // rho = 1/8
-        const double rho = 1.0 / static_cast<double>(rate_inv);
-        const double delta = (reg == SecurityRegime::CA_D2)
-                                 ? ((1.0 - rho) / 2.0)   // 7/16 = 0.4375 -> 0.83007 bits/col
-                                 : ((1.0 - rho) / 3.0);  // 7/24 = 0.29167 -> 0.49750 bits/col
+        const double delta = proximity_delta(reg, rate_inv);
         const double bits_per_col = -std::log2(1.0 - delta);
-        // 128-bit target + 6-bit union/discrete slack (<= 46 RS domains across Setup+Link+Online + 1/n_r unique-decoding gap)
+        // 128-bit target + 6-bit union/discrete slack (<= 46 RS domains across Setup+Link+Online + 1/n_r discrete gap)
         const uint32_t needed_col_bits = (134U > pow_bits) ? (134U - pow_bits) : 16U;
         const uint32_t q = static_cast<uint32_t>(std::ceil(static_cast<double>(needed_col_bits) / bits_per_col));
         uint32_t h = 0;
         while ((1U << (h + 1U)) <= q) {
             ++h;
         }
+        const uint32_t ood = (reg == SecurityRegime::JOHNSON_OOD) ? 1U : 0U;
         return RegimeParams{
             /*regime=*/reg,
             /*target_security_bits=*/128U,
@@ -180,11 +279,13 @@ struct RegimeParams {
             /*periodic_mask_n_zk=*/8192U,
             /*code_switch_fold=*/16U,
             /*code_switch_base_limit=*/4096U,
+            /*num_ood_samples=*/ood,
         };
     }
 
     // Fast unit-test preset (reduced q_pcs=24, pow_bits=8) explicitly tagged target_security_bits=0
     static RegimeParams make_fast_test(SecurityRegime reg = SecurityRegime::CA_D2) {
+        const uint32_t ood = (reg == SecurityRegime::JOHNSON_OOD) ? 1U : 0U;
         return RegimeParams{
             /*regime=*/reg,
             /*target_security_bits=*/0U,
@@ -195,6 +296,7 @@ struct RegimeParams {
             /*periodic_mask_n_zk=*/512U,
             /*code_switch_fold=*/16U,
             /*code_switch_base_limit=*/256U,
+            /*num_ood_samples=*/ood,
         };
     }
 };

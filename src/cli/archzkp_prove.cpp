@@ -28,7 +28,7 @@ void print_usage(const char* prog) {
         << "       --prompt-ids <id0,id1,...> [--response-ids <id0,id1,...>]\n"
         << "       [--max-new-tokens <N>] [--nonce-hex <64-hex>]\n"
         << "       --out-proof <infer.azkp_infer> [--out-response <resp.txt>]\n"
-        << "       [--regime ca|d3] [--pow-bits <N>] [--fast-test] [--verify] [--cpu-only]\n"
+        << "       [--regime ca|d3|johnson] [--pow-bits <N>] [--fast-test] [--verify] [--cpu-only]\n"
         << "       [--seed-hex <64-hex>] [--session-seed-hex <64-hex>]\n";
 }
 
@@ -283,6 +283,9 @@ int main(int argc, char** argv) {
             } else if (arg == "--regime") {
                 regime_str = need_arg(i, "--regime");
                 has_regime = true;
+            } else if (arg.rfind("--regime=", 0) == 0) {
+                regime_str = arg.substr(9);
+                has_regime = true;
             } else if (arg == "--pow-bits") {
                 const uint64_t pb = parse_u64_strict(need_arg(i, "--pow-bits"), "--pow-bits");
                 if (pb > 32ULL) throw std::invalid_argument("--pow-bits must be <= 32");
@@ -443,6 +446,7 @@ int main(int argc, char** argv) {
         std::cout << std::fixed << std::setprecision(3)
                   << "[archzkp_prove] tier=" << model.tier.tier_id
                   << " regime=" << archzkp::regime_to_string(regime.regime)
+                  << " ood=" << regime.num_ood_samples
                   << " pow=" << regime.pow_bits
                   << " query_idx=" << res.query_index
                   << " prompt_len=" << prompt.size()

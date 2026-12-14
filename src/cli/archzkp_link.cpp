@@ -22,7 +22,7 @@ void print_usage(const char* prog) {
         << "       --master-vault <master_vault_dir>\n"
         << "       --out-replica-cm <replica.azkp_cm> --out-proof <link.azkp_link>\n"
         << "       --replica-vault <replica_vault_dir>\n"
-        << "       [--max-queries <N>] [--regime ca|d3] [--pow-bits <N>]\n"
+        << "       [--max-queries <N>] [--regime ca|d3|johnson] [--pow-bits <N>]\n"
         << "       [--fast-test] [--verify] [--cpu-only]\n"
         << "       [--seed-hex <64-hex>] [--session-seed-hex <64-hex>]\n";
 }
@@ -228,6 +228,9 @@ int main(int argc, char** argv) {
             } else if (arg == "--regime") {
                 regime_str = need_arg(i, "--regime");
                 has_regime = true;
+            } else if (arg.rfind("--regime=", 0) == 0) {
+                regime_str = arg.substr(9);
+                has_regime = true;
             } else if (arg == "--pow-bits") {
                 const uint64_t pb = parse_u64_strict(need_arg(i, "--pow-bits"), "--pow-bits");
                 if (pb > 32ULL) {
@@ -300,7 +303,8 @@ int main(int argc, char** argv) {
                   << "archzkp_link: OK\n"
                   << "  tier_id          = " << res.replica_cm.tier_id << "\n"
                   << "  regime           = " << archzkp::regime_to_string(regime.regime)
-                  << " (q_pcs=" << regime.q_pcs << ", pow_bits=" << regime.pow_bits << ")\n"
+                  << " (q_pcs=" << regime.q_pcs << ", ood=" << regime.num_ood_samples
+                  << ", pow_bits=" << regime.pow_bits << ")\n"
                   << "  master_link_idx  = " << res.master_link_index << "\n"
                   << "  replica_queries  = " << max_queries
                   << " (max_openings=" << res.replica_cm.max_openings << ")\n"

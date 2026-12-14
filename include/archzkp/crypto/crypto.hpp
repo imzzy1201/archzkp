@@ -46,18 +46,86 @@ Digest512 blake2b_512(std::span<const uint8_t> data);
 Digest256 blake2b_256_keyed(std::span<const uint8_t> key, std::span<const uint8_t> data);
 Digest512 blake2b_512_keyed(std::span<const uint8_t> key, std::span<const uint8_t> data);
 
-// Domain-separated Merkle tree leaf (prefix 0x00) and internal node (prefix 0x01) hashes.
+// Self-contained specification-compliant streaming BLAKE3 state
+// (7 rounds, 32-bit words, SHA-256 IV, CHUNK_LEN=1024, BLOCK_LEN=64, binary CV stack).
+class Blake3State {
+public:
+    Blake3State() noexcept = default;
+
+    void init() noexcept;
+    void init_keyed(std::span<const uint8_t> key);
+    void update(std::span<const uint8_t> data) noexcept;
+    void update_u8(uint8_t v) noexcept;
+    void update_u32_le(uint32_t v) noexcept;
+    void update_u64_le(uint64_t v) noexcept;
+    void finalize(std::span<uint8_t> out) const;
+
+    Digest256 finalize_256() const;
+    Digest512 finalize_512() const;
+
+private:
+    void push_stack(const uint32_t cv[8]) noexcept;
+    void pop_stack(uint32_t out_cv[8]) noexcept;
+    void add_chunk_chaining_value(uint32_t new_cv[8], uint64_t total_chunks) noexcept;
+    void chunk_update(const uint8_t* input, size_t input_len) noexcept;
+
+    uint32_t key_words_[8]{};
+    uint32_t chunk_cv_[8]{};
+    uint64_t chunk_counter_ = 0;
+    uint8_t chunk_buf_[64]{};
+    uint8_t chunk_buf_len_ = 0;
+    uint8_t blocks_compressed_ = 0;
+    uint32_t flags_ = 0;
+    uint32_t cv_stack_[54][8]{};
+    uint8_t cv_stack_len_ = 0;
+    bool initialized_ = false;
+};
+
+// Official BLAKE3-256 one-shot helpers (standard, 32-byte keyed, and 512-bit XOF).
+Digest256 blake3_256(std::span<const uint8_t> data);
+Digest256 blake3_256_keyed(std::span<const uint8_t> key, std::span<const uint8_t> data);
+Digest512 blake3_xof_512(std::span<const uint8_t> data);
+
+// Domain-separated BLAKE3-256 Merkle tree leaf (prefix 0x00) and internal node (prefix 0x01) hashes.
 // Prevents second-preimage / tree-height confusion attacks.
+Digest256 blake3_merkle_leaf(std::span<const uint8_t> payload);
+Digest256 blake3_merkle_node(const Digest256& left, const Digest256& right);
+
+// Unified Protocol V2 Merkle hash aliases (routed to BLAKE3-256).
+inline Digest256 merkle_leaf_hash(std::span<const uint8_t> payload) {
+    return blake3_merkle_leaf(payload);
+}
+inline Digest256 merkle_node_hash(const Digest256& left, const Digest256& right) {
+    return blake3_merkle_node(left, right);
+}
+
+// Legacy caller aliases in archzkp-v2 routed to BLAKE3-256 Merkle hashing.
 Digest256 blake2b_merkle_leaf(std::span<const uint8_t> payload);
 Digest256 blake2b_merkle_node(const Digest256& left, const Digest256& right);
 
-// Build 1-indexed binary Merkle heap of size 2 * N from power-of-2 N leaves:
+// Build 1-indexed binary BLAKE3-256 Merkle heap of size 2 * N from power-of-2 N leaves:
 //   tree_nodes_out[0]         = zero (unused)
 //   tree_nodes_out[1]         = Merkle root
 //   tree_nodes_out[N .. 2N-1] = leaves[0 .. N-1]
-// Uses H100 CUDA kernel when prefer_cuda && CUDA is available; OpenMP CPU otherwise.
+// Uses H100 CUDA fused kernel when prefer_cuda && CUDA is available; AVX-512/AVX2 + OpenMP CPU otherwise.
 void build_merkle_tree_from_leaves(std::span<const Digest256> leaves,
                                    std::vector<Digest256>& tree_nodes_out,
+                                   bool prefer_cuda = true);
+
+// Batch-hash n_cols vertical Fp columns from row-major codewords[r * n_cols + j]:
+//   leaf[j] = BLAKE3-256(0x00 || [16B salts[j] if non-null] || m_rows * 8B LE Fp)
+// Uses x86-64 AVX-512 (16-way) / AVX2 (8-way) SIMD + OpenMP when available, else portable scalar.
+void blake3_hash_salted_fp_columns_cpu(const uint64_t* row_major_codewords,
+                                       size_t m_rows,
+                                       size_t n_cols,
+                                       const Salt128* salts_or_null,
+                                       Digest256* leaves_out);
+
+void blake3_hash_salted_fp_columns(std::span<const Fp> row_major_codewords,
+                                   size_t m_rows,
+                                   size_t n_cols,
+                                   std::span<const Salt128> salts_or_empty,
+                                   std::vector<Digest256>& leaves_out,
                                    bool prefer_cuda = true);
 
 // Rejection-free 512-bit LE integer reduction modulo GOLDILOCKS_P (statistical bias < 2^-448).
@@ -129,6 +197,16 @@ void cuda_build_merkle_tree_from_leaves_tiled(std::span<const Digest256> leaves,
                                               size_t max_sub_leaves);
 void cuda_build_merkle_tree_from_leaves(std::span<const Digest256> leaves,
                                         std::vector<Digest256>& tree_nodes_out);
+void cuda_blake3_hash_salted_fp_columns(const uint64_t* d_row_major_codewords,
+                                        size_t m_rows,
+                                        size_t n_cols,
+                                        const Salt128* d_salts_or_null,
+                                        Digest256* d_leaves_out);
+void cuda_blake3_hash_salted_fp_columns_host(std::span<const Fp> row_major_codewords,
+                                             size_t m_rows,
+                                             size_t n_cols,
+                                             std::span<const Salt128> salts_or_empty,
+                                             std::vector<Digest256>& leaves_out);
 uint64_t cuda_grind_pow(const Digest256& pow_seed, uint32_t pow_bits);
 }  // namespace cuda
 #endif
