@@ -375,6 +375,21 @@ void build_builtin_tiny_fixture(StaticModelBundle& m, TokenizerSpec& tok) {
     m.validate(tok);
 }
 
+void assert_inactive_drawers_zero(const StaticModelBundle& model, const BatchWitnessBus& bus) {
+    const uint32_t D = model.tier.D;
+    const uint32_t T = bus.T;
+    ARCHZKP_CHECK(bus.X.size() == static_cast<size_t>(model.tier.S_cap) * T * D);
+    // Drawer 0 (zero anchor) and every inactive drawer must remain strictly 0 (zero idle-sink bleed)
+    for (uint32_t s = 0; s < model.tier.S_cap; ++s) {
+        if (s == 0U || model.active_drawer[s] == 0U) {
+            const size_t base = static_cast<size_t>(s) * T * D;
+            for (size_t i = 0; i < static_cast<size_t>(T) * D; ++i) {
+                ARCHZKP_CHECK(bus.X[base + i] == 0);
+            }
+        }
+    }
+}
+
 void verify_model_parity(
     const StaticModelBundle& model,
     const TokenizerSpec& tok,
@@ -384,6 +399,7 @@ void verify_model_parity(
     bool check_aux) {
     const auto cpu_gen = generate_greedy_cpu(model, tok, prompt, max_new_tokens);
     const auto cpu_bus = run_batch_witness_cpu(model, tok, prompt, cpu_gen.response_tokens, max_new_tokens, check_aux);
+    assert_inactive_drawers_zero(model, cpu_bus);
 
     std::cout << "  [" << label << "] CPU gen=" << cpu_gen.response_tokens.size()
               << " tok, total_ms=" << std::fixed << std::setprecision(2) << cpu_gen.total_ms
@@ -409,14 +425,19 @@ void verify_model_parity(
         prompt, cpu_gen.response_tokens, max_new_tokens, CudaLinearKernelMode::DENSE_SCALAR, check_aux);
     const auto imma_bus = engine.run_batch_witness(
         prompt, cpu_gen.response_tokens, max_new_tokens, CudaLinearKernelMode::PTX_IMMA_3X3, check_aux);
+    const auto imma_bus_repeat = engine.run_batch_witness(
+        prompt, cpu_gen.response_tokens, max_new_tokens, CudaLinearKernelMode::PTX_IMMA_3X3, check_aux);
 
+    assert_inactive_drawers_zero(model, cuda_bus);
+    assert_inactive_drawers_zero(model, imma_bus);
     assert_witness_equal(cpu_bus, cuda_bus, label + "/cuda");
     assert_witness_equal(cpu_bus, imma_bus, label + "/imma");
+    assert_witness_equal(imma_bus, imma_bus_repeat, label + "/imma_repeat");
 
     std::cout << "  [BIT-EXACT PASS] " << label
               << " | CUDA Dense=" << std::fixed << std::setprecision(2) << cuda_gen.tokens_per_sec << " tok/s"
               << " | H100 IMMA=" << imma_gen.tokens_per_sec << " tok/s"
-              << " (CPU == CUDA == IMMA 100% bit-identical!)\n";
+              << " (CPU == CUDA == IMMA 100% bit-identical, race-free idle sink verified!)\n";
 }
 
 void test_security_hardening_regressions() {

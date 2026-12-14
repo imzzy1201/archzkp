@@ -27,6 +27,7 @@ inline void cuda_check(cudaError_t err, const char* expr, const char* file, int 
 
 inline constexpr uint32_t LIN_ACC_SINK_BUCKETS = 1024U;
 inline constexpr uint32_t NORM_GRP_SINK_BUCKETS = 256U;
+inline constexpr uint32_t IDLE_SINK_BUCKETS = 4096U;
 
 template <typename T>
 struct DeviceBuf {
@@ -420,7 +421,8 @@ __global__ void kernel_wave_linear_scalar(
     uint32_t t_count,
     uint32_t stride_T,
     uint32_t D,
-    int32_t* __restrict__ X) {
+    int32_t* __restrict__ X,
+    unsigned int* __restrict__ idle_sink_opt) {
     const uint32_t t_rel = blockIdx.x;
     const uint32_t s_idx = blockIdx.y;
     const uint32_t c = threadIdx.x;
@@ -452,7 +454,13 @@ __global__ void kernel_wave_linear_scalar(
     const int32_t rv = X[(static_cast<size_t>(src_res[u]) * stride_T + t) * D + c];
     const int64_t z = static_cast<int64_t>(q) + static_cast<int64_t>(bv) +
                       static_cast<int64_t>(res_en[u]) * static_cast<int64_t>(rv);
-    X[(static_cast<size_t>(dst_lin[u]) * stride_T + t) * D + c] = static_cast<int32_t>(clamp_int24(z));
+    const int32_t out_val = static_cast<int32_t>(clamp_int24(z));
+    if (idle_sink_opt != nullptr) {
+        const uint32_t bucket = (blockIdx.x + blockIdx.y * gridDim.x) & (IDLE_SINK_BUCKETS - 1U);
+        atomicAdd(&idle_sink_opt[static_cast<size_t>(bucket) * D + c], static_cast<unsigned int>(out_val));
+    } else {
+        X[(static_cast<size_t>(dst_lin[u]) * stride_T + t) * D + c] = out_val;
+    }
 }
 
 // Wave Linear: H100 sm_90a 3x3 Mixed u8/s8 PTX IMMA Tensor Core Kernel (Zero-Spill Split-K)
@@ -472,7 +480,8 @@ __global__ void kernel_wave_linear_imma(
     uint32_t t_count,
     uint32_t stride_T,
     uint32_t D,
-    int32_t* __restrict__ X) {
+    int32_t* __restrict__ X,
+    unsigned int* __restrict__ idle_sink_opt) {
     const uint32_t col_tiles = (D == 128U) ? 8U : 1U;
     const uint32_t s_idx = blockIdx.x / col_tiles;
     const uint32_t col_tile = blockIdx.x - s_idx * col_tiles;
@@ -590,7 +599,13 @@ __global__ void kernel_wave_linear_imma(
         const int32_t rv = X[(static_cast<size_t>(s_res) * stride_T + t) * D + cc];
         const int64_t z = static_cast<int64_t>(q) + static_cast<int64_t>(bv) +
                           static_cast<int64_t>(r_en) * static_cast<int64_t>(rv);
-        X[(static_cast<size_t>(d_drawer) * stride_T + t) * D + cc] = static_cast<int32_t>(clamp_int24(z));
+        const int32_t out_val = static_cast<int32_t>(clamp_int24(z));
+        if (idle_sink_opt != nullptr) {
+            const uint32_t bucket = (blockIdx.x + blockIdx.y * gridDim.x + r) & (IDLE_SINK_BUCKETS - 1U);
+            atomicAdd(&idle_sink_opt[static_cast<size_t>(bucket) * D + cc], static_cast<unsigned int>(out_val));
+        } else {
+            X[(static_cast<size_t>(d_drawer) * stride_T + t) * D + cc] = out_val;
+        }
     }
 #else
     for (uint32_t r = 0U; r < rows_active; ++r) {
@@ -613,7 +628,13 @@ __global__ void kernel_wave_linear_imma(
             const int32_t rv = X[(static_cast<size_t>(src_res[u]) * stride_T + t) * D + cc];
             const int64_t z = static_cast<int64_t>(q) + static_cast<int64_t>(bv) +
                               static_cast<int64_t>(res_en[u]) * static_cast<int64_t>(rv);
-            X[(static_cast<size_t>(dst_lin[u]) * stride_T + t) * D + cc] = static_cast<int32_t>(clamp_int24(z));
+            const int32_t out_val = static_cast<int32_t>(clamp_int24(z));
+            if (idle_sink_opt != nullptr) {
+                const uint32_t bucket = (blockIdx.x + blockIdx.y * gridDim.x + r) & (IDLE_SINK_BUCKETS - 1U);
+                atomicAdd(&idle_sink_opt[static_cast<size_t>(bucket) * D + cc], static_cast<unsigned int>(out_val));
+            } else {
+                X[(static_cast<size_t>(dst_lin[u]) * stride_T + t) * D + cc] = out_val;
+            }
         }
     }
 #endif
@@ -831,14 +852,15 @@ __global__ void kernel_wave_attn(
 }
 
 // Constant-work idle Attention complement for G8 closure in run_batch_witness
-// Executes exact same full-causal work as kernel_wave_attn for (B_attn - active_attn) idle heads into sink drawer S_cap.
+// Executes exact same full-causal work as kernel_wave_attn for (B_attn - active_attn) idle heads,
+// accumulating epilogue output via race-free atomicAdd into dedicated 2 MiB d_idle_sink (never touches d_X).
 __global__ void kernel_idle_attn_complement(
     uint32_t num_idle_heads,
     uint32_t T,
     uint32_t D,
-    uint32_t sink_drawer,
     const int32_t* __restrict__ exp18_lut,
-    int32_t* __restrict__ X) {
+    const int32_t* __restrict__ X,
+    unsigned int* __restrict__ idle_sink) {
     const uint32_t t = blockIdx.x;
     const uint32_t h_idx = blockIdx.y;
     const uint32_t c = threadIdx.x;
@@ -890,8 +912,9 @@ __global__ void kernel_idle_attn_complement(
     const uint64_t denom = static_cast<uint64_t>(2LL * z_sum);
     const uint64_t num = static_cast<uint64_t>(2LL * acc_c + ((1LL << 24) + 1LL) * z_sum);
     const uint64_t o_tilde = num / denom;
-    X[(static_cast<size_t>(sink_drawer) * T + t) * D + c] =
-        static_cast<int32_t>(static_cast<int64_t>(o_tilde) - (1LL << 23));
+    const int32_t out_val = static_cast<int32_t>(static_cast<int64_t>(o_tilde) - (1LL << 23));
+    const uint32_t bucket = (blockIdx.x + blockIdx.y * gridDim.x) & (IDLE_SINK_BUCKETS - 1U);
+    atomicAdd(&idle_sink[static_cast<size_t>(bucket) * D + c], static_cast<unsigned int>(out_val));
 }
 
 // Gather logits for a single row t into flat V_pad array
@@ -1626,8 +1649,9 @@ struct CudaVmEngine::Impl {
     DeviceBuf<uint32_t> d_idle_res_en;
     DeviceBuf<uint32_t> d_idle_src_res;
     DeviceBuf<int32_t>  d_idle_beta;
+    DeviceBuf<unsigned int> d_idle_sink;  // Race-free atomicAdd sink (IDLE_SINK_BUCKETS * D; 2 MiB at D=128)
 
-    // Device activation bus X[S_cap + 1, max_seq_len, D] (row S_cap is sink drawer for G8 idle padding)
+    // Device activation bus X[S_cap, max_seq_len, D]
     DeviceBuf<int32_t>  d_X;
     DeviceBuf<uint32_t> d_tok_ids;
     DeviceBuf<int32_t>  d_logits_row;
@@ -1721,7 +1745,7 @@ struct CudaVmEngine::Impl {
             std::vector<uint32_t> h_off(idle_lin_slots_count + 1U, 0U);
             std::vector<uint32_t> h_sx(idle_mm_count, 0U);  // drawer 0 (all zeros)
             std::vector<uint32_t> h_wid(idle_mm_count);
-            std::vector<uint32_t> h_dst(idle_lin_slots_count, model.tier.S_cap);  // sink drawer S_cap
+            std::vector<uint32_t> h_dst(idle_lin_slots_count, 0U);  // unused when idle_sink_opt != nullptr
             std::vector<uint32_t> h_ren(idle_lin_slots_count, 0U);
             std::vector<uint32_t> h_sres(idle_lin_slots_count, 0U);
             std::vector<int32_t>  h_beta(static_cast<size_t>(idle_lin_slots_count) * model.tier.D, 0);
@@ -1749,9 +1773,11 @@ struct CudaVmEngine::Impl {
         for (uint32_t h = 0; h < model.tier.B_attn; ++h) active_attn += model.is_real_attn[h];
         idle_attn_count = (model.tier.B_attn > active_attn) ? (model.tier.B_attn - active_attn) : 0U;
 
-        const size_t x_elems = static_cast<size_t>(model.tier.S_cap + 1U) * max_seq_len * model.tier.D;
+        const size_t x_elems = static_cast<size_t>(model.tier.S_cap) * max_seq_len * model.tier.D;
         d_X.alloc(x_elems);
         d_X.zero();
+        d_idle_sink.alloc(static_cast<size_t>(IDLE_SINK_BUCKETS) * model.tier.D);
+        d_idle_sink.zero();
         d_tok_ids.alloc(max_seq_len);
         d_logits_row.alloc(tok.V_pad);
         d_win_id.alloc(1);
@@ -1782,14 +1808,14 @@ struct CudaVmEngine::Impl {
                         dw.lin_slots.ptr, static_cast<uint32_t>(dw.lin_slots.count),
                         d_lin_mm_offsets.ptr, d_lin_mm_src_x.ptr, d_lin_mm_wid.ptr,
                         d_dst_lin.ptr, d_res_en.ptr, d_src_res.ptr, d_beta.ptr, d_W_packed.ptr,
-                        t_start, t_count, stride_T, D, d_X.ptr);
+                        t_start, t_count, stride_T, D, d_X.ptr, nullptr);
                 } else {
                     dim3 grid(t_count, static_cast<uint32_t>(dw.lin_slots.count));
                     kernel_wave_linear_scalar<<<grid, D>>>(
                         dw.lin_slots.ptr, static_cast<uint32_t>(dw.lin_slots.count),
                         d_lin_mm_offsets.ptr, d_lin_mm_src_x.ptr, d_lin_mm_wid.ptr,
                         d_dst_lin.ptr, d_res_en.ptr, d_src_res.ptr, d_beta.ptr, d_W_packed.ptr,
-                        t_start, t_count, stride_T, D, d_X.ptr);
+                        t_start, t_count, stride_T, D, d_X.ptr, nullptr);
                 }
                 AZKP_CUDA_CHECK(cudaGetLastError());
             }
@@ -1843,21 +1869,21 @@ struct CudaVmEngine::Impl {
                     d_idle_lin_slots.ptr, idle_lin_slots_count,
                     d_idle_mm_offsets.ptr, d_idle_mm_src_x.ptr, d_idle_mm_wid.ptr,
                     d_idle_dst_lin.ptr, d_idle_res_en.ptr, d_idle_src_res.ptr, d_idle_beta.ptr,
-                    d_W_packed.ptr, 0U, T, T, D, d_X.ptr);
+                    d_W_packed.ptr, 0U, T, T, D, d_X.ptr, d_idle_sink.ptr);
             } else {
                 dim3 grid(T, idle_lin_slots_count);
                 kernel_wave_linear_scalar<<<grid, D>>>(
                     d_idle_lin_slots.ptr, idle_lin_slots_count,
                     d_idle_mm_offsets.ptr, d_idle_mm_src_x.ptr, d_idle_mm_wid.ptr,
                     d_idle_dst_lin.ptr, d_idle_res_en.ptr, d_idle_src_res.ptr, d_idle_beta.ptr,
-                    d_W_packed.ptr, 0U, T, T, D, d_X.ptr);
+                    d_W_packed.ptr, 0U, T, T, D, d_X.ptr, d_idle_sink.ptr);
             }
             AZKP_CUDA_CHECK(cudaGetLastError());
         }
         if (idle_attn_count > 0U) {
             dim3 grid(T, idle_attn_count);
             kernel_idle_attn_complement<<<grid, D>>>(
-                idle_attn_count, T, D, model.tier.S_cap, d_exp18_lut.ptr, d_X.ptr);
+                idle_attn_count, T, D, d_exp18_lut.ptr, d_X.ptr, d_idle_sink.ptr);
             AZKP_CUDA_CHECK(cudaGetLastError());
         }
     }
@@ -1999,14 +2025,14 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
         bus.win[pos] = response[i];
     }
 
-    // Zero entire d_X (including sink row S_cap) and execute constant-work forward pass
+    // Zero d_X and execute constant-work forward pass (idle complement uses race-free atomicAdd into d_idle_sink)
     imp.d_X.zero();
     AZKP_CUDA_CHECK(cudaMemcpy(imp.d_tok_ids.ptr, bus.tok.data(), T * sizeof(uint32_t), cudaMemcpyHostToDevice));
     imp.run_waves_range(0U, T, T, mode, /*full_causal_attn=*/true);
     imp.run_idle_complement(T, mode);
     AZKP_CUDA_CHECK(cudaDeviceSynchronize());
 
-    // Download X[0..S_cap-1, T, D] (excluding sink row S_cap)
+    // Download X[0..S_cap-1, T, D]
     const size_t x_elems = static_cast<size_t>(tier.S_cap) * T * D;
     imp.d_X.download(bus.X, x_elems);
 

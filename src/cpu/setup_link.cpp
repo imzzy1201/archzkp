@@ -7,7 +7,6 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
-#include <random>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -19,7 +18,17 @@
 
 #if !defined(_WIN32)
 #include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
+#else
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #endif
 
 namespace archzkp {
@@ -1778,6 +1787,135 @@ std::vector<std::vector<Fp>> generate_setup_aux_tables(const StaticModelBundle& 
     return aux;
 }
 
+bool vault_files_exist_sl(const std::filesystem::path& dir) {
+#if !defined(_WIN32)
+    struct stat st {};
+    for (const char* fname : {"vault_header.bin", "quota_state.bin", "vault.bin", "counter.bin"}) {
+        const std::string fp = (dir / fname).string();
+        if (::lstat(fp.c_str(), &st) == 0) {
+            return true;
+        }
+    }
+    return false;
+#else
+    return std::filesystem::exists(dir / "vault_header.bin") ||
+           std::filesystem::exists(dir / "quota_state.bin") ||
+           std::filesystem::exists(dir / "vault.bin") ||
+           std::filesystem::exists(dir / "counter.bin");
+#endif
+}
+
+void ensure_vault_dir_0700_sl(const std::string& dir_path) {
+    const std::filesystem::path dir(dir_path);
+#if !defined(_WIN32)
+    struct stat dst {};
+    if (::lstat(dir_path.c_str(), &dst) == 0) {
+        if (S_ISLNK(dst.st_mode) || !S_ISDIR(dst.st_mode)) {
+            throw std::runtime_error("prove_replica_link: refusing symlink or non-directory vault path: " + dir_path);
+        }
+        if (dst.st_uid != ::geteuid()) {
+            throw std::runtime_error("prove_replica_link: refusing vault directory not owned by current user: " + dir_path);
+        }
+        if (::chmod(dir_path.c_str(), 0700) != 0) {
+            throw std::runtime_error("prove_replica_link: chmod 0700 failed: " + dir_path);
+        }
+    } else {
+        const std::filesystem::path parent = dir.parent_path();
+        if (!parent.empty() && !std::filesystem::exists(parent)) {
+            std::filesystem::create_directories(parent);
+        }
+        if (::mkdir(dir_path.c_str(), 0700) != 0 && errno != EEXIST) {
+            throw std::runtime_error("prove_replica_link: mkdir 0700 failed: " + dir_path);
+        }
+        if (::lstat(dir_path.c_str(), &dst) != 0 || S_ISLNK(dst.st_mode) || !S_ISDIR(dst.st_mode)) {
+            throw std::runtime_error("prove_replica_link: invalid or symlinked vault directory: " + dir_path);
+        }
+        if (dst.st_uid != ::geteuid() || (dst.st_mode & 0077) != 0) {
+            throw std::runtime_error("prove_replica_link: insecure vault directory permissions or ownership: " + dir_path);
+        }
+    }
+#else
+    if (std::filesystem::exists(dir) && !std::filesystem::is_directory(dir)) {
+        throw std::runtime_error("prove_replica_link: vault path exists and is not a directory: " + dir_path);
+    }
+    std::filesystem::create_directories(dir);
+#endif
+}
+
+class ScopedVaultInitLock {
+public:
+    explicit ScopedVaultInitLock(const std::string& lock_path) {
+#if !defined(_WIN32)
+        fd_ = ::open(lock_path.c_str(), O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd_ < 0) {
+            throw std::runtime_error("prove_replica_link: failed to open reservation lock file: " + lock_path);
+        }
+        struct stat st {};
+        if (::fstat(fd_, &st) != 0 || !S_ISREG(st.st_mode)) {
+            ::close(fd_);
+            fd_ = -1;
+            throw std::runtime_error("prove_replica_link: reservation lock is not a regular file: " + lock_path);
+        }
+        if ((st.st_mode & 0077) != 0 || st.st_uid != ::geteuid()) {
+            ::close(fd_);
+            fd_ = -1;
+            throw std::runtime_error("prove_replica_link: insecure reservation lock permissions or owner: " + lock_path);
+        }
+        while (::flock(fd_, LOCK_EX) != 0) {
+            if (errno == EINTR) continue;
+            ::close(fd_);
+            fd_ = -1;
+            throw std::runtime_error("prove_replica_link: failed to acquire reservation lock: " + lock_path);
+        }
+#else
+        const std::wstring wpath = std::filesystem::path(lock_path).wstring();
+        h_ = ::CreateFileW(wpath.c_str(),
+                           GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr,
+                           OPEN_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL,
+                           nullptr);
+        if (h_ == INVALID_HANDLE_VALUE) {
+            throw std::runtime_error("prove_replica_link: failed to open Windows reservation lock: " + lock_path);
+        }
+        OVERLAPPED ov{};
+        if (!::LockFileEx(h_, LOCKFILE_EXCLUSIVE_LOCK, 0, MAXDWORD, MAXDWORD, &ov)) {
+            ::CloseHandle(h_);
+            h_ = INVALID_HANDLE_VALUE;
+            throw std::runtime_error("prove_replica_link: failed to acquire Windows reservation lock: " + lock_path);
+        }
+#endif
+    }
+
+    ~ScopedVaultInitLock() {
+#if !defined(_WIN32)
+        if (fd_ >= 0) {
+            ::flock(fd_, LOCK_UN);
+            ::close(fd_);
+            fd_ = -1;
+        }
+#else
+        if (h_ != INVALID_HANDLE_VALUE) {
+            OVERLAPPED ov{};
+            (void)::UnlockFileEx(h_, 0, MAXDWORD, MAXDWORD, &ov);
+            (void)::CloseHandle(h_);
+            h_ = INVALID_HANDLE_VALUE;
+        }
+#endif
+    }
+
+    ScopedVaultInitLock(const ScopedVaultInitLock&) = delete;
+    ScopedVaultInitLock& operator=(const ScopedVaultInitLock&) = delete;
+
+private:
+#if !defined(_WIN32)
+    int fd_ = -1;
+#else
+    HANDLE h_ = INVALID_HANDLE_VALUE;
+#endif
+};
+
 }  // namespace
 
 // ============================================================================
@@ -1807,13 +1945,32 @@ Seed256 generate_csprng_seed() {
     }
     ::close(fd);
 #else
-    std::random_device rd;
-    for (size_t i = 0; i < seed.size(); i += 4) {
-        const uint32_t w = rd();
-        seed[i + 0] = static_cast<uint8_t>(w & 0xFFU);
-        seed[i + 1] = static_cast<uint8_t>((w >> 8) & 0xFFU);
-        seed[i + 2] = static_cast<uint8_t>((w >> 16) & 0xFFU);
-        seed[i + 3] = static_cast<uint8_t>((w >> 24) & 0xFFU);
+    using BCryptGenRandomFn = long(WINAPI*)(void*, unsigned char*, unsigned long, unsigned long);
+    constexpr unsigned long kBcryptUseSystemPreferredRng = 0x00000002UL;
+    HMODULE hmod = ::LoadLibraryW(L"bcrypt.dll");
+    if (hmod == nullptr) {
+        throw std::runtime_error("generate_csprng_seed: LoadLibraryW(bcrypt.dll) failed");
+    }
+    struct ModuleGuard {
+        HMODULE h;
+        ~ModuleGuard() {
+            if (h != nullptr) {
+                (void)::FreeLibrary(h);
+            }
+        }
+    } guard{hmod};
+
+    const FARPROC raw_proc = ::GetProcAddress(hmod, "BCryptGenRandom");
+    if (raw_proc == nullptr) {
+        throw std::runtime_error("generate_csprng_seed: GetProcAddress(BCryptGenRandom) failed");
+    }
+    BCryptGenRandomFn fn = nullptr;
+    static_assert(sizeof(fn) == sizeof(raw_proc));
+    std::memcpy(&fn, &raw_proc, sizeof(fn));
+
+    const long status = fn(nullptr, seed.data(), static_cast<unsigned long>(seed.size()), kBcryptUseSystemPreferredRng);
+    if (status != 0L) {
+        throw std::runtime_error("generate_csprng_seed: BCryptGenRandom failed");
     }
 #endif
     return seed;
@@ -2356,8 +2513,25 @@ SetupResult prove_setup(const StaticModelBundle& model,
 
     // Master C_{M,0} budget: 1 setup opening + max_replica_links future link openings (0 online queries ever!)
     const uint64_t master_max_openings = max_replica_links + 1ULL;
+
+    // Hedge caller-supplied master_prf_seed with fresh OS CSPRNG entropy so two setup runs with
+    // identical caller seeds never share a static_master_root or static blinding tails!
+    Seed256 eff_master_seed{};
+    {
+        static constexpr std::string_view kMasterHedgeTag = "AZKP_MASTER_SEED_HEDGE_V1";
+        const Seed256 os_entropy = generate_csprng_seed();
+        BinaryWriter hw;
+        hw.reserve(kMasterHedgeTag.size() + 32ULL + 32ULL + 8ULL);
+        hw.write_bytes(std::span<const uint8_t>(
+            reinterpret_cast<const uint8_t*>(kMasterHedgeTag.data()), kMasterHedgeTag.size()));
+        hw.write_bytes(os_entropy);
+        hw.write_bytes(model.tokenizer_digest);
+        hw.write_u64_le(master_max_openings);
+        eff_master_seed = blake2b_256_keyed(master_prf_seed, hw.data());
+    }
+
     const JointMasterTree master_tree =
-        commit_static_master_tree(model, master_prf_seed, master_max_openings, regime, prefer_cuda);
+        commit_static_master_tree(model, eff_master_seed, master_max_openings, regime, prefer_cuda);
 
     PublicStaticCommitment master_cm;
     master_cm.protocol_version = PROTOCOL_VERSION;
@@ -2385,7 +2559,7 @@ SetupResult prove_setup(const StaticModelBundle& model,
         hw.reserve(kSetupHedgeTag.size() + 32ULL + 32ULL + 8ULL);
         hw.write_bytes(std::span<const uint8_t>(
             reinterpret_cast<const uint8_t*>(kSetupHedgeTag.data()), kSetupHedgeTag.size()));
-        hw.write_bytes(master_prf_seed);
+        hw.write_bytes(eff_master_seed);
         hw.write_bytes(master_cm.static_master_root);
         hw.write_u64_le(max_replica_links);
         eff_setup_session_seed = blake2b_256_keyed(session_seed, hw.data());
@@ -2451,10 +2625,10 @@ SetupResult prove_setup(const StaticModelBundle& model,
     // Finalize single BAT-sigma + Recursive Code-Switch PCS proof
     proof.pcs_proof = pcs.finalize_and_prove(tr);
 
-    // Persist 32-byte PRF seed ModelVault for sealed master C_{M,0} with max_queries = max_replica_links
+    // Persist hedged 32-byte PRF seed ModelVault for sealed master C_{M,0} with max_queries = max_replica_links
     const uint32_t cap_depth = CapMerkleOpening::effective_cap_depth(master_tree.layout().tree_depth, regime.cap_depth);
     ModelVaultHeader vhdr;
-    vhdr.prf_seed = master_prf_seed;
+    vhdr.prf_seed = eff_master_seed;
     vhdr.tier_id = tier.tier_id;
     vhdr.regime = regime.regime;
     vhdr.pow_bits = regime.pow_bits;
@@ -2644,6 +2818,11 @@ ReplicaLinkResult prove_replica_link(const StaticModelBundle& model,
         throw std::invalid_argument("prove_replica_link: vault directories must be non-empty");
     }
 
+    // Validate replica static master layout BEFORE touching vaults or consuming any master quota
+    // so overflowing replica_max_queries / b_tail / n_code never burns a master link!
+    const uint64_t replica_max_openings = replica_max_queries + 1ULL;
+    (void)build_static_master_layout(model.tier, replica_max_openings, regime);
+
     const ModelVault master_vault(master_vault_dir);
     const ModelVaultHeader master_hdr = master_vault.load();
     if (master_hdr.max_queries == std::numeric_limits<uint64_t>::max()) {
@@ -2669,9 +2848,9 @@ ReplicaLinkResult prove_replica_link(const StaticModelBundle& model,
     }
 
     // M-1: Check replica_vault_dir distinctness & non-existence BEFORE burning any master quota
+    const std::filesystem::path mpath(master_vault_dir);
+    const std::filesystem::path rpath(replica_vault_dir);
     {
-        const std::filesystem::path mpath(master_vault_dir);
-        const std::filesystem::path rpath(replica_vault_dir);
         if (rpath == mpath ||
             std::filesystem::weakly_canonical(rpath) == std::filesystem::weakly_canonical(mpath)) {
             throw std::invalid_argument("prove_replica_link: replica_vault_dir must differ from master_vault_dir");
@@ -2683,10 +2862,7 @@ ReplicaLinkResult prove_replica_link(const StaticModelBundle& model,
                     "prove_replica_link: replica_vault_dir refers to same directory as master_vault_dir");
             }
         }
-        if (std::filesystem::exists(rpath / "vault_header.bin") ||
-            std::filesystem::exists(rpath / "quota_state.bin") ||
-            std::filesystem::exists(rpath / "vault.bin") ||
-            std::filesystem::exists(rpath / "counter.bin")) {
+        if (vault_files_exist_sl(rpath)) {
             throw std::runtime_error("prove_replica_link: replica vault already exists at " + replica_vault_dir);
         }
     }
@@ -2700,6 +2876,22 @@ ReplicaLinkResult prove_replica_link(const StaticModelBundle& model,
             "(model bundle mismatch or regime/q_pcs mismatch, e.g. missing or extra --fast-test)");
     }
 
+    // Exclusively reserve replica_vault_dir via a dedicated .vault_init.lock (separate from .vault.lock
+    // so ModelVault::create never self-deadlocks on Win32 LockFileEx) BEFORE consuming master quota!
+    ensure_vault_dir_0700_sl(replica_vault_dir);
+    {
+        std::error_code ec;
+        if (std::filesystem::equivalent(rpath, mpath, ec) && !ec) {
+            throw std::invalid_argument(
+                "prove_replica_link: replica_vault_dir refers to same directory as master_vault_dir");
+        }
+    }
+    ScopedVaultInitLock replica_init_lock((rpath / ".vault_init.lock").string());
+    if (vault_files_exist_sl(rpath)) {
+        throw std::runtime_error("prove_replica_link: replica vault already exists (under init lock) at " +
+                                 replica_vault_dir);
+    }
+
     // Atomically reserve 1 master link quota slot BEFORE deriving hedged replica seed so every linked replica
     // gets a strictly unique master_link_index and can NEVER collide on C_{M,j} even if replica_prf_seed repeats!
     const uint64_t master_link_index = master_vault.consume_query_quota();
@@ -2707,10 +2899,12 @@ ReplicaLinkResult prove_replica_link(const StaticModelBundle& model,
     Seed256 eff_replica_seed{};
     {
         static constexpr std::string_view kRepHedgeTag = "AZKP_REPLICA_SEED_HEDGE_V1";
+        const Seed256 os_entropy = generate_csprng_seed();
         BinaryWriter hw;
-        hw.reserve(kRepHedgeTag.size() + 32ULL + 32ULL + 8ULL + 8ULL);
+        hw.reserve(kRepHedgeTag.size() + 32ULL + 32ULL + 32ULL + 8ULL + 8ULL);
         hw.write_bytes(std::span<const uint8_t>(
             reinterpret_cast<const uint8_t*>(kRepHedgeTag.data()), kRepHedgeTag.size()));
+        hw.write_bytes(os_entropy);
         hw.write_bytes(master_hdr.prf_seed);
         hw.write_bytes(master_cm.static_master_root);
         hw.write_u64_le(master_link_index);
@@ -2724,7 +2918,6 @@ ReplicaLinkResult prove_replica_link(const StaticModelBundle& model,
 
     // Commit fresh re-blinded replica C_{M,j} with max_openings = replica_max_queries + 1
     // (1 link opening + replica_max_queries online inferences)
-    const uint64_t replica_max_openings = replica_max_queries + 1ULL;
     const JointMasterTree replica_tree = commit_static_master_tree(
         model, eff_replica_seed, replica_max_openings, regime, prefer_cuda);
     if (ct_eq_32_sl(replica_tree.root(), master_cm.static_master_root)) {

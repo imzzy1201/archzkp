@@ -134,6 +134,7 @@ void validate_zerocheck_inputs(ZeroCheckMode mode,
                   mode == ZeroCheckMode::EQ_EVAL);
     ARCHZKP_CHECK(poly.degree >= 1U && poly.degree <= 3U);
     ARCHZKP_CHECK(poly.priv_degree <= 3U);
+    ARCHZKP_CHECK(priv_cols.size() <= 1024U);
     if (!priv_cols.empty()) {
         ARCHZKP_CHECK(poly.priv_degree >= 1U);
     }
@@ -2984,9 +2985,14 @@ void prove_auth_fold(std::string_view stmt_id,
                      ProverPcsSession& pcs,
                      Transcript& tr) {
     ARCHZKP_CHECK(!src_ref.is_virtual && !folded_ref.is_virtual);
+    ARCHZKP_CHECK(!src_ref.is_single_elem && !folded_ref.is_single_elem);
     ARCHZKP_CHECK(src_ref.kept_axes.empty() && folded_ref.kept_axes.empty());
     std::vector<uint32_t> kept_axes, fold_shape, kept_shape;
     normalize_fold_and_kept_axes(full_shape, fold_axes, kept_axes, fold_shape, kept_shape);
+    ARCHZKP_CHECK(std::equal(src_ref.full_shape.begin(), src_ref.full_shape.end(),
+                             full_shape.begin(), full_shape.end()));
+    ARCHZKP_CHECK(std::equal(folded_ref.full_shape.begin(), folded_ref.full_shape.end(),
+                             kept_shape.begin(), kept_shape.end()));
     const uint32_t kept_bits = kept_shape.empty() ? 0U : log2_exact_u64(product_shape(kept_shape));
     ARCHZKP_CHECK(alpha_fold.size() == log2_exact_u64(product_shape(fold_shape)));
 
@@ -3021,9 +3027,14 @@ void verify_auth_fold(std::string_view stmt_id,
                       VerifierPcsSession& pcs,
                       Transcript& tr) {
     ARCHZKP_CHECK(!src_ref.is_virtual && !folded_ref.is_virtual);
+    ARCHZKP_CHECK(!src_ref.is_single_elem && !folded_ref.is_single_elem);
     ARCHZKP_CHECK(src_ref.kept_axes.empty() && folded_ref.kept_axes.empty());
     std::vector<uint32_t> kept_axes, fold_shape, kept_shape;
     normalize_fold_and_kept_axes(full_shape, fold_axes, kept_axes, fold_shape, kept_shape);
+    ARCHZKP_CHECK(std::equal(src_ref.full_shape.begin(), src_ref.full_shape.end(),
+                             full_shape.begin(), full_shape.end()));
+    ARCHZKP_CHECK(std::equal(folded_ref.full_shape.begin(), folded_ref.full_shape.end(),
+                             kept_shape.begin(), kept_shape.end()));
     const uint32_t kept_bits = kept_shape.empty() ? 0U : log2_exact_u64(product_shape(kept_shape));
     ARCHZKP_CHECK(alpha_fold.size() == log2_exact_u64(product_shape(fold_shape)));
 
@@ -3083,6 +3094,12 @@ SumBridgeProof prove_sum_bridge(std::string_view stmt_id,
                                 const PointwisePolyCallback& rhs_poly,
                                 ProverPcsSession& pcs,
                                 Transcript& tr) {
+    for (const auto& c : lhs_priv_cols) {
+        ARCHZKP_CHECK(!c.is_virtual);
+    }
+    for (const auto& c : rhs_priv_cols) {
+        ARCHZKP_CHECK(!c.is_virtual);
+    }
     const std::string sid(stmt_id);
     tr.absorb_bytes("sb/stmt", std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(sid.data()), sid.size()));
     const HiddenScalarRef br_ref = pcs.mask_scalar(secret_common_sum, ExtField::one());
@@ -3110,6 +3127,12 @@ void verify_sum_bridge(std::string_view stmt_id,
                        const SumBridgeProof& proof,
                        VerifierPcsSession& pcs,
                        Transcript& tr) {
+    for (const auto& c : lhs_priv_cols) {
+        ARCHZKP_CHECK(!c.is_virtual);
+    }
+    for (const auto& c : rhs_priv_cols) {
+        ARCHZKP_CHECK(!c.is_virtual);
+    }
     const std::string sid(stmt_id);
     tr.absorb_bytes("sb/stmt", std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(sid.data()), sid.size()));
     const uint32_t br_slot = pcs.alloc_mask_slots(1);

@@ -392,6 +392,82 @@ void rs_encode_rows_ext_vram_safe(std::span<const ExtField> coeffs_row_major,
     rs_encode_rows_ext(coeffs_row_major, num_rows, k_msg, rate_inv, codewords_row_major_out, prefer_cuda);
 }
 
+#if defined(ARCHZKP_CUDA_ENABLED)
+uint64_t estimate_cuda_master_hash_vram(const JointMatrixLayout& layout,
+                                        std::span<const StreamChunkSpec> chunks,
+                                        uint64_t elem_bytes) noexcept {
+    constexpr uint64_t kMaxCwStripeBytes = 1024ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kHeadroom = 256ULL * 1024ULL * 1024ULL;
+    const uint64_t max_col_stripe = cuda::CudaMasterLeafHasher::kMaxColStripe;
+    const uint64_t n_code = layout.n_code;
+    const bool multi_chunk = (chunks.size() > 1);
+    const bool use_host_state = multi_chunk && (n_code > max_col_stripe);
+
+    uint64_t peak = 0ULL;
+    uint64_t max_d_state_cols = 0ULL;
+    for (const auto& ch : chunks) {
+        const uint64_t row_bytes = std::max<uint64_t>(1ULL, ch.chunk_rows * elem_bytes);
+        const uint64_t max_cw_cols = std::max<uint64_t>(1ULL, kMaxCwStripeBytes / row_bytes);
+        const uint64_t eff_stripe = std::min<uint64_t>({n_code, max_col_stripe, max_cw_cols});
+        if (multi_chunk) {
+            const uint64_t st_cols = use_host_state ? eff_stripe : n_code;
+            if (st_cols > max_d_state_cols) max_d_state_cols = st_cols;
+        }
+        uint64_t chunk_ws = max_d_state_cols * 64ULL;
+        chunk_ws += eff_stripe * (ch.chunk_rows * elem_bytes);
+        if (ch.is_first) {
+            chunk_ws += eff_stripe * 16ULL;
+            if (layout.has_periodic_mask) {
+                const uint64_t pm_cols =
+                    (layout.n_zk_code > max_col_stripe) ? eff_stripe : layout.n_zk_code;
+                chunk_ws += pm_cols * sizeof(ExtField);
+            }
+        }
+        if (ch.is_last) {
+            chunk_ws += eff_stripe * 32ULL;
+        }
+        if (chunk_ws > peak) peak = chunk_ws;
+    }
+    return peak + kHeadroom;
+}
+
+bool can_use_cuda_master_leaf_hash(const JointMatrixLayout& layout,
+                                   std::span<const StreamChunkSpec> chunks,
+                                   uint64_t elem_bytes) noexcept {
+    const uint64_t req_vram = estimate_cuda_master_hash_vram(layout, chunks, elem_bytes);
+    const uint64_t free_vram = static_cast<uint64_t>(cuda::cuda_query_free_vram_bytes());
+    return free_vram >= req_vram;
+}
+
+bool can_use_cuda_aux_leaf_hash(uint32_t num_rows, uint64_t n_code) noexcept {
+    constexpr uint64_t kMaxCwStripeBytes = 1024ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kHeadroom = 256ULL * 1024ULL * 1024ULL;
+    const uint64_t row_bytes = std::max<uint64_t>(1ULL, static_cast<uint64_t>(num_rows) * sizeof(ExtField));
+    const uint64_t max_cw_cols = std::max<uint64_t>(1ULL, kMaxCwStripeBytes / row_bytes);
+    const uint64_t eff_stripe = std::min<uint64_t>({n_code, cuda::CudaMasterLeafHasher::kMaxColStripe, max_cw_cols});
+    const uint64_t req_vram =
+        eff_stripe * (static_cast<uint64_t>(num_rows) * sizeof(ExtField) + 16ULL + 32ULL) + kHeadroom;
+    const uint64_t free_vram = static_cast<uint64_t>(cuda::cuda_query_free_vram_bytes());
+    return free_vram >= req_vram;
+}
+#endif
+
+void build_merkle_tree_vram_safe(std::span<const Digest256> leaves,
+                                 std::vector<Digest256>& tree_nodes_out,
+                                 bool prefer_cuda) {
+    bool use_cuda_merkle = prefer_cuda;
+#if defined(ARCHZKP_CUDA_ENABLED)
+    if (use_cuda_merkle && leaves.size() >= 2 && is_cuda_available()) {
+        constexpr uint64_t kHeadroom = 256ULL * 1024ULL * 1024ULL;
+        const uint64_t free_vram = static_cast<uint64_t>(cuda::cuda_query_free_vram_bytes());
+        if (free_vram <= kHeadroom + 4096ULL) {
+            use_cuda_merkle = false;
+        }
+    }
+#endif
+    build_merkle_tree_from_leaves(leaves, tree_nodes_out, use_cuda_merkle);
+}
+
 // 4-way ILP-pipelined batch Horner evaluation of P in E[X] at q base-field points xs[0..q-1].
 // Zero heap allocation, zero OpenMP thread-pool jitter, L2-cache resident on coeffs.
 void eval_univariate_ext_at_fp_batch(std::span<const ExtField> coeffs,
@@ -587,7 +663,7 @@ struct AuxExtTree {
 
         std::vector<Digest256> leaves(static_cast<size_t>(t.n_code));
 #if defined(ARCHZKP_CUDA_ENABLED)
-        if (prefer_cuda && t.n_code >= 256 && is_cuda_available()) {
+        if (prefer_cuda && t.n_code >= 256 && is_cuda_available() && can_use_cuda_aux_leaf_hash(num_rows, t.n_code)) {
             cuda::cuda_hash_aux_tree_leaves_ext(tree_tag, num_rows, t.n_code, t.codeword, t.salts, leaves);
         } else
 #endif
@@ -607,7 +683,7 @@ struct AuxExtTree {
             }
         }
 
-        build_merkle_tree_from_leaves(leaves, t.tree_nodes, prefer_cuda);
+        build_merkle_tree_vram_safe(leaves, t.tree_nodes, prefer_cuda);
         t.root = t.tree_nodes[1];
         return t;
     }
@@ -663,7 +739,8 @@ struct AuxExtTree {
 
         std::vector<Digest256> leaves(static_cast<size_t>(t.n_code));
 #if defined(ARCHZKP_CUDA_ENABLED)
-        if (prefer_cuda && t.n_code >= 256 && is_cuda_available()) {
+        if (prefer_cuda && t.n_code >= 256 && is_cuda_available() &&
+            can_use_cuda_aux_leaf_hash(t.num_rows, t.n_code)) {
             cuda::cuda_hash_aux_tree_leaves_ext(tree_tag, t.num_rows, t.n_code, t.codeword, t.salts, leaves);
         } else
 #endif
@@ -684,7 +761,7 @@ struct AuxExtTree {
             }
         }
 
-        build_merkle_tree_from_leaves(leaves, t.tree_nodes, prefer_cuda);
+        build_merkle_tree_vram_safe(leaves, t.tree_nodes, prefer_cuda);
         t.root = t.tree_nodes[1];
         return t;
     }
@@ -1068,7 +1145,9 @@ void atomic_write_file_0600(const std::string& dir_path,
     fsync_directory(dir_path);
 }
 
-std::vector<uint8_t> read_vault_file_strict_0600(const std::string& path) {
+std::vector<uint8_t> read_vault_file_strict_0600(const std::string& path,
+                                                 size_t max_bytes = 64ULL * 1024ULL * 1024ULL,
+                                                 bool exact_size = false) {
     const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) {
         throw std::runtime_error("ModelVault: failed to securely open file (refusing symlinks): " + path);
@@ -1090,9 +1169,13 @@ std::vector<uint8_t> read_vault_file_strict_0600(const std::string& path) {
         ::close(fd);
         throw std::runtime_error("ModelVault: refusing file not owned by current user: " + path);
     }
-    if (st.st_size < 0 || static_cast<uint64_t>(st.st_size) > (64ULL * 1024ULL * 1024ULL)) {
+    if (st.st_size < 0 || static_cast<uint64_t>(st.st_size) > static_cast<uint64_t>(max_bytes)) {
         ::close(fd);
         throw std::runtime_error("ModelVault: file size out of safe bounds: " + path);
+    }
+    if (exact_size && static_cast<uint64_t>(st.st_size) != static_cast<uint64_t>(max_bytes)) {
+        ::close(fd);
+        throw std::runtime_error("ModelVault: unexpected exact file size: " + path);
     }
     std::vector<uint8_t> out(static_cast<size_t>(st.st_size));
     size_t got = 0;
@@ -1107,6 +1190,9 @@ std::vector<uint8_t> read_vault_file_strict_0600(const std::string& path) {
         got += static_cast<size_t>(n);
     }
     ::close(fd);
+    if (exact_size && got != max_bytes) {
+        throw std::runtime_error("ModelVault: short read on exact-size file: " + path);
+    }
     out.resize(got);
     return out;
 }
@@ -1176,19 +1262,57 @@ void atomic_write_file_0600(const std::string& dir_path,
                             std::span<const uint8_t> data) {
     const std::filesystem::path target = std::filesystem::path(dir_path) / filename;
     const std::filesystem::path tmp =
-        std::filesystem::path(dir_path) / ("." + filename + ".tmp." + std::to_string(::GetCurrentProcessId()));
-    {
-        std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
-        if (!ofs) throw std::runtime_error("ModelVault: failed to open temp file");
-        ofs.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
-        ofs.flush();
-        if (!ofs) throw std::runtime_error("ModelVault: failed writing temp file");
+        std::filesystem::path(dir_path) /
+        ("." + filename + ".tmp." + std::to_string(::GetCurrentProcessId()) + "." +
+         std::to_string(::GetCurrentThreadId()));
+    const std::wstring tmp_w = tmp.wstring();
+    const std::wstring dst_w = target.wstring();
+    (void)::DeleteFileW(tmp_w.c_str());
+
+    HANDLE h = ::CreateFileW(tmp_w.c_str(),
+                             GENERIC_WRITE,
+                             0,
+                             nullptr,
+                             CREATE_ALWAYS,
+                             FILE_ATTRIBUTE_NORMAL,
+                             nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        throw std::runtime_error("ModelVault: Win32 CreateFileW failed for temp file: " + tmp.string());
     }
-    std::filesystem::rename(tmp, target);
+
+    size_t written = 0;
+    while (written < data.size()) {
+        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(data.size() - written, 1ULL << 28));
+        DWORD n = 0;
+        if (!::WriteFile(h, data.data() + written, chunk, &n, nullptr) || n == 0) {
+            (void)::CloseHandle(h);
+            (void)::DeleteFileW(tmp_w.c_str());
+            throw std::runtime_error("ModelVault: Win32 WriteFile failed: " + tmp.string());
+        }
+        written += static_cast<size_t>(n);
+    }
+    if (!::FlushFileBuffers(h)) {
+        (void)::CloseHandle(h);
+        (void)::DeleteFileW(tmp_w.c_str());
+        throw std::runtime_error("ModelVault: Win32 FlushFileBuffers failed: " + tmp.string());
+    }
+    if (!::CloseHandle(h)) {
+        (void)::DeleteFileW(tmp_w.c_str());
+        throw std::runtime_error("ModelVault: Win32 CloseHandle failed: " + tmp.string());
+    }
+    if (!::MoveFileExW(tmp_w.c_str(), dst_w.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        (void)::DeleteFileW(tmp_w.c_str());
+        throw std::runtime_error("ModelVault: Win32 MoveFileExW failed: " + target.string());
+    }
 }
 
-std::vector<uint8_t> read_vault_file_strict_0600(const std::string& path) {
-    return BinaryReader::load_file_bounded(path, 64ULL * 1024ULL * 1024ULL);
+std::vector<uint8_t> read_vault_file_strict_0600(const std::string& path,
+                                                 size_t max_bytes = 64ULL * 1024ULL * 1024ULL,
+                                                 bool exact_size = false) {
+    if (exact_size) {
+        return BinaryReader::load_file_exact(path, max_bytes);
+    }
+    return BinaryReader::load_file_bounded(path, max_bytes);
 }
 
 class ScopedFileLock {
@@ -1882,7 +2006,8 @@ JointMasterTree JointMasterTree::commit_fp(const JointMatrixLayout& layout,
     std::vector<Digest256> leaves(n_code);
     const bool use_cuda_hash =
 #if defined(ARCHZKP_CUDA_ENABLED)
-        (prefer_cuda && n_code >= 256 && is_cuda_available());
+        (prefer_cuda && n_code >= 256 && is_cuda_available() &&
+         can_use_cuda_master_leaf_hash(layout, chunks, sizeof(Fp)));
 #else
         false;
 #endif
@@ -1969,7 +2094,7 @@ JointMasterTree JointMasterTree::commit_fp(const JointMatrixLayout& layout,
         }
     }
 
-    build_merkle_tree_from_leaves(leaves, tree.tree_nodes_, prefer_cuda);
+    build_merkle_tree_vram_safe(leaves, tree.tree_nodes_, prefer_cuda);
     tree.root_ = tree.tree_nodes_[1];
     return tree;
 }
@@ -2046,7 +2171,8 @@ JointMasterTree JointMasterTree::commit_ext(const JointMatrixLayout& layout,
     std::vector<Digest256> leaves(n_code);
     const bool use_cuda_hash =
 #if defined(ARCHZKP_CUDA_ENABLED)
-        (prefer_cuda && n_code >= 256 && is_cuda_available());
+        (prefer_cuda && n_code >= 256 && is_cuda_available() &&
+         can_use_cuda_master_leaf_hash(layout, chunks, sizeof(ExtField)));
 #else
         false;
 #endif
@@ -2137,7 +2263,7 @@ JointMasterTree JointMasterTree::commit_ext(const JointMatrixLayout& layout,
         }
     }
 
-    build_merkle_tree_from_leaves(leaves, tree.tree_nodes_, prefer_cuda);
+    build_merkle_tree_vram_safe(leaves, tree.tree_nodes_, prefer_cuda);
     tree.root_ = tree.tree_nodes_[1];
     return tree;
 }
@@ -3963,7 +4089,7 @@ namespace {
 
 ModelVaultHeader load_vault_unlocked(const std::string& dir_path) {
     verify_vault_dir_strict_0700(dir_path);
-    const auto h_raw = read_vault_file_strict_0600(dir_path + "/vault_header.bin");
+    const auto h_raw = read_vault_file_strict_0600(dir_path + "/vault_header.bin", 34ULL * 1024ULL * 1024ULL, false);
     if (h_raw.size() < 40) {
         throw std::runtime_error("ModelVault: truncated vault_header.bin");
     }
@@ -3975,7 +4101,7 @@ ModelVaultHeader load_vault_unlocked(const std::string& dir_path) {
     std::memcpy(hdr.prf_seed.data(), seed_sp.data(), 32);
     const Digest256 expected_mac = compute_vault_header_mac(
         hdr.prf_seed, std::span<const uint8_t>(h_raw.data(), h_raw.size() - 32));
-    hdr.tier_id = r.read_string();
+    hdr.tier_id = r.read_string(64);
     const uint8_t reg_u8 = r.read_u8();
     if (reg_u8 > 1U) throw std::runtime_error("ModelVault: invalid SecurityRegime byte");
     hdr.regime = static_cast<SecurityRegime>(reg_u8);
@@ -3985,7 +4111,11 @@ ModelVaultHeader load_vault_unlocked(const std::string& dir_path) {
     hdr.cap_depth = r.read_u32_le();
     if (hdr.cap_depth > 20U) throw std::runtime_error("ModelVault: invalid cap_depth");
     hdr.root = read_digest(r);
-    hdr.cap_nodes.resize(size_t(1) << hdr.cap_depth);
+    const size_t cap_count = size_t(1) << hdr.cap_depth;
+    if (r.remaining() != 32ULL * static_cast<uint64_t>(cap_count) + 32ULL) {
+        throw std::runtime_error("ModelVault: vault_header.bin length mismatch for cap_depth");
+    }
+    hdr.cap_nodes.resize(cap_count);
     for (auto& d : hdr.cap_nodes) d = read_digest(r);
     const Digest256 got_mac = read_digest(r);
     if (!r.eof() || !ct_eq_32(got_mac, expected_mac)) {
@@ -3995,7 +4125,7 @@ ModelVaultHeader load_vault_unlocked(const std::string& dir_path) {
         throw std::runtime_error("ModelVault: stored cap_nodes do not match root");
     }
 
-    const auto q_raw = read_vault_file_strict_0600(dir_path + "/quota_state.bin");
+    const auto q_raw = read_vault_file_strict_0600(dir_path + "/quota_state.bin", 88ULL, /*exact_size=*/true);
     uint64_t q_used = 0, q_max = 0;
     Digest256 q_root{};
     decode_quota_payload(hdr.prf_seed, q_raw, q_used, q_max, q_root);

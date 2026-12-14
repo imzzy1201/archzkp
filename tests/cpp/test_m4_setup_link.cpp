@@ -1,13 +1,16 @@
 #include "archzkp/pools/setup_link.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
+#include <mutex>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if !defined(_WIN32)
@@ -699,7 +702,7 @@ void test_negative_link_mutation_and_quota(const StaticModelBundle& good_model,
         // (b) Even an adversarial prover directly invoking ProverPcsSession across
         //     [master_tree(good), replica_tree(mutated), mask_tree] fails claim consistency!
         const auto master_tree = commit_static_master_tree(
-            good_model, make_det_seed(70), su.master_cm.max_openings, reg, prefer_cuda);
+            good_model, mv_handle.load().prf_seed, su.master_cm.max_openings, reg, prefer_cuda);
         const std::array<TableRegistration, 1> mregs = {TableRegistration::make("link/zero_anchor", {1U})};
         const auto mlay = JointMatrixLayout::build(2U, false, mregs, 1ULL, reg.q_pcs, reg, true, 256ULL);
         const std::array<Fp, 1> z0 = {Fp::zero()};
@@ -838,7 +841,8 @@ void test_audit_m4_regressions(const StaticModelBundle& good_model,
         const Digest256 m0_dig = verify_setup(su0.master_cm, tok, su0.proof, reg);
         ARCHZKP_CHECK(su0.master_cm.max_openings == 1ULL);
 
-        const auto master_tree = commit_static_master_tree(good_model, seed_m0, 1ULL, reg, prefer_cuda);
+        const auto master_tree = commit_static_master_tree(
+            good_model, ModelVault(mv0).load().prf_seed, 1ULL, reg, prefer_cuda);
         const auto rep_tree = commit_static_master_tree(good_model, make_det_seed(112), 5ULL, reg, prefer_cuda);
         PublicStaticCommitment rep_cm = su0.master_cm;
         rep_cm.is_replica = true;
@@ -863,16 +867,17 @@ void test_audit_m4_regressions(const StaticModelBundle& good_model,
                                     seed_m, make_det_seed(121), prefer_cuda);
         const Digest256 m_dig = verify_setup(su.master_cm, tok, su.proof, reg);
         const ModelVault mv_h(mv);
+        const Seed256 master_vault_seed = mv_h.load().prf_seed;
 
         // Reusing master PRF seed in prove_replica_link throws AND burns 0 master quota!
         ARCHZKP_CHECK(expect_throws([&]() {
             (void)prove_replica_link(good_model, su.master_cm, mv, tmp.sub("h2_rep_same_seed"),
-                                     2ULL, reg, seed_m, make_det_seed(122), prefer_cuda);
+                                     2ULL, reg, master_vault_seed, make_det_seed(122), prefer_cuda);
         }));
         ARCHZKP_CHECK(mv_h.used_queries() == 0ULL);
 
         // Bypassing prover to forge a self-link proof (replica_root == master_root) -> verify_replica_link REJECTS!
-        const auto m_tree = commit_static_master_tree(good_model, seed_m, 3ULL, reg, prefer_cuda);
+        const auto m_tree = commit_static_master_tree(good_model, master_vault_seed, 3ULL, reg, prefer_cuda);
         PublicStaticCommitment self_rep = su.master_cm;
         self_rep.is_replica = true;
         self_rep.max_openings = 3ULL;
@@ -1190,8 +1195,87 @@ void test_audit_m4_regressions(const StaticModelBundle& good_model,
         }));
     }
 
+    // ------------------------------------------------------------------------
+    // (g) Round-2 Audit Regressions:
+    //     1. generate_csprng_seed() returns distinct non-zero 32B OS CSPRNG seeds
+    //     2. Two prove_setup calls with IDENTICAL master_prf_seed & session_seed produce
+    //        DISTINCT static_master_root, vault prf_seed & aux_tree_root, and BOTH verify!
+    //     3. Overflowing replica_max_queries fails layout validation BEFORE consuming master quota!
+    //     4. Concurrent prove_replica_link calls targeting the SAME replica_vault_dir serialize
+    //        via .vault_init.lock so exactly 1 succeeds and ONLY 1 master link slot is consumed!
+    // ------------------------------------------------------------------------
+    {
+        const Seed256 r1 = generate_csprng_seed();
+        const Seed256 r2 = generate_csprng_seed();
+        const Seed256 zero_seed{};
+        ARCHZKP_CHECK(r1 != zero_seed && r2 != zero_seed && r1 != r2);
+
+        // 2. Identical caller seeds -> distinct hedged master roots (including max_replica_links = 0!)
+        const Seed256 same_master_seed = make_det_seed(201);
+        const Seed256 same_setup_sess = make_det_seed(202);
+        const std::string mv_s1 = tmp.sub("r2_setup_same_1");
+        const std::string mv_s2 = tmp.sub("r2_setup_same_2");
+        const auto su1 = prove_setup(good_model, tok, mv_s1, /*max_replica_links=*/0ULL, reg,
+                                     same_master_seed, same_setup_sess, prefer_cuda);
+        const auto su2 = prove_setup(good_model, tok, mv_s2, /*max_replica_links=*/0ULL, reg,
+                                     same_master_seed, same_setup_sess, prefer_cuda);
+        ARCHZKP_CHECK(su1.master_cm.static_master_root != su2.master_cm.static_master_root);
+        ARCHZKP_CHECK(su1.master_digest != su2.master_digest);
+        ARCHZKP_CHECK(su1.proof.aux_tree_root != su2.proof.aux_tree_root);
+        ARCHZKP_CHECK(ModelVault(mv_s1).load().prf_seed != ModelVault(mv_s2).load().prf_seed);
+        ARCHZKP_CHECK(verify_setup(su1.master_cm, tok, su1.proof, reg) == su1.master_digest);
+        ARCHZKP_CHECK(verify_setup(su2.master_cm, tok, su2.proof, reg) == su2.master_digest);
+
+        // 3. Overflowing replica_max_queries fails pre-quota layout validation with 0 master quota burned!
+        const std::string mv_r2 = tmp.sub("r2_link_mv");
+        const auto su_r2 = prove_setup(good_model, tok, mv_r2, /*max_replica_links=*/2ULL, reg,
+                                       make_det_seed(203), make_det_seed(204), prefer_cuda);
+        const Digest256 m_r2_dig = verify_setup(su_r2.master_cm, tok, su_r2.proof, reg);
+        const ModelVault mv_r2_h(mv_r2);
+        ARCHZKP_CHECK(mv_r2_h.used_queries() == 0ULL);
+
+        ARCHZKP_CHECK(expect_throws([&]() {
+            (void)prove_replica_link(good_model, su_r2.master_cm, mv_r2, tmp.sub("r2_overflow_rep"),
+                                     /*replica_max_queries=*/(1ULL << 40), reg,
+                                     make_det_seed(205), make_det_seed(206), prefer_cuda);
+        }));
+        ARCHZKP_CHECK(mv_r2_h.used_queries() == 0ULL);
+
+        // 4. Two concurrent threads racing on the SAME replica_vault_dir consume ONLY 1 master link!
+        const std::string shared_rv = tmp.sub("r2_race_same_rv");
+        std::atomic<int> ok_count{0};
+        std::atomic<int> err_count{0};
+        std::mutex res_mtx;
+        ReplicaLinkResult winner_res;
+        std::vector<std::thread> racers;
+        for (int idx = 0; idx < 2; ++idx) {
+            racers.emplace_back([&, idx]() {
+                try {
+                    auto res = prove_replica_link(
+                        good_model, su_r2.master_cm, mv_r2, shared_rv, 4ULL, reg,
+                        make_det_seed(static_cast<uint8_t>(210 + idx)),
+                        make_det_seed(static_cast<uint8_t>(220 + idx)),
+                        false);
+                    {
+                        std::lock_guard<std::mutex> lk(res_mtx);
+                        winner_res = std::move(res);
+                    }
+                    ok_count.fetch_add(1);
+                } catch (const std::exception&) {
+                    err_count.fetch_add(1);
+                }
+            });
+        }
+        for (auto& th : racers) th.join();
+        ARCHZKP_CHECK(ok_count.load() == 1 && err_count.load() == 1);
+        ARCHZKP_CHECK(mv_r2_h.used_queries() == 1ULL);
+        ARCHZKP_CHECK(verify_replica_link(m_r2_dig, su_r2.master_cm, winner_res.replica_cm, winner_res.proof, reg) ==
+                      winner_res.replica_digest);
+    }
+
     std::cout << "[PASS] Test 7: Audit-M4 regressions (H-1 sealed master, H-2 self-link/seed reuse, "
-                 "M-1 0-quota pre-flight, hedged duplicate replica_seed, exact load_from_file, 8B k=32 UBSan)\n";
+                 "M-1 0-quota pre-flight, hedged setup & replica seeds, exact load_from_file, "
+                 "pre-quota layout check, concurrent .vault_init.lock, 8B k=32 UBSan)\n";
 }
 
 }  // namespace

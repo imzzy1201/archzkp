@@ -823,16 +823,33 @@ def _resolve_hf_tokenizer(
     return v_tok, valid_mask, dedup_eos
 
 
-def _align_vocab_matrix(mat: np.ndarray, v_tok: int, max_valid_id: int, name: str) -> np.ndarray:
-    rows, cols = int(mat.shape[0]), int(mat.shape[1])
+def _require_tensor_shape(arr: np.ndarray, expected: Tuple[int, ...], name: str) -> np.ndarray:
+    """Strictly validate exact tensor rank and axis lengths before any reshape or tiling."""
+    a = np.asarray(arr)
+    actual = tuple(int(x) for x in a.shape)
+    if a.ndim != len(expected) or actual != expected:
+        raise ValueError(
+            f"Tensor {name!r} shape mismatch: expected {expected} (ndim={len(expected)}), "
+            f"got {actual} (ndim={a.ndim})"
+        )
+    return a
+
+
+def _align_vocab_matrix(mat: np.ndarray, v_tok: int, d_model: int, max_valid_id: int, name: str) -> np.ndarray:
+    a = np.asarray(mat)
+    if a.ndim != 2:
+        raise ValueError(f"{name} must be 2D (vocab_rows, d_model={d_model}), got shape {tuple(int(x) for x in a.shape)}")
+    rows, cols = int(a.shape[0]), int(a.shape[1])
+    if cols != d_model:
+        raise ValueError(f"{name} shape {(rows, cols)} has cols={cols} != d_model={d_model}")
     if rows <= max_valid_id:
         raise ValueError(f"{name} rows={rows} <= max_valid_id={max_valid_id}")
     if rows == v_tok:
-        return mat
+        return a
     if rows > v_tok:
-        return mat[:v_tok].copy()
-    padded = np.zeros((v_tok, cols), dtype=mat.dtype)
-    padded[:rows] = mat
+        return a[:v_tok].copy()
+    padded = np.zeros((v_tok, cols), dtype=a.dtype)
+    padded[:rows] = a
     return padded
 
 
@@ -913,9 +930,11 @@ def open_hf_checkpoint_source(
     emb_key = "model.embed_tokens.weight" if reader.has("model.embed_tokens.weight") else "embed.weight"
     if not reader.has(emb_key):
         raise KeyError("Missing embed_tokens.weight in checkpoint")
-    raw_embed_rows = int(reader.shape_of(emb_key)[0])
-    if int(reader.shape_of(emb_key)[1]) != d_model:
-        raise ValueError(f"embed_tokens shape mismatch with d_model={d_model}")
+    raw_embed_shape = reader.shape_of(emb_key)
+    if len(raw_embed_shape) != 2 or int(raw_embed_shape[1]) != d_model:
+        raise ValueError(
+            f"embed_tokens shape mismatch: expected 2D (*, {d_model}), got {raw_embed_shape}"
+        )
 
     has_lm_head = reader.has("lm_head.weight")
     if "tie_word_embeddings" in cfg:
@@ -927,6 +946,12 @@ def open_hf_checkpoint_source(
             tie_emb = False
         else:
             raise KeyError("lm_head.weight missing and tie_word_embeddings not set")
+    if not tie_emb:
+        raw_lm_shape = reader.shape_of("lm_head.weight")
+        if len(raw_lm_shape) != 2 or int(raw_lm_shape[1]) != d_model:
+            raise ValueError(
+                f"lm_head.weight shape mismatch: expected 2D (*, {d_model}), got {raw_lm_shape}"
+            )
 
     tdir = Path(tokenizer_dir) if tokenizer_dir is not None else None
     v_tok, valid_mask, eos_ids = _resolve_hf_tokenizer(
@@ -1012,40 +1037,119 @@ def open_hf_checkpoint_source(
     default_eps = 1e-6 if model_type in ("llama", "qwen2", "qwen2.5", "qwen3") else 1e-5
 
     def _get_embed() -> np.ndarray:
-        return _align_vocab_matrix(reader.get(emb_key), v_tok, max_valid_id, "embed_tokens")
+        return _align_vocab_matrix(reader.get(emb_key), v_tok, d_model, max_valid_id, "embed_tokens")
 
     def _get_lm_head() -> np.ndarray:
         if tie_emb:
             return _get_embed()
-        return _align_vocab_matrix(reader.get("lm_head.weight"), v_tok, max_valid_id, "lm_head")
+        return _align_vocab_matrix(reader.get("lm_head.weight"), v_tok, d_model, max_valid_id, "lm_head")
 
     def _get_final_norm() -> np.ndarray:
         arr = reader.get_any(("model.norm.weight", "norm.weight"), required=True)
         assert arr is not None
-        return arr
+        return _require_tensor_shape(arr, (d_model,), "final_norm.weight")
+
+    def _opt_1d(arr: Optional[np.ndarray], dim: int, name: str) -> Optional[np.ndarray]:
+        if arr is None:
+            return None
+        return _require_tensor_shape(arr, (dim,), name)
 
     def _get_layer(l_idx: int) -> DenseLayerWeights:
         p_hf = f"model.layers.{l_idx}."
         p_sh = f"layers.{l_idx}."
+        q_out = n_q * head_dim
+        kv_out = n_kv * head_dim
         return DenseLayerWeights(
-            in_norm_gamma=reader.get_any((p_hf + "input_layernorm.weight", p_sh + "attn_norm.weight")),  # type: ignore[arg-type]
-            w_q=reader.get_any((p_hf + "self_attn.q_proj.weight", p_sh + "attn.q_proj.weight")),  # type: ignore[arg-type]
-            w_k=reader.get_any((p_hf + "self_attn.k_proj.weight", p_sh + "attn.k_proj.weight")),  # type: ignore[arg-type]
-            w_v=reader.get_any((p_hf + "self_attn.v_proj.weight", p_sh + "attn.v_proj.weight")),  # type: ignore[arg-type]
-            w_o=reader.get_any((p_hf + "self_attn.o_proj.weight", p_sh + "attn.o_proj.weight")),  # type: ignore[arg-type]
-            b_q=reader.get_any((p_hf + "self_attn.q_proj.bias", p_sh + "attn.q_proj.bias"), required=False),
-            b_k=reader.get_any((p_hf + "self_attn.k_proj.bias", p_sh + "attn.k_proj.bias"), required=False),
-            b_v=reader.get_any((p_hf + "self_attn.v_proj.bias", p_sh + "attn.v_proj.bias"), required=False),
-            b_o=reader.get_any((p_hf + "self_attn.o_proj.bias", p_sh + "attn.o_proj.bias"), required=False),
-            q_norm_gamma=reader.get_any((p_hf + "self_attn.q_norm.weight", p_sh + "attn.q_norm.weight"), required=False),
-            k_norm_gamma=reader.get_any((p_hf + "self_attn.k_norm.weight", p_sh + "attn.k_norm.weight"), required=False),
-            post_norm_gamma=reader.get_any((p_hf + "post_attention_layernorm.weight", p_sh + "mlp_norm.weight")),  # type: ignore[arg-type]
-            w_gate=reader.get_any((p_hf + "mlp.gate_proj.weight", p_sh + "mlp.gate_proj.weight")),  # type: ignore[arg-type]
-            w_up=reader.get_any((p_hf + "mlp.up_proj.weight", p_sh + "mlp.up_proj.weight")),  # type: ignore[arg-type]
-            w_down=reader.get_any((p_hf + "mlp.down_proj.weight", p_sh + "mlp.down_proj.weight")),  # type: ignore[arg-type]
-            b_gate=reader.get_any((p_hf + "mlp.gate_proj.bias", p_sh + "mlp.gate_proj.bias"), required=False),
-            b_up=reader.get_any((p_hf + "mlp.up_proj.bias", p_sh + "mlp.up_proj.bias"), required=False),
-            b_down=reader.get_any((p_hf + "mlp.down_proj.bias", p_sh + "mlp.down_proj.bias"), required=False),
+            in_norm_gamma=_require_tensor_shape(
+                reader.get_any((p_hf + "input_layernorm.weight", p_sh + "attn_norm.weight")),  # type: ignore[arg-type]
+                (d_model,),
+                f"layer[{l_idx}].input_layernorm.weight",
+            ),
+            w_q=_require_tensor_shape(
+                reader.get_any((p_hf + "self_attn.q_proj.weight", p_sh + "attn.q_proj.weight")),  # type: ignore[arg-type]
+                (q_out, d_model),
+                f"layer[{l_idx}].self_attn.q_proj.weight",
+            ),
+            w_k=_require_tensor_shape(
+                reader.get_any((p_hf + "self_attn.k_proj.weight", p_sh + "attn.k_proj.weight")),  # type: ignore[arg-type]
+                (kv_out, d_model),
+                f"layer[{l_idx}].self_attn.k_proj.weight",
+            ),
+            w_v=_require_tensor_shape(
+                reader.get_any((p_hf + "self_attn.v_proj.weight", p_sh + "attn.v_proj.weight")),  # type: ignore[arg-type]
+                (kv_out, d_model),
+                f"layer[{l_idx}].self_attn.v_proj.weight",
+            ),
+            w_o=_require_tensor_shape(
+                reader.get_any((p_hf + "self_attn.o_proj.weight", p_sh + "attn.o_proj.weight")),  # type: ignore[arg-type]
+                (d_model, q_out),
+                f"layer[{l_idx}].self_attn.o_proj.weight",
+            ),
+            b_q=_opt_1d(
+                reader.get_any((p_hf + "self_attn.q_proj.bias", p_sh + "attn.q_proj.bias"), required=False),
+                q_out,
+                f"layer[{l_idx}].self_attn.q_proj.bias",
+            ),
+            b_k=_opt_1d(
+                reader.get_any((p_hf + "self_attn.k_proj.bias", p_sh + "attn.k_proj.bias"), required=False),
+                kv_out,
+                f"layer[{l_idx}].self_attn.k_proj.bias",
+            ),
+            b_v=_opt_1d(
+                reader.get_any((p_hf + "self_attn.v_proj.bias", p_sh + "attn.v_proj.bias"), required=False),
+                kv_out,
+                f"layer[{l_idx}].self_attn.v_proj.bias",
+            ),
+            b_o=_opt_1d(
+                reader.get_any((p_hf + "self_attn.o_proj.bias", p_sh + "attn.o_proj.bias"), required=False),
+                d_model,
+                f"layer[{l_idx}].self_attn.o_proj.bias",
+            ),
+            q_norm_gamma=_opt_1d(
+                reader.get_any((p_hf + "self_attn.q_norm.weight", p_sh + "attn.q_norm.weight"), required=False),
+                head_dim,
+                f"layer[{l_idx}].self_attn.q_norm.weight",
+            ),
+            k_norm_gamma=_opt_1d(
+                reader.get_any((p_hf + "self_attn.k_norm.weight", p_sh + "attn.k_norm.weight"), required=False),
+                head_dim,
+                f"layer[{l_idx}].self_attn.k_norm.weight",
+            ),
+            post_norm_gamma=_require_tensor_shape(
+                reader.get_any((p_hf + "post_attention_layernorm.weight", p_sh + "mlp_norm.weight")),  # type: ignore[arg-type]
+                (d_model,),
+                f"layer[{l_idx}].post_attention_layernorm.weight",
+            ),
+            w_gate=_require_tensor_shape(
+                reader.get_any((p_hf + "mlp.gate_proj.weight", p_sh + "mlp.gate_proj.weight")),  # type: ignore[arg-type]
+                (d_ff, d_model),
+                f"layer[{l_idx}].mlp.gate_proj.weight",
+            ),
+            w_up=_require_tensor_shape(
+                reader.get_any((p_hf + "mlp.up_proj.weight", p_sh + "mlp.up_proj.weight")),  # type: ignore[arg-type]
+                (d_ff, d_model),
+                f"layer[{l_idx}].mlp.up_proj.weight",
+            ),
+            w_down=_require_tensor_shape(
+                reader.get_any((p_hf + "mlp.down_proj.weight", p_sh + "mlp.down_proj.weight")),  # type: ignore[arg-type]
+                (d_model, d_ff),
+                f"layer[{l_idx}].mlp.down_proj.weight",
+            ),
+            b_gate=_opt_1d(
+                reader.get_any((p_hf + "mlp.gate_proj.bias", p_sh + "mlp.gate_proj.bias"), required=False),
+                d_ff,
+                f"layer[{l_idx}].mlp.gate_proj.bias",
+            ),
+            b_up=_opt_1d(
+                reader.get_any((p_hf + "mlp.up_proj.bias", p_sh + "mlp.up_proj.bias"), required=False),
+                d_ff,
+                f"layer[{l_idx}].mlp.up_proj.bias",
+            ),
+            b_down=_opt_1d(
+                reader.get_any((p_hf + "mlp.down_proj.bias", p_sh + "mlp.down_proj.bias"), required=False),
+                d_model,
+                f"layer[{l_idx}].mlp.down_proj.bias",
+            ),
         )
 
     return StreamingModelSource(
@@ -1861,7 +1965,10 @@ def compile_streaming_model(
 
     def emit_rmsnorm(in_drawers: Sequence[int], total_dim: int, gamma_1d_q: np.ndarray) -> List[int]:
         nonlocal grp_cursor, nslot_cursor
+        gamma_checked = _require_tensor_shape(gamma_1d_q, (total_dim,), "rmsnorm.gamma")
         n_slots = len(in_drawers)
+        if n_slots * D < total_dim:
+            raise ValueError(f"RMSNorm n_slots*D={n_slots * D} < total_dim={total_dim}")
         out_drawers = alloc_drawers(n_slots)
         g_phys = int(p_grp[grp_cursor])
         grp_cursor += 1
@@ -1874,7 +1981,7 @@ def compile_streaming_model(
         num_scale[g_phys] = exact_norm_scale(total_dim)
 
         g_pad = np.zeros(n_slots * D, dtype=np.int32)
-        g_pad[:total_dim] = gamma_1d_q
+        g_pad[:total_dim] = gamma_checked
         v_pad = np.zeros(n_slots * D, dtype=np.uint32)
         v_pad[:total_dim] = 1
         for k in range(n_slots):
@@ -1894,15 +2001,26 @@ def compile_streaming_model(
         w_out_in_q: np.ndarray,
         bias_1d_q: Optional[np.ndarray],
         *,
+        expected_out_dim: Optional[int] = None,
         res_drawers: Optional[Sequence[int]] = None,
         out_drawers_override: Optional[Sequence[Any]] = None,
         total_out_slots_override: Optional[int] = None,
     ) -> List[Any]:
         nonlocal lin_slot_cursor, mm_cursor
-        out_dim = int(w_out_in_q.shape[0])
+        w_arr = np.asarray(w_out_in_q)
+        if w_arr.ndim != 2:
+            raise ValueError(f"Linear weight must be 2D, got shape {tuple(int(x) for x in w_arr.shape)}")
+        out_dim = int(w_arr.shape[0]) if expected_out_dim is None else int(expected_out_dim)
+        _require_tensor_shape(w_arr, (out_dim, in_dim), "tiled_linear.weight")
+        if bias_1d_q is not None:
+            _require_tensor_shape(bias_1d_q, (out_dim,), "tiled_linear.bias")
         n_in_tiles = len(in_drawers)
+        if n_in_tiles != (in_dim + D - 1) // D:
+            raise ValueError(f"Linear in_drawers len={n_in_tiles} != ceil(in_dim/D)={(in_dim + D - 1) // D}")
         n_active_out = (out_dim + D - 1) // D
         n_total_out = n_active_out if total_out_slots_override is None else int(total_out_slots_override)
+        if n_active_out > n_total_out:
+            raise ValueError(f"Linear n_active_out={n_active_out} > n_total_out={n_total_out}")
         out_drawers = list(out_drawers_override) if out_drawers_override is not None else alloc_drawers(n_total_out)
 
         b_pad = np.zeros(n_total_out * D, dtype=np.int32)
@@ -1924,7 +2042,7 @@ def compile_streaming_model(
             if u_out < n_active_out:
                 c0 = u_out * D
                 c1 = min(c0 + D, out_dim)
-                w_out_slice = w_out_in_q[c0:c1, :]  # (c1-c0, in_dim)
+                w_out_slice = w_arr[c0:c1, :]  # (c1-c0, in_dim)
                 for k_in in range(n_in_tiles):
                     r0 = k_in * D
                     r1 = min(r0 + D, in_dim)
@@ -1946,7 +2064,13 @@ def compile_streaming_model(
         b_heads_q: np.ndarray,  # (n_heads, head_dim)
     ) -> List[int]:
         nonlocal lin_slot_cursor, mm_cursor
+        if w_heads_q.ndim != 3 or int(w_heads_q.shape[1]) != hd or int(w_heads_q.shape[2]) != src.d_model:
+            raise ValueError(
+                f"per_head_proj weight shape mismatch: expected (*, {hd}, {src.d_model}), "
+                f"got {tuple(int(x) for x in w_heads_q.shape)}"
+            )
         n_heads = int(w_heads_q.shape[0])
+        _require_tensor_shape(b_heads_q, (n_heads, hd), "per_head_proj.bias")
         out_drawers = alloc_drawers(n_heads)
         n_in_tiles = len(in_drawers)
         for h in range(n_heads):
@@ -1975,8 +2099,24 @@ def compile_streaming_model(
                 wid[m_phys] = w_phys
         return out_drawers
 
+    def _validate_vocab_tensor(arr: np.ndarray, name: str) -> np.ndarray:
+        a = np.asarray(arr)
+        if a.ndim != 2:
+            raise ValueError(
+                f"Tensor {name!r} must be 2D with shape (V, {src.d_model}) where "
+                f"{tokenizer.V_tok} <= V <= {tokenizer.V_pad}, got {tuple(int(x) for x in a.shape)}"
+            )
+        rows, cols = int(a.shape[0]), int(a.shape[1])
+        if cols != src.d_model or rows < tokenizer.V_tok or rows > tokenizer.V_pad:
+            raise ValueError(
+                f"Tensor {name!r} shape {(rows, cols)} incompatible with d_model={src.d_model} "
+                f"and V_tok={tokenizer.V_tok} <= rows <= V_pad={tokenizer.V_pad}"
+            )
+        return a[: tokenizer.V_tok]
+
     # 1. Word Embeddings
-    embed_q = quantize_int20(src.get_embed_tokens())  # (V_tok, d_model)
+    embed_raw = _validate_vocab_tensor(src.get_embed_tokens(), "embed_tokens.weight")
+    embed_q = quantize_int20(embed_raw)  # (V_tok, d_model)
     cur_hidden = alloc_drawers(n_dm_tiles)
     for u in range(n_dm_tiles):
         c0 = u * D
@@ -1997,17 +2137,46 @@ def compile_streaming_model(
         if verbose and (l_idx == 0 or (l_idx + 1) % 4 == 0 or l_idx + 1 == src.num_layers):
             print(f"[compile] Layer {l_idx + 1}/{src.num_layers} ({time.perf_counter() - t0:.1f}s)", flush=True)
         lw = src.get_layer(l_idx)
-        in_gamma_q = quantize_int20(lw.in_norm_gamma)
-        post_gamma_q = quantize_int20(lw.post_norm_gamma)
-        wq_raw = quantize_int20(lw.w_q).reshape(nq, hd, src.d_model)
-        wk_raw = quantize_int20(lw.w_k).reshape(nkv, hd, src.d_model)
-        wv_raw = quantize_int20(lw.w_v).reshape(nkv, hd, src.d_model)
-        wo_raw = quantize_int20(lw.w_o)
+        in_norm_arr = _require_tensor_shape(lw.in_norm_gamma, (src.d_model,), f"layer[{l_idx}].input_layernorm.weight")
+        post_norm_arr = _require_tensor_shape(
+            lw.post_norm_gamma, (src.d_model,), f"layer[{l_idx}].post_attention_layernorm.weight"
+        )
+        wq_arr = _require_tensor_shape(lw.w_q, (nq * hd, src.d_model), f"layer[{l_idx}].self_attn.q_proj.weight")
+        wk_arr = _require_tensor_shape(lw.w_k, (nkv * hd, src.d_model), f"layer[{l_idx}].self_attn.k_proj.weight")
+        wv_arr = _require_tensor_shape(lw.w_v, (nkv * hd, src.d_model), f"layer[{l_idx}].self_attn.v_proj.weight")
+        wo_arr = _require_tensor_shape(lw.w_o, (src.d_model, nq * hd), f"layer[{l_idx}].self_attn.o_proj.weight")
 
-        bq_raw = quantize_int24(lw.b_q).reshape(nq, hd) if lw.b_q is not None else np.zeros((nq, hd), dtype=np.int32)
-        bk_raw = quantize_int24(lw.b_k).reshape(nkv, hd) if lw.b_k is not None else np.zeros((nkv, hd), dtype=np.int32)
-        bv_raw = quantize_int24(lw.b_v).reshape(nkv, hd) if lw.b_v is not None else np.zeros((nkv, hd), dtype=np.int32)
-        bo_raw = quantize_int24(lw.b_o) if lw.b_o is not None else np.zeros(src.d_model, dtype=np.int32)
+        in_gamma_q = quantize_int20(in_norm_arr)
+        post_gamma_q = quantize_int20(post_norm_arr)
+        wq_raw = quantize_int20(wq_arr).reshape(nq, hd, src.d_model)
+        wk_raw = quantize_int20(wk_arr).reshape(nkv, hd, src.d_model)
+        wv_raw = quantize_int20(wv_arr).reshape(nkv, hd, src.d_model)
+        wo_raw = quantize_int20(wo_arr)
+
+        if lw.b_q is not None:
+            bq_raw = quantize_int24(
+                _require_tensor_shape(lw.b_q, (nq * hd,), f"layer[{l_idx}].self_attn.q_proj.bias")
+            ).reshape(nq, hd)
+        else:
+            bq_raw = np.zeros((nq, hd), dtype=np.int32)
+        if lw.b_k is not None:
+            bk_raw = quantize_int24(
+                _require_tensor_shape(lw.b_k, (nkv * hd,), f"layer[{l_idx}].self_attn.k_proj.bias")
+            ).reshape(nkv, hd)
+        else:
+            bk_raw = np.zeros((nkv, hd), dtype=np.int32)
+        if lw.b_v is not None:
+            bv_raw = quantize_int24(
+                _require_tensor_shape(lw.b_v, (nkv * hd,), f"layer[{l_idx}].self_attn.v_proj.bias")
+            ).reshape(nkv, hd)
+        else:
+            bv_raw = np.zeros((nkv, hd), dtype=np.int32)
+        if lw.b_o is not None:
+            bo_raw = quantize_int24(
+                _require_tensor_shape(lw.b_o, (src.d_model,), f"layer[{l_idx}].self_attn.o_proj.bias")
+            )
+        else:
+            bo_raw = np.zeros(src.d_model, dtype=np.int32)
 
         wq_inter = interleave_head_half_to_evenodd(wq_raw, hd, axis=1)
         wk_inter = interleave_head_half_to_evenodd(wk_raw, hd, axis=1)
@@ -2022,8 +2191,10 @@ def compile_streaming_model(
         if src.has_qk_norm:
             if lw.q_norm_gamma is None or lw.k_norm_gamma is None:
                 raise ValueError(f"Layer {l_idx} missing QK-Norm gamma")
-            qn_inter = interleave_head_half_to_evenodd(quantize_int20(lw.q_norm_gamma), hd, axis=0)
-            kn_inter = interleave_head_half_to_evenodd(quantize_int20(lw.k_norm_gamma), hd, axis=0)
+            qn_arr = _require_tensor_shape(lw.q_norm_gamma, (hd,), f"layer[{l_idx}].self_attn.q_norm.weight")
+            kn_arr = _require_tensor_shape(lw.k_norm_gamma, (hd,), f"layer[{l_idx}].self_attn.k_norm.weight")
+            qn_inter = interleave_head_half_to_evenodd(quantize_int20(qn_arr), hd, axis=0)
+            kn_inter = interleave_head_half_to_evenodd(quantize_int20(kn_arr), hd, axis=0)
             q_drawers = [emit_rmsnorm([qd], hd, qn_inter)[0] for qd in q_drawers]
             k_drawers = [emit_rmsnorm([kd], hd, kn_inter)[0] for kd in k_drawers]
 
@@ -2089,16 +2260,31 @@ def compile_streaming_model(
         cur_hidden = after_attn_hidden
 
         # Post-attention RMSNorm + SwiGLU MLP + residual
-        wg_raw = quantize_int20(lw.w_gate)
-        wu_raw = quantize_int20(lw.w_up)
-        wd_raw = quantize_int20(lw.w_down)
-        bg_raw = quantize_int24(lw.b_gate) if lw.b_gate is not None else None
-        bu_raw = quantize_int24(lw.b_up) if lw.b_up is not None else None
-        bd_raw = quantize_int24(lw.b_down) if lw.b_down is not None else None
+        wg_arr = _require_tensor_shape(lw.w_gate, (src.d_ff, src.d_model), f"layer[{l_idx}].mlp.gate_proj.weight")
+        wu_arr = _require_tensor_shape(lw.w_up, (src.d_ff, src.d_model), f"layer[{l_idx}].mlp.up_proj.weight")
+        wd_arr = _require_tensor_shape(lw.w_down, (src.d_model, src.d_ff), f"layer[{l_idx}].mlp.down_proj.weight")
+        wg_raw = quantize_int20(wg_arr)
+        wu_raw = quantize_int20(wu_arr)
+        wd_raw = quantize_int20(wd_arr)
+        bg_raw = (
+            quantize_int24(_require_tensor_shape(lw.b_gate, (src.d_ff,), f"layer[{l_idx}].mlp.gate_proj.bias"))
+            if lw.b_gate is not None
+            else None
+        )
+        bu_raw = (
+            quantize_int24(_require_tensor_shape(lw.b_up, (src.d_ff,), f"layer[{l_idx}].mlp.up_proj.bias"))
+            if lw.b_up is not None
+            else None
+        )
+        bd_raw = (
+            quantize_int24(_require_tensor_shape(lw.b_down, (src.d_model,), f"layer[{l_idx}].mlp.down_proj.bias"))
+            if lw.b_down is not None
+            else None
+        )
 
         normed_mlp = emit_rmsnorm(cur_hidden, src.d_model, post_gamma_q)
-        gate_drawers = emit_tiled_linear(normed_mlp, src.d_model, wg_raw, bg_raw)
-        up_drawers = emit_tiled_linear(normed_mlp, src.d_model, wu_raw, bu_raw)
+        gate_drawers = emit_tiled_linear(normed_mlp, src.d_model, wg_raw, bg_raw, expected_out_dim=src.d_ff)
+        up_drawers = emit_tiled_linear(normed_mlp, src.d_model, wu_raw, bu_raw, expected_out_dim=src.d_ff)
         swiglu_drawers = alloc_drawers(n_ff_tiles)
         for u_ff in range(n_ff_tiles):
             sw_phys = int(p_swi[swi_cursor])
@@ -2107,15 +2293,22 @@ def compile_streaming_model(
             src_gate[sw_phys] = map_drawer(gate_drawers[u_ff])
             src_up[sw_phys] = map_drawer(up_drawers[u_ff])
             dst_swiglu[sw_phys] = map_drawer(swiglu_drawers[u_ff])
-        cur_hidden = emit_tiled_linear(swiglu_drawers, src.d_ff, wd_raw, bd_raw, res_drawers=cur_hidden)
+        cur_hidden = emit_tiled_linear(
+            swiglu_drawers, src.d_ff, wd_raw, bd_raw, expected_out_dim=src.d_model, res_drawers=cur_hidden
+        )
 
     # 3. Final RMSNorm & LM Head into trailing B_V logit drawers
-    final_gamma_q = quantize_int20(src.get_final_norm_gamma())
+    final_gamma_q = quantize_int20(_require_tensor_shape(src.get_final_norm_gamma(), (src.d_model,), "final_norm.weight"))
     final_normed = emit_rmsnorm(cur_hidden, src.d_model, final_gamma_q)
-    lm_head_q = embed_q if src.tie_word_embeddings else quantize_int20(src.get_lm_head())
+    lm_head_q = (
+        embed_q
+        if src.tie_word_embeddings
+        else quantize_int20(_validate_vocab_tensor(src.get_lm_head(), "lm_head.weight"))
+    )
     logit_tags = [("LOGIT", b) for b in range(tokenizer.B_V)]
     emit_tiled_linear(
         final_normed, src.d_model, lm_head_q, None,
+        expected_out_dim=tokenizer.V_tok,
         out_drawers_override=logit_tags, total_out_slots_override=tokenizer.B_V,
     )
 

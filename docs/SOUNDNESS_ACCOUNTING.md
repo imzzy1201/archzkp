@@ -27,26 +27,27 @@ $$\mathrm{leading\_zero\_bits}\bigl(\mathrm{BLAKE2b\text{-}256}(\texttt{0x03} \;
 (with canonical `pow_nonce == 0` enforced when $w_{\text{pow}} = 0$) before absorbing `(w_pow, pow_nonce)` and squeezing column indices.
 
 **Theorem (Concrete Multi-Proof ROM Knowledge Soundness)**:
-Consider the joint 3-proof verification chain (`verify_setup` + `verify_replica_link` + `verify_inference`) across all $\le 46$ Reed–Solomon domains ($11$ Setup $+ 15$ Link $+ 20$ Online) with minimum codeword size $n_{\min} \ge 4096$. Under `RegimeParams::make_production(reg, pow_bits = 28)` (`q_ca = 128, h = 7` or `q_d3 = 214, h = 7`), for any adversary $\mathcal{A}$ making at most $Q_{\text{RO}}$ queries to the strictly domain-separated BLAKE2b random oracle (`0x00` leaf, `0x01` internal node, `0x02` transcript, `0x03` PoW, `0x41` commitment header):
-$$\mathrm{Adv}_{\text{ROM}}(\mathcal{A}) \;\le\; Q_{\text{RO}} \cdot 2^{-128.64} \;+\; Q_{\text{RO}} \cdot \varepsilon_{\text{alg}} \;+\; \frac{Q_{\text{RO}}^2}{2^{257}}$$
-where total algebraic IOP + folding error satisfies $\varepsilon_{\text{alg}} < 2^{-172} \ll 2^{-128}$. In particular:
-1. Every forgery attempt incurs a **$\ge 128.64$-bit concrete computational work factor** ($Q_{\text{RO}} \ll 2^{128.64} \implies \mathrm{Adv}_{\text{ROM}}(\mathcal{A}) \ll 1$).
-2. Running with `--pow-bits 0` (`q_ca = 162, h = 7`; `q_d3 = 270, h = 8`) achieves pure **query-independent** $\le 2^{-128.66}$ ($2^{-128.84}$ for `ca`) 46-domain discrete column-opening error without PoW grinding.
+Consider the joint 3-proof verification chain (`verify_setup` + `verify_replica_link` + `verify_inference`) across all $\le 46$ Reed–Solomon domains (`Setup`: $6 + 5 = 11$, `Link`: $6 + 6 + 3 = 15$, `Online`: $6 + 6 + 5 + 3 = 20$) with minimum codeword size $n_{\min} \ge 4096$. Under `RegimeParams::make_production(reg, pow_bits)` across all 33 valid `pow_bits in [0..32]` (default `pow_bits = 28`: `q_ca = 128, h = 7` or `q_d3 = 214, h = 7`), for any adversary $\mathcal{A}$ making at most $Q_{\text{RO}}$ queries to the strictly domain-separated BLAKE2b random oracle (`0x00` leaf, `0x01` internal node, `0x02` transcript, `0x03` PoW, `0x41` commitment header):
+$$\mathrm{Adv}_{\text{ROM}}(\mathcal{A}) \;\le\; Q_{\text{RO}} \cdot \bigl(2^{-128.38} + \varepsilon_{\text{alg}}\bigr) \;+\; \frac{Q_{\text{RO}}^2}{2^{257}} \;<\; Q_{\text{RO}} \cdot 2^{-128.38} \;+\; \frac{Q_{\text{RO}}^2}{2^{257}}$$
+(and $\le Q_{\text{RO}} \cdot (2^{-128.65} + 2^{-154}) + Q_{\text{RO}}^2 / 2^{257}$ at default `pow_bits = 28`), where the combined algebraic error separates into IOP Schwartz–Zippel error $\varepsilon_{\text{IOP}} < 2^{-172}$ plus PCS folding / correlated-agreement error $\varepsilon_{\text{fold}} < 2^{-154}$, giving $\varepsilon_{\text{alg}} = \varepsilon_{\text{IOP}} + \varepsilon_{\text{fold}} < 2^{-154} \ll 2^{-128}$ (more than $2^{25}\times$ below the $2^{-128}$ column/PoW budget). In particular:
+1. Every forgery attempt across all 33 `pow_bits in [0..32]` incurs a **$\ge 128.38$-bit concrete computational work factor** (**$\ge 128.65$-bit** for `ca` and **$\ge 128.84$-bit** for `d3` at default `pow_bits = 28`).
+2. Running with `--pow-bits 0` (`q_ca = 162, h = 7`; `q_d3 = 270, h = 8`) achieves pure **query-independent** $\le 2^{-128.67}$ ($2^{-128.85}$ for `ca`) 46-domain discrete column-opening error without PoW grinding.
 
 ---
 
 ## 3. Exact PCS Proximity, Lifted Coset Queries & 46-Domain RS Ledger
 
-For any Joint Master Tree $t$ with $M_t$ rows ($M_t \le 2^{\ell_{R,t}}$, $\ell_{R,t} \le 25$), message width $K_{0,t} \le 2^{29}$, codeword length $n_{0,t} = 8 K_{0,t} \le 2^{32}$, optional periodic mask row of length $K_{\text{zk}} \le K_{0,t}$ ($n_{\text{zk}} = 8 K_{\text{zk}} \mid n_{0,t}$), and $R_t \le 5$ recursive $16\times$ `Fold + Code-Switch` rounds down to $K_{R_t, t} \le 4096$ ($n_{R_t, t} = 8 K_{R_t, t} \ge 4096$):
+For any Joint Master Tree $t$ with $M_t$ rows ($M_t \le 2^{\ell_{R,t}}$, $\ell_{R,t} \le 25$), message width $K_{0,t} \le 2^{29}$, codeword length $n_{0,t} = 8 K_{0,t} \le 2^{32}$, optional periodic mask row of length $K_{\text{zk}} \le K_{0,t}$ ($n_{\text{zk}} = 8 K_{\text{zk}} \mid n_{0,t}$), and variable recursive $16\times$ `Fold + Code-Switch` schedule (`k_{r+1} = k_r / 16` while `k_r > 4096` and `k_r / 16 >= q_pcs + 2`: $R_t = 3$ rounds for standard geometries, up to $R_t = 5$ rounds at $K_{0,t} = 2^{29}$) terminating at base polynomial width $K_{R_t, t} \le 4096$ ($n_{R_t, t} = 8 K_{R_t, t} \ge 4096$):
 
 ### 3.1 Algebraic Folding / Proximity Error (Correlated Agreement)
 At Pass 0, matrix $A_t$ is folded by $\mathbf{w}_{R,t} = \mathrm{eq}(r_0, \dots, r_{\ell_{R,t}-1})$ ($\ell_{R,t}$ binary folds) and combined with blinding polynomial $B_{0,t}$ via nonzero $\lambda_{\text{init}} \in \mathbb{E}^*$. At each recursive round $r \in \{0, \dots, R_t - 1\}$, the 16 stride-16 rows $U_0, \dots, U_{15}$ are folded via $\mathbf{w}_r = \mathrm{eq}(\gamma_{r,0}, \dots, \gamma_{r,3})$ (4 binary folds) and combined with blinding row $B^{(r)}$ via nonzero $\lambda_{t,r} \in \mathbb{E}^*$.
 
 - **Under `--regime=ca` (`[BCIKS20]` Theorems 1.2 & 1.6, $\delta = \frac{1-\rho}{2} = \frac{7}{16}$, $\delta_{\text{disc}} = \frac{7}{16} - \frac{1}{n_r}$)**:
-  Each binary fold $(1 - z) u + z v$ over $\mathbb{E}$ or nonzero scalar combination $b + \lambda u$ ($\lambda \in \mathbb{E}^*$) has unique-decoding correlated-agreement error $\le \frac{n_r}{P^3}$ (resp. $\le \frac{n_r}{P^3 - 1}$):
-  $$\varepsilon_{\text{CA, fold}}^{(t)} \le \frac{(\ell_{R,t} + 2) n_{0,t} + \sum_{r=0}^{R_t - 1} 5 n_{r+1, t}}{P^3 - 1} \le \frac{28 \cdot 2^{32}}{P^3 - 1} < 2^{-155.1}$$
+  Each binary fold $(1 - z) u + z v$ over $\mathbb{E}$ or nonzero scalar combination $b + \lambda u$ ($\lambda \in \mathbb{E}^*$) has unique-decoding correlated-agreement error $\le \frac{n_r}{P^3}$ (resp. $\le \frac{n_r}{P^3 - 1}$), giving per-tree folding + scalar combination allowance across up to $n_{\text{code}} = 2^{32}$:
+  $$\varepsilon_{\text{CA, fold}}^{(t)} \le \frac{(\ell_{R,t} + 2) n_{0,t} + \sum_{r=0}^{R_t - 1} 5 n_{r+1, t}}{P^3 - 1} \le \frac{32 \cdot 2^{32}}{P^3 - 1} < 2^{-154.9}$$
 - **Under `--regime=d3` (`[AHIV17]` Lemma 4.3 / `Ligerito` elementary $d/3$ bound, $\delta = \frac{1-\rho}{3} = \frac{7}{24}$, $\delta_{\text{disc}} = \frac{7}{24} - \frac{1}{n_r}$)**:
-  Every fold is decomposed into 2-row affine combinations, so the elementary triangle-inequality distance bound (requiring zero list-decoding or Johnson-bound machinery) gives the same per-tree algebraic bound $\varepsilon_{\text{d3, fold}}^{(t)} < 2^{-155.1}$.
+  Every fold is decomposed into 2-row affine combinations, so the elementary triangle-inequality distance bound (requiring zero list-decoding or Johnson-bound machinery) gives the same per-tree algebraic bound $\varepsilon_{\text{d3, fold}}^{(t)} \le \frac{32 \cdot 2^{32}}{P^3 - 1} < 2^{-154.9}$.
+- **Joint Multi-Tree PCS Folding Total**: Summing $\varepsilon_{\text{fold}}^{(t)}$ over all trees in a proof (at most one primary tree reaches $n_0 = 2^{32}$ in Online, while static and round-1/2 trees have smaller $n_0 \le 2^{28}$), total PCS folding error satisfies $\varepsilon_{\text{fold}} < 2^{-154}$.
 
 ### 3.2 Exact Zero-Bias Lifted Coset Query Bound (Maclaurin's Inequality)
 Let $n_{\min} := \min(n_{R_t, t}, n_{\text{zk}})$ (or $n_{R_t, t}$ if no periodic mask row is attached). The verifier samples $q$ **distinct** base indices $u_1, \dots, u_q \in [0, n_{\min})$ without replacement via zero-bias rejection sampling (`squeeze_distinct_indices`), and independently lifts each $u_k$ to:
@@ -58,11 +59,13 @@ $$\Pr[\text{all } q \text{ lifted queries miss } S_d] = \frac{1}{\binom{n_{\min}
 
 ### 3.3 Worst-Case Geometric RS Domain Count Ledger (`K_msg <= 2^29`, `T <= 262,144`)
 
+Under the variable recursive code-switch schedule (`k_{r+1} = k_r / 16` while `k_r > 4096` and `k_r / 16 >= q_pcs + 2`: 3 rounds for standard geometries, up to 5 rounds at $K_{\text{msg}} = 2^{29}$), each tree contributes $1 + R_t$ RS domains plus $1_{n_{\text{zk}}}$ if a periodic mask row is attached:
+
 | Proof Phase | Registered Master Trees | Worst-Case RS Domains (`1 + R_t` + `n_zk`) | Phase Max Domains |
 | :--- | :--- | :--- | :---: |
-| **Phase 1: `SetupProof`** | Tree 0 (Static Master, $K_0 \le 2^{29}$, $R_0 \le 4$) + Tree 1 (Setup Aux + Periodic Mask, $K_0 \le 2^{24}$, $R_1 \le 3$) | $5 \text{ (Tree 0)} + (5 + 1_{n_{\text{zk}}}) \text{ (Tree 1)}$ | **$\le 11$** |
-| **Phase 2: `ReplicaLinkProof`** | Tree 0 (Master $C_{M,0}$, $K_0 \le 2^{29}$, $R_0 \le 5$) + Tree 1 (Replica $C_{M,j}$, $K_0 \le 2^{29}$, $R_1 \le 5$) + Tree 2 (1-elem Link Mask Carrier + $n_{\text{zk}}$) | $6 \text{ (Tree 0)} + 6 \text{ (Tree 1)} + (2 + 1_{n_{\text{zk}}}) \text{ (Tree 2)}$ | **$\le 15$** |
-| **Phase 3: `InferenceProof`** | Tree 0 (Replica Static, $\le 6$) + Tree 1 (Primary Online + Periodic Mask, $\le 6$) + Tree 2 (Round-1 Folded, $\le 4$) + Tree 3 (Round-2 Multiplicity, $\le 4$) | $6 + 6 + 4 + 4$ across $T \in [2, 262{,}144]$ | **$\le 20$** |
+| **Phase 1: `SetupProof`** | Tree 0 (Static Master, $K_0 \le 2^{29}$, $R_0 \le 5$) + Tree 1 (Setup Aux + Periodic Mask, $K_0 \le 2^{24}$, $R_1 \le 3$) | $6 \text{ (Tree 0)} + 5 \text{ (Tree 1: } 1 + 3 + 1_{n_{\text{zk}}}\text{)}$ | **$\le 11$** |
+| **Phase 2: `ReplicaLinkProof`** | Tree 0 (Master $C_{M,0}$, $K_0 \le 2^{29}$, $R_0 \le 5$) + Tree 1 (Replica $C_{M,j}$, $K_0 \le 2^{29}$, $R_1 \le 5$) + Tree 2 (1-elem Link Mask Carrier + $n_{\text{zk}}$, $R_2 \le 1$) | $6 \text{ (Tree 0)} + 6 \text{ (Tree 1)} + 3 \text{ (Tree 2: } 1 + 1 + 1_{n_{\text{zk}}}\text{)}$ | **$\le 15$** |
+| **Phase 3: `InferenceProof`** | Tree 0 (Replica Static, $R_0 \le 5$) + Tree 1 (Primary Online + Periodic Mask, $R_1 \le 4$) + Tree 2 (Round-1 Folded, $R_2 \le 4$) + Tree 3 (Round-2 Multiplicity, $R_3 \le 2$) | $6 + 6 + 5 + 3$ across $T \in [2, 262{,}144]$ | **$\le 20$** |
 | **Joint 3-Proof Total** | Full chain `Setup + Link + Online` | $11 + 15 + 20 = 46$ RS domains ($\log_2 46 = 5.5236$ bits) | **$\le 46$** |
 
 | Preset (`rate_inv = 8`, `needed_col_bits = 134 - pow_bits`) | $\delta$ | $q_{\text{pcs}}$ (`cap_depth` $h$) | Discrete Query Bits ($n_{\min}=4096$) | $+ w_{\text{pow}}$ | Single Online ($\le 20$ dom, $-4.32$b) | Joint 3-Proof ($\le 46$ dom, $-5.52$b) |
@@ -91,11 +94,17 @@ Every interactive IOP challenge is drawn from $\mathbb{E}$ ($|\mathbb{E}| = P^3 
 | Multi-tree Pass-0 & recursive blinding scalar combinations ($\lambda_{\text{init}}, \lambda_{t,r} \in \mathbb{E}^*$) | $(1 + \sum_t R_t) / (P^3 - 1)$ | $\le 21 / (P^3 - 1) < 2^{-187}$ |
 | Row-Merge ZK Sum-Check ($T_{\text{trees}} \le 4$, $\ell_{R,t} \le 25$, degree 2) | $\sum_t 2 \ell_{R,t} / P^3$ | $\le 200 / P^3 < 2^{-184}$ |
 | Multi-tree recursive `16x` Code-Switch 4-round degree-2 Sum-Checks | $8 \sum_t R_t / P^3$ | $\le 160 / P^3 < 2^{-184}$ |
-| Multi-tree RS Correlated-Agreement / `[AHIV17]` folding proximity | $\sum_t \varepsilon_{\text{fold}}^{(t)}$ | $< 2^{-153}$ (or included in PCS opening; IOP-only $< 2^{-172}$) |
-| Delayed-Extension Gruen `ZeroCheck` ($\ell \le 47$, $d \le 3$, `PSC Y` $d_Y \le 3$) | $(d \ell + d_Y + 1 + \ell) / P^3$ per call | $< 200 / P^3 < 2^{-184}$ per call |
-| ZK-Masked `LogUp-GKR` (pre-$\beta$ degree-3 nonzero gate $B_Q B_T \text{mask}[s_{rm}] = z_{\text{nz}} \neq 0$) | $\bigl(d_{\text{col}} + L_Q + L_T + \sum_s (2\ell_s^2 + 6\ell_s) + 10K + 12\bigr) / P^3$ | $< 2^{15} / P^3 \approx 2^{-177}$ per lookup |
+| Delayed-Extension Gruen `ZeroCheck` ($\ell \le 53$, $d \le 3$, `PSC Y` $d_Y \le 3$; max `ZC[18]` reaches $\ell = 53$ at `8B`, $T = 2^{18}$) | $(d \ell + d_Y + 1 + \ell) / P^3$ per call (`ZC[18]`: $\le 53 \cdot 4 / P^3$) | $< 2^{-184}$ per call |
+| ZK-Masked `LogUp-GKR` (pre-$\beta$ degree-3 nonzero gate $B_Q B_T \text{mask}[s_{rm}] = z_{\text{nz}} \neq 0$; 9 dedicated $2^{46}$-row attention-triangle chunks contribute $9(2 \cdot 46^2 + 6 \cdot 46) = 40{,}572$) | $\bigl(d_{\text{col}} + L_Q + L_T + \sum_s (2\ell_s^2 + 6\ell_s) + 10K + 12\bigr) / P^3$ | $< 2^{-174}$ (attention-triangle batch) |
 | Single-Pass 1/2-Axis `AuthFold` ($\boldsymbol{\tau}_{\text{kept}} \in \mathbb{E}^{\ell_{\text{kept}}}$) & `ZK_SumBridge` & `SatRoundShift12` ($\eta$) | $\ell_{\text{kept}} / P^3$, $(d_1\ell_1 + d_2\ell_2 + 8)/P^3$, $3/P^3$ | $< 2^{-183}$ each |
-| **Total Joint 3-Proof IOP Algebraic Soundness Error $\varepsilon_{\text{alg}}$** | Sum of all Setup + Link + Online IOP Schwartz–Zippel terms | **`< 2^{-172} \ll 2^{-128}`** |
+| **Subtotal A — Joint 3-Proof IOP Algebraic Soundness Error $\varepsilon_{\text{IOP}}$** | Sum of all Setup + Link + Online IOP Schwartz–Zippel terms | **`< 2^{-172}`** |
+| **Subtotal B — Joint Multi-Tree PCS Folding / Proximity Error $\varepsilon_{\text{fold}}$** | $\sum_t \varepsilon_{\text{fold}}^{(t)}$ (per-tree $\le 32 \cdot 2^{32} / (P^3 - 1) < 2^{-154.9}$ at $n_{\text{code}} = 2^{32}$) | **`< 2^{-154}`** |
+| **Combined Algebraic Error $\varepsilon_{\text{alg}} = \varepsilon_{\text{IOP}} + \varepsilon_{\text{fold}}$** | $\varepsilon_{\text{IOP}} + \varepsilon_{\text{fold}} < 2^{-172} + 2^{-154.1}$ (more than $2^{25}\times$ below $2^{-128}$ budget) | **`< 2^{-154} \ll 2^{-128}`** |
+
+**`LogUp-GKR` Completeness (Denominator Pole & Zero-Mask Abort Bound)**:
+For a lookup instance whose committed query and table columns take $D_{\text{distinct}}$ distinct packed values over $\mathbb{E}$, drawing $\gamma \leftarrow \mathbb{E}$ hits a denominator pole $\gamma + v = 0$ with probability $\le D_{\text{distinct}} / P^3$, and the random blinding scalar `mask[s_rm]` in the pre-$\beta$ root nonzero gate $B_Q B_T \text{mask}[s_{rm}] = z_{\text{nz}} \neq 0$ vanishes with probability $1 / P^3$. Total honest-prover completeness abort probability per `LogUp-GKR` instance is therefore at most:
+$$\Pr[\text{LogUp-GKR abort}] \;\le\; \frac{D_{\text{distinct}} + 1}{P^3}$$
+which is **$< 2^{-158}$** for all concrete model runs ($D_{\text{distinct}} \le 2^{33}$) and **$< 2^{-134}$** even at the generic $2^{57}$ row guard.
 
 ### 4.1 Exact Integer Non-Wrapping & Anti-Wrap Proof for 6-Column `SatRoundShift12`
 For every index $x$:
@@ -117,7 +126,7 @@ Because `archzkp` derives per-tree salts, row blinding tails, periodic scalar ma
 1. **Hybrid 0 $\to$ Hybrid 1 (Hedged Keyed-BLAKE2b PRF Replacement)**:
    - Every proving seed is hedged via keyed `BLAKE2b-256` against unique non-repeating state before any PRF evaluation:
      - `prove_replica_link` reserves `master_link_idx = master_vault.consume_query_quota()` first and derives `eff_replica_seed = BLAKE2b-256_keyed(replica_seed, "AZKP_REPLICA_SEED_HEDGE_V1" || master_prf_seed || master_root || LE64(master_link_idx) || LE64(max_queries))`, persisting `eff_replica_seed` in the replica `ModelVault` so two linked replicas never share a seed or root even if `replica_seed` is repeated.
-     - `prove_inference` reserves `query_idx = vault.consume_query_quota()` first and derives `eff_online_prf_seed` and `eff_session_seed` via keyed `BLAKE2b-256` over `"AZKP_ONLINE_{PRF,SESS}_HEDGE_V1" || vault_prf_seed || replica_root || LE64(query_idx) || client_nonce || tr.state()`.
+     - `prove_inference` reserves `query_idx = vault.consume_query_quota()` first and derives `eff_online_prf_seed` and `eff_session_seed` via keyed `BLAKE2b-256` over `"AZKP_ONLINE_{PRF,SESS}_HEDGE_V1" || vault_prf_seed || replica_root || LE64(query_idx) || client_nonce || tr.state()`; Online Tree 2 (Round-1 Folded) and Tree 3 (Round-2 Multiplicity) sub-seeds are further derived from `eff_online_prf_seed` via keyed `BLAKE2b-256` with domain tag `"AZKP_ONLINE_TREE_KDF_V1"` so each online tree runs an independent keyed-PRF instance inside Hybrid 1.
      - `ProverPcsSession::finalize_and_prove` derives `hedged_session_seed = BLAKE2b-256_keyed(session_seed_, "AZKP_PCS_SESS_HEDGE_V1" || tr.state())` after Step 1's `RowMergeSumCheck` / `rho_merge` transcript updates, preventing two-time-pad reuse of $(B_{0,t}, B_1)$ across distinct statements even under identical caller seeds.
    - Replacing each distinct 256-bit hedged PRF instance with an independent truly random function changes any PPT/ROM distinguisher's output probability by at most $\mathrm{Adv}_{\text{PRF}}(\mathcal{A}) + N_{\text{limbs}} \cdot 2^{-448}$ (from 512-bit mod $P$ reduction).
 2. **Hybrid 1 $\to$ Hybrid 2 (128-Bit Salted Merkle RO Hiding on Unopened Leaves)**:

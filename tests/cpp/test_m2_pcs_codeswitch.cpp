@@ -583,6 +583,51 @@ void test_model_vault_atomic_quota_and_sealing() {
             ARCHZKP_CHECK(expect_throws([&]() { (void)reloaded.load(); }));
         }
 
+        // Round-2 Audit: Pre-allocation exact-size checks on quota_state.bin (88B) & vault_header.bin cap_depth!
+        {
+            const std::string qsz_dir = (base_tmp / "quota_size_test").string();
+            ModelVault qv(qsz_dir);
+            qv.create(hdr);
+            // Oversized quota_state.bin (89 bytes != 88) MUST be rejected before full decode
+            {
+                BinaryWriter bad_q;
+                bad_q.write_bytes(std::vector<uint8_t>(89, 0xAAU));
+                bad_q.save_to_file(qsz_dir + "/quota_state.bin");
+#if !defined(_WIN32)
+                ::chmod((qsz_dir + "/quota_state.bin").c_str(), 0600);
+#endif
+                ARCHZKP_CHECK(expect_throws([&]() { (void)qv.load(); }));
+            }
+            // Corrupted vault_header.bin claiming cap_depth = 20 on a short buffer MUST be rejected BEFORE resize!
+            {
+                const std::string hsz_dir = (base_tmp / "hdr_cap_mismatch_test").string();
+                ModelVault hv(hsz_dir);
+                hv.create(hdr);
+                BinaryWriter bad_h;
+                const char hmagic[8] = {'A', 'Z', 'K', 'P', 'V', 'L', 'T', '1'};
+                bad_h.write_fixed_magic(hmagic);
+                bad_h.write_bytes(hdr.prf_seed);
+                bad_h.write_string("TINY");
+                bad_h.write_u8(0U);
+                bad_h.write_u32_le(8U);
+                bad_h.write_u64_le(3ULL);
+                bad_h.write_u32_le(20U);  // Claims 2^20 cap nodes (32 MiB), but only 64 bytes follow!
+                bad_h.write_bytes(hdr.root);
+                bad_h.write_bytes(hdr.root);
+                bad_h.save_to_file(hsz_dir + "/vault_header.bin");
+#if !defined(_WIN32)
+                ::chmod((hsz_dir + "/vault_header.bin").c_str(), 0600);
+#endif
+                bool got_len_err = false;
+                try {
+                    (void)hv.load();
+                } catch (const std::runtime_error& ex) {
+                    got_len_err = (std::string(ex.what()).find("length mismatch for cap_depth") != std::string::npos);
+                }
+                ARCHZKP_CHECK(got_len_err);
+            }
+        }
+
 #if !defined(_WIN32)
         // M-4: World-readable 0644 vault_header.bin MUST be rejected!
         {

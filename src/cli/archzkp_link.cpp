@@ -2,10 +2,17 @@
 
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <iomanip>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
+
+#if defined(_WIN32)
+#include <cwctype>
+#endif
 
 namespace {
 
@@ -52,6 +59,118 @@ archzkp::Seed256 parse_hex_seed(const std::string& hex, const char* flag) {
         out[i] = static_cast<uint8_t>((nibble(hex[2 * i]) << 4) | nibble(hex[2 * i + 1]));
     }
     return out;
+}
+
+std::filesystem::path normalize_cli_path(const std::string& raw) {
+    std::error_code ec;
+    const std::filesystem::path p(raw);
+    std::filesystem::path norm = std::filesystem::weakly_canonical(p, ec);
+    if (ec) {
+        ec.clear();
+        norm = std::filesystem::absolute(p, ec).lexically_normal();
+        if (ec) {
+            norm = p.lexically_normal();
+        }
+    }
+    if (!norm.has_filename() && norm != norm.root_path()) {
+        norm = norm.parent_path();
+    }
+    return norm;
+}
+
+bool cli_paths_equal_lex(const std::filesystem::path& a, const std::filesystem::path& b) {
+    if (a == b) return true;
+#if defined(_WIN32)
+    const std::wstring wa = a.wstring();
+    const std::wstring wb = b.wstring();
+    if (wa.size() != wb.size()) return false;
+    for (size_t i = 0; i < wa.size(); ++i) {
+        if (std::towlower(static_cast<wint_t>(wa[i])) != std::towlower(static_cast<wint_t>(wb[i]))) {
+            return false;
+        }
+    }
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool cli_paths_alias(const std::filesystem::path& a_norm, const std::filesystem::path& b_norm) {
+    if (cli_paths_equal_lex(a_norm, b_norm)) {
+        return true;
+    }
+    std::error_code ec1, ec2, ec3;
+    if (std::filesystem::exists(a_norm, ec1) && !ec1 && std::filesystem::exists(b_norm, ec2) && !ec2) {
+        if (std::filesystem::equivalent(a_norm, b_norm, ec3) && !ec3) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool cli_path_in_or_equal_dir(const std::filesystem::path& file_norm, const std::filesystem::path& dir_norm) {
+    std::filesystem::path cur = file_norm;
+    while (true) {
+        if (cli_paths_alias(cur, dir_norm)) {
+            return true;
+        }
+        const std::filesystem::path parent = cur.parent_path();
+        if (parent == cur || parent.empty()) {
+            break;
+        }
+        cur = parent;
+    }
+    return false;
+}
+
+void validate_cli_io_paths(const std::vector<std::pair<const char*, std::string>>& inputs,
+                           const std::vector<std::pair<const char*, std::string>>& outputs,
+                           const std::vector<std::pair<const char*, std::string>>& vault_dirs) {
+    std::vector<std::pair<const char*, std::filesystem::path>> in_norm, out_norm, dir_norm;
+    in_norm.reserve(inputs.size());
+    out_norm.reserve(outputs.size());
+    dir_norm.reserve(vault_dirs.size());
+    for (const auto& [flag, p] : inputs) in_norm.emplace_back(flag, normalize_cli_path(p));
+    for (const auto& [flag, p] : outputs) out_norm.emplace_back(flag, normalize_cli_path(p));
+    for (const auto& [flag, p] : vault_dirs) dir_norm.emplace_back(flag, normalize_cli_path(p));
+
+    for (size_t i = 0; i < out_norm.size(); ++i) {
+        std::error_code ec;
+        if (std::filesystem::is_directory(out_norm[i].second, ec) && !ec) {
+            throw std::invalid_argument(std::string("Output path ") + out_norm[i].first +
+                                        " points to an existing directory");
+        }
+        for (size_t j = i + 1; j < out_norm.size(); ++j) {
+            if (cli_paths_alias(out_norm[i].second, out_norm[j].second)) {
+                throw std::invalid_argument(std::string("Output paths ") + out_norm[i].first +
+                                            " and " + out_norm[j].first + " must be distinct");
+            }
+        }
+    }
+    for (const auto& [oflag, op] : out_norm) {
+        for (const auto& [iflag, ip] : in_norm) {
+            if (cli_paths_alias(op, ip)) {
+                throw std::invalid_argument(std::string("Output path ") + oflag +
+                                            " must not alias input file " + iflag);
+            }
+        }
+        for (const auto& [dflag, dp] : dir_norm) {
+            if (cli_path_in_or_equal_dir(op, dp)) {
+                throw std::invalid_argument(std::string("Output path ") + oflag +
+                                            " must not reside inside vault directory " + dflag);
+            }
+        }
+    }
+    for (size_t i = 0; i < dir_norm.size(); ++i) {
+        for (size_t j = i + 1; j < dir_norm.size(); ++j) {
+            if (cli_paths_alias(dir_norm[i].second, dir_norm[j].second) ||
+                cli_path_in_or_equal_dir(dir_norm[i].second, dir_norm[j].second) ||
+                cli_path_in_or_equal_dir(dir_norm[j].second, dir_norm[i].second)) {
+                throw std::invalid_argument(std::string("Vault directories ") + dir_norm[i].first +
+                                            " and " + dir_norm[j].first + " must be disjoint");
+            }
+        }
+    }
 }
 
 }  // namespace
@@ -137,6 +256,11 @@ int main(int argc, char** argv) {
             print_usage(argv[0]);
             return 2;
         }
+
+        validate_cli_io_paths(
+            {{"--model", model_path}, {"--master-cm", master_cm_path}},
+            {{"--out-replica-cm", out_replica_cm_path}, {"--out-proof", out_proof_path}},
+            {{"--master-vault", master_vault_dir}, {"--replica-vault", replica_vault_dir}});
 
         const auto master_cm = archzkp::PublicStaticCommitment::load_from_file(master_cm_path);
         const auto model = archzkp::StaticModelBundle::load_from_file(model_path);

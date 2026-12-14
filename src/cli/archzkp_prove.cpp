@@ -3,13 +3,20 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
+
+#if defined(_WIN32)
+#include <cwctype>
+#endif
 
 namespace {
 
@@ -71,6 +78,138 @@ std::string format_id_list(const std::vector<uint32_t>& ids) {
         oss << ids[i];
     }
     return oss.str();
+}
+
+std::filesystem::path normalize_cli_path(const std::string& raw) {
+    std::error_code ec;
+    const std::filesystem::path p(raw);
+    std::filesystem::path norm = std::filesystem::weakly_canonical(p, ec);
+    if (ec) {
+        ec.clear();
+        norm = std::filesystem::absolute(p, ec).lexically_normal();
+        if (ec) {
+            norm = p.lexically_normal();
+        }
+    }
+    if (!norm.has_filename() && norm != norm.root_path()) {
+        norm = norm.parent_path();
+    }
+    return norm;
+}
+
+bool cli_paths_equal_lex(const std::filesystem::path& a, const std::filesystem::path& b) {
+    if (a == b) return true;
+#if defined(_WIN32)
+    const std::wstring wa = a.wstring();
+    const std::wstring wb = b.wstring();
+    if (wa.size() != wb.size()) return false;
+    for (size_t i = 0; i < wa.size(); ++i) {
+        if (std::towlower(static_cast<wint_t>(wa[i])) != std::towlower(static_cast<wint_t>(wb[i]))) {
+            return false;
+        }
+    }
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool cli_paths_alias(const std::filesystem::path& a_norm, const std::filesystem::path& b_norm) {
+    if (cli_paths_equal_lex(a_norm, b_norm)) {
+        return true;
+    }
+    std::error_code ec1, ec2, ec3;
+    if (std::filesystem::exists(a_norm, ec1) && !ec1 && std::filesystem::exists(b_norm, ec2) && !ec2) {
+        if (std::filesystem::equivalent(a_norm, b_norm, ec3) && !ec3) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool cli_path_in_or_equal_dir(const std::filesystem::path& file_norm, const std::filesystem::path& dir_norm) {
+    std::filesystem::path cur = file_norm;
+    while (true) {
+        if (cli_paths_alias(cur, dir_norm)) {
+            return true;
+        }
+        const std::filesystem::path parent = cur.parent_path();
+        if (parent == cur || parent.empty()) {
+            break;
+        }
+        cur = parent;
+    }
+    return false;
+}
+
+void validate_cli_io_paths(const std::vector<std::pair<const char*, std::string>>& inputs,
+                           const std::vector<std::pair<const char*, std::string>>& outputs,
+                           const std::vector<std::pair<const char*, std::string>>& vault_dirs) {
+    std::vector<std::pair<const char*, std::filesystem::path>> in_norm, out_norm, dir_norm;
+    in_norm.reserve(inputs.size());
+    out_norm.reserve(outputs.size());
+    dir_norm.reserve(vault_dirs.size());
+    for (const auto& [flag, p] : inputs) in_norm.emplace_back(flag, normalize_cli_path(p));
+    for (const auto& [flag, p] : outputs) out_norm.emplace_back(flag, normalize_cli_path(p));
+    for (const auto& [flag, p] : vault_dirs) dir_norm.emplace_back(flag, normalize_cli_path(p));
+
+    for (size_t i = 0; i < out_norm.size(); ++i) {
+        std::error_code ec;
+        if (std::filesystem::is_directory(out_norm[i].second, ec) && !ec) {
+            throw std::invalid_argument(std::string("Output path ") + out_norm[i].first +
+                                        " points to an existing directory");
+        }
+        for (size_t j = i + 1; j < out_norm.size(); ++j) {
+            if (cli_paths_alias(out_norm[i].second, out_norm[j].second)) {
+                throw std::invalid_argument(std::string("Output paths ") + out_norm[i].first +
+                                            " and " + out_norm[j].first + " must be distinct");
+            }
+        }
+    }
+    for (const auto& [oflag, op] : out_norm) {
+        for (const auto& [iflag, ip] : in_norm) {
+            if (cli_paths_alias(op, ip)) {
+                throw std::invalid_argument(std::string("Output path ") + oflag +
+                                            " must not alias input file " + iflag);
+            }
+        }
+        for (const auto& [dflag, dp] : dir_norm) {
+            if (cli_path_in_or_equal_dir(op, dp)) {
+                throw std::invalid_argument(std::string("Output path ") + oflag +
+                                            " must not reside inside vault directory " + dflag);
+            }
+        }
+    }
+}
+
+uint64_t query_free_vram_bytes_cli() noexcept {
+#if defined(ARCHZKP_CUDA_ENABLED)
+    return static_cast<uint64_t>(archzkp::cuda::cuda_query_free_vram_bytes());
+#else
+    return 0ULL;
+#endif
+}
+
+bool cuda_vm_fits_free_vram_cli(const archzkp::StaticModelBundle& model, uint32_t max_seq_len) noexcept {
+    constexpr uint64_t kScratchBytes = 512ULL * 1024ULL * 1024ULL;
+    const uint64_t eff_len = std::max<uint64_t>(2ULL, std::min<uint64_t>(max_seq_len, model.tier.T_max));
+    const uint64_t w_bytes = static_cast<uint64_t>(model.W_packed.size());
+    const uint64_t s_rows = static_cast<uint64_t>(model.tier.S_cap) + 1ULL;
+    const uint64_t row_bytes = eff_len * static_cast<uint64_t>(model.tier.D) * 4ULL;
+    if (row_bytes > 0ULL && s_rows > (std::numeric_limits<uint64_t>::max() / row_bytes)) {
+        return false;
+    }
+    const uint64_t x_bytes = s_rows * row_bytes;
+    if (w_bytes > std::numeric_limits<uint64_t>::max() - x_bytes) {
+        return false;
+    }
+    const uint64_t base_bytes = w_bytes + x_bytes;
+    if (base_bytes > std::numeric_limits<uint64_t>::max() - kScratchBytes) {
+        return false;
+    }
+    const uint64_t req_vram = base_bytes + kScratchBytes;
+    const uint64_t free_vram = query_free_vram_bytes_cli();
+    return free_vram >= req_vram;
 }
 
 }  // namespace
@@ -170,6 +309,17 @@ int main(int argc, char** argv) {
             return 2;
         }
 
+        {
+            std::vector<std::pair<const char*, std::string>> outputs = {{"--out-proof", out_proof_path}};
+            if (!out_resp_path.empty()) {
+                outputs.emplace_back("--out-response", out_resp_path);
+            }
+            validate_cli_io_paths(
+                {{"--model", model_path}, {"--tokenizer", tok_path}, {"--replica-cm", replica_cm_path}},
+                outputs,
+                {{"--replica-vault", replica_vault_dir}});
+        }
+
         const auto tok = archzkp::TokenizerSpec::load_from_file(tok_path);
         const auto model = archzkp::StaticModelBundle::load_from_file(model_path);
         const auto replica_cm = archzkp::PublicStaticCommitment::load_from_file(replica_cm_path);
@@ -202,16 +352,17 @@ int main(int argc, char** argv) {
             !archzkp::constant_time_digest_eq(tok.tokenizer_digest, model.tokenizer_digest)) {
             throw std::invalid_argument("archzkp_prove: tokenizer_digest mismatch across tok/model/replica_cm");
         }
+        archzkp::ModelVaultHeader vhdr;
         {
             const archzkp::ModelVault vault(replica_vault_dir);
-            const auto vhdr = vault.load();
+            vhdr = vault.load();
             if (vhdr.max_queries == 0ULL || vhdr.max_queries == UINT64_MAX ||
                 !archzkp::constant_time_digest_eq(vhdr.root, replica_cm.static_master_root) ||
                 vhdr.tier_id != model.tier.tier_id || vhdr.regime != regime.regime ||
                 vhdr.pow_bits != regime.pow_bits || replica_cm.max_openings != vhdr.max_queries + 1ULL) {
                 throw std::runtime_error("archzkp_prove: replica vault header mismatch");
             }
-            if (vault.used_queries() >= vhdr.max_queries) {
+            if (vhdr.used_queries >= vhdr.max_queries) {
                 throw archzkp::QuotaExhaustedError("archzkp_prove: replica query quota exhausted");
             }
         }
@@ -230,16 +381,29 @@ int main(int argc, char** argv) {
             if (!has_max_new) {
                 max_new_tokens = static_cast<uint32_t>(response.size());
             }
-        } else {
+            tok.validate_online_io(prompt, response, max_new_tokens, model.tier);
+        }
+
+        // Validate model bundle & authenticate Tree 0 against replica_cm BEFORE any VM execution!
+        model.validate(tok);
+        const auto static_tree = archzkp::commit_static_master_tree(
+            model, vhdr.prf_seed, replica_cm.max_openings, regime, prefer_cuda);
+        if (!archzkp::constant_time_digest_eq(static_tree.root(), replica_cm.static_master_root)) {
+            throw std::runtime_error(
+                "archzkp_prove: reconstructed static tree root does not match replica_cm.static_master_root "
+                "(check model file and --fast-test / q_pcs regime parameters)");
+        }
+
+        if (response_csv.empty()) {
             if (max_new_tokens < 1U) {
                 throw std::invalid_argument("archzkp_prove: --max-new-tokens must be >= 1");
             }
             const uint64_t avail = static_cast<uint64_t>(model.tier.T_max) - static_cast<uint64_t>(prompt.size());
             const uint32_t eff_max_new = static_cast<uint32_t>(std::min<uint64_t>(max_new_tokens, avail));
-            if (prefer_cuda && archzkp::cuda_vm_available()) {
-                const uint64_t need_len = static_cast<uint64_t>(prompt.size()) + static_cast<uint64_t>(eff_max_new);
-                const uint32_t max_len = static_cast<uint32_t>(
-                    std::min<uint64_t>(archzkp::next_pow2_u64(need_len), static_cast<uint64_t>(model.tier.T_max)));
+            const uint64_t need_len = static_cast<uint64_t>(prompt.size()) + static_cast<uint64_t>(eff_max_new);
+            const uint32_t max_len = static_cast<uint32_t>(
+                std::min<uint64_t>(archzkp::next_pow2_u64(need_len), static_cast<uint64_t>(model.tier.T_max)));
+            if (prefer_cuda && archzkp::cuda_vm_available() && cuda_vm_fits_free_vram_cli(model, max_len)) {
                 archzkp::CudaVmEngine eng(model, tok, max_len);
                 const auto gen = eng.generate_greedy(prompt, eff_max_new);
                 response = gen.response_tokens;
@@ -255,7 +419,7 @@ int main(int argc, char** argv) {
 
         const auto res = archzkp::prove_inference(
             model, tok, replica_cm, replica_vault_dir, prompt, response, max_new_tokens,
-            client_nonce, regime, online_seed, session_seed, prefer_cuda);
+            client_nonce, regime, online_seed, session_seed, prefer_cuda, &static_tree);
 
         res.proof.save_to_file(out_proof_path);
         if (!out_resp_path.empty()) {

@@ -176,12 +176,11 @@ inline bool ct_digest_eq_local(const Digest256& a, const Digest256& b) noexcept 
 }
 
 inline Seed256 derive_online_tree_seed(const Seed256& base, std::string_view tag) {
-    Blake2bState st;
-    st.init(32);
-    st.update(base);
-    st.update_u64_le(tag.size());
-    st.update(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(tag.data()), tag.size()));
-    return st.finalize_256();
+    std::string msg("AZKP_ONLINE_TREE_KDF_V1:");
+    msg.append(tag);
+    return blake2b_256_keyed(
+        base,
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(msg.data()), msg.size()));
 }
 
 // 64-bit-safe power-of-2 chunk shape (avoids 32-bit shift/cast overflow for len in [2^31 .. 2^46])

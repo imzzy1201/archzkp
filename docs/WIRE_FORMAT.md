@@ -2,6 +2,8 @@
 
 All binary structures in `archzkp` use **canonical little-endian encoding** with **100% deterministic, public-parameter-determined byte lengths** determined solely by the public tuple `(tier_id, B_V, T, K_pad, max_openings, regime, pow_bits)` (where `max_openings` is `master_max_openings` for $C_{M,0}$ / $\pi_{\text{setup}}$, `(master_max_openings, replica_max_openings)` for $\pi_{\text{link}}$, and `replica_max_openings` for $\pi_{\text{infer}}$). No variable-length deduplicated Merkle paths, sparse witness encodings, or occupancy-dependent payloads appear anywhere on the wire. Every file loader validates exact symbolic byte counts (`BinaryReader::load_file_exact`) or strict size ceilings (`load_file_bounded`) **before** allocating buffers, rejects trailing/truncated bytes, and rejects any non-canonical field limb `raw >= P` (`P = 0xFFFFFFFF00000001`).
 
+**Tokenizer Scope Boundary**: The arithmetic proof circuit authenticates integer token-ID sequences (`prompt_ids`, `response_ids`) against the committed `TokenizerSpec` (`V_tok`, `D`, `B_tok`, `B_V`, `V_pad`, `valid_vocab`, `is_eos`, and `tokenizer_digest`), while UTF-8 text string $\leftrightarrow$ token-ID encoding/decoding (`tokenizer.json`) is verified and executed deterministically by the client outside the proof circuit.
+
 ---
 
 ## 1. Primitive Types & Canonical Validation
@@ -98,7 +100,9 @@ RowMergeSumCheckProof:
     round_evals[0 .. log2_m_rows - 1] : each 48B   (h(0) || h(2); h(1) = cur - h(0) omitted!)
 ```
 
-### 4.2 `CodeSwitchRoundProof`
+### 4.2 `CodeSwitchRoundProof` & Variable Recursive Schedule
+The recursive `16x Fold + Code-Switch` schedule is determined purely from public `(K_msg, q_pcs)`: starting at `k_0 = K_msg`, each round sets `k_{r+1} = k_r / 16` while `k_r > 4096` (`code_switch_base_limit`) and `k_r / 16 >= q_pcs + 2`. This produces **3 rounds** for standard geometries ($K_{\text{msg}} \in [2^{21}, 2^{24}]$) and **up to 5 rounds** at the maximum supported width $K_{\text{msg}} = 2^{29}$ ($n_{\text{code}} = 2^{32}$), bounding worst-case RS domain counts (`1 + R_t` + `1_{n_zk}`) at `Setup: 6 + 5 = 11`, `Link: 6 + 6 + 3 = 15`, and `Online: 6 + 6 + 5 + 3 = 20` (**`46` joint domains total**).
+
 For recursive round `r` with `F = fold_factor` (`16`), `logF = log2(F)` (`4`), `n_next = n_cur / F`, `D_next = log2(n_next)`:
 ```text
 CodeSwitchRoundProof:

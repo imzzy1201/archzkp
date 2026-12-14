@@ -1,7 +1,9 @@
 #include "archzkp/protocol/protocol.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -107,6 +109,36 @@ Seed256 derive_hedged_online_seed(const Seed256& caller_seed,
     w.write_bytes(client_nonce);
     w.write_bytes(tr_state);
     return blake2b_256_keyed(caller_seed, w.data());
+}
+
+uint64_t query_free_vram_bytes_safe() noexcept {
+#if defined(ARCHZKP_CUDA_ENABLED)
+    return static_cast<uint64_t>(cuda::cuda_query_free_vram_bytes());
+#else
+    return 0ULL;
+#endif
+}
+
+bool cuda_vm_fits_free_vram(const StaticModelBundle& model, uint32_t max_seq_len) noexcept {
+    constexpr uint64_t kScratchBytes = 512ULL * 1024ULL * 1024ULL;
+    const uint64_t eff_len = std::max<uint64_t>(2ULL, std::min<uint64_t>(max_seq_len, model.tier.T_max));
+    const uint64_t w_bytes = static_cast<uint64_t>(model.W_packed.size());
+    const uint64_t s_rows = static_cast<uint64_t>(model.tier.S_cap) + 1ULL;
+    const uint64_t row_bytes = eff_len * static_cast<uint64_t>(model.tier.D) * 4ULL;
+    if (row_bytes > 0ULL && s_rows > (std::numeric_limits<uint64_t>::max() / row_bytes)) {
+        return false;
+    }
+    const uint64_t x_bytes = s_rows * row_bytes;
+    if (w_bytes > std::numeric_limits<uint64_t>::max() - x_bytes) {
+        return false;
+    }
+    const uint64_t base_bytes = w_bytes + x_bytes;
+    if (base_bytes > std::numeric_limits<uint64_t>::max() - kScratchBytes) {
+        return false;
+    }
+    const uint64_t req_vram = base_bytes + kScratchBytes;
+    const uint64_t free_vram = query_free_vram_bytes_safe();
+    return free_vram >= req_vram;
 }
 
 }  // namespace
@@ -374,7 +406,7 @@ ProveInferenceResult prove_inference(const StaticModelBundle& model,
     double vm_ms = 0.0;
     if (bus_ptr == nullptr) {
         const auto t0 = std::chrono::steady_clock::now();
-        if (prefer_cuda && cuda_vm_available()) {
+        if (prefer_cuda && cuda_vm_available() && cuda_vm_fits_free_vram(model, sdims.T)) {
             CudaVmEngine engine(model, tok, sdims.T);
             const auto kmode = (model.tier.D == 128U)
                                    ? CudaLinearKernelMode::PTX_IMMA_3X3

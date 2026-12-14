@@ -1624,8 +1624,145 @@ void test_round1_iop_audit_regressions() {
         }));
     }
 
-    std::cout << "  [OK] Round-1 IOP audit regressions passed (SatRoundShift12 non-virtual, multi-axis shape/kept_axes, "
-                 "POINTWISE start_form=null, GKR k<=56, LogUp row-count<=2^57, Fp u16 mults & uninitialized PublicCol)\n"
+    // 7. Round-2 Audit Regressions:
+    //    (a) prove_sum_bridge & verify_sum_bridge reject is_virtual == true on lhs/rhs_priv_cols
+    //    (b) prove_auth_fold & verify_auth_fold reject src_ref.full_shape != full_shape and folded_ref.full_shape != kept_shape
+    //    (c) validate_zerocheck_inputs rejects priv_cols.size() > 1024U
+    {
+        const std::vector<TableRegistration> regs_r2 = {
+            TableRegistration::make("src_4x4", {4U, 4U}),
+            TableRegistration::make("fld_4", {4U}),
+        };
+        const auto lay_r2 = JointMatrixLayout::build(0, false, regs_r2, 64, 64, reg, true, 512);
+        std::vector<Fp> src_dat(16, Fp::one());
+        std::vector<Fp> fld_dat(4, Fp::one());
+        const std::array<std::span<const Fp>, 2> sp_r2 = {src_dat, fld_dat};
+        const auto tree_r2 = JointMasterTree::commit_fp(lay_r2, make_seed(220), sp_r2, false);
+
+        const PcsColRef good_src{"src_4x4", 0, 0, {4U, 4U}, {}, false, false, false};
+        const PcsColRef good_fld{"fld_4", 0, 1, {4U}, {}, false, false, false};
+        const std::array<uint32_t, 2> shp_4x4 = {4U, 4U};
+        const std::array<uint32_t, 1> fax_1 = {1U};
+        const std::array<ExtField, 2> alf_2 = {ExtField::one(), ExtField::zero()};
+
+        // (a) SumBridge virtual column guard (both lhs and rhs, prover and verifier)
+        {
+            PointwisePolyCallback id_cb;
+            id_cb.degree = 1U;
+            id_cb.priv_degree = 1U;
+            id_cb.eval_fp = [](const Fp* p, const Fp*) -> Fp { return p[0]; };
+            id_cb.eval_ext = [](const ExtField* p, const ExtField*) -> ExtField { return p[0]; };
+
+            const PcsColRef virt_4{"v_4", 0, 1, {4U}, {}, false, true, true};
+            const std::array<uint32_t, 1> shp_4 = {4U};
+            const std::array<PcsColRef, 1> good_col = {good_fld};
+            const std::array<PcsColRef, 1> bad_virt = {virt_4};
+
+            // Build an honest SumBridgeProof so verifier tests specifically hit the is_virtual guard
+            SumBridgeProof honest_sb;
+            {
+                Transcript tp("R2_SB_OK");
+                ProverPcsSession pp(reg, make_seed(221), false);
+                pp.register_tree(&tree_r2, &tp);
+                honest_sb = prove_sum_bridge("sb_ok", ExtField(Fp::from_raw_unchecked(4ULL)),
+                                             shp_4, good_col, {}, id_cb,
+                                             shp_4, good_col, {}, id_cb, pp, tp);
+            }
+
+            auto check_sb_rejected = [&](std::span<const PcsColRef> lhs_c, std::span<const PcsColRef> rhs_c) {
+                ARCHZKP_CHECK(expect_throws([&]() {
+                    Transcript tp("R2_SB_BAD_P");
+                    ProverPcsSession pp(reg, make_seed(222), false);
+                    pp.register_tree(&tree_r2, &tp);
+                    (void)prove_sum_bridge("sb_bad", ExtField(Fp::from_raw_unchecked(4ULL)),
+                                           shp_4, lhs_c, {}, id_cb, shp_4, rhs_c, {}, id_cb, pp, tp);
+                }));
+                ARCHZKP_CHECK(expect_throws([&]() {
+                    Transcript tv("R2_SB_BAD_V");
+                    VerifierPcsSession pv(reg);
+                    pv.register_tree(tree_r2.commitment(), &tv);
+                    verify_sum_bridge("sb_bad", shp_4, lhs_c, {}, id_cb, shp_4, rhs_c, {}, id_cb, honest_sb, pv, tv);
+                }));
+            };
+            check_sb_rejected(bad_virt, good_col);
+            check_sb_rejected(good_col, bad_virt);
+        }
+
+        // (b) AuthFold full_shape / kept_shape & broadcast-scalar guards (prover & verifier)
+        {
+            auto check_af_rejected = [&](const PcsColRef& sref, const PcsColRef& fref) {
+                ARCHZKP_CHECK(expect_throws([&]() {
+                    Transcript tp("R2_AF_BAD_P");
+                    ProverPcsSession pp(reg, make_seed(223), false);
+                    pp.register_tree(&tree_r2, &tp);
+                    prove_auth_fold("af_bad", sref, fref, shp_4x4, fax_1, alf_2, pp, tp);
+                }));
+                ARCHZKP_CHECK(expect_throws([&]() {
+                    Transcript tv("R2_AF_BAD_V");
+                    VerifierPcsSession pv(reg);
+                    pv.register_tree(tree_r2.commitment(), &tv);
+                    verify_auth_fold("af_bad", sref, fref, shp_4x4, fax_1, alf_2, pv, tv);
+                }));
+            };
+
+            // src_ref.full_shape = {16} != {4, 4}
+            {
+                auto bad_s = good_src;
+                bad_s.full_shape = {16U};
+                check_af_rejected(bad_s, good_fld);
+            }
+            // folded_ref.full_shape = {2, 2} != kept_shape {4}
+            {
+                auto bad_f = good_fld;
+                bad_f.full_shape = {2U, 2U};
+                check_af_rejected(good_src, bad_f);
+            }
+            // folded_ref.full_shape = {8} != kept_shape {4}
+            {
+                auto bad_f = good_fld;
+                bad_f.full_shape = {8U};
+                check_af_rejected(good_src, bad_f);
+            }
+            // is_single_elem = true rejected
+            {
+                auto bad_s = good_src;
+                bad_s.is_single_elem = true;
+                check_af_rejected(bad_s, good_fld);
+            }
+            {
+                auto bad_f = good_fld;
+                bad_f.is_single_elem = true;
+                check_af_rejected(good_src, bad_f);
+            }
+        }
+
+        // (c) ZeroCheck priv_cols.size() <= 1024U cap (matching ZeroCheckProof::deserialize)
+        {
+            std::vector<PcsColRef> too_many_cols(1025U, good_fld);
+            PointwisePolyCallback cb_zero;
+            cb_zero.degree = 1U;
+            cb_zero.priv_degree = 1U;
+            cb_zero.eval_ext = [](const ExtField*, const ExtField*) -> ExtField { return ExtField::zero(); };
+            const std::array<uint32_t, 1> shp_4 = {4U};
+            ARCHZKP_CHECK(expect_throws([&]() {
+                Transcript tp("R2_ZC_CAP_P");
+                ProverPcsSession pp(reg, make_seed(224), false);
+                pp.register_tree(&tree_r2, &tp);
+                (void)prove_gruen_zerocheck("zc_cap", ZeroCheckMode::POINTWISE, shp_4, too_many_cols, {}, cb_zero, pp, tp);
+            }));
+            ARCHZKP_CHECK(expect_throws([&]() {
+                Transcript tv("R2_ZC_CAP_V");
+                VerifierPcsSession pv(reg);
+                pv.register_tree(tree_r2.commitment(), &tv);
+                ZeroCheckProof dummy_zp;
+                (void)verify_gruen_zerocheck("zc_cap", ZeroCheckMode::POINTWISE, shp_4, too_many_cols, {}, cb_zero, dummy_zp, pv, tv);
+            }));
+        }
+    }
+
+    std::cout << "  [OK] Round-1 & Round-2 IOP audit regressions passed (SatRoundShift12 non-virtual, multi-axis shape/kept_axes, "
+                 "POINTWISE start_form=null, GKR k<=56, LogUp row-count<=2^57, Fp u16 mults, uninitialized PublicCol, "
+                 "SumBridge non-virtual, AuthFold shape checks & ZeroCheck 1024-col cap)\n"
               << std::flush;
 }
 

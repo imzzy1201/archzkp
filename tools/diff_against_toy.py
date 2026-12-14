@@ -87,6 +87,8 @@ def _read_witness_dump(path: Path) -> Dict[str, np.ndarray]:
         out["S_qk"] = take_vec("<i8")
         out["E_attn"] = take_vec("<u4").astype(np.int64)
         out["O_attn"] = take_vec("<i4").astype(np.int64)
+    else:
+        raise ValueError(f"Witness dump {path} omitted auxiliary pool tables (has_aux=0)")
 
     if off != len(raw):
         raise ValueError(f"Witness dump {path} had trailing bytes ({off} != {len(raw)})")
@@ -125,7 +127,7 @@ def _run_serve_and_compare(
     backend: str,
     label: str,
     tmpdir: Path,
-) -> None:
+) -> List[str]:
     dump_path = tmpdir / f"{label}_{backend}.witness"
     cmd = [
         str(serve_bin),
@@ -154,32 +156,46 @@ def _run_serve_and_compare(
         raise AssertionError(f"[{label}/{backend}] response_ids mismatch: prod={resp_ids} vs toy={list(toy_resp)}")
 
     w = _read_witness_dump(dump_path)
-    checks = [
-        ("X", toy_witness.X, w["X"]),
-        ("Z_logit", toy_witness.Z_logit, w["Z_logit"]),
-        ("delta_greedy", toy_witness.delta_greedy, w["delta_greedy"]),
-        ("Y_emb", toy_witness.Y_emb.ravel(), w["Y_emb"]),
-        ("Acc_lin", toy_witness.Acc_lin.ravel(), w["Acc_lin"]),
-        ("Y_lin", toy_witness.Y_lin.ravel(), w["Y_lin"]),
-        ("Sigma_grp", toy_witness.Sigma_grp.ravel(), w["Sigma_grp"]),
-        ("r_inv", toy_witness.r_inv.ravel(), w["r_inv"]),
-        ("Y_norm", toy_witness.Y_norm.ravel(), w["Y_norm"]),
-        ("Y_rope", toy_witness.Y_rope.ravel(), w["Y_rope"]),
-        ("S_silu", toy_witness.S_silu.ravel(), w["S_silu"]),
-        ("Y_swiglu", toy_witness.Y_swiglu.ravel(), w["Y_swiglu"]),
-        ("S_qk", toy_witness.S_qk.ravel(), w["S_qk"]),
-        ("E_attn", toy_witness.E_attn.ravel(), w["E_attn"]),
-        ("O_attn", toy_witness.O_attn.ravel(), w["O_attn"]),
-    ]
-    for cname, t_arr, p_arr in checks:
-        if not np.array_equal(t_arr, p_arr):
-            diff = np.flatnonzero(t_arr.ravel() != p_arr.ravel())
+    if int(w["T"][0]) != int(toy_witness.T):
+        raise AssertionError(f"[{label}/{backend}] Witness T mismatch: prod={int(w['T'][0])} vs toy={int(toy_witness.T)}")
+
+    compared_fields: List[str] = []
+    for cname, p_arr in w.items():
+        if cname == "T":
+            continue
+        if not hasattr(toy_witness, cname):
+            raise AssertionError(f"[{label}/{backend}] Native witness dump contains unknown field {cname!r}")
+        t_raw = np.asarray(getattr(toy_witness, cname), dtype=np.int64)
+        if cname in ("X", "Z_logit", "delta_greedy"):
+            if t_raw.shape != p_arr.shape:
+                raise AssertionError(
+                    f"[{label}/{backend}] Witness {cname!r} shape mismatch: prod={p_arr.shape} vs toy={t_raw.shape}"
+                )
+            t_cmp, p_cmp = t_raw, p_arr
+        else:
+            t_cmp, p_cmp = t_raw.ravel(), p_arr.ravel()
+            if t_cmp.shape != p_cmp.shape:
+                raise AssertionError(
+                    f"[{label}/{backend}] Witness {cname!r} flat size mismatch: prod={p_cmp.shape} vs toy={t_cmp.shape}"
+                )
+        if not np.array_equal(t_cmp, p_cmp):
+            diff = np.flatnonzero(t_cmp.ravel() != p_cmp.ravel())
             first = int(diff[0])
             raise AssertionError(
                 f"[{label}/{backend}] Witness {cname!r} mismatch at idx {first}: "
-                f"prod={p_arr.ravel()[first]} vs toy={t_arr.ravel()[first]}"
+                f"prod={p_cmp.ravel()[first]} vs toy={t_cmp.ravel()[first]}"
             )
-    print(f"  [BIT-EXACT PASS] {label:<18s} backend={backend:<4s} resp={resp_ids} ({stats_line})", flush=True)
+        compared_fields.append(cname)
+
+    if len(compared_fields) < 15:
+        raise AssertionError(f"[{label}/{backend}] Expected >= 15 compared witness fields, got {compared_fields}")
+
+    print(
+        f"  [BIT-EXACT PASS] {label:<18s} backend={backend:<4s} "
+        f"fields={len(compared_fields)} ({','.join(compared_fields)}) resp={resp_ids} ({stats_line})",
+        flush=True,
+    )
+    return compared_fields
 
 
 def _run_compiler_negative_tests(tmpdir: Path, serve_bin: Optional[Path], valid_model: Optional[Path], valid_tok: Optional[Path]) -> None:
@@ -300,17 +316,151 @@ def _run_compiler_negative_tests(tmpdir: Path, serve_bin: Optional[Path], valid_
         except TypeError:
             pass
 
-    print("[PASS] M-4 / L-2 / L-3 / OS-CSPRNG compiler & CLI negative security checks", flush=True)
+    # Round-2 strict tensor rank & axis-length validation regressions
+    # 1) Transposed (in, out) q_proj weight on TINY qwen2 (expected (32, 16), pass (16, 32)) -> ValueError
+    q2_src = prod_compiler.open_synthetic_source("qwen2", "TINY", vocab_size=48, eos_token_ids=(1,), seed=1234)
+    q2_l0 = q2_src.get_layer(0)
+    assert q2_l0.w_q.shape == (32, 16)
+    bad_qproj_layer = prod_compiler.DenseLayerWeights(
+        in_norm_gamma=q2_l0.in_norm_gamma,
+        w_q=q2_l0.w_q.T.copy(),  # transposed (16, 32) instead of (32, 16)!
+        w_k=q2_l0.w_k,
+        w_v=q2_l0.w_v,
+        w_o=q2_l0.w_o,
+        b_q=q2_l0.b_q,
+        b_k=q2_l0.b_k,
+        b_v=q2_l0.b_v,
+        post_norm_gamma=q2_l0.post_norm_gamma,
+        w_gate=q2_l0.w_gate,
+        w_up=q2_l0.w_up,
+        w_down=q2_l0.w_down,
+    )
+    bad_qproj_src = prod_compiler.StreamingModelSource(
+        **{**q2_src.__dict__, "get_layer": lambda _idx: bad_qproj_layer}
+    )
+    try:
+        prod_compiler.compile_streaming_model(bad_qproj_src, "TINY", shuffle_seed=0)
+        raise AssertionError("Expected ValueError for transposed (16, 32) q_proj weight")
+    except ValueError:
+        pass
+
+    # 2) 1-element (1,) RMSNorm gamma (must not broadcast across d_model) -> ValueError
+    bad_gamma_layer = prod_compiler.DenseLayerWeights(
+        in_norm_gamma=np.ones((1,), dtype=np.float64),
+        w_q=q2_l0.w_q,
+        w_k=q2_l0.w_k,
+        w_v=q2_l0.w_v,
+        w_o=q2_l0.w_o,
+        b_q=q2_l0.b_q,
+        b_k=q2_l0.b_k,
+        b_v=q2_l0.b_v,
+        post_norm_gamma=q2_l0.post_norm_gamma,
+        w_gate=q2_l0.w_gate,
+        w_up=q2_l0.w_up,
+        w_down=q2_l0.w_down,
+    )
+    bad_gamma_src = prod_compiler.StreamingModelSource(
+        **{**q2_src.__dict__, "get_layer": lambda _idx: bad_gamma_layer}
+    )
+    try:
+        prod_compiler.compile_streaming_model(bad_gamma_src, "TINY", shuffle_seed=0)
+        raise AssertionError("Expected ValueError for (1,) broadcast RMSNorm gamma")
+    except ValueError:
+        pass
+
+    # 3) 1-element (1,) QK-Norm gamma on TINY qwen3 -> ValueError
+    q3_src = prod_compiler.open_synthetic_source("qwen3", "TINY", vocab_size=48, eos_token_ids=(1,), seed=1234)
+    q3_l0 = q3_src.get_layer(0)
+    bad_qknorm_layer = prod_compiler.DenseLayerWeights(
+        in_norm_gamma=q3_l0.in_norm_gamma,
+        w_q=q3_l0.w_q,
+        w_k=q3_l0.w_k,
+        w_v=q3_l0.w_v,
+        w_o=q3_l0.w_o,
+        q_norm_gamma=np.ones((1,), dtype=np.float64),
+        k_norm_gamma=q3_l0.k_norm_gamma,
+        post_norm_gamma=q3_l0.post_norm_gamma,
+        w_gate=q3_l0.w_gate,
+        w_up=q3_l0.w_up,
+        w_down=q3_l0.w_down,
+    )
+    bad_qknorm_src = prod_compiler.StreamingModelSource(
+        **{**q3_src.__dict__, "get_layer": lambda idx: bad_qknorm_layer if idx == 0 else q3_src.get_layer(idx)}
+    )
+    try:
+        prod_compiler.compile_streaming_model(bad_qknorm_src, "TINY", shuffle_seed=0)
+        raise AssertionError("Expected ValueError for (1,) broadcast QK-Norm gamma")
+    except ValueError:
+        pass
+
+    # 4) Oversized columns in linear gate_proj weight (48, 20) instead of (48, 16) -> ValueError
+    bad_cols_layer = prod_compiler.DenseLayerWeights(
+        in_norm_gamma=q2_l0.in_norm_gamma,
+        w_q=q2_l0.w_q,
+        w_k=q2_l0.w_k,
+        w_v=q2_l0.w_v,
+        w_o=q2_l0.w_o,
+        b_q=q2_l0.b_q,
+        b_k=q2_l0.b_k,
+        b_v=q2_l0.b_v,
+        post_norm_gamma=q2_l0.post_norm_gamma,
+        w_gate=np.zeros((q2_src.d_ff, q2_src.d_model + 4), dtype=np.float64),
+        w_up=q2_l0.w_up,
+        w_down=q2_l0.w_down,
+    )
+    bad_cols_src = prod_compiler.StreamingModelSource(
+        **{**q2_src.__dict__, "get_layer": lambda _idx: bad_cols_layer}
+    )
+    try:
+        prod_compiler.compile_streaming_model(bad_cols_src, "TINY", shuffle_seed=0)
+        raise AssertionError("Expected ValueError for oversized gate_proj columns")
+    except ValueError:
+        pass
+
+    # 5) Short embed_tokens rows (< V_tok) -> ValueError
+    bad_emb_src = prod_compiler.StreamingModelSource(
+        **{**q2_src.__dict__, "get_embed_tokens": lambda: np.zeros((q2_src.vocab_size - 1, q2_src.d_model), dtype=np.float64)}
+    )
+    try:
+        prod_compiler.compile_streaming_model(bad_emb_src, "TINY", shuffle_seed=0)
+        raise AssertionError("Expected ValueError for embed_tokens rows < V_tok")
+    except ValueError:
+        pass
+
+    print("[PASS] M-4 / L-2 / L-3 / OS-CSPRNG / strict tensor-shape compiler & CLI negative security checks", flush=True)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Bit-exact differential regression against archzkp-toy")
     ap.add_argument("--toy-repo", type=str, default=None, help="Path to archived archzkp-toy repo")
     ap.add_argument("--serve-bin", type=str, default=None, help="Path to compiled archzkp_serve_q12 binary")
+    ap.add_argument(
+        "--compiler-only",
+        action="store_true",
+        help="Explicitly skip native VM comparison and verify static-table compiler parity only",
+    )
     ap.add_argument("--backends", type=str, default="cpu", help="Comma-separated backends to test (cpu,cuda,imma)")
     ap.add_argument("--stories260k-bin", type=str, default=None, help="Optional path to stories260K.bin for SMALL tier")
     ap.add_argument("--max-new-tokens", type=int, default=6, help="Tokens to generate per model")
     args = ap.parse_args(argv)
+
+    if args.compiler_only and args.serve_bin:
+        ap.error("--compiler-only cannot be combined with --serve-bin")
+    if not args.compiler_only and not args.serve_bin:
+        ap.error("--serve-bin is required unless --compiler-only is explicitly specified")
+
+    backends = [b.strip() for b in args.backends.split(",") if b.strip()]
+    if not args.compiler_only:
+        if not backends:
+            ap.error("--backends must specify at least one non-empty backend (cpu, cuda, imma)")
+        valid_backends = {"cpu", "cuda", "imma"}
+        invalid_be = [b for b in backends if b not in valid_backends]
+        if invalid_be:
+            ap.error(f"Unsupported backend(s) in --backends: {invalid_be} (expected subset of {sorted(valid_backends)})")
+
+    serve_bin = Path(args.serve_bin).resolve() if args.serve_bin else None
+    if serve_bin is not None and not serve_bin.is_file():
+        ap.error(f"--serve-bin path does not exist or is not a file: {serve_bin}")
 
     toy_root = _find_toy_repo(args.toy_repo)
     sys.path.insert(0, str(toy_root))
@@ -320,9 +470,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     from arch_zkp.compiler.tinyllamas_io import load_tinyllamas_checkpoint_spec  # type: ignore
     from arch_zkp.vm.integer_vm import IncrementalIntegerVM, run_batch_witness_vm  # type: ignore
 
-    serve_bin = Path(args.serve_bin).resolve() if args.serve_bin else None
-    backends = [b.strip() for b in args.backends.split(",") if b.strip()]
-
     stories_bin: Optional[Path] = None
     if args.stories260k_bin:
         stories_bin = Path(args.stories260k_bin)
@@ -330,6 +477,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         cand = toy_root / ".cache" / "stories260K" / "stories260K.bin"
         if cand.exists():
             stories_bin = cand
+
+    compared_fields_summary: Optional[List[str]] = None
+    native_comparisons_run = 0
 
     with tempfile.TemporaryDirectory(prefix="archzkp_diff_toy_") as td:
         tmpdir = Path(td)
@@ -363,10 +513,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 if first_model is None:
                     first_model, first_tok = m_path, t_path
                 for be in backends:
-                    _run_serve_and_compare(
+                    fields = _run_serve_and_compare(
                         serve_bin, m_path, t_path, tiny_prompt, args.max_new_tokens,
                         toy_resp, toy_wit, be, label, tmpdir,
                     )
+                    compared_fields_summary = fields
+                    native_comparisons_run += 1
 
         _run_compiler_negative_tests(tmpdir, serve_bin, first_model, first_tok)
 
@@ -392,14 +544,32 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 prod_bundle.tokenizer.save(t_path)
                 prod_bundle.save_model(m_path)
                 for be in backends:
-                    _run_serve_and_compare(
+                    fields = _run_serve_and_compare(
                         serve_bin, m_path, t_path, small_prompt, args.max_new_tokens,
                         toy_resp, toy_wit, be, label, tmpdir,
                     )
+                    compared_fields_summary = fields
+                    native_comparisons_run += 1
         else:
             print("[INFO] stories260K.bin not found; skipped SMALL_stories260K check", flush=True)
 
-    print("[ALL PASS] diff_against_toy.py: 100% bit-exact parity verified!", flush=True)
+    if args.compiler_only:
+        print(
+            "[ALL PASS] diff_against_toy.py: 100% static-table compiler parity verified "
+            "(native VM execution skipped via --compiler-only)",
+            flush=True,
+        )
+        return 0
+
+    if native_comparisons_run == 0 or compared_fields_summary is None:
+        raise RuntimeError("No native VM backend comparisons were executed")
+
+    print(
+        f"[ALL PASS] diff_against_toy.py: 100% bit-exact parity verified across "
+        f"backends={backends} ({native_comparisons_run} runs) and "
+        f"{len(compared_fields_summary)} witness fields ({', '.join(compared_fields_summary)})!",
+        flush=True,
+    )
     return 0
 
 
