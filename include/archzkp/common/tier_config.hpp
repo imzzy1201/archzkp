@@ -49,7 +49,7 @@ ARCHZKP_HOST_DEV ARCHZKP_FORCE_INLINE constexpr uint32_t log2_exact_u64(uint64_t
 struct TierConfig {
     std::string tier_id;
     uint32_t S_cap;       // Total activation drawers (power of 2)
-    uint32_t D;           // Tile column width (16 for TINY/SMALL, 128 for 1B/8B)
+    uint32_t D;           // Tile column width (16 for TINY/SMALL, 128 for 0.5B/1.5B/3B/8B)
     uint32_t R_cap;       // Static D x D weight block capacity
     uint32_t I_mm;        // LinearPool micro-op capacity
     uint32_t N_lin;       // LinearPool output slot capacity
@@ -102,10 +102,30 @@ struct TierConfig {
                 /*Q_rep_default=*/256,
             };
         }
-        if (id == "1B") {
+        if (id == "0.5B") {
+            // Fits Qwen2.5-0.5B, Qwen3-0.6B (R_cap = 2^16 -> 8 GiB Tree 0)
             return TierConfig{
-                "1B",
+                "0.5B",
                 /*S_cap=*/8192,
+                /*D=*/128,
+                /*R_cap=*/65536,
+                /*I_mm=*/65536,
+                /*N_lin=*/8192,
+                /*B_norm=*/2048,
+                /*G_norm=*/2048,
+                /*B_swiglu=*/1024,
+                /*B_rope=*/1024,
+                /*B_attn=*/512,
+                /*B_emb_max=*/32,
+                /*T_max=*/262144,
+                /*Q_rep_default=*/4096,
+            };
+        }
+        if (id == "1.5B") {
+            // Fits Llama-3.2-1B, Qwen2.5-1.5B, Qwen3-1.7B (R_cap = 2^17 -> 16 GiB Tree 0)
+            return TierConfig{
+                "1.5B",
+                /*S_cap=*/16384,
                 /*D=*/128,
                 /*R_cap=*/131072,
                 /*I_mm=*/131072,
@@ -115,30 +135,51 @@ struct TierConfig {
                 /*B_swiglu=*/2048,
                 /*B_rope=*/1024,
                 /*B_attn=*/512,
-                /*B_emb_max=*/128,
+                /*B_emb_max=*/32,
+                /*T_max=*/262144,
+                /*Q_rep_default=*/4096,
+            };
+        }
+        if (id == "3B") {
+            // Fits Qwen2.5-3B, Llama-3.2-3B, Ministral-3-3B (R_cap = 2^18 -> 32 GiB Tree 0)
+            return TierConfig{
+                "3B",
+                /*S_cap=*/16384,
+                /*D=*/128,
+                /*R_cap=*/262144,
+                /*I_mm=*/262144,
+                /*N_lin=*/16384,
+                /*B_norm=*/2048,
+                /*G_norm=*/2048,
+                /*B_swiglu=*/4096,
+                /*B_rope=*/2048,
+                /*B_attn=*/1024,
+                /*B_emb_max=*/32,
                 /*T_max=*/262144,
                 /*Q_rep_default=*/4096,
             };
         }
         if (id == "8B") {
+            // Fits Qwen3-4B, Llama-2-7B, Mistral-7B, Qwen2.5-7B, Llama-3.1-8B, Ministral-8B, Qwen3-8B
+            // (R_cap = 2^19 -> 64 GiB Tree 0; tightened N_lin/B_norm/G_norm/B_rope/B_emb_max cut Tree 1 by 31.4%)
             return TierConfig{
                 "8B",
                 /*S_cap=*/32768,
                 /*D=*/128,
                 /*R_cap=*/524288,
                 /*I_mm=*/524288,
-                /*N_lin=*/32768,
-                /*B_norm=*/8192,
-                /*G_norm=*/8192,
+                /*N_lin=*/16384,
+                /*B_norm=*/4096,
+                /*G_norm=*/4096,
                 /*B_swiglu=*/8192,
-                /*B_rope=*/4096,
+                /*B_rope=*/2048,
                 /*B_attn=*/2048,
-                /*B_emb_max=*/128,
+                /*B_emb_max=*/64,
                 /*T_max=*/262144,
                 /*Q_rep_default=*/4096,
             };
         }
-        throw std::invalid_argument("Unknown tier_id: " + id + " (expected TINY, SMALL, 1B, or 8B)");
+        throw std::invalid_argument("Unknown tier_id: " + id + " (expected TINY, SMALL, 0.5B, 1.5B, 3B, or 8B)");
     }
 };
 

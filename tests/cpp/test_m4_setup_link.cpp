@@ -1195,14 +1195,16 @@ void test_audit_m4_regressions(const StaticModelBundle& good_model,
     }
 
     // ------------------------------------------------------------------------
-    // (e) L-1 & H-3: All 4 tiers (TINY/SMALL/1B/8B) layout/mask-slot bounds &
+    // (e) L-1 & H-3: All 6 tiers (TINY/SMALL/0.5B/1.5B/3B/8B) layout/mask-slot bounds &
     //                8B SetupProof deserialize + verify_setup layer k=32 UBSan test!
     // ------------------------------------------------------------------------
     {
         for (const auto reg_enum : {SecurityRegime::JOHNSON_OOD, SecurityRegime::CA_D2, SecurityRegime::STRICT_D3}) {
             const auto reg_p = RegimeParams::make_production(reg_enum, 28U);
-            for (const char* tid : {"TINY", "SMALL", "1B", "8B"}) {
+            for (const char* tid : {"TINY", "SMALL", "0.5B", "1.5B", "3B", "8B"}) {
                 const auto tier = TierConfig::get(tid);
+                const auto sm_lay = build_static_master_layout(tier, 2ULL, reg_p);
+                ARCHZKP_CHECK(static_master_m_rows(tier) == sm_lay.m_rows);
                 const size_t su_bytes = SetupProof::exact_wire_bytes(tier, 2ULL, reg_p);
                 const size_t lk_bytes = ReplicaLinkProof::exact_wire_bytes(tier, 2ULL, tier.Q_rep_default + 1ULL, reg_p);
                 ARCHZKP_CHECK(su_bytes > 0 && lk_bytes > 0);

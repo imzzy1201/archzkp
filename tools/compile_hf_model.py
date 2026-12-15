@@ -4,8 +4,8 @@ ArchZKP Production Offline Compiler (Milestone M1).
 
 Pure Python + NumPy (zero PyTorch / transformers / sentencepiece dependency) compiler
 converting HuggingFace `.safetensors` checkpoints (Llama 2/3.1/3.2, Qwen2/2.5, Qwen3,
-SmolLM2), `karpathy/tinyllamas` (`stories260K.bin` + `tok512.bin`), or synthetic
-heterogeneous architecture-hiding fixtures (`llama`, `qwen2`, `qwen3`) into canonical
+Mistral/Ministral, SmolLM2), `karpathy/tinyllamas` (`stories260K.bin` + `tok512.bin`), or synthetic
+heterogeneous architecture-hiding fixtures (`llama`, `qwen2`, `qwen3`, `mistral`) into canonical
 binary `.azkp_tok` (`AZKPTOK1`) and `.azkp_model` (`AZKPMDL1`) container bundles.
 
 Quantization (`Q12.12`), RoPE half-split -> adjacent even/odd pre-interleaving, GQA/SWA
@@ -218,15 +218,25 @@ TIERS: Dict[str, TierConfig] = {
         B_norm=128, G_norm=128, B_swiglu=64, B_rope=64, B_attn=64,
         B_emb_max=16, T_max=512, Q_rep_default=256,
     ),
-    "1B": TierConfig(
-        tier_id="1B", S_cap=8192, D=128, R_cap=131072, I_mm=131072, N_lin=8192,
+    "0.5B": TierConfig(
+        tier_id="0.5B", S_cap=8192, D=128, R_cap=65536, I_mm=65536, N_lin=8192,
+        B_norm=2048, G_norm=2048, B_swiglu=1024, B_rope=1024, B_attn=512,
+        B_emb_max=32, T_max=262144, Q_rep_default=4096,
+    ),
+    "1.5B": TierConfig(
+        tier_id="1.5B", S_cap=16384, D=128, R_cap=131072, I_mm=131072, N_lin=8192,
         B_norm=2048, G_norm=2048, B_swiglu=2048, B_rope=1024, B_attn=512,
-        B_emb_max=128, T_max=262144, Q_rep_default=4096,
+        B_emb_max=32, T_max=262144, Q_rep_default=4096,
+    ),
+    "3B": TierConfig(
+        tier_id="3B", S_cap=16384, D=128, R_cap=262144, I_mm=262144, N_lin=16384,
+        B_norm=2048, G_norm=2048, B_swiglu=4096, B_rope=2048, B_attn=1024,
+        B_emb_max=32, T_max=262144, Q_rep_default=4096,
     ),
     "8B": TierConfig(
-        tier_id="8B", S_cap=32768, D=128, R_cap=524288, I_mm=524288, N_lin=32768,
-        B_norm=8192, G_norm=8192, B_swiglu=8192, B_rope=4096, B_attn=2048,
-        B_emb_max=128, T_max=262144, Q_rep_default=4096,
+        tier_id="8B", S_cap=32768, D=128, R_cap=524288, I_mm=524288, N_lin=16384,
+        B_norm=4096, G_norm=4096, B_swiglu=8192, B_rope=2048, B_attn=2048,
+        B_emb_max=64, T_max=262144, Q_rep_default=4096,
     ),
 }
 
@@ -540,6 +550,8 @@ def normalize_layer_window_widths(
             mwl = int(max_window_layers)
         elif str(arch_type).lower() in ("qwen2", "qwen2.5", "qwen3"):
             mwl = 28
+        elif str(arch_type).lower() in ("mistral", "mistral3", "ministral", "ministral3"):
+            mwl = 0
         else:
             raise ValueError(f"use_sliding_window=True without layer_types or max_window_layers for {arch_type!r}")
         ltypes = ["sliding_attention" if l >= mwl else "full_attention" for l in range(num_layers)]
@@ -889,12 +901,27 @@ def open_hf_checkpoint_source(
     cfg_p = mdir / "config.json"
     if not cfg_p.exists():
         raise FileNotFoundError(f"Missing config.json at {cfg_p}")
-    cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+    top_cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+    # Unwrap multimodal wrapper configs (e.g. mistral3 / Ministral-3-3B-Instruct-2512) whose
+    # LLM architecture parameters live inside `text_config`.
+    if (
+        isinstance(top_cfg.get("text_config"), dict)
+        and "num_hidden_layers" not in top_cfg
+        and "n_layers" not in top_cfg
+    ):
+        cfg = dict(top_cfg["text_config"])
+        if cfg.get("eos_token_id") is None and top_cfg.get("eos_token_id") is not None:
+            cfg["eos_token_id"] = top_cfg["eos_token_id"]
+        if cfg.get("tie_word_embeddings") is None and "tie_word_embeddings" in top_cfg:
+            cfg["tie_word_embeddings"] = top_cfg["tie_word_embeddings"]
+    else:
+        cfg = top_cfg
 
     reader = LazySafetensorsReader(shards)
 
     has_q_norm_tensor = (
         reader.has("model.layers.0.self_attn.q_norm.weight")
+        or reader.has("language_model.model.layers.0.self_attn.q_norm.weight")
         or reader.has("layers.0.attn.q_norm.weight")
     )
     model_type = str(cfg.get("model_type", "qwen3" if has_q_norm_tensor else "llama")).lower()
@@ -942,8 +969,13 @@ def open_hf_checkpoint_source(
         n_kv = int(raw_n_kv)
     head_dim = int(cfg.get("head_dim") or (d_model // n_q))
 
-    emb_key = "model.embed_tokens.weight" if reader.has("model.embed_tokens.weight") else "embed.weight"
-    if not reader.has(emb_key):
+    emb_candidates = (
+        "model.embed_tokens.weight",
+        "language_model.model.embed_tokens.weight",
+        "embed.weight",
+    )
+    emb_key = next((k for k in emb_candidates if reader.has(k)), None)
+    if emb_key is None:
         raise KeyError("Missing embed_tokens.weight in checkpoint")
     raw_embed_shape = reader.shape_of(emb_key)
     if len(raw_embed_shape) != 2 or int(raw_embed_shape[1]) != d_model:
@@ -951,7 +983,9 @@ def open_hf_checkpoint_source(
             f"embed_tokens shape mismatch: expected 2D (*, {d_model}), got {raw_embed_shape}"
         )
 
-    has_lm_head = reader.has("lm_head.weight")
+    lm_head_candidates = ("lm_head.weight", "language_model.lm_head.weight")
+    lm_head_key = next((k for k in lm_head_candidates if reader.has(k)), None)
+    has_lm_head = lm_head_key is not None
     if "tie_word_embeddings" in cfg:
         tie_emb = bool(cfg["tie_word_embeddings"])
         if not tie_emb and not has_lm_head:
@@ -962,7 +996,8 @@ def open_hf_checkpoint_source(
         else:
             raise KeyError("lm_head.weight missing and tie_word_embeddings not set")
     if not tie_emb:
-        raw_lm_shape = reader.shape_of("lm_head.weight")
+        assert lm_head_key is not None
+        raw_lm_shape = reader.shape_of(lm_head_key)
         if len(raw_lm_shape) != 2 or int(raw_lm_shape[1]) != d_model:
             raise ValueError(
                 f"lm_head.weight shape mismatch: expected 2D (*, {d_model}), got {raw_lm_shape}"
@@ -1051,9 +1086,21 @@ def open_hf_checkpoint_source(
     layer_types = cfg.get("layer_types")
     if layer_types is not None:
         layer_types = list(layer_types)[:num_layers]
-    use_swa = bool(cfg.get("use_sliding_window", False))
+    raw_use_swa = cfg.get("use_sliding_window")
     swa_win = cfg.get("sliding_window")
     mwl_cfg = cfg.get("max_window_layers")
+    # Mistral v0.1 sets `"sliding_window": 4096` without `"use_sliding_window"`; Mistral v0.3 sets `"sliding_window": null`.
+    if (
+        layer_types is None
+        and model_type in ("mistral", "mistral3", "ministral", "ministral3")
+        and swa_win is not None
+        and raw_use_swa is not False
+    ):
+        use_swa = True
+        if mwl_cfg is None:
+            mwl_cfg = 0
+    else:
+        use_swa = bool(raw_use_swa) if raw_use_swa is not None else False
     if layer_types is None and use_swa and mwl_cfg is None and model_type in ("qwen2", "qwen2.5", "qwen3"):
         mwl_cfg = 28
 
@@ -1066,10 +1113,14 @@ def open_hf_checkpoint_source(
     def _get_lm_head() -> np.ndarray:
         if tie_emb:
             return _get_embed()
-        return _align_vocab_matrix(reader.get("lm_head.weight"), v_tok, d_model, max_valid_id, "lm_head")
+        assert lm_head_key is not None
+        return _align_vocab_matrix(reader.get(lm_head_key), v_tok, d_model, max_valid_id, "lm_head")
 
     def _get_final_norm() -> np.ndarray:
-        arr = reader.get_any(("model.norm.weight", "norm.weight"), required=True)
+        arr = reader.get_any(
+            ("model.norm.weight", "language_model.model.norm.weight", "norm.weight"),
+            required=True,
+        )
         assert arr is not None
         return _require_tensor_shape(arr, (d_model,), "final_norm.weight")
 
@@ -1080,97 +1131,98 @@ def open_hf_checkpoint_source(
 
     def _get_layer(l_idx: int) -> DenseLayerWeights:
         p_hf = f"model.layers.{l_idx}."
+        p_lm = f"language_model.model.layers.{l_idx}."
         p_sh = f"layers.{l_idx}."
         q_out = n_q * head_dim
         kv_out = n_kv * head_dim
         return DenseLayerWeights(
             in_norm_gamma=_require_tensor_shape(
-                reader.get_any((p_hf + "input_layernorm.weight", p_sh + "attn_norm.weight")),  # type: ignore[arg-type]
+                reader.get_any((p_hf + "input_layernorm.weight", p_lm + "input_layernorm.weight", p_sh + "attn_norm.weight")),  # type: ignore[arg-type]
                 (d_model,),
                 f"layer[{l_idx}].input_layernorm.weight",
             ),
             w_q=_require_tensor_shape(
-                reader.get_any((p_hf + "self_attn.q_proj.weight", p_sh + "attn.q_proj.weight")),  # type: ignore[arg-type]
+                reader.get_any((p_hf + "self_attn.q_proj.weight", p_lm + "self_attn.q_proj.weight", p_sh + "attn.q_proj.weight")),  # type: ignore[arg-type]
                 (q_out, d_model),
                 f"layer[{l_idx}].self_attn.q_proj.weight",
             ),
             w_k=_require_tensor_shape(
-                reader.get_any((p_hf + "self_attn.k_proj.weight", p_sh + "attn.k_proj.weight")),  # type: ignore[arg-type]
+                reader.get_any((p_hf + "self_attn.k_proj.weight", p_lm + "self_attn.k_proj.weight", p_sh + "attn.k_proj.weight")),  # type: ignore[arg-type]
                 (kv_out, d_model),
                 f"layer[{l_idx}].self_attn.k_proj.weight",
             ),
             w_v=_require_tensor_shape(
-                reader.get_any((p_hf + "self_attn.v_proj.weight", p_sh + "attn.v_proj.weight")),  # type: ignore[arg-type]
+                reader.get_any((p_hf + "self_attn.v_proj.weight", p_lm + "self_attn.v_proj.weight", p_sh + "attn.v_proj.weight")),  # type: ignore[arg-type]
                 (kv_out, d_model),
                 f"layer[{l_idx}].self_attn.v_proj.weight",
             ),
             w_o=_require_tensor_shape(
-                reader.get_any((p_hf + "self_attn.o_proj.weight", p_sh + "attn.o_proj.weight")),  # type: ignore[arg-type]
+                reader.get_any((p_hf + "self_attn.o_proj.weight", p_lm + "self_attn.o_proj.weight", p_sh + "attn.o_proj.weight")),  # type: ignore[arg-type]
                 (d_model, q_out),
                 f"layer[{l_idx}].self_attn.o_proj.weight",
             ),
             b_q=_opt_1d(
-                reader.get_any((p_hf + "self_attn.q_proj.bias", p_sh + "attn.q_proj.bias"), required=False),
+                reader.get_any((p_hf + "self_attn.q_proj.bias", p_lm + "self_attn.q_proj.bias", p_sh + "attn.q_proj.bias"), required=False),
                 q_out,
                 f"layer[{l_idx}].self_attn.q_proj.bias",
             ),
             b_k=_opt_1d(
-                reader.get_any((p_hf + "self_attn.k_proj.bias", p_sh + "attn.k_proj.bias"), required=False),
+                reader.get_any((p_hf + "self_attn.k_proj.bias", p_lm + "self_attn.k_proj.bias", p_sh + "attn.k_proj.bias"), required=False),
                 kv_out,
                 f"layer[{l_idx}].self_attn.k_proj.bias",
             ),
             b_v=_opt_1d(
-                reader.get_any((p_hf + "self_attn.v_proj.bias", p_sh + "attn.v_proj.bias"), required=False),
+                reader.get_any((p_hf + "self_attn.v_proj.bias", p_lm + "self_attn.v_proj.bias", p_sh + "attn.v_proj.bias"), required=False),
                 kv_out,
                 f"layer[{l_idx}].self_attn.v_proj.bias",
             ),
             b_o=_opt_1d(
-                reader.get_any((p_hf + "self_attn.o_proj.bias", p_sh + "attn.o_proj.bias"), required=False),
+                reader.get_any((p_hf + "self_attn.o_proj.bias", p_lm + "self_attn.o_proj.bias", p_sh + "attn.o_proj.bias"), required=False),
                 d_model,
                 f"layer[{l_idx}].self_attn.o_proj.bias",
             ),
             q_norm_gamma=_opt_1d(
-                reader.get_any((p_hf + "self_attn.q_norm.weight", p_sh + "attn.q_norm.weight"), required=False),
+                reader.get_any((p_hf + "self_attn.q_norm.weight", p_lm + "self_attn.q_norm.weight", p_sh + "attn.q_norm.weight"), required=False),
                 head_dim,
                 f"layer[{l_idx}].self_attn.q_norm.weight",
             ),
             k_norm_gamma=_opt_1d(
-                reader.get_any((p_hf + "self_attn.k_norm.weight", p_sh + "attn.k_norm.weight"), required=False),
+                reader.get_any((p_hf + "self_attn.k_norm.weight", p_lm + "self_attn.k_norm.weight", p_sh + "attn.k_norm.weight"), required=False),
                 head_dim,
                 f"layer[{l_idx}].self_attn.k_norm.weight",
             ),
             post_norm_gamma=_require_tensor_shape(
-                reader.get_any((p_hf + "post_attention_layernorm.weight", p_sh + "mlp_norm.weight")),  # type: ignore[arg-type]
+                reader.get_any((p_hf + "post_attention_layernorm.weight", p_lm + "post_attention_layernorm.weight", p_sh + "mlp_norm.weight")),  # type: ignore[arg-type]
                 (d_model,),
                 f"layer[{l_idx}].post_attention_layernorm.weight",
             ),
             w_gate=_require_tensor_shape(
-                reader.get_any((p_hf + "mlp.gate_proj.weight", p_sh + "mlp.gate_proj.weight")),  # type: ignore[arg-type]
+                reader.get_any((p_hf + "mlp.gate_proj.weight", p_lm + "mlp.gate_proj.weight", p_sh + "mlp.gate_proj.weight")),  # type: ignore[arg-type]
                 (d_ff, d_model),
                 f"layer[{l_idx}].mlp.gate_proj.weight",
             ),
             w_up=_require_tensor_shape(
-                reader.get_any((p_hf + "mlp.up_proj.weight", p_sh + "mlp.up_proj.weight")),  # type: ignore[arg-type]
+                reader.get_any((p_hf + "mlp.up_proj.weight", p_lm + "mlp.up_proj.weight", p_sh + "mlp.up_proj.weight")),  # type: ignore[arg-type]
                 (d_ff, d_model),
                 f"layer[{l_idx}].mlp.up_proj.weight",
             ),
             w_down=_require_tensor_shape(
-                reader.get_any((p_hf + "mlp.down_proj.weight", p_sh + "mlp.down_proj.weight")),  # type: ignore[arg-type]
+                reader.get_any((p_hf + "mlp.down_proj.weight", p_lm + "mlp.down_proj.weight", p_sh + "mlp.down_proj.weight")),  # type: ignore[arg-type]
                 (d_model, d_ff),
                 f"layer[{l_idx}].mlp.down_proj.weight",
             ),
             b_gate=_opt_1d(
-                reader.get_any((p_hf + "mlp.gate_proj.bias", p_sh + "mlp.gate_proj.bias"), required=False),
+                reader.get_any((p_hf + "mlp.gate_proj.bias", p_lm + "mlp.gate_proj.bias", p_sh + "mlp.gate_proj.bias"), required=False),
                 d_ff,
                 f"layer[{l_idx}].mlp.gate_proj.bias",
             ),
             b_up=_opt_1d(
-                reader.get_any((p_hf + "mlp.up_proj.bias", p_sh + "mlp.up_proj.bias"), required=False),
+                reader.get_any((p_hf + "mlp.up_proj.bias", p_lm + "mlp.up_proj.bias", p_sh + "mlp.up_proj.bias"), required=False),
                 d_ff,
                 f"layer[{l_idx}].mlp.up_proj.bias",
             ),
             b_down=_opt_1d(
-                reader.get_any((p_hf + "mlp.down_proj.bias", p_sh + "mlp.down_proj.bias"), required=False),
+                reader.get_any((p_hf + "mlp.down_proj.bias", p_lm + "mlp.down_proj.bias", p_sh + "mlp.down_proj.bias"), required=False),
                 d_model,
                 f"layer[{l_idx}].mlp.down_proj.bias",
             ),
@@ -1437,11 +1489,34 @@ def open_synthetic_source(
                 get_embed_tokens=lambda: embed, get_lm_head=lambda: lm_head,
                 get_final_norm_gamma=lambda: final_g, get_layer=lambda i: layers[i],
             )
+        if kind == "mistral":
+            L, dm, dff, nq, nkv, hd = 2, 16, 32, 4, 2, 8
+            embed = rmat(v_sz, dm, 0.45)
+            lm_head = rmat(v_sz, dm, 0.40)
+            layers = [
+                DenseLayerWeights(
+                    in_norm_gamma=rgamma(dm), w_q=rmat(nq * hd, dm), w_k=rmat(nkv * hd, dm),
+                    w_v=rmat(nkv * hd, dm), w_o=rmat(dm, nq * hd),
+                    post_norm_gamma=rgamma(dm), w_gate=rmat(dff, dm), w_up=rmat(dff, dm), w_down=rmat(dm, dff),
+                )
+                for _ in range(L)
+            ]
+            final_g = rgamma(dm)
+            return StreamingModelSource(
+                arch_type="mistral", num_layers=L, d_model=dm, d_ff=dff, n_q_heads=nq, n_kv_heads=nkv,
+                head_dim=hd, vocab_size=v_sz, eos_token_ids=eos_token_ids, valid_token_mask=vmask,
+                rms_norm_eps=1e-5, rope_theta=1000000.0, rope_type="default", rope_scaling=None,
+                use_sliding_window=True, sliding_window=4, max_window_layers=0, layer_types=None,
+                has_qk_norm=False, tie_word_embeddings=False,
+                get_embed_tokens=lambda: embed, get_lm_head=lambda: lm_head,
+                get_final_norm_gamma=lambda: final_g, get_layer=lambda i: layers[i],
+            )
         raise ValueError(f"Unknown synthetic arch_type {arch_type!r}")
 
-    # D=128 production tiers (1B / 8B): fast heterogeneous shared-tokenizer hiding fixtures
+    # D=128 production tiers (0.5B / 1.5B / 3B / 8B): fast heterogeneous shared-tokenizer hiding fixtures
+    is_compact_d128 = tier_id in ("0.5B", "1.5B")
     if kind == "llama":
-        L, dm, dff, nq, nkv, hd = (4, 256, 512, 4, 2, 64) if tier_id == "1B" else (6, 512, 1024, 8, 2, 64)
+        L, dm, dff, nq, nkv, hd = (4, 256, 512, 4, 2, 64) if is_compact_d128 else (6, 512, 1024, 8, 2, 64)
         embed = rmat(v_sz, dm, 0.12)
         layers = [
             DenseLayerWeights(
@@ -1462,7 +1537,7 @@ def open_synthetic_source(
             get_final_norm_gamma=lambda: final_g, get_layer=lambda i: layers[i],
         )
     if kind == "qwen2":
-        L, dm, dff, nq, nkv, hd = (3, 384, 768, 6, 2, 64) if tier_id == "1B" else (5, 512, 1280, 8, 4, 64)
+        L, dm, dff, nq, nkv, hd = (3, 384, 768, 6, 2, 64) if is_compact_d128 else (5, 512, 1280, 8, 4, 64)
         embed = rmat(v_sz, dm, 0.12)
         lm_head = rmat(v_sz, dm, 0.10)
         layers = [
@@ -1487,7 +1562,7 @@ def open_synthetic_source(
             get_final_norm_gamma=lambda: final_g, get_layer=lambda i: layers[i],
         )
     if kind == "qwen3":
-        L, dm, dff, nq, nkv, hd = (3, 256, 640, 4, 2, 128) if tier_id == "1B" else (4, 512, 1536, 8, 4, 128)
+        L, dm, dff, nq, nkv, hd = (3, 256, 640, 4, 2, 128) if is_compact_d128 else (4, 512, 1536, 8, 4, 128)
         embed = rmat(v_sz, dm, 0.12)
         lm_head = rmat(v_sz, dm, 0.10)
         layers = [
@@ -1506,6 +1581,28 @@ def open_synthetic_source(
             rms_norm_eps=1e-6, rope_theta=1000000.0, rope_type="default", rope_scaling=None,
             use_sliding_window=False, sliding_window=None, max_window_layers=None, layer_types=None,
             has_qk_norm=True, tie_word_embeddings=False,
+            get_embed_tokens=lambda: embed, get_lm_head=lambda: lm_head,
+            get_final_norm_gamma=lambda: final_g, get_layer=lambda i: layers[i],
+        )
+    if kind == "mistral":
+        L, dm, dff, nq, nkv, hd = (4, 384, 1024, 4, 2, 128) if is_compact_d128 else (6, 512, 1536, 8, 2, 128)
+        embed = rmat(v_sz, dm, 0.12)
+        lm_head = rmat(v_sz, dm, 0.10)
+        layers = [
+            DenseLayerWeights(
+                in_norm_gamma=rgamma(dm), w_q=rmat(nq * hd, dm, 0.08), w_k=rmat(nkv * hd, dm, 0.08),
+                w_v=rmat(nkv * hd, dm, 0.08), w_o=rmat(dm, nq * hd, 0.08),
+                post_norm_gamma=rgamma(dm), w_gate=rmat(dff, dm, 0.08), w_up=rmat(dff, dm, 0.08), w_down=rmat(dm, dff, 0.08),
+            )
+            for _ in range(L)
+        ]
+        final_g = rgamma(dm)
+        return StreamingModelSource(
+            arch_type="mistral", num_layers=L, d_model=dm, d_ff=dff, n_q_heads=nq, n_kv_heads=nkv,
+            head_dim=hd, vocab_size=v_sz, eos_token_ids=eos_token_ids, valid_token_mask=vmask,
+            rms_norm_eps=1e-5, rope_theta=1000000.0, rope_type="default", rope_scaling=None,
+            use_sliding_window=True, sliding_window=4096, max_window_layers=0, layer_types=None,
+            has_qk_norm=False, tie_word_embeddings=False,
             get_embed_tokens=lambda: embed, get_lm_head=lambda: lm_head,
             get_final_norm_gamma=lambda: final_g, get_layer=lambda i: layers[i],
         )
@@ -2492,11 +2589,11 @@ def _validate_cli_io_paths(
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="ArchZKP Offline HF/.bin/Synthetic Model Compiler -> .azkp_model & .azkp_tok")
     src_grp = ap.add_mutually_exclusive_group(required=True)
-    src_grp.add_argument("--hf-dir", type=str, help="HuggingFace checkpoint directory (Llama/Qwen2/Qwen3/SmolLM2)")
+    src_grp.add_argument("--hf-dir", type=str, help="HuggingFace checkpoint directory (Llama/Qwen2.5/Qwen3/Mistral/Ministral/SmolLM2)")
     src_grp.add_argument("--tinyllamas-bin", type=str, help="Path to karpathy/tinyllamas stories260K.bin")
-    src_grp.add_argument("--synthetic", choices=["llama", "qwen2", "qwen3"], help="Generate synthetic heterogeneous fixture")
+    src_grp.add_argument("--synthetic", choices=["llama", "qwen2", "qwen3", "mistral"], help="Generate synthetic heterogeneous fixture")
 
-    ap.add_argument("--tier", required=True, choices=sorted(TIERS.keys()), help="Target container tier (TINY, SMALL, 1B, 8B)")
+    ap.add_argument("--tier", required=True, choices=list(TIERS.keys()), help="Target container tier (TINY, SMALL, 0.5B, 1.5B, 3B, 8B)")
     ap.add_argument("--out-model", required=True, type=str, help="Output .azkp_model path")
     ap.add_argument("--out-tok", required=True, type=str, help="Output .azkp_tok path")
     ap.add_argument("--tokenizer-dir", type=str, default=None, help="Optional shared tokenizer directory")

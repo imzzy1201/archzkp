@@ -230,7 +230,7 @@ void test_jagged_qwen3_savings_and_red_line_1_invariance() {
 
     // Qwen3 public vocabulary V_tok = 151,669 vs power-of-2 V_pad = 262,144 (42.14% padding waste!)
     constexpr uint32_t kQwen3Vocab = 151669U;
-    for (const char* tid : {"1B", "8B"}) {
+    for (const char* tid : {"0.5B", "1.5B", "3B", "8B"}) {
         const auto tier = TierConfig::get(tid);
         const auto tok_dims = TokenizerDims::from_v_tok(kQwen3Vocab, tier.D);
         ARCHZKP_CHECK(tok_dims.V_tok == kQwen3Vocab && tok_dims.V_pad == 262144U);
@@ -249,7 +249,8 @@ void test_jagged_qwen3_savings_and_red_line_1_invariance() {
         const auto sdims = SessionDims::compute(/*prompt_len=*/400U, /*response_len=*/112U, tier.T_max);
         ARCHZKP_CHECK(sdims.T == 512U && sdims.K_pad == 128U);
         const auto t1_specs = build_public_jagged_tree1_specs(tier, tok_dims, sdims);
-        const uint64_t k_data = (std::string(tid) == "1B") ? (1ULL << 23) : (1ULL << 25);
+        const std::string tid_s(tid);
+        const uint64_t k_data = (tid_s == "0.5B" || tid_s == "1.5B") ? (1ULL << 23) : (1ULL << 25);
         const auto t1_jagged = JaggedPackPlan::build(t1_specs, k_data);
         const uint64_t t1_legacy_rows = t1_jagged.legacy_pow2_aligned_rows();
         // Verify exact Qwen3 vocab saving on Z_logit_k + greedy_dg_{l0,l1} (3 * K_pad * (262144 - 151669) = 42.4M elems saved!)
@@ -258,7 +259,7 @@ void test_jagged_qwen3_savings_and_red_line_1_invariance() {
     }
 
     // 3. Red-Line-1 Architecture-Hiding Invariance:
-    //    Two structurally distinct private models in the same tier ("1B") with different hidden depth L,
+    //    Two structurally distinct private models in the same tier ("1.5B") with different hidden depth L,
     //    GQA ratio, and drawer occupancy (`is_real`) MUST produce byte-identical JaggedPackPlans!
     struct PrivateModelDescriptor {
         std::string family;
@@ -267,22 +268,22 @@ void test_jagged_qwen3_savings_and_red_line_1_invariance() {
         uint32_t num_kv_heads;
         uint32_t active_drawers_is_real;
     };
-    const PrivateModelDescriptor llama_1b{"Llama-3.2-1B", 16U, 32U, 8U, 4112U};
-    const PrivateModelDescriptor qwen3_1b{"Qwen3-1.7B", 28U, 16U, 8U, 7840U};
-    ARCHZKP_CHECK(llama_1b.num_layers != qwen3_1b.num_layers);
-    ARCHZKP_CHECK(llama_1b.active_drawers_is_real != qwen3_1b.active_drawers_is_real);
+    const PrivateModelDescriptor llama_1b{"Llama-3.2-1B", 16U, 32U, 8U, 7073U};
+    const PrivateModelDescriptor qwen3_17b{"Qwen3-1.7B", 28U, 16U, 8U, 10593U};
+    ARCHZKP_CHECK(llama_1b.num_layers != qwen3_17b.num_layers);
+    ARCHZKP_CHECK(llama_1b.active_drawers_is_real != qwen3_17b.active_drawers_is_real);
 
-    const auto tier_1b = TierConfig::get("1B");
-    const auto tok_qwen = TokenizerDims::from_v_tok(kQwen3Vocab, tier_1b.D);
-    const auto sdims = SessionDims::compute(/*prompt_len=*/480U, /*response_len=*/32U, tier_1b.T_max);
+    const auto tier_15b = TierConfig::get("1.5B");
+    const auto tok_qwen = TokenizerDims::from_v_tok(kQwen3Vocab, tier_15b.D);
+    const auto sdims = SessionDims::compute(/*prompt_len=*/480U, /*response_len=*/32U, tier_15b.T_max);
 
     auto plan_for_model = [&](const PrivateModelDescriptor& /*private_model_ignored_by_red_line_1*/) {
-        const auto specs = build_public_jagged_tree1_specs(tier_1b, tok_qwen, sdims);
+        const auto specs = build_public_jagged_tree1_specs(tier_15b, tok_qwen, sdims);
         return JaggedPackPlan::build(specs, 1ULL << 23);
     };
 
     const auto plan_llama = plan_for_model(llama_1b);
-    const auto plan_qwen3 = plan_for_model(qwen3_1b);
+    const auto plan_qwen3 = plan_for_model(qwen3_17b);
     ARCHZKP_CHECK(plan_llama == plan_qwen3);
     ARCHZKP_CHECK(plan_llama.serialize_public_layout() == plan_qwen3.serialize_public_layout());
 }
@@ -316,7 +317,7 @@ int main() {
     ARCHZKP_CHECK(signed_to_fp_raw(INT64_MIN) == GOLDILOCKS_P - (1ULL << 63));
 
     // 2. Tier & 44-table static schema checks
-    for (const char* tid : {"TINY", "SMALL", "1B", "8B"}) {
+    for (const char* tid : {"TINY", "SMALL", "0.5B", "1.5B", "3B", "8B"}) {
         const auto tier = TierConfig::get(tid);
         const auto schema = build_static_table_schema(tier);
         ARCHZKP_CHECK(schema.size() == NUM_STATIC_TABLES);
@@ -414,14 +415,14 @@ int main() {
 
     BinaryWriter w;
     w.write_fixed_magic(AZKP_MODEL_MAGIC);
-    w.write_string("1B");
+    w.write_string("1.5B");
     w.write_u64_le(GOLDILOCKS_P);
     w.write_i32_le(-8388608);
     w.write_fp_raw(GOLDILOCKS_P - 1ULL);
 
     BinaryReader r(w.data());
     r.expect_fixed_magic(AZKP_MODEL_MAGIC);
-    ARCHZKP_CHECK(r.read_string() == "1B");
+    ARCHZKP_CHECK(r.read_string() == "1.5B");
     ARCHZKP_CHECK(r.read_u64_le() == GOLDILOCKS_P);
     ARCHZKP_CHECK(r.read_i32_le() == -8388608);
     ARCHZKP_CHECK(r.read_fp_raw() == GOLDILOCKS_P - 1ULL);

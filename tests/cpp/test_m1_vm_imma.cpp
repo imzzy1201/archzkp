@@ -810,13 +810,13 @@ void test_head_tiled_pool4_witness_parity() {
               << " > h_batch=" << h_batch << ", 5 batches, all witness fields bit-identical)\n";
 }
 
-// H-1 (G8): Constant-work timing test on 1B container (40 vs 102,400 active micro-ops at T=64)
+// H-1 (G8): Constant-work timing test on 1.5B container (40 vs 102,400 active micro-ops at T=64)
 void test_g8_constant_work_1b() {
     if (!cuda_vm_available()) {
         std::cout << "[SKIP] test_g8_constant_work_1b (no CUDA GPU available)\n";
         return;
     }
-    const auto tier = TierConfig::get("1B");
+    const auto tier = TierConfig::get("1.5B");
     const uint32_t D = tier.D;  // 128
     const auto& luts = PublicLuts::instance();
 

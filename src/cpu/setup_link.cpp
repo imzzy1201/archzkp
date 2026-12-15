@@ -524,11 +524,11 @@ JointMatrixLayout build_setup_aux_layout(const TierConfig& tier, const RegimePar
     if (total_elems <= (1ULL << 23)) {
         // TINY / SMALL (~1.1M elems) -> k_data = 16384 (~74 rows), k_msg = 32768
         target_k_data = 1ULL << 14;
-    } else if (total_elems <= (1ULL << 33)) {
-        // 1B (~4.3B elems) -> k_data = 2^23 (~516 rows), k_msg = 2^24, n_code = 2^27
-        target_k_data = 1ULL << 23;
+    } else if (total_elems <= (1ULL << 31) + (1ULL << 29)) {
+        // 0.5B (~2.15B elems) -> k_data = 2^22 (~516 rows), k_msg = 2^23, n_code = 2^26
+        target_k_data = 1ULL << 22;
     } else {
-        // 8B (~17.2B elems) -> k_data = 2^23 (~2052 rows), k_msg = 2^24, n_code = 2^27
+        // 1.5B (~4.3B, ~516 rows) / 3B (~8.6B, ~1028 rows) / 8B (~17.2B, ~2052 rows) -> k_data = 2^23, k_msg = 2^24
         target_k_data = 1ULL << 23;
     }
 
@@ -2666,6 +2666,24 @@ void authenticate_tokenizer_spec(const TokenizerSpec& tok, const TierConfig& tie
 // 2. Static Master Tree Layout, Commitment & PublicStaticCommitment
 // ============================================================================
 
+// Single source of truth for Tree 0 static master k_data geometry across all tiers:
+//   - TINY / SMALL (<= 2^22 elems):        k_data = 2^14 -> m_rows = 34..36 <= 128
+//   - 0.5B         (~2^30 elems):          k_data = 2^21 -> m_rows ~ 513, k_msg = 2^22, n_code = 2^25
+//   - 1.5B         (~2^31 elems):          k_data = 2^22 -> m_rows ~ 513, k_msg = 2^23, n_code = 2^26
+//   - 3B / 8B      (~2^32..2^33 elems):    k_data = 2^23 -> m_rows ~ 513..1025, k_msg = 2^24, n_code = 2^27
+inline uint64_t static_master_target_k_data(uint64_t total_elems) noexcept {
+    if (total_elems <= (1ULL << 22)) {
+        return 1ULL << 14;
+    }
+    if (total_elems <= (1ULL << 30) + (1ULL << 28)) {
+        return 1ULL << 21;
+    }
+    if (total_elems <= (1ULL << 32)) {
+        return 1ULL << 22;
+    }
+    return 1ULL << 23;
+}
+
 uint64_t static_master_m_rows(const TierConfig& tier) {
     check_tier_setup_bounds(tier);
     const auto schema = build_static_table_schema(tier);
@@ -2675,9 +2693,7 @@ uint64_t static_master_m_rows(const TierConfig& tier) {
     for (const auto& desc : schema) {
         total_elems += desc.num_elems;
     }
-    const uint64_t k_data =
-        (total_elems <= (1ULL << 22)) ? (1ULL << 14) :
-        (total_elems <= (1ULL << 32)) ? (1ULL << 22) : (1ULL << 23);
+    const uint64_t k_data = static_master_target_k_data(total_elems);
 
     uint64_t cursor = 0;
     for (const auto& desc : schema) {
@@ -2715,19 +2731,7 @@ JointMatrixLayout build_static_master_layout(const TierConfig& tier,
         total_elems += desc.num_elems;
     }
 
-    // Ultra-flat wide geometry keeping m_rows <= 128 on TINY/SMALL, ~256..1024 on 1B/8B,
-    // and n_code <= 2^27 << 2^32.
-    uint64_t target_k_data = 0;
-    if (total_elems <= (1ULL << 22)) {
-        // TINY (~537K) / SMALL (~565K) -> k_data = 2^14 (16384), m_rows = 34..36 <= 128
-        target_k_data = 1ULL << 14;
-    } else if (total_elems <= (1ULL << 32)) {
-        // 1B (~2^31 elems) -> k_data = 2^22, m_rows ~ 513, k_msg = 2^23, n_code = 2^26
-        target_k_data = 1ULL << 22;
-    } else {
-        // 8B (~2^33 elems) -> k_data = 2^23, m_rows ~ 1025, k_msg = 2^24, n_code = 2^27
-        target_k_data = 1ULL << 23;
-    }
+    const uint64_t target_k_data = static_master_target_k_data(total_elems);
 
     return JointMatrixLayout::build(
         /*tree_id=*/0U,

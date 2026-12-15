@@ -428,17 +428,21 @@ void run_symbolic_manifest_audit() {
         uint64_t rep_max_open;
         double max_ca_mib;
     };
-    const std::array<AuditCase, 12> cases = {{
+    const std::array<AuditCase, 16> cases = {{
         {"TINY",  100U,       5U,   3U,   65ULL,  1.5},
         {"SMALL", 512U,       8U,   4U,  257ULL,  2.0},
-        {"1B",    151936U,   12U,   4U, 4097ULL,  3.5},
-        {"1B",    151936U,   48U,  16U, 4097ULL,  3.5},
-        {"1B",    151936U,  480U,  32U, 4097ULL,  4.5},
-        {"1B",    151936U,  960U,  64U, 4097ULL,  6.0},
+        {"0.5B",  151936U,   12U,   4U, 4097ULL,  3.5},
+        {"0.5B",  151936U,   48U,  16U, 4097ULL,  3.5},
+        {"0.5B",  151936U,  480U,  32U, 4097ULL,  4.5},
+        {"1.5B",  151936U,   12U,   4U, 4097ULL,  3.5},
+        {"1.5B",  151936U,   48U,  16U, 4097ULL,  3.5},
+        {"1.5B",  151936U,  960U,  64U, 4097ULL,  6.0},
+        {"3B",    151936U,   12U,   4U, 4097ULL,  5.0},
+        {"3B",    151936U,   48U,  16U, 4097ULL,  5.0},
+        {"3B",    151936U,  480U,  32U, 4097ULL,  7.5},
         {"8B",    151936U,   12U,   4U, 4097ULL,  6.0},
         {"8B",    151936U,   48U,  16U, 4097ULL,  6.0},
         {"8B",    151936U,  224U,  32U, 4097ULL,  8.0},
-        {"8B",    151936U,  480U,  32U, 4097ULL, 10.0},
         {"8B",    151936U,  960U,  64U, 4097ULL, 12.0},
         {"8B",    151936U, 1984U,  64U, 4097ULL, 16.0},
     }};
@@ -501,10 +505,10 @@ void run_symbolic_manifest_audit() {
         }
         ARCHZKP_CHECK(in_b_johnson < in_b_ca);
     }
-    // Exhaustive T in [2 .. T_max] OnlinePoolPlan::build + mask-slot + discrete >= 128b sweep across ALL 4 tiers & ALL 3 regimes!
+    // Exhaustive T in [2 .. T_max] OnlinePoolPlan::build + mask-slot + discrete >= 128b sweep across ALL 6 tiers & ALL 3 regimes!
     uint32_t max_domains_seen = 0U;
     double min_disc_bits_seen = 1e9;
-    for (const char* tid : {"TINY", "SMALL", "1B", "8B"}) {
+    for (const char* tid : {"TINY", "SMALL", "0.5B", "1.5B", "3B", "8B"}) {
         const auto tier = TierConfig::get(tid);
         const uint32_t v_tok = (tier.D == 128U) ? 151936U : ((tier.tier_id == "TINY") ? 100U : 512U);
         const auto tok_dims = TokenizerDims::from_v_tok(v_tok, tier.D);
@@ -536,10 +540,10 @@ void run_symbolic_manifest_audit() {
             if (T == tier.T_max) break;
         }
     }
-    std::cout << "[PASS] Exhaustive T=2..T_max sweep across TINY/SMALL/1B/8B & johnson/ca/d3 (up to T=262144): max_domains="
+    std::cout << "[PASS] Exhaustive T=2..T_max sweep across TINY/SMALL/0.5B/1.5B/3B/8B & johnson/ca/d3 (up to T=262144): max_domains="
               << max_domains_seen << ", min_discrete_soundness=" << std::setprecision(2) << min_disc_bits_seen
               << "b >= 128.00b!\n";
-    std::cout << "[PASS] Symbolic manifest audit: 1B (T=16..1024) & 8B (T=16..2048) >= 128.0b soundness & size targets!\n";
+    std::cout << "[PASS] Symbolic manifest audit: 0.5B/1.5B/3B/8B >= 128.0b soundness & size targets!\n";
 }
 
 void run_live_tier_benchmark(const std::string& tier_id,
@@ -614,7 +618,7 @@ void run_live_tier_benchmark(const std::string& tier_id,
                 tier, tok_dims, sdims, fix.replica_cm.max_openings, reg);
             ARCHZKP_CHECK(inf.proof_bytes == sym_bytes);
             if (reg.regime == SecurityRegime::CA_D2 || reg.regime == SecurityRegime::JOHNSON_OOD) {
-                const double cap_mib = (tier_id == "1B") ? 3.5 : 6.0;
+                const double cap_mib = (tier_id == "0.5B" || tier_id == "1.5B") ? 3.5 : ((tier_id == "3B") ? 5.0 : 6.0);
                 ARCHZKP_CHECK(bytes_to_mib(inf.proof_bytes) < cap_mib);
             }
 
@@ -715,7 +719,9 @@ void run_live_tier_benchmark(const std::string& tier_id,
 
 int main(int argc, char** argv) {
     try {
-        bool run_1b = false;
+        bool run_05b = false;
+        bool run_15b = false;
+        bool run_3b = false;
         bool run_8b = false;
         bool run_families = true;
         std::string q06_model, q06_tok;
@@ -728,24 +734,30 @@ int main(int argc, char** argv) {
 
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
-            if (arg == "--run-1b") {
-                run_1b = true;
+            if (arg == "--run-0.5b") {
+                run_05b = true;
+            } else if (arg == "--run-1.5b") {
+                run_15b = true;
+            } else if (arg == "--run-3b") {
+                run_3b = true;
             } else if (arg == "--run-8b") {
                 run_8b = true;
             } else if (arg == "--no-families") {
                 run_families = false;
             } else if (arg == "--qwen3-0.6b-model") {
                 q06_model = need_arg(i, "--qwen3-0.6b-model");
-                run_1b = true;
+                run_05b = true;
             } else if (arg == "--qwen3-0.6b-tok") {
                 q06_tok = need_arg(i, "--qwen3-0.6b-tok");
             } else if (arg == "--qwen3-1.7b-model") {
                 q17_model = need_arg(i, "--qwen3-1.7b-model");
-                run_8b = true;
+                run_15b = true;
             } else if (arg == "--qwen3-1.7b-tok") {
                 q17_tok = need_arg(i, "--qwen3-1.7b-tok");
             } else if (arg == "--symbolic-only") {
-                run_1b = false;
+                run_05b = false;
+                run_15b = false;
+                run_3b = false;
                 run_8b = false;
             } else {
                 throw std::invalid_argument("Unknown argument: " + arg);
@@ -754,7 +766,7 @@ int main(int argc, char** argv) {
 
         run_symbolic_manifest_audit();
 
-        if (run_1b || run_8b) {
+        if (run_05b || run_15b || run_3b || run_8b) {
             const uint64_t pid =
 #if !defined(_WIN32)
                 static_cast<uint64_t>(::getpid());
@@ -766,16 +778,22 @@ int main(int argc, char** argv) {
                                        std::to_string(
                                            std::chrono::steady_clock::now().time_since_epoch().count()));
             fs::create_directories(tmp_root);
-            if (run_1b) {
-                run_live_tier_benchmark("1B", q06_model, q06_tok, run_families, tmp_root);
+            if (run_05b) {
+                run_live_tier_benchmark("0.5B", q06_model, q06_tok, run_families, tmp_root);
+            }
+            if (run_15b) {
+                run_live_tier_benchmark("1.5B", q17_model, q17_tok, run_families, tmp_root);
+            }
+            if (run_3b) {
+                run_live_tier_benchmark("3B", "", "", run_families, tmp_root);
             }
             if (run_8b) {
-                run_live_tier_benchmark("8B", q17_model, q17_tok, run_families, tmp_root);
+                run_live_tier_benchmark("8B", "", "", run_families, tmp_root);
             }
             fs::remove_all(tmp_root);
         }
 
-        std::cout << "\nALL M6 HIDING & 1B/8B SCALING CHECKS PASSED!\n";
+        std::cout << "\nALL M6 HIDING & 0.5B/1.5B/3B/8B SCALING CHECKS PASSED!\n";
         return 0;
     } catch (const std::exception& ex) {
         std::cerr << "\n[FAIL] test_m6_hiding_1b_8b: " << ex.what() << "\n";

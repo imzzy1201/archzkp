@@ -873,7 +873,7 @@ void test_model_vault_atomic_quota_and_sealing() {
         ModelVault sv(sdir);
         ModelVaultHeader hdr;
         hdr.prf_seed = make_seed(91);
-        hdr.tier_id = "1B";
+        hdr.tier_id = "1.5B";
         hdr.regime = SecurityRegime::STRICT_D3;
         hdr.pow_bits = 28;
         hdr.used_queries = 0;

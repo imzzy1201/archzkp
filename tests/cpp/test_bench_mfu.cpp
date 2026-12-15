@@ -421,13 +421,18 @@ SyntheticArchShape choose_synthetic_shape(const TierConfig& tier,
         sh = {2U, 2U, 1U, 2U, 1U};
     } else if (tier.tier_id == "SMALL") {
         sh = {4U, 4U, 2U, 8U, 4U};
-    } else if (tier.tier_id == "1B") {
-        // Qwen3-0.6B-like geometry: d_model=1024 (8*128), 16 Q, 8 KV, d_ff=3072 (24*128).
-        // 20 layers -> 20*960 + 8*2048 = 35,584 active micro-ops (~36k).
+    } else if (tier.tier_id == "0.5B") {
+        // Qwen3-0.6B-like geometry: d_model=1024 (8*128), 16 Q, 8 KV, d_ff=3072 (24*128), 20 layers -> ~36k mm.
         sh = {8U, 16U, 8U, 24U, 20U};
+    } else if (tier.tier_id == "1.5B") {
+        // Qwen3-1.7B-like geometry: d_model=2048 (16*128), 16 Q, 8 KV, d_ff=6144 (48*128), 24 layers -> ~102k mm.
+        sh = {16U, 16U, 8U, 48U, 24U};
+    } else if (tier.tier_id == "3B") {
+        // Qwen2.5-3B-like geometry: d_model=2048 (16*128), 16 Q, 2 KV, d_ff=11008 (86*128), 32 layers -> ~172k mm.
+        sh = {16U, 16U, 2U, 86U, 32U};
     } else {
-        // 8B geometry: d_model=2048 (16*128), 16 Q, 8 KV, d_ff=6144 (48*128), 28 layers -> ~119k mm.
-        sh = {16U, 16U, 8U, 48U, 28U};
+        // 8B geometry: d_model=4096 (32*128), 32 Q, 8 KV, d_ff=12288 (96*128), 28 layers -> ~390k mm.
+        sh = {32U, 32U, 8U, 96U, 28U};
     }
 
     if (target_active_mm > 0U) {
@@ -894,7 +899,7 @@ void print_usage(const char* prog) {
     std::cout
         << "Usage:\n"
         << "  " << prog << "                          # Fast <2s CTest smoke mode (TINY --fast-test)\n"
-        << "  " << prog << " --bench --tier <TINY|SMALL|1B|8B>\n"
+        << "  " << prog << " --bench --tier <TINY|SMALL|0.5B|1.5B|3B|8B>\n"
         << "      [--model <path.azkp_model> --tokenizer <path.azkp_tok>]\n"
         << "      [--cases <P1:R1,P2:R2,...>] [--regime ca|d3|johnson] [--pow-bits 28]\n"
         << "      [--active-mm <N>] [--gen-witness-only] [--fast-test] [--cpu-only]\n";
