@@ -759,6 +759,7 @@ struct GpuLinBarCache {
     void release() noexcept;
     bool has_x_bar() const noexcept;
     bool has_w_bar() const noexcept;
+    bool has_mm_bars() const noexcept;
 };
 
 // Single-pass double-buffered pinned H2D dual 1-axis fold of W_packed[R_cap, D, D] over axis 2:
@@ -793,6 +794,31 @@ void cuda_auth_fold_w_host_fp_dual_1axis(std::span<const Fp> w_fp,
                                          std::span<ExtField> out_emb_rd,
                                          std::span<ExtField> out_mm_rd,
                                          GpuLinBarCache* retain_mm_cache_opt = nullptr);
+
+// Fold the static weights once and write each used weight to its first operation in Tree 2.
+// first_op uses the number of operations as the sentinel for an unused weight.
+void cuda_auth_fold_w_to_tree2(const Fp* d_st_w,
+                              std::span<const uint8_t> w_packed,
+                              std::span<const Fp> w_fp,
+                              uint32_t D,
+                              std::span<const ExtField> eq_emb_c,
+                              std::span<const ExtField> eq_mm_c,
+                              std::span<ExtField> out_emb,
+                              std::span<ExtField> out_mm,
+                              std::span<const uint32_t> first_op,
+                              GpuLinBarCache& cache);
+
+// Gather the device folds into operation order for the MatMul zerocheck.
+bool cuda_retain_lin_mm_bars(const GpuLinBarCache& folds,
+                            std::span<const uint32_t> src_X,
+                            std::span<const uint32_t> wid,
+                            uint32_t D,
+                            uint64_t min_headroom_bytes,
+                            GpuLinBarCache& bars);
+bool cuda_register_lin_mm_bars(const GpuLinBarCache& bars,
+                              std::span<const ExtField> u_bar,
+                              std::span<const ExtField> w_bar,
+                              ScopedGpuTreeDataCache& cache);
 
 // Stream-fold 3D int32 tensor X[S_cap, T, D] over axis 1 with eq_t[T] -> out_sd[S_cap, D],
 // optionally retaining d_x_bar on GPU inside retain_x_cache_opt.
@@ -879,6 +905,29 @@ bool cuda_attn_qk_tri_phase1(uint32_t H,
                              std::vector<ExtField>& qhi_out,
                              std::vector<ExtField>& kcur_out,
                              std::vector<ExtField>& krev_out);
+
+struct AttnQkTriFoldedAb {
+    bool complete = false;
+    ExtField i_le;
+    ExtField eq_ab;
+};
+
+// With sufficient headroom, continue through the b- and a-rounds in the same
+// device scratch and return the per-head endpoints. Otherwise return phase 1.
+bool cuda_attn_qk_tri_fold(uint32_t H,
+                           uint32_t T,
+                           uint32_t D,
+                           std::span<const int32_t> q_hat,
+                           std::span<const int32_t> k_attn,
+                           std::span<const ExtField> eq_h,
+                           std::span<const ExtField> eq_a,
+                           std::span<const ExtField> eq_b,
+                           const std::function<ExtField(uint32_t, const std::array<ExtField, 4>&)>& commit_round,
+                           std::vector<ExtField>& qlo_out,
+                           std::vector<ExtField>& qhi_out,
+                           std::vector<ExtField>& kcur_out,
+                           std::vector<ExtField>& krev_out,
+                           AttnQkTriFoldedAb& ab);
 
 }  // namespace cuda
 #endif
