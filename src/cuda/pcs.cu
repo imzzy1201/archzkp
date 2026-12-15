@@ -5256,7 +5256,8 @@ bool cuda_commit_master_tree_impl(const JointMatrixLayout& layout,
     }
 
     // Pick largest power-of-2 coset batch G in [1 .. rate_inv] that fits cleanly in remaining VRAM!
-    const uint64_t avail_for_chunk = usable_vram - active_state_bytes - leaves_stage_bytes - pm_bytes;
+    const uint64_t fixed_state_bytes = gpu_full_state ? active_state_bytes : 0ULL;
+    const uint64_t avail_for_chunk = usable_vram - fixed_state_bytes - leaves_stage_bytes - pm_bytes;
     const uint64_t chunk_cap_bytes = std::min<uint64_t>(avail_for_chunk, 40ULL << 30);
     uint32_t coset_batch = rate_inv;
     while (coset_batch > 1U) {
@@ -5299,15 +5300,11 @@ bool cuda_commit_master_tree_impl(const JointMatrixLayout& layout,
     DeviceBuf<T> d_rs_scratch(static_cast<size_t>(max_cr * coset_batch * k_msg), "malloc commit d_rs_scratch");
 
     DeviceBuf<uint32_t> d_state_cv;
-    std::vector<uint32_t> host_state_cv;
     const uint64_t state_stride = gpu_full_state ? n_code : (static_cast<uint64_t>(coset_batch) * k_msg);
     if (multi_chunk) {
         d_state_cv = DeviceBuf<uint32_t>(
             static_cast<size_t>(req_slots) * 8ULL * static_cast<size_t>(state_stride),
             "malloc commit d_state_cv");
-        if (!gpu_full_state) {
-            host_state_cv.resize(static_cast<size_t>(req_slots) * 8ULL * static_cast<size_t>(n_code));
-        }
     }
 
     DeviceBuf<uint8_t> d_tree_buf;
@@ -5326,217 +5323,178 @@ bool cuda_commit_master_tree_impl(const JointMatrixLayout& layout,
                         copy_stream.get(), "H2D commit data chunk0");
     }
 
-    uint64_t bytes_hashed = 0ULL;
-    for (size_t ci = 0; ci < chunks.size(); ++ci) {
-        const auto& ch = chunks[ci];
-        const uint64_t cr = ch.chunk_rows;
-        const uint64_t chunk_bytes =
-            (ch.is_first ? (layout.has_periodic_mask ? 88ULL : 64ULL) : 0ULL) + cr * sizeof(T);
-        if (!ch.is_last) {
-            ARCHZKP_CHECK(((bytes_hashed + chunk_bytes) % 64ULL) == 0ULL);
-        }
+    // When multi_chunk && !gpu_full_state (e.g. 8B T>=128 Tree 1 on an 80 GiB H100), sweep coset groups as the
+    // outer loop so each coset group's BLAKE3 CV stack stays 100% in-VRAM (0 B Host RAM state_cv, 0 B PCIe bounce!).
+    const uint32_t outer_coset_step = (multi_chunk && !gpu_full_state) ? coset_batch : rate_inv;
+    for (uint32_t outer_c0 = 0U; outer_c0 < rate_inv; outer_c0 += outer_coset_step) {
+        const uint32_t inner_c_end = std::min<uint32_t>(rate_inv, outer_c0 + outer_coset_step);
+        uint64_t bytes_hashed = 0ULL;
+        for (size_t ci = 0; ci < chunks.size(); ++ci) {
+            const auto& ch = chunks[ci];
+            const uint64_t cr = ch.chunk_rows;
+            const uint64_t chunk_bytes =
+                (ch.is_first ? (layout.has_periodic_mask ? 88ULL : 64ULL) : 0ULL) + cr * sizeof(T);
+            if (!ch.is_last) {
+                ARCHZKP_CHECK(((bytes_hashed + chunk_bytes) % 64ULL) == 0ULL);
+            }
+            const uint64_t next_bytes = bytes_hashed + chunk_bytes;
 
-        const uint32_t in_block_in_chunk =
-            ch.is_first ? 0U : static_cast<uint32_t>((bytes_hashed >> 6U) & 15ULL);
-        const uint32_t in_stack_len =
-            ch.is_first ? 0U : host_popcount_u64(bytes_hashed >> 10U);
-        const uint64_t next_bytes = bytes_hashed + chunk_bytes;
-        const uint32_t out_block_in_chunk = static_cast<uint32_t>((next_bytes >> 6U) & 15ULL);
-        const uint32_t out_stack_len = host_popcount_u64(next_bytes >> 10U);
+            // Allocate leaves destination once just in time for the final chunk of the first outer coset pass.
+            uint8_t* d_leaves_dst = nullptr;
+            if (ch.is_last) {
+                if (gpu_full_tree) {
+                    if (outer_c0 == 0U) {
+                        d_tree_buf = DeviceBuf<uint8_t>(static_cast<size_t>(full_tree_bytes), "malloc commit d_tree");
+                    }
+                    d_leaves_dst = d_tree_buf.get() + static_cast<size_t>(n_code) * 32ULL;
+                } else {
+                    if (outer_c0 == 0U) {
+                        d_leaves_only = DeviceBuf<uint8_t>(static_cast<size_t>(leaves_only_bytes), "malloc commit d_leaves");
+                    }
+                    d_leaves_dst = d_leaves_only.get();
+                }
+            }
 
-        // Allocate leaves destination just in time for the final chunk
-        uint8_t* d_leaves_dst = nullptr;
-        if (ch.is_last) {
-            if (gpu_full_tree) {
-                d_tree_buf = DeviceBuf<uint8_t>(static_cast<size_t>(full_tree_bytes), "malloc commit d_tree");
-                d_leaves_dst = d_tree_buf.get() + static_cast<size_t>(n_code) * 32ULL;
+            // 1. Acquire device pointer to compact [0..k_data) for chunk ci
+            const T* d_chunk_in = nullptr;
+            if (keep_gpu_data) {
+                d_chunk_in = d_full_data.get() + static_cast<size_t>(ch.row_start * k_data);
             } else {
-                d_leaves_only = DeviceBuf<uint8_t>(static_cast<size_t>(leaves_only_bytes), "malloc commit d_leaves");
-                d_leaves_dst = d_leaves_only.get();
-            }
-        }
-
-        // 1. Acquire device pointer to compact [0..k_data) for chunk ci
-        const T* d_chunk_in = nullptr;
-        if (keep_gpu_data) {
-            d_chunk_in = d_full_data.get() + static_cast<size_t>(ch.row_start * k_data);
-        } else {
-            if (ci > 0) {
-                check_cuda(cudaStreamSynchronize(compute_stream.get()), "sync before reuse d_rs_scratch");
-            }
-            h2d_fast_stream(d_rs_scratch.get(), data_row_major.data() + static_cast<size_t>(ch.row_start * k_data),
-                            static_cast<size_t>(cr * k_data) * sizeof(T), copy_stream.get(), "H2D commit data chunk");
-            d_chunk_in = d_rs_scratch.get();
-        }
-
-        // 2. Unpack [0..k_data) and zero-pad [k_data+b_tail..k_msg) in d_coeffs on compute_stream
-        {
-            const uint64_t total_c = cr * k_msg;
-            const unsigned grid = static_cast<unsigned>(std::min<uint64_t>((total_c + 255ULL) / 256ULL, 65535ULL));
-            unpack_data_and_zero_pad_kernel<T><<<grid, 256, 0, compute_stream.get()>>>(
-                d_chunk_in, d_coeffs.get(), cr, k_data, b_tail, k_msg);
-            check_cuda(cudaGetLastError(), "unpack_data_and_zero_pad_kernel");
-        }
-
-        // 3. Fill deterministic keyed-BLAKE3 blinding tails [k_data .. k_data + b_tail) directly in-place on GPU!
-        if (b_tail > 0ULL) {
-            const uint64_t total_bl = cr * b_tail;
-            const unsigned grid = static_cast<unsigned>(std::min<uint64_t>((total_bl + 255ULL) / 256ULL, 65535ULL));
-            if constexpr (!kIsExt) {
-                fill_strided_fp_blinders_kernel<<<grid, 256, 0, compute_stream.get()>>>(
-                    ks, layout.tree_id, ch.row_start, cr, k_data, b_tail, k_msg, d_coeffs.get());
-                check_cuda(cudaGetLastError(), "fill_strided_fp_blinders_kernel");
-            } else {
-                fill_strided_ext_blinders_kernel<<<grid, 256, 0, compute_stream.get()>>>(
-                    ks, layout.tree_id, ch.row_start, cr, k_data, b_tail, k_msg, d_coeffs.get());
-                check_cuda(cudaGetLastError(), "fill_strided_ext_blinders_kernel");
-            }
-        }
-
-        if (!coeffs_out_optional.empty()) {
-            check_cuda(cudaStreamSynchronize(compute_stream.get()), "sync before D2H coeffs");
-            d2h_fast(coeffs_out_optional.data() + static_cast<size_t>(ch.row_start * k_msg),
-                     d_coeffs.get(), static_cast<size_t>(cr * k_msg) * sizeof(T), "D2H commit cache coeffs");
-        }
-
-        // 4. Coset-batched fused in-VRAM RS encode + coalesced BLAKE3-256 leaf hashing on compute_stream!
-        for (uint32_t c0 = 0U; c0 < rate_inv; c0 += coset_batch) {
-            const uint32_t gc_cnt = std::min<uint32_t>(coset_batch, rate_inv - c0);
-            uint32_t out_log_n1 = 0U;
-            uint32_t out_log_n2 = log_k_msg;
-            if constexpr (!kIsExt) {
-                cuda_rs_encode_cosets_device_fused_fp(
-                    d_coeffs.get(), static_cast<size_t>(cr), active_len, static_cast<size_t>(k_msg),
-                    rate_inv, c0, gc_cnt, d_coset_cw.get(), d_rs_scratch.get(),
-                    skip_final_transpose, out_log_n1, out_log_n2, compute_stream.get());
-            } else {
-                cuda_rs_encode_cosets_device_fused_ext(
-                    d_coeffs.get(), static_cast<size_t>(cr), active_len, static_cast<size_t>(k_msg),
-                    rate_inv, c0, gc_cnt, d_coset_cw.get(), d_rs_scratch.get(),
-                    skip_final_transpose, out_log_n1, out_log_n2, compute_stream.get());
+                if (ci > 0 || outer_c0 > 0U) {
+                    check_cuda(cudaStreamSynchronize(compute_stream.get()), "sync before reuse d_rs_scratch");
+                }
+                h2d_fast_stream(d_rs_scratch.get(), data_row_major.data() + static_cast<size_t>(ch.row_start * k_data),
+                                static_cast<size_t>(cr * k_data) * sizeof(T), copy_stream.get(), "H2D commit data chunk");
+                d_chunk_in = d_rs_scratch.get();
             }
 
-            if (!cw_out_optional.empty()) {
-                check_cuda(cudaStreamSynchronize(compute_stream.get()), "sync before D2H cw");
-                const size_t n_elems = static_cast<size_t>(cr) * static_cast<size_t>(gc_cnt) * static_cast<size_t>(k_msg);
-                check_cuda(cudaMemcpy(h_cw_tmp.data(), d_coset_cw.get(), n_elems * sizeof(T), cudaMemcpyDeviceToHost),
-                           "D2H commit cache cw");
-                for (uint64_t r = 0; r < cr; ++r) {
-                    T* dst_row = cw_out_optional.data() + static_cast<size_t>((ch.row_start + r) * n_code);
-                    for (uint32_t gc = 0; gc < gc_cnt; ++gc) {
-                        const T* src = h_cw_tmp.data() + static_cast<size_t>((r * gc_cnt + gc) * k_msg);
-                        const uint32_t c = c0 + gc;
-                        for (uint64_t q = 0; q < k_msg; ++q) {
-                            dst_row[static_cast<size_t>(q * rate_inv + c)] = src[static_cast<size_t>(q)];
+            // 2. Unpack [0..k_data) and zero-pad [k_data+b_tail..k_msg) in d_coeffs on compute_stream
+            {
+                const uint64_t total_c = cr * k_msg;
+                const unsigned grid = static_cast<unsigned>(std::min<uint64_t>((total_c + 255ULL) / 256ULL, 65535ULL));
+                unpack_data_and_zero_pad_kernel<T><<<grid, 256, 0, compute_stream.get()>>>(
+                    d_chunk_in, d_coeffs.get(), cr, k_data, b_tail, k_msg);
+                check_cuda(cudaGetLastError(), "unpack_data_and_zero_pad_kernel");
+            }
+
+            // 3. Fill deterministic keyed-BLAKE3 blinding tails [k_data .. k_data + b_tail) directly in-place on GPU!
+            if (b_tail > 0ULL) {
+                const uint64_t total_bl = cr * b_tail;
+                const unsigned grid = static_cast<unsigned>(std::min<uint64_t>((total_bl + 255ULL) / 256ULL, 65535ULL));
+                if constexpr (!kIsExt) {
+                    fill_strided_fp_blinders_kernel<<<grid, 256, 0, compute_stream.get()>>>(
+                        ks, layout.tree_id, ch.row_start, cr, k_data, b_tail, k_msg, d_coeffs.get());
+                    check_cuda(cudaGetLastError(), "fill_strided_fp_blinders_kernel");
+                } else {
+                    fill_strided_ext_blinders_kernel<<<grid, 256, 0, compute_stream.get()>>>(
+                        ks, layout.tree_id, ch.row_start, cr, k_data, b_tail, k_msg, d_coeffs.get());
+                    check_cuda(cudaGetLastError(), "fill_strided_ext_blinders_kernel");
+                }
+            }
+
+            if (outer_c0 == 0U && !coeffs_out_optional.empty()) {
+                check_cuda(cudaStreamSynchronize(compute_stream.get()), "sync before D2H coeffs");
+                d2h_fast(coeffs_out_optional.data() + static_cast<size_t>(ch.row_start * k_msg),
+                         d_coeffs.get(), static_cast<size_t>(cr * k_msg) * sizeof(T), "D2H commit cache coeffs");
+            }
+
+            // 4. Coset-batched fused in-VRAM RS encode + coalesced BLAKE3-256 leaf hashing on compute_stream!
+            for (uint32_t c0 = outer_c0; c0 < inner_c_end; c0 += coset_batch) {
+                const uint32_t gc_cnt = std::min<uint32_t>(coset_batch, inner_c_end - c0);
+                uint32_t out_log_n1 = 0U;
+                uint32_t out_log_n2 = log_k_msg;
+                if constexpr (!kIsExt) {
+                    cuda_rs_encode_cosets_device_fused_fp(
+                        d_coeffs.get(), static_cast<size_t>(cr), active_len, static_cast<size_t>(k_msg),
+                        rate_inv, c0, gc_cnt, d_coset_cw.get(), d_rs_scratch.get(),
+                        skip_final_transpose, out_log_n1, out_log_n2, compute_stream.get());
+                } else {
+                    cuda_rs_encode_cosets_device_fused_ext(
+                        d_coeffs.get(), static_cast<size_t>(cr), active_len, static_cast<size_t>(k_msg),
+                        rate_inv, c0, gc_cnt, d_coset_cw.get(), d_rs_scratch.get(),
+                        skip_final_transpose, out_log_n1, out_log_n2, compute_stream.get());
+                }
+
+                if (!cw_out_optional.empty()) {
+                    check_cuda(cudaStreamSynchronize(compute_stream.get()), "sync before D2H cw");
+                    const size_t n_elems = static_cast<size_t>(cr) * static_cast<size_t>(gc_cnt) * static_cast<size_t>(k_msg);
+                    check_cuda(cudaMemcpy(h_cw_tmp.data(), d_coset_cw.get(), n_elems * sizeof(T), cudaMemcpyDeviceToHost),
+                               "D2H commit cache cw");
+                    for (uint64_t r = 0; r < cr; ++r) {
+                        T* dst_row = cw_out_optional.data() + static_cast<size_t>((ch.row_start + r) * n_code);
+                        for (uint32_t gc = 0; gc < gc_cnt; ++gc) {
+                            const T* src = h_cw_tmp.data() + static_cast<size_t>((r * gc_cnt + gc) * k_msg);
+                            const uint32_t c = c0 + gc;
+                            for (uint64_t q = 0; q < k_msg; ++q) {
+                                dst_row[static_cast<size_t>(q * rate_inv + c)] = src[static_cast<size_t>(q)];
+                            }
                         }
                     }
                 }
-            }
 
-            if (multi_chunk && !gpu_full_state && !ch.is_first) {
-                check_cuda(cudaStreamSynchronize(compute_stream.get()), "sync before H2D state");
-                const size_t slice_cols = static_cast<size_t>(gc_cnt) * static_cast<size_t>(k_msg);
-                const size_t host_off = static_cast<size_t>(c0) * static_cast<size_t>(k_msg);
-                if (in_block_in_chunk > 0U) {
-                    for (int w = 0; w < 8; ++w) {
-                        h2d_fast_stream(d_state_cv.get() + static_cast<size_t>(w) * static_cast<size_t>(state_stride),
-                                        host_state_cv.data() + static_cast<size_t>(w) * static_cast<size_t>(n_code) + host_off,
-                                        slice_cols * sizeof(uint32_t), compute_stream.get(), "H2D commit state_cv slot0");
+                const uint64_t total_cols = static_cast<uint64_t>(gc_cnt) * k_msg;
+                if constexpr (!kIsExt) {
+                    if (req_slots <= 1U) {
+                        const unsigned hgrid = static_cast<unsigned>((total_cols + 255ULL) / 256ULL);
+                        hash_master_cosets_chunk_fp_kernel<0, 256><<<hgrid, 256, 0, compute_stream.get()>>>(
+                            layout.tree_id, flags, m_rows, k_msg, log_k_msg, out_log_n1, out_log_n2, log_rate_inv, n_code,
+                            c0, gc_cnt, state_stride, !gpu_full_state, zk_mask, layout.has_periodic_mask,
+                            cr, ch.is_first, ch.is_last, bytes_hashed, ks,
+                            d_coset_cw.get(), d_pm.get(), d_state_cv.get(), d_leaves_dst);
+                    } else if (req_slots <= 7U) {
+                        const unsigned hgrid = static_cast<unsigned>((total_cols + 127ULL) / 128ULL);
+                        hash_master_cosets_chunk_fp_kernel<6, 128><<<hgrid, 128, 0, compute_stream.get()>>>(
+                            layout.tree_id, flags, m_rows, k_msg, log_k_msg, out_log_n1, out_log_n2, log_rate_inv, n_code,
+                            c0, gc_cnt, state_stride, !gpu_full_state, zk_mask, layout.has_periodic_mask,
+                            cr, ch.is_first, ch.is_last, bytes_hashed, ks,
+                            d_coset_cw.get(), d_pm.get(), d_state_cv.get(), d_leaves_dst);
+                    } else {
+                        const unsigned hgrid = static_cast<unsigned>((total_cols + 63ULL) / 64ULL);
+                        hash_master_cosets_chunk_fp_kernel<14, 64><<<hgrid, 64, 0, compute_stream.get()>>>(
+                            layout.tree_id, flags, m_rows, k_msg, log_k_msg, out_log_n1, out_log_n2, log_rate_inv, n_code,
+                            c0, gc_cnt, state_stride, !gpu_full_state, zk_mask, layout.has_periodic_mask,
+                            cr, ch.is_first, ch.is_last, bytes_hashed, ks,
+                            d_coset_cw.get(), d_pm.get(), d_state_cv.get(), d_leaves_dst);
                     }
-                }
-                for (uint32_t s = 0U; s < in_stack_len; ++s) {
-                    const size_t slot_base = static_cast<size_t>(s + 1U) * 8ULL;
-                    for (int w = 0; w < 8; ++w) {
-                        h2d_fast_stream(d_state_cv.get() + (slot_base + static_cast<size_t>(w)) * static_cast<size_t>(state_stride),
-                                        host_state_cv.data() + (slot_base + static_cast<size_t>(w)) * static_cast<size_t>(n_code) + host_off,
-                                        slice_cols * sizeof(uint32_t), compute_stream.get(), "H2D commit state_cv stack");
-                    }
-                }
-            }
-
-            const uint64_t total_cols = static_cast<uint64_t>(gc_cnt) * k_msg;
-            if constexpr (!kIsExt) {
-                if (req_slots <= 1U) {
-                    const unsigned hgrid = static_cast<unsigned>((total_cols + 255ULL) / 256ULL);
-                    hash_master_cosets_chunk_fp_kernel<0, 256><<<hgrid, 256, 0, compute_stream.get()>>>(
-                        layout.tree_id, flags, m_rows, k_msg, log_k_msg, out_log_n1, out_log_n2, log_rate_inv, n_code,
-                        c0, gc_cnt, state_stride, !gpu_full_state, zk_mask, layout.has_periodic_mask,
-                        cr, ch.is_first, ch.is_last, bytes_hashed, ks,
-                        d_coset_cw.get(), d_pm.get(), d_state_cv.get(), d_leaves_dst);
-                } else if (req_slots <= 7U) {
-                    const unsigned hgrid = static_cast<unsigned>((total_cols + 127ULL) / 128ULL);
-                    hash_master_cosets_chunk_fp_kernel<6, 128><<<hgrid, 128, 0, compute_stream.get()>>>(
-                        layout.tree_id, flags, m_rows, k_msg, log_k_msg, out_log_n1, out_log_n2, log_rate_inv, n_code,
-                        c0, gc_cnt, state_stride, !gpu_full_state, zk_mask, layout.has_periodic_mask,
-                        cr, ch.is_first, ch.is_last, bytes_hashed, ks,
-                        d_coset_cw.get(), d_pm.get(), d_state_cv.get(), d_leaves_dst);
+                    check_cuda(cudaGetLastError(), "hash_master_cosets_chunk_fp_kernel");
                 } else {
-                    const unsigned hgrid = static_cast<unsigned>((total_cols + 63ULL) / 64ULL);
-                    hash_master_cosets_chunk_fp_kernel<14, 64><<<hgrid, 64, 0, compute_stream.get()>>>(
-                        layout.tree_id, flags, m_rows, k_msg, log_k_msg, out_log_n1, out_log_n2, log_rate_inv, n_code,
-                        c0, gc_cnt, state_stride, !gpu_full_state, zk_mask, layout.has_periodic_mask,
-                        cr, ch.is_first, ch.is_last, bytes_hashed, ks,
-                        d_coset_cw.get(), d_pm.get(), d_state_cv.get(), d_leaves_dst);
+                    if (req_slots <= 1U) {
+                        const unsigned hgrid = static_cast<unsigned>((total_cols + 255ULL) / 256ULL);
+                        hash_master_cosets_chunk_ext_kernel<0, 256><<<hgrid, 256, 0, compute_stream.get()>>>(
+                            layout.tree_id, flags, m_rows, k_msg, log_k_msg, out_log_n1, out_log_n2, log_rate_inv, n_code,
+                            c0, gc_cnt, state_stride, !gpu_full_state, zk_mask, layout.has_periodic_mask,
+                            cr, ch.is_first, ch.is_last, bytes_hashed, ks,
+                            d_coset_cw.get(), d_pm.get(), d_state_cv.get(), d_leaves_dst);
+                    } else if (req_slots <= 7U) {
+                        const unsigned hgrid = static_cast<unsigned>((total_cols + 127ULL) / 128ULL);
+                        hash_master_cosets_chunk_ext_kernel<6, 128><<<hgrid, 128, 0, compute_stream.get()>>>(
+                            layout.tree_id, flags, m_rows, k_msg, log_k_msg, out_log_n1, out_log_n2, log_rate_inv, n_code,
+                            c0, gc_cnt, state_stride, !gpu_full_state, zk_mask, layout.has_periodic_mask,
+                            cr, ch.is_first, ch.is_last, bytes_hashed, ks,
+                            d_coset_cw.get(), d_pm.get(), d_state_cv.get(), d_leaves_dst);
+                    } else {
+                        const unsigned hgrid = static_cast<unsigned>((total_cols + 63ULL) / 64ULL);
+                        hash_master_cosets_chunk_ext_kernel<14, 64><<<hgrid, 64, 0, compute_stream.get()>>>(
+                            layout.tree_id, flags, m_rows, k_msg, log_k_msg, out_log_n1, out_log_n2, log_rate_inv, n_code,
+                            c0, gc_cnt, state_stride, !gpu_full_state, zk_mask, layout.has_periodic_mask,
+                            cr, ch.is_first, ch.is_last, bytes_hashed, ks,
+                            d_coset_cw.get(), d_pm.get(), d_state_cv.get(), d_leaves_dst);
+                    }
+                    check_cuda(cudaGetLastError(), "hash_master_cosets_chunk_ext_kernel");
                 }
-                check_cuda(cudaGetLastError(), "hash_master_cosets_chunk_fp_kernel");
-            } else {
-                if (req_slots <= 1U) {
-                    const unsigned hgrid = static_cast<unsigned>((total_cols + 255ULL) / 256ULL);
-                    hash_master_cosets_chunk_ext_kernel<0, 256><<<hgrid, 256, 0, compute_stream.get()>>>(
-                        layout.tree_id, flags, m_rows, k_msg, log_k_msg, out_log_n1, out_log_n2, log_rate_inv, n_code,
-                        c0, gc_cnt, state_stride, !gpu_full_state, zk_mask, layout.has_periodic_mask,
-                        cr, ch.is_first, ch.is_last, bytes_hashed, ks,
-                        d_coset_cw.get(), d_pm.get(), d_state_cv.get(), d_leaves_dst);
-                } else if (req_slots <= 7U) {
-                    const unsigned hgrid = static_cast<unsigned>((total_cols + 127ULL) / 128ULL);
-                    hash_master_cosets_chunk_ext_kernel<6, 128><<<hgrid, 128, 0, compute_stream.get()>>>(
-                        layout.tree_id, flags, m_rows, k_msg, log_k_msg, out_log_n1, out_log_n2, log_rate_inv, n_code,
-                        c0, gc_cnt, state_stride, !gpu_full_state, zk_mask, layout.has_periodic_mask,
-                        cr, ch.is_first, ch.is_last, bytes_hashed, ks,
-                        d_coset_cw.get(), d_pm.get(), d_state_cv.get(), d_leaves_dst);
-                } else {
-                    const unsigned hgrid = static_cast<unsigned>((total_cols + 63ULL) / 64ULL);
-                    hash_master_cosets_chunk_ext_kernel<14, 64><<<hgrid, 64, 0, compute_stream.get()>>>(
-                        layout.tree_id, flags, m_rows, k_msg, log_k_msg, out_log_n1, out_log_n2, log_rate_inv, n_code,
-                        c0, gc_cnt, state_stride, !gpu_full_state, zk_mask, layout.has_periodic_mask,
-                        cr, ch.is_first, ch.is_last, bytes_hashed, ks,
-                        d_coset_cw.get(), d_pm.get(), d_state_cv.get(), d_leaves_dst);
-                }
-                check_cuda(cudaGetLastError(), "hash_master_cosets_chunk_ext_kernel");
             }
 
-            if (multi_chunk && !gpu_full_state && !ch.is_last) {
-                check_cuda(cudaStreamSynchronize(compute_stream.get()), "sync hash before state D2H");
-                const size_t slice_cols = static_cast<size_t>(gc_cnt) * static_cast<size_t>(k_msg);
-                const size_t host_off = static_cast<size_t>(c0) * static_cast<size_t>(k_msg);
-                if (out_block_in_chunk > 0U) {
-                    for (int w = 0; w < 8; ++w) {
-                        d2h_fast(host_state_cv.data() + static_cast<size_t>(w) * static_cast<size_t>(n_code) + host_off,
-                                 d_state_cv.get() + static_cast<size_t>(w) * static_cast<size_t>(state_stride),
-                                 slice_cols * sizeof(uint32_t), "D2H commit state_cv slot0");
-                    }
-                }
-                for (uint32_t s = 0U; s < out_stack_len; ++s) {
-                    const size_t slot_base = static_cast<size_t>(s + 1U) * 8ULL;
-                    for (int w = 0; w < 8; ++w) {
-                        d2h_fast(host_state_cv.data() + (slot_base + static_cast<size_t>(w)) * static_cast<size_t>(n_code) + host_off,
-                                 d_state_cv.get() + (slot_base + static_cast<size_t>(w)) * static_cast<size_t>(state_stride),
-                                 slice_cols * sizeof(uint32_t), "D2H commit state_cv stack");
-                    }
-                }
+            // Overlap next chunk's pinned H2D on copy_stream while GPU executes chunk ci on compute_stream!
+            if (keep_gpu_data && (ci + 1 < chunks.size())) {
+                const auto& ch_next = chunks[ci + 1];
+                h2d_fast_stream(d_full_data.get() + static_cast<size_t>(ch_next.row_start * k_data),
+                                data_row_major.data() + static_cast<size_t>(ch_next.row_start * k_data),
+                                static_cast<size_t>(ch_next.chunk_rows * k_data) * sizeof(T),
+                                copy_stream.get(), "H2D commit data next chunk");
             }
-        }
 
-        // Overlap next chunk's pinned H2D on copy_stream while GPU executes chunk ci on compute_stream!
-        if (keep_gpu_data && (ci + 1 < chunks.size())) {
-            const auto& ch_next = chunks[ci + 1];
-            h2d_fast_stream(d_full_data.get() + static_cast<size_t>(ch_next.row_start * k_data),
-                            data_row_major.data() + static_cast<size_t>(ch_next.row_start * k_data),
-                            static_cast<size_t>(ch_next.chunk_rows * k_data) * sizeof(T),
-                            copy_stream.get(), "H2D commit data next chunk");
+            bytes_hashed = next_bytes;
         }
-
-        bytes_hashed = next_bytes;
     }
 
     // Free all chunk working buffers BEFORE building the Merkle tree!
@@ -5546,8 +5504,6 @@ bool cuda_commit_master_tree_impl(const JointMatrixLayout& layout,
     d_coset_cw.reset();
     d_rs_scratch.reset();
     d_pm.reset();
-    host_state_cv.clear();
-    host_state_cv.shrink_to_fit();
 
     result_out.host_tree_nodes.clear();
     result_out.host_tree_nodes_aligned.reset();

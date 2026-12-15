@@ -391,6 +391,26 @@ public:
         }
     }
 
+    // Release physical pages of all currently free 2 MiB extents back to the OS immediately.
+    void trim_free_extents() noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& ext : free_list_) {
+            auto sit = slabs_.find(ext.slab_id);
+            if (sit == slabs_.end()) continue;
+            auto& slab = sit->second;
+            if (ext.addr >= slab.committed_end) continue;
+            const uintptr_t trim_end = std::min(ext.addr + ext.size, slab.committed_end);
+            if (trim_end > ext.addr) {
+#if defined(MADV_DONTNEED)
+                (void)::madvise(reinterpret_cast<void*>(ext.addr), static_cast<size_t>(trim_end - ext.addr), MADV_DONTNEED);
+#endif
+                if (trim_end == slab.committed_end) {
+                    slab.committed_end = ext.addr;
+                }
+            }
+        }
+    }
+
     // Returns the unfaulted suffix [cold_ptr, cold_ptr + cold_bytes) of a live pooled allocation.
     std::pair<void*, size_t> cold_tail(void* p, size_t nbytes) noexcept {
         if (p == nullptr || nbytes < kHugePage) return {nullptr, 0};

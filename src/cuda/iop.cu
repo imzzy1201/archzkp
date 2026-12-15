@@ -3872,22 +3872,14 @@ bool ScopedGpuTreeDataCache::try_cache_fp(std::span<const Fp> host_data, uint64_
     ctx.ensure_init();
     const size_t bytes = host_data.size() * sizeof(Fp);
 
-    size_t free_b = 0, total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return false;
-    }
-    if (static_cast<uint64_t>(free_b) < static_cast<uint64_t>(bytes) + min_headroom_bytes) {
+    uint64_t free_b = static_cast<uint64_t>(cuda_query_free_vram_bytes());
+    if (free_b < static_cast<uint64_t>(bytes) + min_headroom_bytes) {
         if (!ctx.arena_in_use && ctx.d_arena != nullptr &&
-            static_cast<uint64_t>(free_b) + static_cast<uint64_t>(ctx.arena_cap) >=
-                static_cast<uint64_t>(bytes) + min_headroom_bytes) {
+            cuda_iop_effective_free_vram_bytes() >= static_cast<uint64_t>(bytes) + min_headroom_bytes) {
             ctx.release_scratch();
-            if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
-                (void)cudaGetLastError();
-                return false;
-            }
+            free_b = static_cast<uint64_t>(cuda_query_free_vram_bytes());
         }
-        if (static_cast<uint64_t>(free_b) < static_cast<uint64_t>(bytes) + min_headroom_bytes) {
+        if (free_b < static_cast<uint64_t>(bytes) + min_headroom_bytes) {
             return false;
         }
     }
@@ -3916,22 +3908,14 @@ bool ScopedGpuTreeDataCache::try_cache_ext(std::span<const ExtField> host_data, 
     ctx.ensure_init();
     const size_t bytes = host_data.size() * sizeof(ExtField);
 
-    size_t free_b = 0, total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return false;
-    }
-    if (static_cast<uint64_t>(free_b) < static_cast<uint64_t>(bytes) + min_headroom_bytes) {
+    uint64_t free_b = static_cast<uint64_t>(cuda_query_free_vram_bytes());
+    if (free_b < static_cast<uint64_t>(bytes) + min_headroom_bytes) {
         if (!ctx.arena_in_use && ctx.d_arena != nullptr &&
-            static_cast<uint64_t>(free_b) + static_cast<uint64_t>(ctx.arena_cap) >=
-                static_cast<uint64_t>(bytes) + min_headroom_bytes) {
+            cuda_iop_effective_free_vram_bytes() >= static_cast<uint64_t>(bytes) + min_headroom_bytes) {
             ctx.release_scratch();
-            if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
-                (void)cudaGetLastError();
-                return false;
-            }
+            free_b = static_cast<uint64_t>(cuda_query_free_vram_bytes());
         }
-        if (static_cast<uint64_t>(free_b) < static_cast<uint64_t>(bytes) + min_headroom_bytes) {
+        if (free_b < static_cast<uint64_t>(bytes) + min_headroom_bytes) {
             return false;
         }
     }
@@ -3993,9 +3977,7 @@ ScopedGpuFpSpanCache::ScopedGpuFpSpanCache(std::span<const Fp> host_fp, const Fp
             (bytes >= (32ULL << 30)) ? (54ULL << 30) : ((bytes >= (1ULL << 30)) ? (32ULL << 30) : (2ULL << 30));
         if (cuda_iop_effective_free_vram_bytes() < static_cast<uint64_t>(bytes) + headroom) return;
         if (!ctx.arena_in_use && ctx.d_arena != nullptr) {
-            size_t free_b = 0, total_b = 0;
-            (void)cudaMemGetInfo(&free_b, &total_b);
-            if (static_cast<uint64_t>(free_b) < static_cast<uint64_t>(bytes) + headroom) {
+            if (static_cast<uint64_t>(cuda_query_free_vram_bytes()) < static_cast<uint64_t>(bytes) + headroom) {
                 ctx.release_scratch();
             }
         }

@@ -1925,6 +1925,8 @@ void cuda_auth_fold_w_packed_dual_1axis(std::span<const uint8_t> w_packed,
                 ci->w_R = R_cap;
                 ci->w_D = D;
                 d_w_bar_retained = ci->d_w_bar;
+            } else {
+                (void)cudaGetLastError();
             }
         }
     }
@@ -2062,6 +2064,8 @@ void cuda_auth_fold_w_dev_fp_dual_1axis(const Fp* d_st_w,
                 ci->w_R = R_cap;
                 ci->w_D = D;
                 d_w_bar_retained = ci->d_w_bar;
+            } else {
+                (void)cudaGetLastError();
             }
         }
     }
@@ -2188,6 +2192,8 @@ void cuda_auth_fold_w_host_fp_dual_1axis(std::span<const Fp> w_fp,
                 ci->w_R = R_cap;
                 ci->w_D = D;
                 d_w_bar_retained = ci->d_w_bar;
+            } else {
+                (void)cudaGetLastError();
             }
         }
     }

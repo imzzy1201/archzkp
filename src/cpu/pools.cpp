@@ -1372,8 +1372,22 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
                                         const std::vector<uint32_t>& response,
                                         const OnlinePoolPlan& plan,
                                         const Seed256& online_prf_seed,
-                                        bool prefer_cuda) {
+                                        bool prefer_cuda,
+                                        BatchWitnessBus* disposable_bus_opt = nullptr) {
     ARCHZKP_CHECK(bus.has_aux_tables);
+    auto trim_disposable_thp = [&]() noexcept {
+#if defined(__linux__)
+        if (disposable_bus_opt != nullptr) {
+            detail::HugepageExtentPool::instance().trim_free_extents();
+        }
+#endif
+    };
+    if (disposable_bus_opt != nullptr) {
+        release_vec(disposable_bus_opt->Q_lin);
+        release_vec(disposable_bus_opt->b_out);
+        release_vec(disposable_bus_opt->m_keep);
+        trim_disposable_thp();
+    }
     const auto& tier = model.tier;
     const uint32_t D = tier.D;
     const uint32_t Dh = D / 2U;
@@ -1572,6 +1586,12 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
         }
         ARCHZKP_CHECK(greedy_err.load(std::memory_order_relaxed) == 0);
     }
+    if (disposable_bus_opt != nullptr) {
+        release_vec(disposable_bus_opt->Z_logit);
+        release_vec(disposable_bus_opt->delta_greedy);
+        release_vec(disposable_bus_opt->z_star);
+        trim_disposable_thp();
+    }
 
     // --- Step 2: LinearPool ---
     copy_i32_to_fp(bus.Res_lin, tbl_span(T1_RES_LIN));
@@ -1632,6 +1652,10 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
                 clamp_int24_elem(bus.Z_lin[ui], y_lo[ui], y_hi[ui], y_s[ui], y_d0[ui], y_d1[ui]);
             }
         }
+    }
+    if (disposable_bus_opt != nullptr) {
+        release_vec(disposable_bus_opt->Z_lin);
+        trim_disposable_thp();
     }
 
     // --- Step 3A: RMSNorm ---
@@ -1761,6 +1785,18 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
             ARCHZKP_CHECK(norm3_err.load(std::memory_order_relaxed) == 0);
         }
     }
+    if (disposable_bus_opt != nullptr) {
+        release_vec(disposable_bus_opt->U_eff);
+        release_vec(disposable_bus_opt->N_mid);
+        release_vec(disposable_bus_opt->sigma_grp);
+        release_vec(disposable_bus_opt->h_half);
+        release_vec(disposable_bus_opt->b_odd);
+        release_vec(disposable_bus_opt->r_inv);
+        release_vec(disposable_bus_opt->rem_inv);
+        release_vec(disposable_bus_opt->r_slot);
+        trim_disposable_thp();
+        trim_host_heap();
+    }
 
     // --- Step 3B: RoPE (LSB-Parity Optimization #11; zero committed cos/sin fn_idx/fn_val!) ---
     copy_i32_to_fp(bus.U_rope, tbl_span(T1_U_ROPE));
@@ -1881,6 +1917,14 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
             ARCHZKP_CHECK(rope_err.load(std::memory_order_relaxed) == 0);
         }
     }
+    if (disposable_bus_opt != nullptr) {
+        release_vec(disposable_bus_opt->q_rot);
+        release_vec(disposable_bus_opt->phi_rot);
+        release_vec(disposable_bus_opt->lo_rot);
+        release_vec(disposable_bus_opt->c_rot);
+        release_vec(disposable_bus_opt->s_rot);
+        trim_disposable_thp();
+    }
 
     // --- Step 3C: SwiGLU (zero committed fn_idx/fn_val!) ---
     {
@@ -1959,6 +2003,10 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
             }
             ARCHZKP_CHECK(swi_err.load(std::memory_order_relaxed) == 0);
         }
+    }
+    if (disposable_bus_opt != nullptr) {
+        release_vec(disposable_bus_opt->S_silu);
+        trim_disposable_thp();
     }
 
     // --- Step 4: Folded Lower-Triangular (T^2/2) + Diagonal (T/2) AttentionPool (zero committed exp fn_idx/fn_val!) ---
@@ -2313,6 +2361,24 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
         for (uint32_t b = 0U; b < T_U16_SIZE; ++b) {
             m_u16[b] = Fp(counts_u16[b]);
         }
+    }
+    if (disposable_bus_opt != nullptr) {
+        release_vec(disposable_bus_opt->wid_emb);
+        release_vec(disposable_bus_opt->M_win);
+        release_vec(disposable_bus_opt->d_in);
+        release_vec(disposable_bus_opt->d_out);
+        release_vec(disposable_bus_opt->S_qk);
+        release_vec(disposable_bus_opt->r_qk);
+        release_vec(disposable_bus_opt->j_peak);
+        release_vec(disposable_bus_opt->u_diff);
+        release_vec(disposable_bus_opt->b_big);
+        release_vec(disposable_bus_opt->u_idx);
+        release_vec(disposable_bus_opt->d_big);
+        release_vec(disposable_bus_opt->E_attn);
+        release_vec(disposable_bus_opt->Z_attn);
+        release_vec(disposable_bus_opt->rem_attn);
+        trim_disposable_thp();
+        trim_host_heap();
     }
 
     // Move dense_fp directly into Tree 1 (ZERO duplicate 13.1 GiB host buffer, ZERO memcpy!)
@@ -6634,7 +6700,8 @@ OnlinePoolsProof prove_online_pools(const StaticModelBundle& model,
     ARCHZKP_CHECK(tid0 == 0U);
 
     // Commit & register Tree 1 (Jagged-packed online witnesses + unified T_u16 multiplicities + periodic mask!)
-    auto t1_out = build_and_commit_tree1(model, tok, bus, prompt, response, plan, online_prf_seed, prefer_cuda);
+    auto t1_out = build_and_commit_tree1(
+        model, tok, bus, prompt, response, plan, online_prf_seed, prefer_cuda, disposable_bus_opt);
     const uint32_t tid1 = pcs.register_tree(&t1_out.tree1, &tr);
     ARCHZKP_CHECK(tid1 == 1U);
 
@@ -6717,6 +6784,9 @@ OnlinePoolsProof prove_online_pools(const StaticModelBundle& model,
         q_hat_retained.assign(disposable_bus_opt->Q_hat.begin(), disposable_bus_opt->Q_hat.end());
         k_attn_retained = std::move(disposable_bus_opt->K_attn);
         *disposable_bus_opt = BatchWitnessBus{};
+#if defined(__linux__)
+        detail::HugepageExtentPool::instance().trim_free_extents();
+#endif
         trim_host_heap();
         q_hat_sp = q_hat_retained;
         k_attn_sp = k_attn_retained;
