@@ -4577,6 +4577,7 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
     bus.P_len = sdims.prompt_len;
     bus.R_len = sdims.response_len;
     bus.has_aux_tables = materialize_aux_tables;
+    bus.derive_linear_from_acc_and_x = materialize_aux_tables && minimal_online_bus;
 
     const uint32_t x0 = prompt[0];
     bus.tok.assign(T, x0);
@@ -4674,10 +4675,10 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
             }
             if (!minimal_online_bus) {
                 resize_uninit_thp(bus.Q_lin, lin_elems);
+                resize_uninit_thp(bus.Res_lin, lin_elems);
+                resize_uninit_thp(bus.Z_lin, lin_elems);
+                resize_uninit_thp(bus.Y_lin, lin_elems);
             }
-            resize_uninit_thp(bus.Res_lin, lin_elems);
-            resize_uninit_thp(bus.Z_lin, lin_elems);
-            resize_uninit_thp(bus.Y_lin, lin_elems);
         }
         resize_uninit_thp(bus.Z_logit, static_cast<size_t>(T) * tok.V_pad);
         resize_uninit_thp(bus.delta_greedy, static_cast<size_t>(T) * tok.V_pad);
@@ -4819,10 +4820,12 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
             add_cold(bus.X.data(), x_elems * sizeof(int32_t));
             if (materialize_aux_tables) {
                 if (!skip_acc_lin) add_cold(bus.Acc_lin.data(), acc_total_bytes);
-                if (!minimal_online_bus) add_cold(bus.Q_lin.data(), lin_elems * sizeof(int32_t));
-                add_cold(bus.Res_lin.data(), lin_elems * sizeof(int32_t));
-                add_cold(bus.Z_lin.data(), lin_elems * sizeof(int64_t));
-                add_cold(bus.Y_lin.data(), lin_elems * sizeof(int32_t));
+                if (!minimal_online_bus) {
+                    add_cold(bus.Q_lin.data(), lin_elems * sizeof(int32_t));
+                    add_cold(bus.Res_lin.data(), lin_elems * sizeof(int32_t));
+                    add_cold(bus.Z_lin.data(), lin_elems * sizeof(int64_t));
+                    add_cold(bus.Y_lin.data(), lin_elems * sizeof(int32_t));
+                }
                 add_cold(bus.Z_logit.data(), static_cast<size_t>(T) * tok.V_pad * sizeof(int32_t));
                 add_cold(bus.delta_greedy.data(), static_cast<size_t>(T) * tok.V_pad * sizeof(int64_t));
                 add_cold(bus.U_norm.data(), norm_td * sizeof(int32_t));
@@ -5188,7 +5191,7 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
     }
 
     // Pool 4A (Compact GPU Attention + 19 GPU-derived arrays) runs BEFORE dlX!
-    // Reads d_X directly on GPU, hiding bus.X.resize (bg_resize[0]) & bus.Res_lin.resize (bg_resize[1]) -> 0 ms wait!
+    // Reads d_X directly on GPU while the host prepares witness buffers.
     // (Q_attn, K_attn, V_attn, Q_hat are expanded right after dlX in the unified host-X work-stealing pass.)
     {
         const size_t bytes_per_head =
@@ -5201,18 +5204,18 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
             1ULL,
             static_cast<size_t>(tier.B_attn)));
 
-        const size_t tt8 = align_up_256(static_cast<size_t>(h_batch) * T * T * sizeof(int64_t));
-        const size_t td8 = align_up_256(static_cast<size_t>(h_batch) * T * D * sizeof(int64_t));
-        const size_t t8  = align_up_256(static_cast<size_t>(h_batch) * T * sizeof(int64_t));
-        const size_t t4  = align_up_256(static_cast<size_t>(h_batch) * T * sizeof(uint32_t));
-
-        const size_t off_dot  = 0ULL;
-        const size_t off_Acca = off_dot  + tt8;
-        const size_t off_mm   = off_Acca + td8;
-        const size_t off_Za   = off_mm   + t8;
-        const size_t off_jp   = off_Za   + t8;
-        const size_t slot_total = off_jp + t4;
-        imp.ensure_stage(slot_total);
+        struct AttnStageLayout {
+            size_t acc, max, sum, peak, bytes;
+        };
+        auto attn_stage_layout = [&](uint32_t heads) -> AttnStageLayout {
+            const size_t rows = static_cast<size_t>(heads) * T;
+            const size_t acc = align_up_256(rows * T * sizeof(int64_t));
+            const size_t max = acc + align_up_256(rows * D * sizeof(int64_t));
+            const size_t t8 = align_up_256(rows * sizeof(int64_t));
+            const size_t peak = max + 2ULL * t8;
+            return {acc, max, max + t8, peak, peak + align_up_256(rows * sizeof(uint32_t))};
+        };
+        imp.ensure_stage(attn_stage_layout(h_batch).bytes);
 
         const int32_t* __restrict__ exp18_lut = imp.h_exp18_lut.data();
         int prev_slot = -1;
@@ -5224,11 +5227,12 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
             bg_guard.wait_slot(0);
             AZKP_CUDA_CHECK(cudaEventSynchronize(imp.ev_d2h_done[prev_slot]));
             const uint8_t* hp = imp.h_stage[prev_slot].ptr;
-            const auto* s_dot  = reinterpret_cast<const int64_t*>(hp + off_dot);
-            const auto* s_Acca = reinterpret_cast<const int64_t*>(hp + off_Acca);
-            const auto* s_mm   = reinterpret_cast<const int64_t*>(hp + off_mm);
-            const auto* s_Za   = reinterpret_cast<const int64_t*>(hp + off_Za);
-            const auto* s_jp   = reinterpret_cast<const uint32_t*>(hp + off_jp);
+            const auto layout = attn_stage_layout(prev_cnt);
+            const auto* s_dot  = reinterpret_cast<const int64_t*>(hp);
+            const auto* s_Acca = reinterpret_cast<const int64_t*>(hp + layout.acc);
+            const auto* s_mm   = reinterpret_cast<const int64_t*>(hp + layout.max);
+            const auto* s_Za   = reinterpret_cast<const int64_t*>(hp + layout.sum);
+            const auto* s_jp   = reinterpret_cast<const uint32_t*>(hp + layout.peak);
             const uint32_t off0 = prev_off;
             const uint32_t cnt0 = prev_cnt;
             const size_t td_n = static_cast<size_t>(T) * D;
@@ -5502,7 +5506,9 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
         };
 
         for (uint32_t h_off = 0U; h_off < tier.B_attn; h_off += h_batch) {
+            // The tail layout and transfer size depend only on the public head capacity.
             const uint32_t h_cnt = std::min<uint32_t>(h_batch, tier.B_attn - h_off);
+            const auto layout = attn_stage_layout(h_cnt);
             if (prev_slot == cur_slot) drain_attn_compact();
             AZKP_CUDA_CHECK(cudaStreamWaitEvent(imp.compute_stream, imp.ev_d2h_done[cur_slot], 0));
             uint8_t* dp = imp.d_stage[cur_slot].ptr;
@@ -5511,27 +5517,27 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
                 kernel_dense_attn_compact<128U><<<dim3(T, h_cnt), 256, 0, imp.compute_stream>>>(
                     h_off, h_cnt, tier.B_attn, T, imp.d_src_Q.ptr, imp.d_src_K.ptr, imp.d_src_V.ptr,
                     imp.d_q_scale.ptr, imp.d_W_swa.ptr, imp.d_exp18_lut.ptr, imp.d_X.ptr,
-                    reinterpret_cast<int64_t*>(dp + off_dot),
-                    reinterpret_cast<int64_t*>(dp + off_mm),
-                    reinterpret_cast<uint32_t*>(dp + off_jp),
-                    reinterpret_cast<int64_t*>(dp + off_Za),
-                    reinterpret_cast<int64_t*>(dp + off_Acca));
+                    reinterpret_cast<int64_t*>(dp),
+                    reinterpret_cast<int64_t*>(dp + layout.max),
+                    reinterpret_cast<uint32_t*>(dp + layout.peak),
+                    reinterpret_cast<int64_t*>(dp + layout.sum),
+                    reinterpret_cast<int64_t*>(dp + layout.acc));
             } else {
                 kernel_dense_attn_compact<16U><<<dim3(T, h_cnt), 128, 0, imp.compute_stream>>>(
                     h_off, h_cnt, tier.B_attn, T, imp.d_src_Q.ptr, imp.d_src_K.ptr, imp.d_src_V.ptr,
                     imp.d_q_scale.ptr, imp.d_W_swa.ptr, imp.d_exp18_lut.ptr, imp.d_X.ptr,
-                    reinterpret_cast<int64_t*>(dp + off_dot),
-                    reinterpret_cast<int64_t*>(dp + off_mm),
-                    reinterpret_cast<uint32_t*>(dp + off_jp),
-                    reinterpret_cast<int64_t*>(dp + off_Za),
-                    reinterpret_cast<int64_t*>(dp + off_Acca));
+                    reinterpret_cast<int64_t*>(dp),
+                    reinterpret_cast<int64_t*>(dp + layout.max),
+                    reinterpret_cast<uint32_t*>(dp + layout.peak),
+                    reinterpret_cast<int64_t*>(dp + layout.sum),
+                    reinterpret_cast<int64_t*>(dp + layout.acc));
             }
             AZKP_CUDA_CHECK(cudaGetLastError());
 
             AZKP_CUDA_CHECK(cudaEventRecord(imp.ev_comp_done[cur_slot], imp.compute_stream));
             AZKP_CUDA_CHECK(cudaStreamWaitEvent(imp.d2h_stream, imp.ev_comp_done[cur_slot], 0));
             AZKP_CUDA_CHECK(cudaMemcpyAsync(
-                imp.h_stage[cur_slot].ptr, dp, slot_total, cudaMemcpyDeviceToHost, imp.d2h_stream));
+                imp.h_stage[cur_slot].ptr, dp, layout.bytes, cudaMemcpyDeviceToHost, imp.d2h_stream));
             AZKP_CUDA_CHECK(cudaEventRecord(imp.ev_d2h_done[cur_slot], imp.d2h_stream));
 
             drain_attn_compact();
@@ -5547,7 +5553,7 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
     imp.download_large_pinned(imp.d_X.ptr, bus.X.data(), x_elems * sizeof(int32_t), nullptr);
 
     // Unified Hugepage-Aligned Dynamic Work-Stealing Dispatch over ALL 6 bus.X-dependent host pools:
-    //   1. LinearPool Stage 2 (Res_lin, Z_lin, Y_lin; + Q_lin unless minimal_online_bus)
+    //   1. LinearPool Stage 2 (full witness bus)
     //   2. Pool 1B Greedy (Z_logit, delta_greedy, z_star)
     //   3. Pool 3C SwiGLU (U_gate, V_up, S_silu, Y_swiglu)
     //   4. Pool 3A RMSNorm 3D (U_norm, U_eff, N_mid, Y_norm, r_slot)
@@ -5567,7 +5573,7 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
         std::atomic<uint32_t> greedy_err{0U};
 
         auto run_lin2_slice = [&](size_t u_begin, size_t u_end) {
-            if (use_resident_acc && !minimal_online_bus) {
+            if (use_resident_acc) {
                 alignas(64) int64_t tmp_z[128];
                 alignas(64) int32_t tmp_y[128];
                 for (size_t u = u_begin; u < u_end; ++u) {
@@ -5604,7 +5610,7 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
                     const int32_t* __restrict__ res_slot_base = bus.X.data() + static_cast<size_t>(m.src_res[u]) * td_n;
                     const size_t u_base = u * td_n;
                     const int64_t* __restrict__ acc_u = bus.Acc_lin.data() + u_base;
-                    int32_t* __restrict__ q_u   = minimal_online_bus ? nullptr : (bus.Q_lin.data() + u_base);
+                    int32_t* __restrict__ q_u   = bus.Q_lin.data()   + u_base;
                     int32_t* __restrict__ res_u = bus.Res_lin.data() + u_base;
                     int64_t* __restrict__ z_u   = bus.Z_lin.data()   + u_base;
                     int32_t* __restrict__ y_u   = bus.Y_lin.data()   + u_base;
@@ -5620,9 +5626,7 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
                             tmp_z[c] = z;
                             tmp_y[c] = static_cast<int32_t>(clamp_int24(z));
                         }
-                        if (q_u != nullptr) {
-                            nt_store_i32_row(q_u + td, tmp_q, D);
-                        }
+                        nt_store_i32_row(q_u + td, tmp_q, D);
                         nt_store_i32_row(res_u + td, rsrc,  D);
                         nt_store_i64_row(z_u   + td, tmp_z, D);
                         nt_store_i32_row(y_u   + td, tmp_y, D);
@@ -5836,12 +5840,14 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
         };
 
         // 1. LinearPool Stage 2 (exact 2 MiB-aligned multiples of hp_slots -> 0 hugepage boundary collisions!)
-        const size_t lin_step = (tier.N_lin >= hp_slots * 16ULL)
-                                    ? round_up_mult((static_cast<size_t>(tier.N_lin) + 63ULL) / 64ULL, hp_slots)
-                                    : std::max<size_t>(1ULL, (static_cast<size_t>(tier.N_lin) + 15ULL) / 16ULL);
-        for (size_t ub = 0; ub < tier.N_lin; ub += lin_step) {
-            const size_t ue = std::min<size_t>(tier.N_lin, ub + lin_step);
-            tail_tasks.emplace_back([&, ub, ue]() { run_lin2_slice(ub, ue); });
+        if (!minimal_online_bus) {
+            const size_t lin_step = (tier.N_lin >= hp_slots * 16ULL)
+                                        ? round_up_mult((static_cast<size_t>(tier.N_lin) + 63ULL) / 64ULL, hp_slots)
+                                        : std::max<size_t>(1ULL, (static_cast<size_t>(tier.N_lin) + 15ULL) / 16ULL);
+            for (size_t ub = 0; ub < tier.N_lin; ub += lin_step) {
+                const size_t ue = std::min<size_t>(tier.N_lin, ub + lin_step);
+                tail_tasks.emplace_back([&, ub, ue]() { run_lin2_slice(ub, ue); });
+            }
         }
         // 2. Greedy (exact 2 MiB-aligned token chunks)
         const size_t tok_b_i32 = static_cast<size_t>(tok.V_pad) * sizeof(int32_t);

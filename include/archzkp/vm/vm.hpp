@@ -640,6 +640,9 @@ struct BatchWitnessBus {
     UninitVector<int64_t>  Acc_attn;  // (B_attn * T * D,)
     std::vector<int32_t>   O_attn;    // (B_attn * T * D,)
     UninitVector<uint64_t> rem_attn;  // (B_attn * T * D,)
+
+    // The minimal CUDA proving bus leaves Q_lin, Res_lin, Z_lin and Y_lin empty.
+    bool derive_linear_from_acc_and_x = false;
 };
 
 // ============================================================================

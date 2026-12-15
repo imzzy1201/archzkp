@@ -1016,6 +1016,26 @@ struct GpuLogUpSegmentSource {
 std::pair<ExtField, ExtField> cuda_logup_gkr_reduce_root_from_source(const GpuLogUpSegmentSource& src,
                                                                      bool& pole_hit_out);
 
+class CudaLogUpGkrUpperLayers {
+public:
+    CudaLogUpGkrUpperLayers();
+    ~CudaLogUpGkrUpperLayers();
+    uint64_t size_bytes() const noexcept;
+    void reset() noexcept;
+
+private:
+    friend class CudaLogUpGkrTree;
+    friend std::pair<ExtField, ExtField> cuda_logup_gkr_reduce_root_from_source(
+        const GpuLogUpSegmentSource&, bool&, CudaLogUpGkrUpperLayers&, uint64_t);
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// Retain the streamed tree's upper layers within cache_budget_bytes for the same segment's proof.
+std::pair<ExtField, ExtField> cuda_logup_gkr_reduce_root_from_source(
+    const GpuLogUpSegmentSource& src, bool& pole_hit_out,
+    CudaLogUpGkrUpperLayers& upper_layers, uint64_t cache_budget_bytes);
+
 // Persistent-HBM3 GPU LogUp-GKR engine with dynamic FlashProve-style `rebuilt in [0 .. 5]`:
 //   rebuilt = 0: stores layers 0..ell-1 in HBM3 (48*N slab), recomputes layer ell on the fly.
 //   rebuilt = r: stores layers 0..ell-1-r in HBM3 ((48*N)>>r slab), recomputes bottom (r+1) layers on GPU
@@ -1040,6 +1060,10 @@ public:
     CudaLogUpGkrTree(const GpuLogUpSegmentSource& src,
                      std::string_view stmt_id,
                      uint32_t rebuilt = 0U);
+    CudaLogUpGkrTree(const GpuLogUpSegmentSource& src,
+                     std::string_view stmt_id,
+                     uint32_t rebuilt,
+                     CudaLogUpGkrUpperLayers& upper_layers);
     CudaLogUpGkrTree(const CudaLogUpGkrTree&) = delete;
     CudaLogUpGkrTree& operator=(const CudaLogUpGkrTree&) = delete;
     ~CudaLogUpGkrTree();
@@ -1090,6 +1114,10 @@ public:
     std::array<ExtField, 4> finish_layer();
 
 private:
+    CudaLogUpGkrTree(const GpuLogUpSegmentSource& src,
+                     std::string_view stmt_id,
+                     uint32_t rebuilt,
+                     CudaLogUpGkrUpperLayers* upper_layers);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
@@ -1213,6 +1241,9 @@ public:
                              size_t eq_slab_elems,
                              const Fp* host_d_fp = nullptr) noexcept;
 
+    static std::unique_ptr<CudaJaggedReductionSession> try_create(
+        std::span<const Fp> d_dense_fp, uint32_t ell, const GpuJaggedWeightPlan& plan);
+
     CudaJaggedReductionSession(std::span<const Fp> d_dense_fp,
                                uint32_t ell,
                                const GpuJaggedWeightPlan& plan,
@@ -1229,6 +1260,12 @@ public:
     std::pair<ExtField, ExtField> fetch_endpoints();
 
 private:
+    CudaJaggedReductionSession(std::span<const Fp> d_dense_fp,
+                               uint32_t ell,
+                               const GpuJaggedWeightPlan& plan,
+                               uint32_t forced_stream_rounds,
+                               bool force_stream_d_fp,
+                               bool allow_no_plan);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

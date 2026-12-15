@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -3287,6 +3288,98 @@ __device__ __forceinline__ void dev_reduce_4_unit_fp(Fp v0,
     q_out = q;
 }
 
+template <bool UnitFp>
+constexpr unsigned kLogUpTileNodes = UnitFp ? 32U : 16U;
+
+// Threads load contiguous nodes within each stripe. Shared-memory reductions
+// eliminate the high row bits in the same order as logup_gkr_reduce_layer_kernel.
+template <bool UnitFp>
+__global__ __launch_bounds__(256) void logup_gkr_leaf_reduce_streamed_kernel(
+    const GpuLogUpColDev* __restrict__ val_cols,
+    uint32_t d_col,
+    const ExtField* __restrict__ alphas,
+    const __grid_constant__ GpuLogUpColDev col,
+    bool p_is_const_one,
+    bool negate_p,
+    uint32_t reduce_depth,
+    uint64_t stripe_stride,
+    uint64_t strip_off,
+    size_t strip_take,
+    const __grid_constant__ UnitFpGammaPowers gp,
+    uint8_t gamma_is_base,
+    ExtField* __restrict__ p_out,
+    ExtField* __restrict__ q_out,
+    uint32_t* __restrict__ d_pole) {
+    constexpr unsigned kTile = kLogUpTileNodes<UnitFp>;
+    constexpr unsigned kMaxStripes = UnitFp ? 8U : 32U;
+    __shared__ uint64_t s_p[3U * kTile * kMaxStripes];
+    __shared__ uint64_t s_q[3U * kTile * kMaxStripes];
+
+    const unsigned tid = threadIdx.x;
+    const size_t t = static_cast<size_t>(blockIdx.x) * kTile + tid % kTile;
+    const uint64_t base_row = strip_off + t;
+    const unsigned stripes = 1U << (UnitFp ? reduce_depth - 2U : reduce_depth);
+    const unsigned entries = stripes * kTile;
+    if (t < strip_take) {
+#pragma unroll 1
+        for (unsigned i = tid; i < entries; i += blockDim.x) {
+            const unsigned j = i / kTile;
+            if constexpr (UnitFp) {
+                const Fp v0 = dev_eval_logup_col_fp(col, base_row + j * stripe_stride, j * strip_take + t);
+                const Fp v1 = dev_eval_logup_col_fp(
+                    col, base_row + (j + 2U * stripes) * stripe_stride, (j + 2U * stripes) * strip_take + t);
+                const Fp v2 = dev_eval_logup_col_fp(
+                    col, base_row + (j + stripes) * stripe_stride, (j + stripes) * strip_take + t);
+                const Fp v3 = dev_eval_logup_col_fp(
+                    col, base_row + (j + 3U * stripes) * stripe_stride, (j + 3U * stripes) * strip_take + t);
+                if (gamma_is_base != 0U &&
+                    (gp.g1.c0 == v0 || gp.g1.c0 == v1 || gp.g1.c0 == v2 || gp.g1.c0 == v3)) {
+                    atomicOr(d_pole, 1U);
+                }
+                ExtField p, q;
+                dev_reduce_4_unit_fp(v0, v1, v2, v3, gp, p, q);
+                dev_store_smem_ext(s_p, i, p);
+                dev_store_smem_ext(s_q, i, q);
+            } else {
+                const uint64_t row = base_row + j * stripe_stride;
+                const size_t pos = j * strip_take + t;
+                {
+                    ExtField value = dev_eval_logup_col(val_cols[0], row, pos);
+                    for (uint32_t c = 1U; c < d_col; ++c) {
+                        value += alphas[c - 1U] * dev_eval_logup_col(val_cols[c], row, pos);
+                    }
+                    const ExtField q = gp.g1 - value;
+                    if (q.is_zero()) atomicOr(d_pole, 1U);
+                    dev_store_smem_ext(s_q, i, q);
+                }
+                const ExtField p = p_is_const_one ? ExtField::one() : dev_eval_logup_col(col, row, pos);
+                dev_store_smem_ext(s_p, i, negate_p ? -p : p);
+            }
+        }
+    }
+    __syncthreads();
+
+    for (unsigned half = entries >> 1U; half >= kTile; half >>= 1U) {
+        if (t < strip_take) {
+#pragma unroll 1
+            for (unsigned i = tid; i < half; i += blockDim.x) {
+                const ExtField q0 = dev_load_smem_ext(s_q, i);
+                const ExtField q1 = dev_load_smem_ext(s_q, i + half);
+                const ExtField p = dev_load_smem_ext(s_p, i) * q1 + dev_load_smem_ext(s_p, i + half) * q0;
+                const ExtField q = q0 * q1;
+                if (half == kTile) {
+                    p_out[t] = p;
+                    q_out[t] = q;
+                } else {
+                    dev_store_smem_ext(s_p, i, p);
+                    dev_store_smem_ext(s_q, i, q);
+                }
+            }
+        }
+        if (half > kTile) __syncthreads();
+    }
+}
+
 // Multi-leaf build kernel for rebuilt >= 1 (reduce_depth >= 2 -> 4, 8, 16, 32 leaves/thread) on unit_fp.
 __global__ __launch_bounds__(256) void logup_gkr_leaf_reduce_multi_unit_fp_kernel(
     GpuLogUpColDev col0,
@@ -4867,25 +4960,13 @@ struct DeviceLogUpSourceBundle {
             check_cuda(cudaGetLastError(), "logup_gkr_leaf_reduce_unit_fp_kernel");
             return;
         }
-        check_cuda(cudaMemcpyAsync(d_val_devs[prep.slot].get(), prep.val_devs.data(),
-                                   prep.num_val_cols * sizeof(GpuLogUpColDev), cudaMemcpyHostToDevice, ctx.stream),
-                   "memcpy logup d_val_devs");
+        ctx.upload_host_to_dev(d_val_devs[prep.slot].get(), prep.val_devs.data(),
+                               prep.num_val_cols * sizeof(GpuLogUpColDev), false);
         logup_gkr_leaf_reduce_general_kernel<<<blocks, 256, 0, ctx.stream>>>(
             d_val_devs[prep.slot].get(), prep.num_val_cols, d_alphas.get(), prep.p_dev,
             p_is_const_one ? 1U : 0U, negate_p ? 1U : 0U, half, prep.off, prep.take, gamma,
             d_p_out, d_q_out, d_pole);
         check_cuda(cudaGetLastError(), "logup_gkr_leaf_reduce_general_kernel");
-    }
-
-    void launch_leaf_reduce_strip(uint64_t off,
-                                  size_t take,
-                                  ExtField* d_p_out,
-                                  ExtField* d_q_out,
-                                  uint32_t* d_pole,
-                                  IopGpuContext& ctx) {
-        const PreparedLogUpStrip prep =
-            prefetch_multi_strip(num_rows >> 1, 2U, off, take, 0U, ctx.stream, ctx);
-        launch_leaf_reduce_strip_prepared(prep, d_p_out, d_q_out, d_pole, ctx);
     }
 
     void launch_leaf_reduce_depth_strip_prepared(uint32_t reduce_depth,
@@ -4900,6 +4981,26 @@ struct DeviceLogUpSourceBundle {
             return;
         }
         const uint64_t stride_elems = num_rows >> reduce_depth;
+        if (any_streamed && (reduce_depth == 4U || reduce_depth == 5U)) {
+            if (is_unit_fp_fast) {
+                constexpr size_t tile = kLogUpTileNodes<true>;
+                const unsigned blocks = static_cast<unsigned>((prep.take + tile - 1ULL) / tile);
+                logup_gkr_leaf_reduce_streamed_kernel<true><<<blocks, 256, 0, ctx.stream>>>(
+                    nullptr, 0U, nullptr, prep.val_devs[0], true, false, reduce_depth,
+                    stride_elems, prep.off, prep.take, gamma_pows, gamma_is_base, d_p_out, d_q_out, d_pole);
+            } else {
+                ctx.upload_host_to_dev(d_val_devs[prep.slot].get(), prep.val_devs.data(),
+                                       prep.num_val_cols * sizeof(GpuLogUpColDev), false);
+                constexpr size_t tile = kLogUpTileNodes<false>;
+                const unsigned blocks = static_cast<unsigned>((prep.take + tile - 1ULL) / tile);
+                logup_gkr_leaf_reduce_streamed_kernel<false><<<blocks, 256, 0, ctx.stream>>>(
+                    d_val_devs[prep.slot].get(), prep.num_val_cols, d_alphas.get(), prep.p_dev,
+                    p_is_const_one, negate_p, reduce_depth, stride_elems, prep.off, prep.take,
+                    gamma_pows, 0U, d_p_out, d_q_out, d_pole);
+            }
+            check_cuda(cudaGetLastError(), "logup_gkr_leaf_reduce_streamed_kernel");
+            return;
+        }
         const unsigned blocks = static_cast<unsigned>(std::min<size_t>((prep.take + 255ULL) / 256ULL, 65535ULL));
         if (is_unit_fp_fast) {
             logup_gkr_leaf_reduce_multi_unit_fp_kernel<<<blocks, 256, 0, ctx.stream>>>(
@@ -4908,9 +5009,8 @@ struct DeviceLogUpSourceBundle {
             check_cuda(cudaGetLastError(), "logup_gkr_leaf_reduce_multi_unit_fp_kernel");
             return;
         }
-        check_cuda(cudaMemcpyAsync(d_val_devs[prep.slot].get(), prep.val_devs.data(),
-                                   prep.num_val_cols * sizeof(GpuLogUpColDev), cudaMemcpyHostToDevice, ctx.stream),
-                   "memcpy logup multi d_val_devs");
+        ctx.upload_host_to_dev(d_val_devs[prep.slot].get(), prep.val_devs.data(),
+                               prep.num_val_cols * sizeof(GpuLogUpColDev), false);
         logup_gkr_leaf_reduce_multi_general_kernel<<<blocks, 256, 0, ctx.stream>>>(
             d_val_devs[prep.slot].get(), prep.num_val_cols, d_alphas.get(), prep.p_dev,
             p_is_const_one ? 1U : 0U, negate_p ? 1U : 0U, reduce_depth, stride_elems, prep.off, prep.take, gamma,
@@ -4918,21 +5018,39 @@ struct DeviceLogUpSourceBundle {
         check_cuda(cudaGetLastError(), "logup_gkr_leaf_reduce_multi_general_kernel");
     }
 
-    // Build pass for arbitrary reduce_depth = rebuilt + 1 in [1 .. 5]:
-    // Reduces 2^reduce_depth stride-separated leaves directly into layer (ell - reduce_depth).
-    void launch_leaf_reduce_depth_strip(uint32_t reduce_depth,
-                                        uint64_t off,
-                                        size_t take,
-                                        ExtField* d_p_out,
-                                        ExtField* d_q_out,
-                                        uint32_t* d_pole,
-                                        IopGpuContext& ctx) {
-        ARCHZKP_CHECK(reduce_depth >= 1U && reduce_depth <= ell);
+    template <typename ConsumeStrip>
+    void for_each_reduced_strip(uint32_t reduce_depth, size_t cap, IopGpuContext& ctx, ConsumeStrip&& consume) {
         const uint64_t stride_elems = num_rows >> reduce_depth;
         const uint32_t num_stripes = 1U << reduce_depth;
-        const PreparedLogUpStrip prep =
-            prefetch_multi_strip(stride_elems, num_stripes, off, take, 0U, ctx.stream, ctx);
-        launch_leaf_reduce_depth_strip_prepared(reduce_depth, prep, d_p_out, d_q_out, d_pole, ctx);
+        if (!any_streamed || stride_elems <= cap) {
+            for (uint64_t off = 0ULL; off < stride_elems; off += cap) {
+                const size_t take = static_cast<size_t>(std::min<uint64_t>(cap, stride_elems - off));
+                consume(prefetch_multi_strip(stride_elems, num_stripes, off, take, 0U, ctx.stream, ctx));
+            }
+            return;
+        }
+
+        ensure_multi_strip_cap(num_stripes, cap);
+        for (uint32_t slot = 0U; slot < 2U; ++slot) {
+            check_cuda(cudaEventRecord(ctx.ev_comp_done[slot], ctx.stream), "logup build record initial compute");
+        }
+        DualStreamGuard guard{ctx};
+        auto prefetch = [&](uint64_t off, uint32_t slot) {
+            const size_t take = static_cast<size_t>(std::min<uint64_t>(cap, stride_elems - off));
+            check_cuda(cudaStreamWaitEvent(ctx.copy_stream, ctx.ev_comp_done[slot], 0U), "logup build wait compute");
+            auto prep = prefetch_multi_strip(stride_elems, num_stripes, off, take, slot, ctx.copy_stream, ctx);
+            check_cuda(cudaEventRecord(ctx.ev_h2d_done[slot], ctx.copy_stream), "logup build record H2D");
+            return prep;
+        };
+        auto prep = prefetch(0ULL, 0U);
+        for (uint64_t off = 0ULL; off < stride_elems; off += cap) {
+            const uint32_t slot = prep.slot;
+            check_cuda(cudaStreamWaitEvent(ctx.stream, ctx.ev_h2d_done[slot], 0U), "logup build wait H2D");
+            consume(prep);
+            check_cuda(cudaEventRecord(ctx.ev_comp_done[slot], ctx.stream), "logup build record compute");
+            if (off + cap < stride_elems) prep = prefetch(off + cap, slot ^ 1U);
+        }
+        guard.active = false;
     }
 
     void launch_leaf_strip_q_only_materialize_prepared(const PreparedLogUpStrip& prep,
@@ -7793,131 +7911,166 @@ void CudaZeroCheckSession::fetch_endpoints(std::span<ExtField> priv_end_out,
 // GPU Pass-1 Streaming LogUp-GKR Root Reduction (Reusable Arena + Cache!)
 // ============================================================================
 
-std::pair<ExtField, ExtField> cuda_logup_gkr_reduce_root_from_source(const GpuLogUpSegmentSource& src,
-                                                                     bool& pole_hit_out) {
+struct CudaLogUpGkrUpperLayers::Impl {
+    uint32_t layer;
+    DeviceBuf<uint8_t> slab;
+};
+
+CudaLogUpGkrUpperLayers::CudaLogUpGkrUpperLayers() = default;
+CudaLogUpGkrUpperLayers::~CudaLogUpGkrUpperLayers() = default;
+
+uint64_t CudaLogUpGkrUpperLayers::size_bytes() const noexcept {
+    return impl_ ? impl_->slab.capacity() : 0ULL;
+}
+
+void CudaLogUpGkrUpperLayers::reset() noexcept {
+    impl_.reset();
+}
+
+namespace {
+
+constexpr size_t kLogUpBuildStripLeaves = 1ULL << 23;
+
+void build_logup_layers(DeviceLogUpSourceBundle& bundle,
+                        uint32_t depth,
+                        uint32_t first_layer,
+                        ExtField* slab_p,
+                        ExtField* slab_q,
+                        IopGpuContext& ctx) {
+    const size_t len = size_t(1) << (bundle.ell - depth);
+    const size_t cap = bundle.any_streamed ? std::min(len, kLogUpBuildStripLeaves >> depth) : len;
+    bundle.for_each_reduced_strip(depth, cap, ctx, [&](const PreparedLogUpStrip& prep) {
+        bundle.launch_leaf_reduce_depth_strip_prepared(
+            depth, prep, slab_p + len + prep.off, slab_q + len + prep.off, ctx.d_pole, ctx);
+    });
+    for (uint32_t k = bundle.ell - depth; k > first_layer; --k) {
+        const size_t half = size_t(1) << (k - 1U);
+        const unsigned blocks = static_cast<unsigned>(std::min<size_t>((half + 255ULL) / 256ULL, 65535ULL));
+        logup_gkr_reduce_layer_kernel<<<blocks, 256, 0, ctx.stream>>>(
+            slab_p + 2 * half, slab_q + 2 * half, half, slab_p + half, slab_q + half);
+        check_cuda(cudaGetLastError(), "logup build reduce layer");
+    }
+}
+
+std::pair<ExtField, ExtField> reduce_logup_root(const GpuLogUpSegmentSource& src,
+                                              bool& pole_hit_out,
+                                              uint64_t cache_budget_bytes,
+                                              DeviceBuf<uint8_t>& cached_slab,
+                                              uint32_t& cached_layer) {
     ARCHZKP_CHECK(src.num_rows >= 2ULL && is_pow2_u64(src.num_rows));
     pole_hit_out = false;
-
     auto& ctx = iop_ctx();
     ctx.ensure_init();
 
-    const uint64_t half = src.num_rows >> 1;
-    constexpr size_t kStripCap = 1ULL << 22;
-    const size_t cap = static_cast<size_t>(std::min<uint64_t>(half, kStripCap));
-
+    const uint32_t ell = log2_exact_u64(src.num_rows);
+    const uint32_t depth = (ell >= 24U) ? 5U : (ell >= 18U ? 4U : 1U);
+    const size_t initial_cap = static_cast<size_t>(std::min<uint64_t>(src.num_rows >> 1, kLogUpBuildStripLeaves >> 1));
     DeviceLogUpSourceBundle bundle;
-    bundle.init(src, /*allow_full_resident=*/false, cap, 0ULL, ctx);
-
-    const size_t half_b = std::max<size_t>(1, cap >> 1);
-    const size_t off_pa = 0;
-    const size_t off_qa = align_up_256(off_pa + cap * sizeof(ExtField));
-    const size_t off_pb = align_up_256(off_qa + cap * sizeof(ExtField));
-    const size_t off_qb = align_up_256(off_pb + half_b * sizeof(ExtField));
-    const size_t need_bytes = align_up_256(off_qb + half_b * sizeof(ExtField));
-
-    DeviceBuf<uint8_t> owned_arena;
-    bool borrowed = false;
-    uint8_t* slab = ctx.acquire_arena(need_bytes, owned_arena, borrowed);
-
-    struct ArenaGuard {
-        bool b = false;
-        ~ArenaGuard() { iop_ctx().release_arena(b); }
-    } guard{borrowed};
-
-    auto* d_pa = reinterpret_cast<ExtField*>(slab + off_pa);
-    auto* d_qa = reinterpret_cast<ExtField*>(slab + off_qa);
-    auto* d_pb = reinterpret_cast<ExtField*>(slab + off_pb);
-    auto* d_qb = reinterpret_cast<ExtField*>(slab + off_qb);
-
+    DualStreamGuard sync_on_error{ctx};
+    bundle.init(src, /*allow_full_resident=*/false, initial_cap, 0ULL, ctx);
     check_cuda(cudaMemsetAsync(ctx.d_pole, 0, sizeof(uint32_t), ctx.stream), "memset lu_root d_pole");
-    const std::array<ExtField, 2> init_acc{ExtField::zero(), ExtField::one()};
-    check_cuda(cudaMemcpyAsync(ctx.d_acc3, init_acc.data(), 2ULL * sizeof(ExtField),
-                               cudaMemcpyHostToDevice, ctx.stream),
-               "init lu_root d_acc3");
 
-    auto reduce_and_accum_strip = [&](size_t take) {
-        ExtField* cur_p = d_pa;
-        ExtField* cur_q = d_qa;
-        ExtField* nxt_p = d_pb;
-        ExtField* nxt_q = d_qb;
-        size_t len = take;
-        while (len > 1) {
-            const size_t h = len >> 1;
-            const unsigned blocks = static_cast<unsigned>(std::min<size_t>((h + 255ULL) / 256ULL, 65535ULL));
-            logup_gkr_reduce_layer_kernel<<<blocks, 256, 0, ctx.stream>>>(cur_p, cur_q, h, nxt_p, nxt_q);
-            check_cuda(cudaGetLastError(), "lu_root reduce_layer_kernel");
-            std::swap(cur_p, nxt_p);
-            std::swap(cur_q, nxt_q);
-            len = h;
-        }
-        logup_gkr_accum_root_pair_kernel<<<1, 1, 0, ctx.stream>>>(cur_p, cur_q, ctx.d_acc3);
-        check_cuda(cudaGetLastError(), "lu_root accum_root_pair_kernel");
-    };
-
-    const size_t num_strips = static_cast<size_t>((half + cap - 1ULL) / cap);
-    if (!bundle.any_streamed && src.num_rows >= (1ULL << 18)) {
-        // Multi-leaf register reduction (16-32 leaves/thread -> 8x-16x less HBM3 & fewer kernel launches!).
-        const uint32_t ell_root = log2_exact_u64(src.num_rows);
-        const uint32_t rd = (ell_root >= 24U) ? 5U : 4U;
-        const uint64_t top_len = src.num_rows >> rd;
-        const size_t top_cap = static_cast<size_t>(std::min<uint64_t>(top_len, kStripCap));
-        for (uint64_t off = 0ULL; off < top_len; off += top_cap) {
-            const size_t take = static_cast<size_t>(std::min<uint64_t>(top_cap, top_len - off));
-            ARCHZKP_CHECK(is_pow2_u64(take));
-            bundle.launch_leaf_reduce_depth_strip(rd, off, take, d_pa, d_qa, ctx.d_pole, ctx);
-            reduce_and_accum_strip(take);
-        }
-    } else if (!bundle.any_streamed || num_strips <= 1ULL) {
-        for (uint64_t off = 0ULL; off < half; off += cap) {
-            const size_t take = static_cast<size_t>(std::min<uint64_t>(cap, half - off));
-            ARCHZKP_CHECK(is_pow2_u64(take));
-            bundle.launch_leaf_reduce_strip(off, take, d_pa, d_qa, ctx.d_pole, ctx);
-            reduce_and_accum_strip(take);
-        }
-    } else {
-        bundle.ensure_multi_strip_cap(2U, cap);
-        check_cuda(cudaEventRecord(ctx.ev_comp_done[0], ctx.stream), "lu_root rec init comp0");
-        check_cuda(cudaEventRecord(ctx.ev_comp_done[1], ctx.stream), "lu_root rec init comp1");
-        DualStreamGuard ds_guard{ctx};
-
-        std::array<PreparedLogUpStrip, 2> prep{};
-        {
-            const size_t take0 = static_cast<size_t>(std::min<uint64_t>(cap, half));
-            ARCHZKP_CHECK(is_pow2_u64(take0));
-            check_cuda(cudaStreamWaitEvent(ctx.copy_stream, ctx.ev_comp_done[0], 0U), "lu_root wait init comp0");
-            prep[0] = bundle.prefetch_multi_strip(half, 2U, 0ULL, take0, 0U, ctx.copy_stream, ctx);
-            check_cuda(cudaEventRecord(ctx.ev_h2d_done[0], ctx.copy_stream), "lu_root rec h2d0");
-        }
-
-        for (size_t s = 0ULL; s < num_strips; ++s) {
-            const uint32_t cur = static_cast<uint32_t>(s & 1ULL);
-            const uint32_t nxt = cur ^ 1U;
-            check_cuda(cudaStreamWaitEvent(ctx.stream, ctx.ev_h2d_done[cur], 0U), "lu_root wait h2d");
-            bundle.launch_leaf_reduce_strip_prepared(prep[cur], d_pa, d_qa, ctx.d_pole, ctx);
-            check_cuda(cudaEventRecord(ctx.ev_comp_done[cur], ctx.stream), "lu_root rec comp");
-            reduce_and_accum_strip(prep[cur].take);
-
-            if (s + 1ULL < num_strips) {
-                const uint64_t next_off = static_cast<uint64_t>(s + 1ULL) * cap;
-                const size_t next_take = static_cast<size_t>(std::min<uint64_t>(cap, half - next_off));
-                ARCHZKP_CHECK(is_pow2_u64(next_take));
-                check_cuda(cudaStreamWaitEvent(ctx.copy_stream, ctx.ev_comp_done[nxt], 0U), "lu_root wait comp");
-                prep[nxt] = bundle.prefetch_multi_strip(half, 2U, next_off, next_take, nxt, ctx.copy_stream, ctx);
-                check_cuda(cudaEventRecord(ctx.ev_h2d_done[nxt], ctx.copy_stream), "lu_root rec h2d");
+    const size_t top_len = static_cast<size_t>(src.num_rows >> depth);
+    const uint32_t top_layer = ell - depth;
+    if (bundle.any_streamed && ell >= 28U && top_layer <= 25U) {
+        // A 2^30-leaf tree needs 2^25 boundary nodes to keep the streamed tail at five layers.
+        const size_t slab_elems = 2ULL * top_len;
+        const size_t cache_bytes = 2ULL * slab_elems * sizeof(ExtField);
+        if (cache_bytes <= cache_budget_bytes &&
+            cuda_query_free_vram_bytes() >= cache_bytes + (4ULL << 30)) {
+            uint8_t* slab = nullptr;
+            if (cudaMalloc(&slab, cache_bytes) == cudaSuccess) {
+                cached_slab.adopt(slab, cache_bytes);
+                cached_layer = top_layer;
+                auto* p = reinterpret_cast<ExtField*>(slab);
+                auto* q = p + slab_elems;
+                build_logup_layers(bundle, depth, 0U, p, q, ctx);
+                check_cuda(cudaMemcpyAsync(ctx.h_scalar_out, p + 1, sizeof(ExtField),
+                                           cudaMemcpyDeviceToHost, ctx.stream), "copy lu_root cached p");
+                check_cuda(cudaMemcpyAsync(ctx.h_scalar_out + 1, q + 1, sizeof(ExtField),
+                                           cudaMemcpyDeviceToHost, ctx.stream), "copy lu_root cached q");
+            } else {
+                (void)cudaGetLastError();
             }
         }
-        ds_guard.active = false;
     }
 
-    check_cuda(cudaMemcpyAsync(ctx.h_scalar_out, ctx.d_acc3, 2ULL * sizeof(ExtField),
-                               cudaMemcpyDeviceToHost, ctx.stream),
-               "memcpy lu_root acc2");
-    check_cuda(cudaMemcpyAsync(ctx.h_pole_out, ctx.d_pole, sizeof(uint32_t),
-                               cudaMemcpyDeviceToHost, ctx.stream),
-               "memcpy lu_root pole");
-    check_cuda(cudaStreamSynchronize(ctx.stream), "sync lu_root finish");
-    pole_hit_out = (*ctx.h_pole_out != 0U);
-    return {ctx.h_scalar_out[0], ctx.h_scalar_out[1]};
+    auto finish = [&] {
+        check_cuda(cudaMemcpyAsync(ctx.h_pole_out, ctx.d_pole, sizeof(uint32_t),
+                                   cudaMemcpyDeviceToHost, ctx.stream), "copy lu_root pole");
+        check_cuda(cudaStreamSynchronize(ctx.stream), "sync lu_root finish");
+        sync_on_error.active = false;
+        pole_hit_out = (*ctx.h_pole_out != 0U);
+        return std::pair{ctx.h_scalar_out[0], ctx.h_scalar_out[1]};
+    };
+    if (cached_slab.get() == nullptr) {
+        const size_t cap =
+            std::min<size_t>(top_len, bundle.any_streamed ? kLogUpBuildStripLeaves >> depth : 1ULL << 22);
+        const size_t half_cap = std::max<size_t>(1ULL, cap >> 1);
+        const size_t off_qa = align_up_256(cap * sizeof(ExtField));
+        const size_t off_pb = align_up_256(off_qa + cap * sizeof(ExtField));
+        const size_t off_qb = align_up_256(off_pb + half_cap * sizeof(ExtField));
+        const size_t bytes = align_up_256(off_qb + half_cap * sizeof(ExtField));
+        DeviceBuf<uint8_t> owned;
+        struct ArenaGuard {
+            bool borrowed = false;
+            ~ArenaGuard() { iop_ctx().release_arena(borrowed); }
+        } arena;
+        auto* slab = ctx.acquire_arena(bytes, owned, arena.borrowed);
+        auto* pa = reinterpret_cast<ExtField*>(slab);
+        auto* qa = reinterpret_cast<ExtField*>(slab + off_qa);
+        auto* pb = reinterpret_cast<ExtField*>(slab + off_pb);
+        auto* qb = reinterpret_cast<ExtField*>(slab + off_qb);
+        DualStreamGuard sync_arena_on_error{ctx};
+
+        const std::array<ExtField, 2> init_acc{ExtField::zero(), ExtField::one()};
+        ctx.upload_host_to_dev(ctx.d_acc3, init_acc.data(), sizeof(init_acc), false);
+        bundle.for_each_reduced_strip(depth, cap, ctx, [&](const PreparedLogUpStrip& prep) {
+            bundle.launch_leaf_reduce_depth_strip_prepared(depth, prep, pa, qa, ctx.d_pole, ctx);
+            auto* cur_p = pa;
+            auto* cur_q = qa;
+            auto* nxt_p = pb;
+            auto* nxt_q = qb;
+            for (size_t half = prep.take >> 1; half != 0; half >>= 1) {
+                const unsigned blocks = static_cast<unsigned>(std::min<size_t>((half + 255ULL) / 256ULL, 65535ULL));
+                logup_gkr_reduce_layer_kernel<<<blocks, 256, 0, ctx.stream>>>(cur_p, cur_q, half, nxt_p, nxt_q);
+                check_cuda(cudaGetLastError(), "lu_root reduce layer");
+                std::swap(cur_p, nxt_p);
+                std::swap(cur_q, nxt_q);
+            }
+            logup_gkr_accum_root_pair_kernel<<<1, 1, 0, ctx.stream>>>(cur_p, cur_q, ctx.d_acc3);
+            check_cuda(cudaGetLastError(), "lu_root accumulate strip");
+        });
+        check_cuda(cudaMemcpyAsync(ctx.h_scalar_out, ctx.d_acc3, sizeof(init_acc),
+                                   cudaMemcpyDeviceToHost, ctx.stream), "copy lu_root acc2");
+        const auto root = finish();
+        sync_arena_on_error.active = false;
+        return root;
+    }
+    return finish();
+}
+
+}  // namespace
+
+std::pair<ExtField, ExtField> cuda_logup_gkr_reduce_root_from_source(const GpuLogUpSegmentSource& src,
+                                                                     bool& pole_hit_out) {
+    DeviceBuf<uint8_t> cached_slab;
+    uint32_t cached_layer = 0U;
+    return reduce_logup_root(src, pole_hit_out, 0ULL, cached_slab, cached_layer);
+}
+
+std::pair<ExtField, ExtField> cuda_logup_gkr_reduce_root_from_source(
+    const GpuLogUpSegmentSource& src, bool& pole_hit_out,
+    CudaLogUpGkrUpperLayers& upper_layers, uint64_t cache_budget_bytes) {
+    upper_layers.reset();
+    DeviceBuf<uint8_t> cached_slab;
+    uint32_t cached_layer = 0U;
+    const auto root = reduce_logup_root(src, pole_hit_out, cache_budget_bytes, cached_slab, cached_layer);
+    if (cached_slab.get() != nullptr && !pole_hit_out) {
+        upper_layers.impl_ = std::make_unique<CudaLogUpGkrUpperLayers::Impl>(
+            CudaLogUpGkrUpperLayers::Impl{cached_layer, std::move(cached_slab)});
+    }
+    return root;
 }
 
 // ============================================================================
@@ -7940,6 +8093,8 @@ struct CudaLogUpGkrTree::Impl {
     bool borrowed_arena = false;
     DeviceBuf<uint8_t> owned_arena;
     uint8_t* arena_base = nullptr;
+    DeviceBuf<uint8_t> upper_slab;
+    std::unique_ptr<GpuLogUpSegmentSource> deferred_source;
 
     // Phase A slab pointers (1-indexed binary-tree slab storing layers 0 .. slab_max_layer)
     ExtField* d_slab_p = nullptr;
@@ -8051,6 +8206,24 @@ struct CudaLogUpGkrTree::Impl {
             if (lb > need) need = lb;
         }
         return align_up_256(need + 4096ULL);
+    }
+
+    void init_source(const GpuLogUpSegmentSource& src, IopGpuContext& ctx) {
+        arena_base = ctx.acquire_arena(arena_bytes, owned_arena, borrowed_arena);
+        const size_t cap = static_cast<size_t>(std::min<uint64_t>(num_rows >> 1, kStripCapS1));
+        src_bundle.init(src, /*allow_full_resident=*/true, cap, 0ULL, ctx);
+    }
+
+    void build_slab(uint32_t first_layer, std::string_view stmt_id, IopGpuContext& ctx) {
+        setup_phase_a_slab_ptrs();
+        check_cuda(cudaMemsetAsync(ctx.d_pole, 0, sizeof(uint32_t), ctx.stream), "memset gkr_tree d_pole");
+        build_logup_layers(src_bundle, ell - slab_max_layer, first_layer, d_slab_p, d_slab_q, ctx);
+        check_cuda(cudaMemcpyAsync(ctx.h_pole_out, ctx.d_pole, sizeof(uint32_t),
+                                   cudaMemcpyDeviceToHost, ctx.stream), "copy gkr_tree pole");
+        check_cuda(cudaStreamSynchronize(ctx.stream), "sync gkr_tree build");
+        if (*ctx.h_pole_out != 0U) {
+            throw LogUpPoleAbortError("LogUp-GKR denominator pole detected on GPU in " + std::string(stmt_id));
+        }
     }
 
     void setup_phase_a_slab_ptrs() noexcept {
@@ -8505,6 +8678,18 @@ uint32_t CudaLogUpGkrTree::select_rebuilt(uint32_t ell, bool is_unit_p, uint64_t
 CudaLogUpGkrTree::CudaLogUpGkrTree(const GpuLogUpSegmentSource& src,
                                    std::string_view stmt_id,
                                    uint32_t rebuilt)
+    : CudaLogUpGkrTree(src, stmt_id, rebuilt, nullptr) {}
+
+CudaLogUpGkrTree::CudaLogUpGkrTree(const GpuLogUpSegmentSource& src,
+                                   std::string_view stmt_id,
+                                   uint32_t rebuilt,
+                                   CudaLogUpGkrUpperLayers& upper_layers)
+    : CudaLogUpGkrTree(src, stmt_id, rebuilt, &upper_layers) {}
+
+CudaLogUpGkrTree::CudaLogUpGkrTree(const GpuLogUpSegmentSource& src,
+                                   std::string_view stmt_id,
+                                   uint32_t rebuilt,
+                                   CudaLogUpGkrUpperLayers* upper_layers)
     : impl_(std::make_unique<Impl>()) {
     ARCHZKP_CHECK(src.num_rows >= 2ULL && is_pow2_u64(src.num_rows));
     auto& ctx = iop_ctx();
@@ -8514,96 +8699,24 @@ CudaLogUpGkrTree::CudaLogUpGkrTree(const GpuLogUpSegmentSource& src,
     impl_->ell = log2_exact_u64(src.num_rows);
     impl_->rebuilt = Impl::clamp_rebuilt(impl_->ell, rebuilt);
     impl_->slab_max_layer = impl_->ell - 1U - impl_->rebuilt;
+    impl_->arena_bytes = static_cast<size_t>(
+        Impl::compute_arena_bytes(impl_->ell, src.p_is_const_one && !src.negate_p, impl_->rebuilt));
 
-    const bool tree_is_unit_p = (src.p_is_const_one && !src.negate_p);
-    const size_t arena_bytes = static_cast<size_t>(Impl::compute_arena_bytes(impl_->ell, tree_is_unit_p, impl_->rebuilt));
-    impl_->arena_bytes = arena_bytes;
-
-    // Acquire the tree arena BEFORE initializing src_bundle so uncached-source residency checks
-    // measure true remaining VRAM after the arena is reserved.
-    impl_->arena_base = ctx.acquire_arena(arena_bytes, impl_->owned_arena, impl_->borrowed_arena);
-    impl_->setup_phase_a_slab_ptrs();
-
-    const uint32_t reduce_depth = impl_->rebuilt + 1U;
-    const uint64_t top_len = src.num_rows >> reduce_depth;
-    const size_t init_strip_cap = static_cast<size_t>(std::min<uint64_t>(src.num_rows >> 1, Impl::kStripCapS1));
-    impl_->src_bundle.init(src, /*allow_full_resident=*/true, init_strip_cap, /*reserved_tree_vram=*/0ULL, ctx);
-
-    check_cuda(cudaMemsetAsync(ctx.d_pole, 0, sizeof(uint32_t), ctx.stream), "memset gkr_tree d_pole");
-
-    // Fill layer `slab_max_layer` directly at offset `top_len` (reduces 2^(rebuilt+1) leaves/thread!).
-    if (!impl_->src_bundle.any_streamed) {
-        impl_->src_bundle.launch_leaf_reduce_depth_strip(
-            reduce_depth, 0ULL, static_cast<size_t>(top_len),
-            impl_->d_slab_p + top_len, impl_->d_slab_q + top_len, ctx.d_pole, ctx);
-    } else {
-        const uint32_t num_stripes = 1U << reduce_depth;
-        const uint64_t stride_elems = src.num_rows >> reduce_depth;
-        const size_t build_strip = static_cast<size_t>(
-            std::min<uint64_t>(top_len, std::max<size_t>(1024ULL, (1ULL << 23) / num_stripes)));
-        const size_t num_strips = static_cast<size_t>((top_len + build_strip - 1ULL) / build_strip);
-        impl_->src_bundle.ensure_multi_strip_cap(num_stripes, build_strip);
-
-        if (num_strips <= 1ULL) {
-            impl_->src_bundle.launch_leaf_reduce_depth_strip(
-                reduce_depth, 0ULL, static_cast<size_t>(top_len),
-                impl_->d_slab_p + top_len, impl_->d_slab_q + top_len, ctx.d_pole, ctx);
-        } else {
-            check_cuda(cudaEventRecord(ctx.ev_comp_done[0], ctx.stream), "gkr build rec init comp0");
-            check_cuda(cudaEventRecord(ctx.ev_comp_done[1], ctx.stream), "gkr build rec init comp1");
-            DualStreamGuard ds_guard{ctx};
-
-            std::array<PreparedLogUpStrip, 2> prep{};
-            {
-                const size_t take0 = static_cast<size_t>(std::min<uint64_t>(build_strip, top_len));
-                check_cuda(cudaStreamWaitEvent(ctx.copy_stream, ctx.ev_comp_done[0], 0U), "gkr build wait init comp0");
-                prep[0] = impl_->src_bundle.prefetch_multi_strip(
-                    stride_elems, num_stripes, 0ULL, take0, 0U, ctx.copy_stream, ctx);
-                check_cuda(cudaEventRecord(ctx.ev_h2d_done[0], ctx.copy_stream), "gkr build rec h2d0");
-            }
-
-            for (size_t s = 0ULL; s < num_strips; ++s) {
-                const uint32_t cur = static_cast<uint32_t>(s & 1ULL);
-                const uint32_t nxt = cur ^ 1U;
-                const uint64_t off = static_cast<uint64_t>(s) * build_strip;
-
-                check_cuda(cudaStreamWaitEvent(ctx.stream, ctx.ev_h2d_done[cur], 0U), "gkr build wait h2d");
-                impl_->src_bundle.launch_leaf_reduce_depth_strip_prepared(
-                    reduce_depth, prep[cur],
-                    impl_->d_slab_p + top_len + off, impl_->d_slab_q + top_len + off, ctx.d_pole, ctx);
-                check_cuda(cudaEventRecord(ctx.ev_comp_done[cur], ctx.stream), "gkr build rec comp");
-
-                if (s + 1ULL < num_strips) {
-                    const uint64_t next_off = static_cast<uint64_t>(s + 1ULL) * build_strip;
-                    const size_t next_take = static_cast<size_t>(std::min<uint64_t>(build_strip, top_len - next_off));
-                    check_cuda(cudaStreamWaitEvent(ctx.copy_stream, ctx.ev_comp_done[nxt], 0U), "gkr build wait comp");
-                    prep[nxt] = impl_->src_bundle.prefetch_multi_strip(
-                        stride_elems, num_stripes, next_off, next_take, nxt, ctx.copy_stream, ctx);
-                    check_cuda(cudaEventRecord(ctx.ev_h2d_done[nxt], ctx.copy_stream), "gkr build rec h2d");
-                }
-            }
-            ds_guard.active = false;
-        }
+    if (upper_layers != nullptr && upper_layers->impl_) {
+        impl_->slab_max_layer = upper_layers->impl_->layer;
+        ARCHZKP_CHECK(impl_->ell == impl_->slab_max_layer + 5U);
+        impl_->deferred_source = std::make_unique<GpuLogUpSegmentSource>(src);
+        impl_->upper_slab = std::move(upper_layers->impl_->slab);
+        upper_layers->reset();
+        impl_->arena_base = impl_->upper_slab.get();
+        impl_->setup_phase_a_slab_ptrs();
+        return;
     }
 
-    // Build layers slab_max_layer - 1 down to 0 strictly in HBM3e before single pole check sync!
-    for (int k = static_cast<int>(impl_->slab_max_layer) - 1; k >= 0; --k) {
-        const size_t len = size_t(1) << static_cast<uint32_t>(k);
-        const unsigned blocks = static_cast<unsigned>(std::min<size_t>((len + 255ULL) / 256ULL, 65535ULL));
-        logup_gkr_reduce_layer_kernel<<<blocks, 256, 0, ctx.stream>>>(
-            impl_->d_slab_p + 2 * len, impl_->d_slab_q + 2 * len, len,
-            impl_->d_slab_p + len, impl_->d_slab_q + len);
-        check_cuda(cudaGetLastError(), "gkr_tree build reduce_layer_kernel");
-    }
-
-    check_cuda(cudaMemcpyAsync(ctx.h_pole_out, ctx.d_pole, sizeof(uint32_t),
-                               cudaMemcpyDeviceToHost, ctx.stream),
-               "memcpy gkr_tree pole");
-    check_cuda(cudaStreamSynchronize(ctx.stream), "sync gkr_tree build");
-    if (*ctx.h_pole_out != 0U) {
-        impl_.reset();
-        throw LogUpPoleAbortError("LogUp-GKR denominator pole detected on GPU in " + std::string(stmt_id));
-    }
+    DualStreamGuard sync_on_error{ctx};
+    impl_->init_source(src, ctx);
+    impl_->build_slab(0U, stmt_id, ctx);
+    sync_on_error.active = false;
 }
 
 CudaLogUpGkrTree::~CudaLogUpGkrTree() = default;
@@ -8658,6 +8771,21 @@ void CudaLogUpGkrTree::copy_layer_to_host(uint32_t layer_idx,
 void CudaLogUpGkrTree::begin_layer(uint32_t k) {
     ARCHZKP_CHECK(k >= 1U && k < impl_->ell);
     auto& ctx = iop_ctx();
+    if (impl_->deferred_source && k >= impl_->slab_max_layer) {
+        // The upper slab is consumed in layer order. Release it before allocating
+        // lower-layer scratch and binding any borrowed source columns.
+        const uint32_t first_uncached_layer = impl_->slab_max_layer + 1U;
+        const uint32_t target_layer = impl_->ell - 1U - impl_->rebuilt;
+        impl_->upper_slab.reset();
+        DualStreamGuard sync_on_error{ctx};
+        impl_->init_source(*impl_->deferred_source, ctx);
+        if (first_uncached_layer <= target_layer) {
+            impl_->slab_max_layer = target_layer;
+            impl_->build_slab(first_uncached_layer, "cached tree", ctx);
+        }
+        impl_->deferred_source.reset();
+        sync_on_error.active = false;
+    }
     impl_->active_k = k;
     const size_t half = size_t(1) << k;
     impl_->cur_len = half;
@@ -9536,28 +9664,60 @@ std::pair<ExtField, ExtField> CudaJaggedSumCheckSession::fetch_endpoints() {
 }
 
 // ============================================================================
-// 100% GPU-Resident Multi-Round Factored-Kronecker Jagged Reduction Session
+// Factored-Kronecker Jagged Reduction Session
 // ============================================================================
 
+namespace {
+
+__global__ __launch_bounds__(256) void jagged_unpack_fp_kernel(
+    const uint8_t* __restrict__ src, uint8_t mode, size_t count, Fp* __restrict__ dst) {
+    const size_t start = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (size_t i = start; i < count; i += stride) {
+        const uint64_t v = mode == 3U ? reinterpret_cast<const uint16_t*>(src)[i] : src[i];
+        dst[i] = Fp::from_raw_unchecked(mode == 2U ? v << 12U : v);
+    }
+}
+
+}  // namespace
+
 struct CudaJaggedReductionSession::Impl {
-    static constexpr size_t kChunkElems = 1ULL << 25;  // 32M elems (divisible by 2^8 = 256!)
+    static constexpr size_t kChunkElems = 1ULL << 25;
+    static constexpr size_t kMinChunkElems = 1ULL << 20;
     static constexpr size_t kCpuTailThresh = 2048ULL;
+    static constexpr size_t kFoldPrefixElems = 1ULL << 18;
+    static constexpr uint64_t kHeadroom = 256ULL << 20;
+    static constexpr uint64_t kFoldedElemBytes = 2ULL * sizeof(ExtField);
 
     struct ExecPlan {
         bool valid = false;
-        bool single_chunk = false;
-        bool resident_d_fp = false;  // true => D_fp is either cached or uploaded once to d_dense_fp
-        uint32_t stream_rounds = 1U; // r_s in [1 .. min(ell, 7)]
+        uint32_t stream_rounds = 1U;
         size_t chunk_elems = kChunkElems;
+        size_t resident_elems = 0;
+        size_t next_elems = 0;
+    };
+
+    struct SweepTable {
+        std::vector<GpuJaggedActiveTerm> terms;
+        std::vector<GpuJaggedSeg> segs;
+        std::vector<uint32_t> seg_terms;
+
+        uint64_t size_bytes() const noexcept {
+            return terms.size() * sizeof(GpuJaggedActiveTerm) + segs.size() * sizeof(GpuJaggedSeg) +
+                   seg_terms.size() * sizeof(uint32_t);
+        }
     };
 
     std::span<const Fp> host_d_fp{};
     const Fp* dense_fp_ptr = nullptr;
+    const uint8_t* compact_fp_ptr = nullptr;
+    uint8_t compact_mode = 0U;
     bool dense_fp_cached = false;
-    bool single_chunk = false;
-    bool resident_d_fp = false;
+    bool staged_tail_ready = false;
     size_t n_pack = 0ULL;
     size_t chunk_elems = kChunkElems;
+    size_t resident_elems = 0;
+    size_t next_elems = 0;
     uint32_t ell = 0U;
     uint32_t stream_rounds = 1U;
     size_t cur_len = 0ULL;
@@ -9589,91 +9749,74 @@ struct CudaJaggedReductionSession::Impl {
     DeviceBuf<ExtField> d_nxt_d;
     DeviceBuf<ExtField> d_nxt_w;
 
-    static ExecPlan select_plan(size_t n_pack_in,
-                                uint32_t ell_in,
-                                size_t eq_slab_elems,
-                                uint64_t free_vram,
-                                bool d_cached,
-                                uint32_t forced_stream_rounds = 0U,
-                                bool force_stream_d_fp = false) noexcept {
-        ExecPlan p{};
-        if (n_pack_in == 0ULL || ell_in == 0U) return p;
+    static std::array<size_t, 2> staging_elems(size_t n, size_t chunk, size_t resident) noexcept {
+        const size_t first = std::min(n - resident, chunk);
+        const size_t second = std::min(n - resident - first, chunk);
+        return ((resident / chunk) & 1U) == 0U ? std::array{first, second} : std::array{second, first};
+    }
 
-        const uint64_t n = static_cast<uint64_t>(n_pack_in);
-        const uint64_t eq_b = static_cast<uint64_t>(eq_slab_elems) * sizeof(ExtField);
-        const uint64_t d_own_b = d_cached ? 0ULL : (8ULL * n);
-        const uint32_t max_rs = std::min(ell_in, kMaxStreamRounds);
+    static ExecPlan select_plan(size_t n, uint32_t ell, uint64_t metadata_bytes, uint64_t free_vram,
+                                bool cached_fp, bool cached_compact, uint32_t forced_rounds = 0U,
+                                bool force_stream = false) noexcept {
+        // cuda_query_free_vram_bytes already accounts for the live VRAM envelope reservation.
+        if (n == 0 || ell == 0U || free_vram <= kHeadroom) return {};
+        const uint64_t budget = free_vram - kHeadroom;
+        const uint32_t max_rounds = std::min(ell, kMaxStreamRounds);
+        const uint32_t first_round = forced_rounds ? std::min(forced_rounds, max_rounds) : 1U;
+        const uint32_t last_round = forced_rounds ? first_round : max_rounds;
+        const size_t max_chunk = forced_rounds && n > 1024 && n <= 65536 ? 1024 : std::min(n, kChunkElems);
+        const size_t min_chunk = std::min(max_chunk, kMinChunkElems);
+        const size_t chunk_alignment = size_t(1) << (max_rounds + 1U);
 
-        // Fast single-chunk mode when not forced and n_pack <= kChunkElems (ZERO d_chunk_w VRAM!)
-        if (forced_stream_rounds == 0U && !force_stream_d_fp && n <= kChunkElems) {
-            const uint64_t n_half = (n + 1ULL) >> 1;
-            const uint64_t n_quarter = (n_half + 1ULL) >> 1;
-            const uint64_t peak_a = d_own_b + eq_b + 48ULL * n_half;
-            const uint64_t peak_b = (ell_in > 1U) ? (48ULL * n_half + 48ULL * n_quarter) : 0ULL;
-            if (free_vram >= std::max(peak_a, peak_b) + (512ULL << 20)) {
-                p.valid = true;
-                p.single_chunk = true;
-                p.resident_d_fp = true;
-                p.stream_rounds = 1U;
-                p.chunk_elems = n_pack_in;
-                return p;
-            }
-        }
+        // A resident source saves all source replays, even if its ExtField tables fit a round later.
+        const uint64_t raw_bytes = cached_fp || cached_compact ? 0 : n * sizeof(Fp);
+        const bool can_own_source = !force_stream && raw_bytes + metadata_bytes <= budget;
+        for (bool full_source : {true, false}) {
+            if (full_source ? !can_own_source : (cached_fp || cached_compact)) continue;
+            for (uint32_t k = first_round; k <= last_round; ++k) {
+                const size_t folded = ((n - 1) >> k) + 1;
+                const uint64_t folded_bytes = kFoldedElemBytes * folded;
+                if (folded_bytes + metadata_bytes > budget) continue;
+                const size_t normal_next = k < ell && folded > kCpuTailThresh ? (folded + 1) / 2 : 0;
+                // The source and weights are released before the next fold allocates its output.
+                const size_t next_avail = static_cast<size_t>((budget - folded_bytes) / kFoldedElemBytes);
+                const size_t next = normal_next <= next_avail ? normal_next
+                    : std::bit_floor(std::min(next_avail, kFoldPrefixElems));
+                if (normal_next && next < 2) continue;
+                const uint64_t source_budget = budget - folded_bytes - metadata_bytes;
+                if (full_source && raw_bytes > source_budget) continue;
 
-        const size_t csz = (forced_stream_rounds > 0U && n_pack_in <= 65536ULL && n_pack_in > 1024ULL)
-                               ? 1024ULL
-                               : std::min<size_t>(n_pack_in, kChunkElems);
-        const uint64_t headroom = (n > kChunkElems) ? ((2ULL << 30) + (128ULL << 20)) : (256ULL << 20);
-        const uint32_t rs_lo = (forced_stream_rounds > 0U) ? std::min(forced_stream_rounds, max_rs) : 1U;
-        const uint32_t rs_hi = (forced_stream_rounds > 0U) ? rs_lo : max_rs;
-
-        // Pass 1: Prefer resident D_fp (cached or 1-pass upload to d_dense_fp -> eliminates repeated PCIe H2D!)
-        if (!force_stream_d_fp) {
-            for (uint32_t rs = rs_lo; rs <= rs_hi; ++rs) {
-                const uint64_t mask_m1 = (1ULL << rs) - 1ULL;
-                const uint64_t n_res = (n + mask_m1) >> rs;
-                const uint64_t n_nxt = (rs < ell_in) ? ((n_res + 1ULL) >> 1) : 0ULL;
-                const uint64_t peak_a = d_own_b + eq_b + 48ULL * n_res;
-                const uint64_t peak_b = 48ULL * n_res + 48ULL * n_nxt;
-                if (free_vram >= std::max(peak_a, peak_b) + headroom) {
-                    p.valid = true;
-                    p.single_chunk = false;
-                    p.resident_d_fp = true;
-                    p.stream_rounds = rs;
-                    p.chunk_elems = csz;
-                    return p;
+                for (size_t chunk = max_chunk;;) {
+                    if (full_source) {
+                        if (!cached_compact || chunk * sizeof(Fp) <= source_budget) {
+                            return {true, k, chunk, n, next};
+                        }
+                    } else {
+                        const auto slots = staging_elems(n, chunk, 0);
+                        const uint64_t staged_bytes = (slots[0] + slots[1]) * sizeof(Fp);
+                        if (staged_bytes <= source_budget) {
+                            const size_t chunks = static_cast<size_t>((source_budget - staged_bytes) /
+                                                                      (chunk * sizeof(Fp)));
+                            const size_t resident = force_stream ? 0 : std::min(chunks, (n - 1) / chunk) * chunk;
+                            return {true, k, chunk, resident, next};
+                        }
+                    }
+                    if (chunk <= min_chunk) break;
+                    chunk = std::max(min_chunk, (chunk / 2) & ~(chunk_alignment - 1));
                 }
             }
         }
-
-        // Pass 2: Stream D_fp in 2-slot async 32M strips (512 MiB total, ZERO d_chunk_w!)
-        for (uint32_t rs = rs_lo; rs <= rs_hi; ++rs) {
-            const uint64_t mask_m1 = (1ULL << rs) - 1ULL;
-            const uint64_t n_res = (n + mask_m1) >> rs;
-            const uint64_t n_nxt = (rs < ell_in) ? ((n_res + 1ULL) >> 1) : 0ULL;
-            const uint64_t d_strip_b = d_cached ? 0ULL : (2ULL * 8ULL * csz);
-            const uint64_t peak_a = d_strip_b + eq_b + 48ULL * n_res;
-            const uint64_t peak_b = 48ULL * n_res + 48ULL * n_nxt;
-            if (free_vram >= std::max(peak_a, peak_b) + headroom) {
-                p.valid = true;
-                p.single_chunk = false;
-                p.resident_d_fp = false;
-                p.stream_rounds = rs;
-                p.chunk_elems = csz;
-                return p;
-            }
-        }
-
-        return p;
+        return {};
     }
 
-    void build_and_upload_sweep_table(const GpuJaggedWeightPlan& plan, IopGpuContext& ctx) {
+    SweepTable build_sweep_table(const GpuJaggedWeightPlan& plan) const {
         struct Interval {
             uint64_t beg = 0ULL;
             uint64_t end = 0ULL;
             uint32_t term_idx = 0U;
         };
-        std::vector<GpuJaggedActiveTerm> h_terms;
+        SweepTable table;
+        auto& h_terms = table.terms;
         std::vector<Interval> intervals;
         std::vector<uint64_t> coords;
         const size_t approx_n = plan.terms_1d.size() + plan.terms_2d.size();
@@ -9727,8 +9870,8 @@ struct CudaJaggedReductionSession::Impl {
         std::sort(coords.begin(), coords.end());
         coords.erase(std::unique(coords.begin(), coords.end()), coords.end());
 
-        std::vector<GpuJaggedSeg> h_segs;
-        std::vector<uint32_t> h_seg_terms;
+        auto& h_segs = table.segs;
+        auto& h_seg_terms = table.seg_terms;
         if (coords.size() >= 2ULL) {
             h_segs.reserve(coords.size() - 1ULL);
             for (size_t ci = 0ULL; ci + 1ULL < coords.size(); ++ci) {
@@ -9747,19 +9890,19 @@ struct CudaJaggedReductionSession::Impl {
             }
         }
 
-        num_segs = static_cast<uint32_t>(h_segs.size());
-        if (!h_terms.empty()) {
-            d_terms.alloc(h_terms.size(), "malloc jag_red d_terms");
-            ctx.upload_host_to_dev(d_terms.get(), h_terms.data(), h_terms.size() * sizeof(GpuJaggedActiveTerm), false);
-        }
-        if (!h_segs.empty()) {
-            d_segs.alloc(h_segs.size(), "malloc jag_red d_segs");
-            ctx.upload_host_to_dev(d_segs.get(), h_segs.data(), h_segs.size() * sizeof(GpuJaggedSeg), false);
-        }
-        if (!h_seg_terms.empty()) {
-            d_seg_terms.alloc(h_seg_terms.size(), "malloc jag_red d_seg_terms");
-            ctx.upload_host_to_dev(d_seg_terms.get(), h_seg_terms.data(), h_seg_terms.size() * sizeof(uint32_t), false);
-        }
+        return table;
+    }
+
+    void upload_sweep_table(const SweepTable& table, IopGpuContext& ctx) {
+        auto upload = [&]<typename T>(DeviceBuf<T>& dst, const std::vector<T>& src, const char* what) {
+            if (src.empty()) return;
+            dst.alloc(src.size(), what);
+            ctx.upload_host_to_dev(dst.get(), src.data(), src.size() * sizeof(T), false);
+        };
+        num_segs = static_cast<uint32_t>(table.segs.size());
+        upload(d_terms, table.terms, "malloc jag_red d_terms");
+        upload(d_segs, table.segs, "malloc jag_red d_segs");
+        upload(d_seg_terms, table.seg_terms, "malloc jag_red d_seg_terms");
     }
 
     const Fp* prefetch_chunk_d_fp(size_t off,
@@ -9768,15 +9911,12 @@ struct CudaJaggedReductionSession::Impl {
                                   uint32_t slot,
                                   cudaStream_t target_stream,
                                   IopGpuContext& ctx) {
-        if (dense_fp_cached) {
-            return dense_fp_ptr + off;
-        }
-        if (resident_d_fp) {
-            if (is_first_pass) {
-                ctx.upload_host_to_dev_on_stream(
-                    d_dense_fp.get() + off, host_d_fp.data() + off, take * sizeof(Fp), target_stream, false);
+        if (off < resident_elems) {
+            if (is_first_pass && !dense_fp_cached) {
+                ctx.upload_host_to_dev_on_stream(d_dense_fp.get() + off, host_d_fp.data() + off,
+                                                take * sizeof(Fp), target_stream, false);
             }
-            return d_dense_fp.get() + off;
+            return dense_fp_ptr + off;
         }
         ctx.upload_host_to_dev_on_stream(
             d_chunk_d[slot].get(), host_d_fp.data() + off, take * sizeof(Fp), target_stream, false);
@@ -9784,47 +9924,75 @@ struct CudaJaggedReductionSession::Impl {
     }
 
     template <typename LaunchFn>
-    void for_each_chunk_pipelined(bool is_first_pass, IopGpuContext& ctx, LaunchFn&& launch_fn) {
-        const size_t num_chunks = (n_pack + chunk_elems - 1ULL) / chunk_elems;
-        const bool needs_h2d = !dense_fp_cached && (!resident_d_fp || is_first_pass);
-        if (!needs_h2d || num_chunks <= 1ULL) {
+    void for_each_chunk_pipelined(bool is_first_pass, bool reuse_staged_tail,
+                                 IopGpuContext& ctx, LaunchFn&& launch_fn) {
+        DualStreamGuard ds_guard{ctx};
+        if (compact_fp_ptr != nullptr) {
             for (size_t off = 0ULL; off < n_pack; off += chunk_elems) {
                 const size_t take = std::min(chunk_elems, n_pack - off);
-                const Fp* d_ptr = prefetch_chunk_d_fp(off, take, is_first_pass, 0U, ctx.stream, ctx);
-                launch_fn(off, take, d_ptr);
+                const unsigned blocks = static_cast<unsigned>(std::min<size_t>(65535, (take + 255) / 256));
+                const size_t stride = compact_mode == 3U ? sizeof(uint16_t) : sizeof(uint8_t);
+                jagged_unpack_fp_kernel<<<blocks, 256, 0, ctx.stream>>>(
+                    compact_fp_ptr + off * stride, compact_mode, take, d_chunk_d[0].get());
+                check_cuda(cudaGetLastError(), "jag_red unpack fp");
+                launch_fn(off, take, d_chunk_d[0].get());
             }
+            ds_guard.active = false;
+            return;
+        }
+
+        const size_t num_chunks = (n_pack - 1) / chunk_elems + 1;
+        const size_t resident_chunks = resident_elems == n_pack ? num_chunks : resident_elems / chunk_elems;
+        size_t end = num_chunks;
+        if (reuse_staged_tail && resident_chunks < num_chunks) {
+            // These slots still hold the preceding polynomial's last source strips.
+            end = num_chunks - std::min<size_t>(2, num_chunks - resident_chunks);
+            for (size_t c = end; c < num_chunks; ++c) {
+                const size_t off = c * chunk_elems;
+                launch_fn(off, std::min(chunk_elems, n_pack - off), d_chunk_d[c & 1U].get());
+            }
+        }
+
+        const size_t direct_end = is_first_pass && !dense_fp_cached ? 0 : std::min(end, resident_chunks);
+        auto launch_direct = [&] {
+            for (size_t c = 0; c < direct_end; ++c) {
+                const size_t off = c * chunk_elems;
+                launch_fn(off, std::min(chunk_elems, n_pack - off), dense_fp_ptr + off);
+            }
+        };
+        if (end - direct_end <= 1) {
+            launch_direct();
+            if (direct_end < end) {
+                const size_t off = direct_end * chunk_elems;
+                const size_t take = std::min(chunk_elems, n_pack - off);
+                const auto* p = prefetch_chunk_d_fp(off, take, is_first_pass, direct_end & 1U, ctx.stream, ctx);
+                launch_fn(off, take, p);
+            }
+            ds_guard.active = false;
             return;
         }
 
         check_cuda(cudaEventRecord(ctx.ev_comp_done[0], ctx.stream), "jag rec init comp0");
         check_cuda(cudaEventRecord(ctx.ev_comp_done[1], ctx.stream), "jag rec init comp1");
-        DualStreamGuard ds_guard{ctx};
-
-        std::array<const Fp*, 2> slot_ptr{nullptr, nullptr};
-        {
-            const size_t take0 = std::min(chunk_elems, n_pack);
-            check_cuda(cudaStreamWaitEvent(ctx.copy_stream, ctx.ev_comp_done[0], 0U), "jag wait init comp0");
-            slot_ptr[0] = prefetch_chunk_d_fp(0ULL, take0, is_first_pass, 0U, ctx.copy_stream, ctx);
-            check_cuda(cudaEventRecord(ctx.ev_h2d_done[0], ctx.copy_stream), "jag rec h2d0");
-        }
-
-        for (size_t c = 0ULL; c < num_chunks; ++c) {
-            const uint32_t cur = static_cast<uint32_t>(c & 1ULL);
-            const uint32_t nxt = cur ^ 1U;
+        const Fp* slot_ptr[2] = {};
+        auto prefetch = [&](size_t c) {
+            const uint32_t slot = static_cast<uint32_t>(c & 1U);
             const size_t off = c * chunk_elems;
-            const size_t take = std::min(chunk_elems, n_pack - off);
+            check_cuda(cudaStreamWaitEvent(ctx.copy_stream, ctx.ev_comp_done[slot], 0U), "jag wait comp");
+            slot_ptr[slot] = prefetch_chunk_d_fp(off, std::min(chunk_elems, n_pack - off),
+                                                is_first_pass, slot, ctx.copy_stream, ctx);
+            check_cuda(cudaEventRecord(ctx.ev_h2d_done[slot], ctx.copy_stream), "jag rec h2d");
+        };
+        prefetch(direct_end);
+        launch_direct();
+        for (size_t c = direct_end; c < end; ++c) {
+            const uint32_t cur = static_cast<uint32_t>(c & 1U);
+            const size_t off = c * chunk_elems;
 
             check_cuda(cudaStreamWaitEvent(ctx.stream, ctx.ev_h2d_done[cur], 0U), "jag wait h2d");
-            launch_fn(off, take, slot_ptr[cur]);
+            launch_fn(off, std::min(chunk_elems, n_pack - off), slot_ptr[cur]);
             check_cuda(cudaEventRecord(ctx.ev_comp_done[cur], ctx.stream), "jag rec comp");
-
-            if (c + 1ULL < num_chunks) {
-                const size_t n_off = (c + 1ULL) * chunk_elems;
-                const size_t n_take = std::min(chunk_elems, n_pack - n_off);
-                check_cuda(cudaStreamWaitEvent(ctx.copy_stream, ctx.ev_comp_done[nxt], 0U), "jag wait comp");
-                slot_ptr[nxt] = prefetch_chunk_d_fp(n_off, n_take, is_first_pass, nxt, ctx.copy_stream, ctx);
-                check_cuda(cudaEventRecord(ctx.ev_h2d_done[nxt], ctx.copy_stream), "jag rec h2d");
-            }
+            if (c + 1 < end) prefetch(c + 1);
         }
         ds_guard.active = false;
     }
@@ -9869,9 +10037,13 @@ bool CudaJaggedReductionSession::can_fit_vram(size_t n_pack,
                                               uint32_t ell,
                                               size_t eq_slab_elems,
                                               const Fp* host_d_fp) noexcept {
-    const bool cached = (host_d_fp != nullptr) && (iop_ctx().lookup_cached_dev_ptr(host_d_fp, n_pack) != nullptr);
-    const auto plan = Impl::select_plan(n_pack, ell, eq_slab_elems, cuda_iop_effective_free_vram_bytes(), cached);
-    return plan.valid;
+    auto& ctx = iop_ctx();
+    const bool cached_fp = ctx.lookup_cached_dev_ptr(host_d_fp, n_pack) != nullptr;
+    const void* compact_ptr = nullptr;
+    uint8_t compact_mode = 0;
+    const bool cached_compact = !cached_fp && ctx.lookup_compact_dev_ptr(host_d_fp, n_pack, compact_ptr, compact_mode);
+    return Impl::select_plan(n_pack, ell, eq_slab_elems * sizeof(ExtField),
+                             cuda_iop_effective_free_vram_bytes(), cached_fp, cached_compact).valid;
 }
 
 CudaJaggedReductionSession::CudaJaggedReductionSession(std::span<const Fp> d_dense_fp,
@@ -9879,6 +10051,22 @@ CudaJaggedReductionSession::CudaJaggedReductionSession(std::span<const Fp> d_den
                                                        const GpuJaggedWeightPlan& plan,
                                                        uint32_t forced_stream_rounds,
                                                        bool force_stream_d_fp)
+    : CudaJaggedReductionSession(d_dense_fp, ell, plan, forced_stream_rounds, force_stream_d_fp, false) {}
+
+std::unique_ptr<CudaJaggedReductionSession> CudaJaggedReductionSession::try_create(
+    std::span<const Fp> d_dense_fp, uint32_t ell, const GpuJaggedWeightPlan& plan) {
+    auto session = std::unique_ptr<CudaJaggedReductionSession>(
+        new CudaJaggedReductionSession(d_dense_fp, ell, plan, 0U, false, true));
+    if (!session->impl_) session.reset();
+    return session;
+}
+
+CudaJaggedReductionSession::CudaJaggedReductionSession(std::span<const Fp> d_dense_fp,
+                                                       uint32_t ell,
+                                                       const GpuJaggedWeightPlan& plan,
+                                                       uint32_t forced_stream_rounds,
+                                                       bool force_stream_d_fp,
+                                                       bool allow_no_plan)
     : impl_(std::make_unique<Impl>()) {
     ARCHZKP_CHECK(!d_dense_fp.empty() && ell >= 1U);
     auto& ctx = iop_ctx();
@@ -9889,59 +10077,66 @@ CudaJaggedReductionSession::CudaJaggedReductionSession(std::span<const Fp> d_den
     impl_->ell = ell;
 
     const Fp* cached_d = force_stream_d_fp ? nullptr : ctx.lookup_cached_dev_ptr(d_dense_fp.data(), d_dense_fp.size());
+    const void* compact_ptr = nullptr;
+    uint8_t compact_mode = 0;
+    const bool cached_compact = !force_stream_d_fp && !cached_d &&
+        ctx.lookup_compact_dev_ptr(d_dense_fp.data(), d_dense_fp.size(), compact_ptr, compact_mode);
+    const auto sweep_table = impl_->build_sweep_table(plan);
+    const uint64_t metadata_bytes = sweep_table.size_bytes() + plan.eq_slab.size() * sizeof(ExtField);
     const uint64_t free_now = static_cast<uint64_t>(cuda_query_free_vram_bytes());
-    const uint64_t eff_free = cuda_iop_effective_free_vram_bytes();
-    auto exec = Impl::select_plan(
-        impl_->n_pack, ell, plan.eq_slab.size(), free_now,
-        cached_d != nullptr, forced_stream_rounds, force_stream_d_fp);
-    // Reclaim idle IOP arena ONLY when doing so enables or improves the execution plan (avoids small-T churn!).
-    if (!ctx.arena_in_use && ctx.d_arena != nullptr && eff_free > free_now) {
-        const auto exec_reclaim = Impl::select_plan(
-            impl_->n_pack, ell, plan.eq_slab.size(), eff_free,
-            cached_d != nullptr, forced_stream_rounds, force_stream_d_fp);
-        const bool improves =
-            exec_reclaim.valid &&
-            (!exec.valid || (exec_reclaim.single_chunk && !exec.single_chunk) ||
-             (exec_reclaim.resident_d_fp && !exec.resident_d_fp) ||
-             (exec_reclaim.stream_rounds < exec.stream_rounds));
+    auto select = [&](uint64_t free_bytes) {
+        return Impl::select_plan(impl_->n_pack, ell, metadata_bytes, free_bytes,
+                                 cached_d != nullptr, cached_compact, forced_stream_rounds, force_stream_d_fp);
+    };
+    auto exec = select(free_now);
+    if (!ctx.arena_in_use && ctx.d_arena != nullptr) {
+        const auto exec_reclaim = select(cuda_iop_effective_free_vram_bytes());
+        const bool improves = exec_reclaim.valid &&
+            (!exec.valid || exec_reclaim.stream_rounds < exec.stream_rounds ||
+             (exec_reclaim.resident_elems == impl_->n_pack && exec.resident_elems < impl_->n_pack) ||
+             (exec_reclaim.stream_rounds == exec.stream_rounds &&
+              (exec_reclaim.resident_elems > exec.resident_elems ||
+               (exec_reclaim.resident_elems == exec.resident_elems && exec_reclaim.next_elems > exec.next_elems))));
         if (improves) {
             ctx.release_device_scratch();
-            exec = exec_reclaim;
+            exec = select(cuda_query_free_vram_bytes());
         }
     }
-    ARCHZKP_CHECK(exec.valid);
+    if (!exec.valid) {
+        ARCHZKP_CHECK(allow_no_plan);
+        impl_.reset();
+        return;
+    }
 
-    impl_->single_chunk = exec.single_chunk;
-    impl_->resident_d_fp = exec.resident_d_fp;
     impl_->stream_rounds = exec.stream_rounds;
     impl_->chunk_elems = exec.chunk_elems;
+    impl_->resident_elems = exec.resident_elems;
+    impl_->next_elems = exec.next_elems;
     impl_->dense_fp_cached = (cached_d != nullptr);
     impl_->dense_fp_ptr = cached_d;
+    impl_->compact_fp_ptr = static_cast<const uint8_t*>(compact_ptr);
+    impl_->compact_mode = compact_mode;
 
+    DualStreamGuard guard{ctx};
     if (!plan.eq_slab.empty()) {
         impl_->d_eq_slab.alloc(plan.eq_slab.size(), "malloc jag_red d_eq_slab");
         ctx.upload_host_to_dev(impl_->d_eq_slab.get(), plan.eq_slab.data(),
                                plan.eq_slab.size() * sizeof(ExtField), false);
     }
-    impl_->build_and_upload_sweep_table(plan, ctx);
+    impl_->upload_sweep_table(sweep_table, ctx);
 
-    if (impl_->single_chunk) {
-        if (!impl_->dense_fp_cached) {
-            impl_->d_dense_fp.alloc(impl_->n_pack, "malloc jag_red d_dense_fp");
-            impl_->dense_fp_ptr = impl_->d_dense_fp.get();
-            ctx.upload_host_to_dev(impl_->d_dense_fp.get(), d_dense_fp.data(), impl_->n_pack * sizeof(Fp), false);
-        }
-    } else if (impl_->resident_d_fp) {
-        if (!impl_->dense_fp_cached) {
-            impl_->d_dense_fp.alloc(impl_->n_pack, "malloc jag_red d_dense_fp");
+    if (cached_compact) {
+        impl_->d_chunk_d[0].alloc(exec.chunk_elems, "malloc jag_red unpacked fp");
+    } else if (!cached_d) {
+        if (exec.resident_elems > 0) {
+            impl_->d_dense_fp.alloc(exec.resident_elems, "malloc jag_red d_dense_fp");
             impl_->dense_fp_ptr = impl_->d_dense_fp.get();
         }
-    } else {
-        if (!impl_->dense_fp_cached) {
-            impl_->d_chunk_d[0].alloc(impl_->chunk_elems, "malloc jag_red d_chunk_d0");
-            impl_->d_chunk_d[1].alloc(impl_->chunk_elems, "malloc jag_red d_chunk_d1");
-        }
+        const auto slots = Impl::staging_elems(impl_->n_pack, exec.chunk_elems, exec.resident_elems);
+        impl_->d_chunk_d[0].alloc(slots[0], "malloc jag_red d_chunk_d0");
+        impl_->d_chunk_d[1].alloc(slots[1], "malloc jag_red d_chunk_d1");
     }
+    guard.active = false;
 }
 
 CudaJaggedReductionSession::~CudaJaggedReductionSession() = default;
@@ -9991,26 +10186,12 @@ void CudaJaggedReductionSession::eval_round(uint32_t r, std::array<ExtField, 3>&
     if (r < impl_->stream_rounds) {
         check_cuda(cudaMemsetAsync(ctx.d_acc3, 0, 3ULL * sizeof(ExtField), ctx.stream), "memset jag_red acc3");
 
-        if (r == 0U && impl_->single_chunk) {
-            const size_t pairs = (impl_->n_pack + 1ULL) >> 1;
-            const unsigned blocks = static_cast<unsigned>(
-                std::min<size_t>(IopGpuContext::kMaxReduceBlocks, (pairs + 255ULL) / 256ULL));
-            jagged_sc_eval_fp_inline_kernel<<<blocks, 256, 0, ctx.stream>>>(
-                impl_->dense_fp_ptr, 0ULL, impl_->n_pack, pairs,
-                impl_->d_segs.get(), impl_->num_segs, impl_->d_seg_terms.get(), impl_->d_terms.get(),
-                impl_->d_eq_slab.get(), ctx.d_bout);
-            jagged_sc_accum_block_sums_kernel<<<1, 256, 0, ctx.stream>>>(ctx.d_bout, blocks, ctx.d_acc3);
-            check_cuda(cudaGetLastError(), "jag_red single eval0 inline");
-            impl_->fetch_acc3(evals_out);
-            return;
-        }
-
         if (r >= 1U) {
             ctx.upload_eq_weights_host(std::span<const ExtField>(impl_->saved_gammas.data(), r));
         }
 
         const size_t pair_mask = (size_t(1) << (r + 1U)) - 1ULL;
-        impl_->for_each_chunk_pipelined(/*is_first_pass=*/(r == 0U), ctx, [&](size_t off, size_t take, const Fp* d_ptr) {
+        impl_->for_each_chunk_pipelined(r == 0U, false, ctx, [&](size_t off, size_t take, const Fp* d_ptr) {
             if (r == 0U) {
                 const size_t pairs = (take + 1ULL) >> 1;
                 const unsigned blocks = static_cast<unsigned>(
@@ -10034,6 +10215,7 @@ void CudaJaggedReductionSession::eval_round(uint32_t r, std::array<ExtField, 3>&
             }
         });
         impl_->fetch_acc3(evals_out);
+        impl_->staged_tail_ready = r + 1U == impl_->stream_rounds;
         return;
     }
 
@@ -10140,14 +10322,11 @@ void CudaJaggedReductionSession::fold_round(uint32_t r, ExtField gamma_r) {
             }
         };
 
-        if (impl_->single_chunk) {
-            launch_stream_fold_chunk(0ULL, impl_->n_pack, impl_->dense_fp_ptr);
-        } else {
-            if (rs >= 2U) {
-                ctx.upload_eq_weights_host(std::span<const ExtField>(impl_->saved_gammas.data(), rs));
-            }
-            impl_->for_each_chunk_pipelined(/*is_first_pass=*/false, ctx, launch_stream_fold_chunk);
+        if (rs >= 2U) {
+            ctx.upload_eq_weights_host(std::span<const ExtField>(impl_->saved_gammas.data(), rs));
         }
+        // Materialize both tables and evaluate round rs using the same reads.
+        impl_->for_each_chunk_pipelined(false, impl_->staged_tail_ready, ctx, launch_stream_fold_chunk);
 
         if (fuse_next_eval) {
             check_cuda(cudaMemcpyAsync(ctx.h_scalar_out, ctx.d_acc3, 3ULL * sizeof(ExtField),
@@ -10171,38 +10350,68 @@ void CudaJaggedReductionSession::fold_round(uint32_t r, ExtField gamma_r) {
         impl_->num_segs = 0U;
         impl_->cur_len = n_res;
         impl_->maybe_enter_cpu_tail();
-        if (!impl_->cpu_tail_active && r + 1U < impl_->ell) {
-            const size_t nxt_cap = (impl_->cur_len + 1ULL) >> 1;
-            impl_->d_nxt_d.alloc(nxt_cap, "malloc jag_red d_nxt_d");
-            impl_->d_nxt_w.alloc(nxt_cap, "malloc jag_red d_nxt_w");
-        }
+        impl_->d_nxt_d.alloc(impl_->next_elems, "malloc jag_red d_nxt_d");
+        impl_->d_nxt_w.alloc(impl_->next_elems, "malloc jag_red d_nxt_w");
         return;
     }
 
     // Resident HBM3 fold (fusing next-round evaluation when staying on GPU!)
     const size_t pairs = (impl_->cur_len + 1ULL) >> 1;
     const bool fuse_next_eval = (r + 1U < impl_->ell) && (pairs > Impl::kCpuTailThresh);
+    const size_t prefix = std::min(pairs, impl_->d_nxt_d.capacity());
+    const bool in_place = prefix < pairs;
     if (fuse_next_eval) {
         impl_->d_cached_eval3.ensure(3ULL, "malloc jag_red d_cached_eval3");
-        const size_t nxt_pairs = (pairs + 1ULL) >> 1;
-        const unsigned blocks = static_cast<unsigned>(
-            std::min<size_t>(IopGpuContext::kMaxReduceBlocks, (nxt_pairs + 255ULL) / 256ULL));
-        jagged_sc_fold_eval_ext_ext_kernel<<<blocks, 256, 0, ctx.stream>>>(
-            impl_->d_cur_d.get(), impl_->d_cur_w.get(), impl_->cur_len, pairs, gamma_r,
-            impl_->d_nxt_d.get(), impl_->d_nxt_w.get(), ctx.d_bout);
-        reduce_block_sums_ext_k_kernel<3><<<1, 256, 0, ctx.stream>>>(ctx.d_bout, blocks, impl_->d_cached_eval3.get());
-        check_cuda(cudaGetLastError(), "jag_red resident fold_eval");
+        if (in_place) {
+            check_cuda(cudaMemsetAsync(impl_->d_cached_eval3.get(), 0, 3 * sizeof(ExtField), ctx.stream),
+                       "memset jag_red sliced fold acc3");
+        }
         impl_->cached_eval_round = r + 1U;
         impl_->cached_eval_on_host = false;
-    } else {
-        const unsigned blocks = static_cast<unsigned>(std::min<size_t>((pairs + 255ULL) / 256ULL, 65535ULL));
-        jagged_sc_fold_ext_ext_kernel<<<blocks, 256, 0, ctx.stream>>>(
-            impl_->d_cur_d.get(), impl_->d_cur_w.get(), impl_->cur_len, pairs, gamma_r,
-            impl_->d_nxt_d.get(), impl_->d_nxt_w.get());
-        check_cuda(cudaGetLastError(), "jag_red resident fold");
     }
-    std::swap(impl_->d_cur_d, impl_->d_nxt_d);
-    std::swap(impl_->d_cur_w, impl_->d_nxt_w);
+
+    auto launch_fold = [&](size_t off, size_t count, ExtField* d_out, ExtField* w_out) {
+        const size_t input = 2 * off;
+        const size_t len = std::min(2 * count, impl_->cur_len - input);
+        const ExtField* d = impl_->d_cur_d.get() + input;
+        const ExtField* w = impl_->d_cur_w.get() + input;
+        if (fuse_next_eval) {
+            const size_t nxt_pairs = (count + 1) / 2;
+            const unsigned blocks = static_cast<unsigned>(
+                std::min<size_t>(IopGpuContext::kMaxReduceBlocks, (nxt_pairs + 255) / 256));
+            jagged_sc_fold_eval_ext_ext_kernel<<<blocks, 256, 0, ctx.stream>>>(
+                d, w, len, count, gamma_r, d_out, w_out, ctx.d_bout);
+            if (in_place) {
+                jagged_sc_accum_block_sums_kernel<<<1, 256, 0, ctx.stream>>>(
+                    ctx.d_bout, blocks, impl_->d_cached_eval3.get());
+            } else {
+                reduce_block_sums_ext_k_kernel<3><<<1, 256, 0, ctx.stream>>>(
+                    ctx.d_bout, blocks, impl_->d_cached_eval3.get());
+            }
+            check_cuda(cudaGetLastError(), "jag_red resident fold_eval");
+        } else {
+            const unsigned blocks = static_cast<unsigned>(std::min<size_t>((count + 255) / 256, 65535));
+            jagged_sc_fold_ext_ext_kernel<<<blocks, 256, 0, ctx.stream>>>(d, w, len, count, gamma_r, d_out, w_out);
+            check_cuda(cudaGetLastError(), "jag_red resident fold");
+        }
+    };
+    launch_fold(0, prefix, impl_->d_nxt_d.get(), impl_->d_nxt_w.get());
+    if (in_place) {
+        // Output [off, off + count) is below its input [2*off, 2*(off + count)).
+        // The scratch prefix is even, so only the final slice can end on a partial evaluation pair.
+        for (size_t off = prefix; off < pairs;) {
+            const size_t count = std::min(off, pairs - off);
+            launch_fold(off, count, impl_->d_cur_d.get() + off, impl_->d_cur_w.get() + off);
+            off += count;
+        }
+        check_cuda(cudaMemcpyAsync(impl_->d_cur_d.get(), impl_->d_nxt_d.get(), prefix * sizeof(ExtField),
+                                   cudaMemcpyDeviceToDevice, ctx.stream), "jag_red copy folded d prefix");
+        check_cuda(cudaMemcpyAsync(impl_->d_cur_w.get(), impl_->d_nxt_w.get(), prefix * sizeof(ExtField),
+                                   cudaMemcpyDeviceToDevice, ctx.stream), "jag_red copy folded w prefix");
+    } else {
+        std::swap(impl_->d_cur_d, impl_->d_nxt_d);
+        std::swap(impl_->d_cur_w, impl_->d_nxt_w);
+    }
     impl_->cur_len = pairs;
     impl_->maybe_enter_cpu_tail();
 }
