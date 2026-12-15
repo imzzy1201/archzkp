@@ -1170,15 +1170,19 @@ public:
 
     // On-demand GPU recompute + cap Merkle extraction from resident d_b0_ when Step 2 dropped
     // large b0_tree nodes to preserve Step-3 VRAM headroom (0 GiB persistent VRAM, 0 GiB Host RAM!).
-    CapMerkleOpening recompute_and_open_b0_merkle(uint32_t tree_tag,
-                                                  uint64_t k_zk,
-                                                  uint32_t rate_inv,
-                                                  const Seed256& hedged_session_seed,
-                                                  std::span<const ExtField> b1_cw,
-                                                  uint32_t cap_depth,
-                                                  std::span<const uint64_t> col_indices,
-                                                  std::span<const Salt128> col_salts,
-                                                  const Digest256& expected_root) const;
+    // Returns false if VRAM is too tight so caller can fall back to copy_b0_to_host + CPU commit.
+    bool recompute_and_open_b0_merkle(uint32_t tree_tag,
+                                      uint64_t k_zk,
+                                      uint32_t rate_inv,
+                                      const Seed256& hedged_session_seed,
+                                      std::span<const ExtField> b1_cw,
+                                      uint32_t cap_depth,
+                                      std::span<const uint64_t> col_indices,
+                                      std::span<const Salt128> col_salts,
+                                      const Digest256& expected_root,
+                                      CapMerkleOpening& merkle_out) const;
+
+    void copy_b0_to_host(std::vector<ExtField>& b0_out) const;
 
     void release_fold_buffers() noexcept;
     void release_all() noexcept;

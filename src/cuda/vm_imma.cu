@@ -4149,7 +4149,7 @@ struct CudaVmEngine::Impl {
     }
 
     // Complementary constant-work idle execution so total forward work == exact container capacity (G8 closure)
-    void run_idle_complement(uint32_t T, CudaLinearKernelMode mode, bool pad_stream_d2h_for_g8 = false) {
+    bool run_idle_complement(uint32_t T, CudaLinearKernelMode mode, bool pad_stream_d2h_for_g8 = false) {
         const uint32_t D = model.tier.D;
         if (idle_lin_slots_count > 0U) {
             launch_linear_wave(
@@ -4170,6 +4170,7 @@ struct CudaVmEngine::Impl {
             AZKP_CUDA_CHECK(cudaGetLastError());
         }
         // In Case 2 streaming Acc_lin mode, equalize total PCIe D2H volume to N_lin * T * D * 8
+        bool g8_d2h_queued = false;
         if (pad_stream_d2h_for_g8 && model.tier.N_lin > active_lin_count) {
             const size_t idle_acc_bytes =
                 static_cast<size_t>(model.tier.N_lin - active_lin_count) * T * D * sizeof(int64_t);
@@ -4182,7 +4183,10 @@ struct CudaVmEngine::Impl {
                     h_stage[0].ptr, d_stage[0].ptr, step, cudaMemcpyDeviceToHost, d2h_stream));
                 rem -= step;
             }
+            AZKP_CUDA_CHECK(cudaEventRecord(ev_d2h_done[0], d2h_stream));
+            g8_d2h_queued = true;
         }
+        return g8_d2h_queued;
     }
 };
 
@@ -4690,6 +4694,17 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
         }
     };
 
+    bool g8_d2h_queued = false;
+    struct D2hStreamGuard {
+        cudaStream_t stream = nullptr;
+        bool active = true;
+        ~D2hStreamGuard() {
+            if (active && stream != nullptr) {
+                (void)cudaStreamSynchronize(stream);
+            }
+        }
+    } d2h_stream_guard{imp.d2h_stream, true};
+
     // Single-pass fused constant-work forward + Acc_lin capture (eliminates 2nd I_mm GEMM pass completely!)
     if (use_resident_acc) {
         imp.d_acc_lin_cache.ensure(lin_elems);
@@ -4742,7 +4757,7 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
             std::memset(bus.Acc_lin.data() + u_b * T * D, 0, (u_e - u_b) * row_bytes);
         });
         imp.run_waves_range(0U, T, T, mode, nullptr, &bus.Acc_lin);
-        imp.run_idle_complement(T, mode, /*pad_stream_d2h_for_g8=*/true);
+        g8_d2h_queued = imp.run_idle_complement(T, mode, /*pad_stream_d2h_for_g8=*/true);
         AZKP_CUDA_CHECK(cudaEventRecord(imp.ev_comp_done[0], imp.compute_stream));
         prepare_host_buffers_and_embed(/*skip_acc_lin=*/true);
     } else {
@@ -4940,6 +4955,7 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
         }
         AZKP_CUDA_CHECK(cudaStreamSynchronize(imp.compute_stream));
         AZKP_CUDA_CHECK(cudaStreamSynchronize(imp.d2h_stream));
+        d2h_stream_guard.active = false;
         return bus;
     }
 
@@ -4969,6 +4985,10 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
             (imp.stage_cap_bytes - 512ULL) / std::max<size_t>(static_cast<size_t>(T) * sizeof(uint64_t), 1ULL),
             1ULL, static_cast<size_t>(tier.B_norm)));
         imp.ensure_stage(static_cast<size_t>(u_batch) * T * sizeof(uint64_t));
+        if (g8_d2h_queued) {
+            AZKP_CUDA_CHECK(cudaStreamWaitEvent(imp.compute_stream, imp.ev_d2h_done[0], 0));
+            g8_d2h_queued = false;
+        }
         for (uint32_t u_off = 0U; u_off < tier.B_norm; u_off += u_batch) {
             const uint32_t u_cnt = std::min<uint32_t>(u_batch, tier.B_norm - u_off);
             kernel_dense_norm_slot_part_compact<<<dim3(T, u_cnt), D, 0, imp.compute_stream>>>(
@@ -5718,6 +5738,7 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
 
     AZKP_CUDA_CHECK(cudaStreamSynchronize(imp.compute_stream));
     AZKP_CUDA_CHECK(cudaStreamSynchronize(imp.d2h_stream));
+    d2h_stream_guard.active = false;
     return bus;
 }
 

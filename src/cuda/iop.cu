@@ -2831,8 +2831,12 @@ struct DeviceLogUpSourceBundle {
         }
         size_t free_b = 0, total_b = 0;
         (void)cudaMemGetInfo(&free_b, &total_b);
-        const uint64_t res_limit = std::min<uint64_t>(2ULL << 30, static_cast<uint64_t>(free_b) / 8ULL);
-        const bool keep_res = allow_full_resident && (uncached_src_bytes <= std::max<uint64_t>(256ULL << 20, res_limit));
+        const uint64_t free_u64 = static_cast<uint64_t>(free_b);
+        const uint64_t res_limit = std::min<uint64_t>(2ULL << 30, free_u64 / 8ULL);
+        const bool keep_res = allow_full_resident &&
+                              (free_u64 > (512ULL << 20)) &&
+                              (uncached_src_bytes <= free_u64 - (512ULL << 20)) &&
+                              (uncached_src_bytes <= std::max<uint64_t>(256ULL << 20, res_limit));
 
         any_streamed = false;
         val_holders.resize(src.val_cols.size());
@@ -3721,7 +3725,7 @@ CudaZeroCheckSession::CudaZeroCheckSession(uint32_t ell,
                                            std::span<const GpuPolyInst> prog,
                                            std::span<const ExtField> tau,
                                            uint32_t stream_rounds)
-    : impl_(new Impl()) {
+    : impl_(nullptr) {
     ARCHZKP_CHECK(ell >= 1U && degree >= 1U && degree <= 3U);
     ARCHZKP_CHECK(priv_cols.size() <= kMaxPrivCols && pub_cols.size() <= kMaxPubCols);
     ARCHZKP_CHECK(!prog.empty() && prog.size() <= kMaxProgLen);
@@ -3729,10 +3733,11 @@ CudaZeroCheckSession::CudaZeroCheckSession(uint32_t ell,
     auto& ctx = iop_ctx();
     ctx.ensure_init();
 
-    impl_->ell = ell;
-    impl_->degree = degree;
-    impl_->is_eq_mode = is_eq_mode;
-    impl_->prog_len = static_cast<uint32_t>(prog.size());
+    auto tmp = std::make_unique<Impl>();
+    tmp->ell = ell;
+    tmp->degree = degree;
+    tmp->is_eq_mode = is_eq_mode;
+    tmp->prog_len = static_cast<uint32_t>(prog.size());
 
     const uint32_t req_s = clamp_zc_stream_rounds(ell, stream_rounds);
     const uint64_t full_dom_mask = (ell == 64U) ? ~0ULL : ((1ULL << ell) - 1ULL);
@@ -3740,9 +3745,9 @@ CudaZeroCheckSession::CudaZeroCheckSession(uint32_t ell,
 
     std::vector<GpuPolyInstFp> h_fp_prog;
     std::vector<ExtField> h_horner_weights;
-    compile_fp_rpn_variants(prog, impl_->prog_is_pure_fp, impl_->prog_is_horner_fp, h_fp_prog, h_horner_weights);
-    impl_->fp_prog_len = static_cast<uint32_t>(h_fp_prog.size());
-    impl_->num_horner_weights = static_cast<uint32_t>(h_horner_weights.size());
+    compile_fp_rpn_variants(prog, tmp->prog_is_pure_fp, tmp->prog_is_horner_fp, h_fp_prog, h_horner_weights);
+    tmp->fp_prog_len = static_cast<uint32_t>(h_fp_prog.size());
+    tmp->num_horner_weights = static_cast<uint32_t>(h_horner_weights.size());
 
     // Pass 1: Compute exact byte offsets inside one contiguous arena slab (0 per-column cudaMalloc!)
     size_t slab_off = 0;
@@ -3849,37 +3854,37 @@ CudaZeroCheckSession::CudaZeroCheckSession(uint32_t ell,
     plan_cols(priv_cols, priv_plans);
     plan_cols(pub_cols, pub_plans);
 
-    impl_->stream_rounds = any_streamed ? req_s : 0U;
-    impl_->any_uncached_streamed = any_uncached_streamed;
-    impl_->cap_strip = any_streamed ? strip_cap : 0;
+    tmp->stream_rounds = any_streamed ? req_s : 0U;
+    tmp->any_uncached_streamed = any_uncached_streamed;
+    tmp->cap_strip = any_streamed ? strip_cap : 0;
 
-    impl_->slab_base = ctx.acquire_arena(slab_off, impl_->owned_arena, impl_->borrowed_arena);
-    uint8_t* base = impl_->slab_base;
+    tmp->slab_base = ctx.acquire_arena(slab_off, tmp->owned_arena, tmp->borrowed_arena);
+    uint8_t* base = tmp->slab_base;
 
-    impl_->d_priv_meta = priv_cols.empty() ? nullptr : reinterpret_cast<GpuZcColMeta*>(base + off_priv_meta);
-    impl_->d_pub_meta = pub_cols.empty() ? nullptr : reinterpret_cast<GpuZcColMeta*>(base + off_pub_meta);
-    impl_->d_prog = reinterpret_cast<GpuPolyInst*>(base + off_prog);
-    impl_->d_fp_prog = h_fp_prog.empty() ? nullptr : reinterpret_cast<GpuPolyInstFp*>(base + off_fp_prog);
-    impl_->d_horner_weights = h_horner_weights.empty() ? nullptr : reinterpret_cast<ExtField*>(base + off_weights);
-    impl_->d_tau_local = tau.empty() ? nullptr : reinterpret_cast<ExtField*>(base + off_tau);
-    impl_->has_tau = !tau.empty();
+    tmp->d_priv_meta = priv_cols.empty() ? nullptr : reinterpret_cast<GpuZcColMeta*>(base + off_priv_meta);
+    tmp->d_pub_meta = pub_cols.empty() ? nullptr : reinterpret_cast<GpuZcColMeta*>(base + off_pub_meta);
+    tmp->d_prog = reinterpret_cast<GpuPolyInst*>(base + off_prog);
+    tmp->d_fp_prog = h_fp_prog.empty() ? nullptr : reinterpret_cast<GpuPolyInstFp*>(base + off_fp_prog);
+    tmp->d_horner_weights = h_horner_weights.empty() ? nullptr : reinterpret_cast<ExtField*>(base + off_weights);
+    tmp->d_tau_local = tau.empty() ? nullptr : reinterpret_cast<ExtField*>(base + off_tau);
+    tmp->has_tau = !tau.empty();
 
-    check_cuda(cudaMemcpyAsync(impl_->d_prog, prog.data(), prog.size() * sizeof(GpuPolyInst),
+    check_cuda(cudaMemcpyAsync(tmp->d_prog, prog.data(), prog.size() * sizeof(GpuPolyInst),
                                cudaMemcpyHostToDevice, ctx.stream),
                "memcpy zc d_prog");
     if (!h_fp_prog.empty()) {
-        check_cuda(cudaMemcpyAsync(impl_->d_fp_prog, h_fp_prog.data(), h_fp_prog.size() * sizeof(GpuPolyInstFp),
+        check_cuda(cudaMemcpyAsync(tmp->d_fp_prog, h_fp_prog.data(), h_fp_prog.size() * sizeof(GpuPolyInstFp),
                                    cudaMemcpyHostToDevice, ctx.stream),
                    "memcpy zc d_fp_prog");
     }
     if (!h_horner_weights.empty()) {
-        check_cuda(cudaMemcpyAsync(impl_->d_horner_weights, h_horner_weights.data(),
+        check_cuda(cudaMemcpyAsync(tmp->d_horner_weights, h_horner_weights.data(),
                                    h_horner_weights.size() * sizeof(ExtField), cudaMemcpyHostToDevice, ctx.stream),
                    "memcpy zc d_horner_weights");
     }
     if (!tau.empty()) {
         ARCHZKP_CHECK(tau.size() == ell);
-        check_cuda(cudaMemcpyAsync(impl_->d_tau_local, tau.data(), tau.size() * sizeof(ExtField),
+        check_cuda(cudaMemcpyAsync(tmp->d_tau_local, tau.data(), tau.size() * sizeof(ExtField),
                                    cudaMemcpyHostToDevice, ctx.stream),
                    "memcpy zc d_tau");
     }
@@ -3960,10 +3965,11 @@ CudaZeroCheckSession::CudaZeroCheckSession(uint32_t ell,
         }
     };
 
-    bind_cols(priv_cols, priv_plans, impl_->priv_cols);
-    bind_cols(pub_cols, pub_plans, impl_->pub_cols);
-    impl_->h_priv_meta.resize(priv_cols.size());
-    impl_->h_pub_meta.resize(pub_cols.size());
+    bind_cols(priv_cols, priv_plans, tmp->priv_cols);
+    bind_cols(pub_cols, pub_plans, tmp->pub_cols);
+    tmp->h_priv_meta.resize(priv_cols.size());
+    tmp->h_pub_meta.resize(pub_cols.size());
+    impl_ = tmp.release();
 }
 
 CudaZeroCheckSession::~CudaZeroCheckSession() {
@@ -4211,6 +4217,8 @@ void CudaZeroCheckSession::fetch_endpoints(std::span<ExtField> priv_end_out,
     ARCHZKP_CHECK(pub_end_out.size() == impl_->pub_cols.size());
     auto& ctx = iop_ctx();
     std::vector<std::pair<size_t, Fp>> fp_priv_vals, fp_pub_vals;
+    fp_priv_vals.reserve(impl_->priv_cols.size());
+    fp_pub_vals.reserve(impl_->pub_cols.size());
 
     for (size_t c = 0; c < impl_->priv_cols.size(); ++c) {
         const auto& col = impl_->priv_cols[c];
@@ -4808,55 +4816,60 @@ uint32_t CudaLogUpGkrTree::select_rebuilt(uint32_t ell, bool is_unit_p, uint64_t
 CudaLogUpGkrTree::CudaLogUpGkrTree(const GpuLogUpSegmentSource& src,
                                    std::string_view stmt_id,
                                    uint32_t rebuilt)
-    : impl_(new Impl()) {
+    : impl_(nullptr) {
     ARCHZKP_CHECK(src.num_rows >= 2ULL && is_pow2_u64(src.num_rows));
+    ARCHZKP_CHECK(!src.val_cols.empty() && src.val_cols.size() <= 16U);
     auto& ctx = iop_ctx();
     ctx.ensure_init();
 
-    impl_->num_rows = src.num_rows;
-    impl_->ell = log2_exact_u64(src.num_rows);
-    impl_->rebuilt = clamp_gkr_rebuilt(impl_->ell, rebuilt);
-    impl_->slab_max_layer = impl_->ell - 1U - impl_->rebuilt;
+    auto tmp = std::make_unique<Impl>();
+    tmp->num_rows = src.num_rows;
+    tmp->ell = log2_exact_u64(src.num_rows);
+    tmp->rebuilt = clamp_gkr_rebuilt(tmp->ell, rebuilt);
+    tmp->slab_max_layer = tmp->ell - 1U - tmp->rebuilt;
+
+    // Acquire the GKR arena BEFORE src_bundle.init so uncached resident source buffers
+    // observe post-arena free VRAM and can never starve acquire_arena.
+    const bool is_unit_p = (src.p_is_const_one && !src.negate_p);
+    const bool is_unit_fp_fast = (is_unit_p && src.val_cols.size() == 1U && src.val_cols[0].is_fp);
+    tmp->arena_bytes = static_cast<size_t>(compute_gkr_tree_arena_bytes(
+        tmp->ell, is_unit_p, is_unit_fp_fast, tmp->rebuilt));
+    tmp->arena_base = ctx.acquire_arena(tmp->arena_bytes, tmp->owned_arena, tmp->borrowed_arena);
 
     const uint64_t n = src.num_rows;
     const uint64_t half = n >> 1;
     const size_t init_strip_cap = static_cast<size_t>(std::min<uint64_t>(half, Impl::kBottomStripElems));
-    impl_->src_bundle.init(src, /*allow_full_resident=*/true, init_strip_cap, ctx);
-
-    impl_->arena_bytes = static_cast<size_t>(compute_gkr_tree_arena_bytes(
-        impl_->ell, impl_->src_bundle.is_unit_p, impl_->src_bundle.is_unit_fp_fast, impl_->rebuilt));
-
-    impl_->arena_base = ctx.acquire_arena(impl_->arena_bytes, impl_->owned_arena, impl_->borrowed_arena);
-    impl_->setup_phase_a_slab_ptrs();
+    tmp->src_bundle.init(src, /*allow_full_resident=*/true, init_strip_cap, ctx);
+    tmp->setup_phase_a_slab_ptrs();
 
     check_cuda(cudaMemsetAsync(ctx.d_pole, 0, sizeof(uint32_t), ctx.stream), "memset gkr_tree d_pole");
 
     // Fill layer `slab_max_layer = ell - 1 - rebuilt` directly from raw source leaves (2^(rebuilt+1) leaves/thread!).
-    const uint32_t reduce_depth = impl_->rebuilt + 1U;
+    const uint32_t reduce_depth = tmp->rebuilt + 1U;
     const uint64_t top_len = n >> reduce_depth;
     const size_t build_strip_cap =
         static_cast<size_t>(std::min<uint64_t>(top_len, (2ULL * Impl::kBottomStripElems) >> reduce_depth));
 
-    if (!impl_->src_bundle.any_streamed) {
-        impl_->src_bundle.launch_leaf_reduce_depth_strip(
+    if (!tmp->src_bundle.any_streamed) {
+        tmp->src_bundle.launch_leaf_reduce_depth_strip(
             reduce_depth, 0ULL, static_cast<size_t>(top_len),
-            impl_->d_slab_p + top_len, impl_->d_slab_q + top_len, ctx.d_pole, ctx);
+            tmp->d_slab_p + top_len, tmp->d_slab_q + top_len, ctx.d_pole, ctx);
     } else {
         for (uint64_t off = 0ULL; off < top_len; off += build_strip_cap) {
             const size_t take = static_cast<size_t>(std::min<uint64_t>(build_strip_cap, top_len - off));
-            impl_->src_bundle.launch_leaf_reduce_depth_strip(
+            tmp->src_bundle.launch_leaf_reduce_depth_strip(
                 reduce_depth, off, take,
-                impl_->d_slab_p + top_len + off, impl_->d_slab_q + top_len + off, ctx.d_pole, ctx);
+                tmp->d_slab_p + top_len + off, tmp->d_slab_q + top_len + off, ctx.d_pole, ctx);
         }
     }
 
     // Build upper layers (slab_max_layer - 1) down to 0 strictly in HBM3e before single pole check sync!
-    for (int k = static_cast<int>(impl_->slab_max_layer) - 1; k >= 0; --k) {
+    for (int k = static_cast<int>(tmp->slab_max_layer) - 1; k >= 0; --k) {
         const size_t len = size_t(1) << static_cast<uint32_t>(k);
         const unsigned blocks = static_cast<unsigned>(std::min<size_t>((len + 255ULL) / 256ULL, 65535ULL));
         logup_gkr_reduce_layer_kernel<<<blocks, 256, 0, ctx.stream>>>(
-            impl_->d_slab_p + 2 * len, impl_->d_slab_q + 2 * len, len,
-            impl_->d_slab_p + len, impl_->d_slab_q + len);
+            tmp->d_slab_p + 2 * len, tmp->d_slab_q + 2 * len, len,
+            tmp->d_slab_p + len, tmp->d_slab_q + len);
         check_cuda(cudaGetLastError(), "gkr_tree build reduce_layer_kernel");
     }
 
@@ -4865,10 +4878,9 @@ CudaLogUpGkrTree::CudaLogUpGkrTree(const GpuLogUpSegmentSource& src,
                "memcpy gkr_tree pole");
     check_cuda(cudaStreamSynchronize(ctx.stream), "sync gkr_tree build");
     if (*ctx.h_pole_out != 0U) {
-        delete impl_;
-        impl_ = nullptr;
         throw LogUpPoleAbortError("LogUp-GKR denominator pole detected on GPU in " + std::string(stmt_id));
     }
+    impl_ = tmp.release();
 }
 
 CudaLogUpGkrTree::~CudaLogUpGkrTree() {

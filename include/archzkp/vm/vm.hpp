@@ -320,9 +320,11 @@ public:
         if (p == nullptr) return;
         const size_t sz = (nbytes + kHugePage - 1ULL) & ~(kHugePage - 1ULL);
         const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
-        uintptr_t trim_addr = 0;
-        size_t trim_len = 0;
-        size_t trim_sid = 0;
+#if defined(MADV_DONTNEED)
+        constexpr size_t kMaxTrims = 64;
+        Extent trims[kMaxTrims];
+        size_t n_trims = 0;
+#endif
         {
             std::lock_guard<std::mutex> lk(mu_);
             auto it = live_allocs_.find(addr);
@@ -344,48 +346,72 @@ public:
             uintptr_t cur_addr = addr;
             size_t cur_sz = sz;
             coalesce_locked(cur_addr, cur_sz, sid);
-
-            // When all allocations are freed, release idle physical pages beyond kMaxRetainedBytes.
-            // Withhold [trim_addr, trim_addr + trim_len) from free_list_ until after MADV_DONTNEED
-            // completes so no concurrent alloc() can reuse those pages before the kernel zeroes them.
-#if defined(MADV_DONTNEED)
-            if (live_allocs_.empty() && sit != slabs_.end()) {
-                const uintptr_t keep_end = sit->second.usable_base + kMaxRetainedBytes;
-                if (sit->second.committed_end > keep_end &&
-                    cur_addr <= keep_end &&
-                    cur_addr + cur_sz >= sit->second.committed_end) {
-                    trim_addr = keep_end;
-                    trim_len = static_cast<size_t>(sit->second.committed_end - keep_end);
-                    trim_sid = sid;
-                    sit->second.committed_end = keep_end;
-
-                    const uintptr_t cur_end = cur_addr + cur_sz;
-                    if (keep_end > cur_addr) {
-                        free_list_.push_back(Extent{cur_addr, static_cast<size_t>(keep_end - cur_addr), sid});
-                    }
-                    if (cur_end > trim_addr + trim_len) {
-                        free_list_.push_back(Extent{
-                            trim_addr + trim_len, static_cast<size_t>(cur_end - (trim_addr + trim_len)), sid});
-                    }
-                } else {
-                    free_list_.push_back(Extent{cur_addr, cur_sz, sid});
-                }
-            } else {
-                free_list_.push_back(Extent{cur_addr, cur_sz, sid});
-            }
-#else
-            (void)trim_addr;
-            (void)trim_len;
-            (void)trim_sid;
             free_list_.push_back(Extent{cur_addr, cur_sz, sid});
+
+            // When all allocations are freed, retain up to kMaxRetainedBytes ONLY in the primary
+            // slab (lowest slab_id) and trim all committed pages beyond that in primary + secondary slabs.
+            // Withhold trimmed ranges from free_list_ until after MADV_DONTNEED completes so no
+            // concurrent alloc() can reuse those pages before the kernel zeroes them.
+#if defined(MADV_DONTNEED)
+            if (live_allocs_.empty() && !slabs_.empty()) {
+                size_t primary_sid = std::numeric_limits<size_t>::max();
+                for (const auto& kv : slabs_) {
+                    if (kv.first < primary_sid) primary_sid = kv.first;
+                }
+                for (auto& kv : slabs_) {
+                    if (n_trims >= kMaxTrims) break;
+                    const size_t s_id = kv.first;
+                    Slab& slab = kv.second;
+                    const size_t keep_bytes =
+                        (s_id == primary_sid) ? std::min<size_t>(kMaxRetainedBytes, slab.usable_size) : 0ULL;
+                    const uintptr_t keep_end = slab.usable_base + keep_bytes;
+                    if (slab.committed_end <= keep_end) continue;
+
+                    // Locate the full coalesced extent for this slab in free_list_
+                    size_t ext_idx = free_list_.size();
+                    for (size_t i = 0; i < free_list_.size(); ++i) {
+                        if (free_list_[i].slab_id == s_id &&
+                            free_list_[i].addr <= keep_end &&
+                            free_list_[i].addr + free_list_[i].size >= slab.committed_end) {
+                            ext_idx = i;
+                            break;
+                        }
+                    }
+                    if (ext_idx == free_list_.size()) continue;
+
+                    const Extent ext = free_list_[ext_idx];
+                    free_list_[ext_idx] = free_list_.back();
+                    free_list_.pop_back();
+
+                    const uintptr_t old_committed_end = slab.committed_end;
+                    const size_t t_len = static_cast<size_t>(old_committed_end - keep_end);
+                    trims[n_trims++] = Extent{keep_end, t_len, s_id};
+                    slab.committed_end = keep_end;
+
+                    const uintptr_t ext_end = ext.addr + ext.size;
+                    if (keep_end > ext.addr) {
+                        free_list_.push_back(Extent{ext.addr, static_cast<size_t>(keep_end - ext.addr), s_id});
+                    }
+                    if (ext_end > old_committed_end) {
+                        free_list_.push_back(Extent{
+                            old_committed_end, static_cast<size_t>(ext_end - old_committed_end), s_id});
+                    }
+                }
+            }
 #endif
         }
 #if defined(MADV_DONTNEED)
-        if (trim_len > 0) {
-            (void)::madvise(reinterpret_cast<void*>(trim_addr), trim_len, MADV_DONTNEED);
+        if (n_trims > 0) {
+            for (size_t i = 0; i < n_trims; ++i) {
+                (void)::madvise(reinterpret_cast<void*>(trims[i].addr), trims[i].size, MADV_DONTNEED);
+            }
             std::lock_guard<std::mutex> lk(mu_);
-            coalesce_locked(trim_addr, trim_len, trim_sid);
-            free_list_.push_back(Extent{trim_addr, trim_len, trim_sid});
+            for (size_t i = 0; i < n_trims; ++i) {
+                uintptr_t t_addr = trims[i].addr;
+                size_t t_sz = trims[i].size;
+                coalesce_locked(t_addr, t_sz, trims[i].slab_id);
+                free_list_.push_back(Extent{t_addr, t_sz, trims[i].slab_id});
+            }
         }
 #endif
     }

@@ -406,7 +406,8 @@ __global__ __launch_bounds__(256) void auth_fold_x_logit_t_kernel(
     uint32_t D,
     const ExtField* __restrict__ eq_bv,
     const ExtField* __restrict__ eq_lc,
-    ExtField* __restrict__ out_t) {
+    ExtField* __restrict__ out_t,
+    bool accumulate) {
     const uint32_t t = blockIdx.x;
     if (t >= T) return;
 
@@ -432,6 +433,48 @@ __global__ __launch_bounds__(256) void auth_fold_x_logit_t_kernel(
             const int32_t v = x_sub[(static_cast<size_t>(b) * T + t) * D + c];
             if (v != 0) {
                 acc += (eq_bv[b] * eq_lc[c]) * dev_fp_from_signed(static_cast<int64_t>(v));
+            }
+        }
+    }
+    const ExtField total = block_reduce_sum_ext(acc, s_warp);
+    if (tid == 0U) {
+        out_t[t] = accumulate ? (out_t[t] + total) : total;
+    }
+}
+
+__global__ __launch_bounds__(256) void auth_fold_x_logit_t_fp_kernel(
+    const Fp* __restrict__ x_sub,
+    uint32_t B_V,
+    uint32_t T,
+    uint32_t D,
+    const ExtField* __restrict__ eq_bv,
+    const ExtField* __restrict__ eq_lc,
+    ExtField* __restrict__ out_t) {
+    const uint32_t t = blockIdx.x;
+    if (t >= T) return;
+
+    __shared__ ExtField s_warp[8];
+    const uint32_t tid = threadIdx.x;
+    ExtField acc = ExtField::zero();
+    if (D <= 256U && (256U % D) == 0U) {
+        const uint32_t c = tid & (D - 1U);
+        const uint32_t b0 = tid / D;
+        const uint32_t b_step = 256U / D;
+        for (uint32_t b = b0; b < B_V; b += b_step) {
+            const Fp v = x_sub[(static_cast<size_t>(b) * T + t) * D + c];
+            if (v.v != 0ULL) {
+                acc += eq_bv[b] * v;
+            }
+        }
+        acc = acc * eq_lc[c];
+    } else {
+        const size_t bd = static_cast<size_t>(B_V) * static_cast<size_t>(D);
+        for (size_t idx = tid; idx < bd; idx += 256ULL) {
+            const uint32_t b = static_cast<uint32_t>(idx / D);
+            const uint32_t c = static_cast<uint32_t>(idx - static_cast<size_t>(b) * D);
+            const Fp v = x_sub[(static_cast<size_t>(b) * T + t) * D + c];
+            if (v.v != 0ULL) {
+                acc += (eq_bv[b] * eq_lc[c]) * v;
             }
         }
     }
@@ -1545,13 +1588,24 @@ __global__ __launch_bounds__(256) void attn_diag_witness_kernel(
     out.sqkd1[dst_d] = Fp::from_raw_unchecked((sqk_sh >> 16) & 0xFFFFULL);
     out.sqkd2[dst_d] = Fp::from_raw_unchecked((sqk_sh >> 32) & 0xFFFFULL);
 
-    out.r_qkd[dst_d] = Fp::from_raw_unchecked(static_cast<uint64_t>(r_qk[src_ij]));
+    const int64_t rqk_v = r_qk[src_ij];
+    if (rqk_v < 0LL || rqk_v >= 4096LL) {
+        atomicOr(err_flag, 1U);
+    }
+    out.r_qkd[dst_d] = Fp::from_raw_unchecked(static_cast<uint64_t>(rqk_v));
     const uint32_t ui = u_idx[src_ij];
+    if (ui >= T_FN_EXP18_SIZE) {
+        atomicOr(err_flag, 1U);
+    }
     out.uidx_d[dst_d] = Fp::from_raw_unchecked(ui);
     out.expd_idx[dst_d] = Fp::from_raw_unchecked(static_cast<uint64_t>(T_FN_EXP18_OFFSET) + ui);
     out.expd_val[dst_d] = Fp::from_raw_unchecked(raw_exp[src_ij]);
 
-    const uint64_t dbg = static_cast<uint64_t>(d_big[src_ij]);
+    const int64_t dbg_i = d_big[src_ij];
+    if (dbg_i < 0LL || static_cast<uint64_t>(dbg_i) >= (1ULL << 48)) {
+        atomicOr(err_flag, 1U);
+    }
+    const uint64_t dbg = static_cast<uint64_t>(dbg_i);
     out.dbd0[dst_d] = Fp::from_raw_unchecked(dbg & 0xFFFFULL);
     out.dbd1[dst_d] = Fp::from_raw_unchecked((dbg >> 16) & 0xFFFFULL);
     out.dbd2[dst_d] = Fp::from_raw_unchecked((dbg >> 32) & 0xFFFFULL);
@@ -2894,51 +2948,130 @@ bool cuda_fold_wb_tilde_from_cache(const GpuLinBarCache& cache,
     return true;
 }
 
-void cuda_auth_fold_x_logit_t(std::span<const int32_t> x_sub_btd,
+bool cuda_auth_fold_x_logit_t_dev_fp(const Fp* d_x_sub_fp,
+                                     uint32_t B_V,
+                                     uint32_t T,
+                                     uint32_t D,
+                                     std::span<const ExtField> eq_bv,
+                                     std::span<const ExtField> eq_lc,
+                                     std::span<ExtField> out_t) {
+    if (B_V == 0U || T == 0U || D == 0U) return true;
+    ARCHZKP_CHECK(d_x_sub_fp != nullptr);
+    ARCHZKP_CHECK(eq_bv.size() == B_V && eq_lc.size() == D && out_t.size() == T);
+
+    auto& ctx = pools_ctx();
+    const size_t need_dev = align256(static_cast<size_t>(B_V) * sizeof(ExtField)) +
+                            align256(static_cast<size_t>(D) * sizeof(ExtField)) +
+                            align256(static_cast<size_t>(T) * sizeof(ExtField));
+    const size_t reusable_scratch =
+        (need_dev <= PoolsGpuContext::kMaxRetainScratchBytes) ? ctx.d_scratch_cap : 0ULL;
+    const size_t eff_free = cuda_pools_free_vram_bytes() + reusable_scratch;
+    if (eff_free < need_dev + (64ULL << 20)) {
+        return false;
+    }
+
+    ctx.ensure_streams();
+    PoolsStreamSyncGuard guard{ctx};
+
+    DeviceBuf<uint8_t> overflow;
+    BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow), 0ULL};
+    ExtField* d_eqbv = ba.take<ExtField>(B_V);
+    ExtField* d_eqlc = ba.take<ExtField>(D);
+    ExtField* d_out = ba.take<ExtField>(T);
+
+    check_cuda(cudaMemcpyAsync(d_eqbv, eq_bv.data(), static_cast<size_t>(B_V) * sizeof(ExtField),
+                               cudaMemcpyHostToDevice, ctx.streams[0]), "xlog_fp/H2D bv");
+    check_cuda(cudaMemcpyAsync(d_eqlc, eq_lc.data(), static_cast<size_t>(D) * sizeof(ExtField),
+                               cudaMemcpyHostToDevice, ctx.streams[0]), "xlog_fp/H2D lc");
+    auth_fold_x_logit_t_fp_kernel<<<T, 256U, 0, ctx.streams[0]>>>(d_x_sub_fp, B_V, T, D, d_eqbv, d_eqlc, d_out);
+    check_cuda(cudaGetLastError(), "xlog_fp/launch");
+    check_cuda(cudaMemcpyAsync(out_t.data(), d_out, static_cast<size_t>(T) * sizeof(ExtField),
+                               cudaMemcpyDeviceToHost, ctx.streams[0]), "xlog_fp/D2H");
+    check_cuda(cudaStreamSynchronize(ctx.streams[0]), "xlog_fp/sync");
+    guard.active = false;
+    return true;
+}
+
+bool cuda_auth_fold_x_logit_t(std::span<const int32_t> x_sub_btd,
                               uint32_t B_V,
                               uint32_t T,
                               uint32_t D,
                               std::span<const ExtField> eq_bv,
                               std::span<const ExtField> eq_lc,
                               std::span<ExtField> out_t) {
-    if (B_V == 0U || T == 0U || D == 0U) return;
+    if (B_V == 0U || T == 0U || D == 0U) return true;
     const size_t total = static_cast<size_t>(B_V) * T * D;
     ARCHZKP_CHECK(x_sub_btd.size() == total);
     ARCHZKP_CHECK(eq_bv.size() == B_V && eq_lc.size() == D && out_t.size() == T);
 
     auto& ctx = pools_ctx();
+    const size_t td_elems = static_cast<size_t>(T) * D;
+    const size_t td_bytes = td_elems * sizeof(int32_t);
+    const size_t meta_bytes = align256(static_cast<size_t>(B_V) * sizeof(ExtField)) +
+                              align256(static_cast<size_t>(D) * sizeof(ExtField)) +
+                              align256(static_cast<size_t>(T) * sizeof(ExtField));
+    const size_t min_need = align256(td_bytes) + meta_bytes;
+    const size_t free_vram = cuda_pools_free_vram_bytes();
+    const size_t reusable_scratch =
+        (min_need <= PoolsGpuContext::kMaxRetainScratchBytes) ? ctx.d_scratch_cap : 0ULL;
+    const size_t eff_free = free_vram + reusable_scratch;
+    if (eff_free < min_need + (64ULL << 20)) {
+        return false;
+    }
+
+    const size_t avail = eff_free - (64ULL << 20);
+    const size_t target_cap = (min_need <= PoolsGpuContext::kMaxRetainScratchBytes)
+                                  ? std::min<size_t>(PoolsGpuContext::kMaxRetainScratchBytes, avail)
+                                  : avail;
+    const size_t x_budget = (target_cap > meta_bytes + align256(td_bytes))
+                                ? (target_cap - meta_bytes)
+                                : align256(td_bytes);
+    const uint32_t b_chunk = std::min<uint32_t>(
+        B_V, std::max<uint32_t>(1U, static_cast<uint32_t>(x_budget / td_bytes)));
+    const size_t chunk_elems = static_cast<size_t>(b_chunk) * td_elems;
+    const size_t chunk_bytes = chunk_elems * sizeof(int32_t);
+    const size_t need_dev = align256(chunk_bytes) + meta_bytes;
+
     ctx.ensure_streams();
     PoolsStreamSyncGuard guard{ctx};
 
-    const size_t x_bytes = total * sizeof(int32_t);
-    const size_t need_dev = align256(x_bytes) +
-                            align256(static_cast<size_t>(B_V) * sizeof(ExtField)) +
-                            align256(static_cast<size_t>(D) * sizeof(ExtField)) +
-                            align256(static_cast<size_t>(T) * sizeof(ExtField));
     DeviceBuf<uint8_t> overflow;
     BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow), 0ULL};
-    int32_t* d_x = ba.take<int32_t>(total);
+    int32_t* d_x = ba.take<int32_t>(chunk_elems);
     ExtField* d_eqbv = ba.take<ExtField>(B_V);
     ExtField* d_eqlc = ba.take<ExtField>(D);
     ExtField* d_out = ba.take<ExtField>(T);
 
-    if (x_bytes <= PoolsGpuContext::kMaxPinInBytes) {
-        ctx.ensure_pin_in(x_bytes);
-        pools_host_parallel_memcpy(ctx.h_pin_in[0], x_sub_btd.data(), x_bytes);
-        check_cuda(cudaMemcpyAsync(d_x, ctx.h_pin_in[0], x_bytes, cudaMemcpyHostToDevice, ctx.streams[0]), "xlog/H2D x");
-    } else {
-        check_cuda(cudaMemcpyAsync(d_x, x_sub_btd.data(), x_bytes, cudaMemcpyHostToDevice, ctx.streams[0]), "xlog/H2D x");
-    }
     check_cuda(cudaMemcpyAsync(d_eqbv, eq_bv.data(), static_cast<size_t>(B_V) * sizeof(ExtField),
                                cudaMemcpyHostToDevice, ctx.streams[0]), "xlog/H2D bv");
     check_cuda(cudaMemcpyAsync(d_eqlc, eq_lc.data(), static_cast<size_t>(D) * sizeof(ExtField),
                                cudaMemcpyHostToDevice, ctx.streams[0]), "xlog/H2D lc");
-    auth_fold_x_logit_t_kernel<<<T, 256U, 0, ctx.streams[0]>>>(d_x, B_V, T, D, d_eqbv, d_eqlc, d_out);
-    check_cuda(cudaGetLastError(), "xlog/launch");
+
+    for (uint32_t b0 = 0U; b0 < B_V; b0 += b_chunk) {
+        const uint32_t b_cnt = std::min<uint32_t>(b_chunk, B_V - b0);
+        const size_t step_bytes = static_cast<size_t>(b_cnt) * td_bytes;
+        const int32_t* h_src = x_sub_btd.data() + static_cast<size_t>(b0) * td_elems;
+        if (step_bytes <= PoolsGpuContext::kMaxPinInBytes) {
+            if (b0 > 0U) {
+                check_cuda(cudaStreamSynchronize(ctx.streams[0]), "xlog/sync chunk");
+            }
+            ctx.ensure_pin_in(step_bytes);
+            pools_host_parallel_memcpy(ctx.h_pin_in[0], h_src, step_bytes);
+            check_cuda(cudaMemcpyAsync(d_x, ctx.h_pin_in[0], step_bytes, cudaMemcpyHostToDevice, ctx.streams[0]),
+                       "xlog/H2D x");
+        } else {
+            check_cuda(cudaMemcpyAsync(d_x, h_src, step_bytes, cudaMemcpyHostToDevice, ctx.streams[0]), "xlog/H2D x");
+        }
+        auth_fold_x_logit_t_kernel<<<T, 256U, 0, ctx.streams[0]>>>(
+            d_x, b_cnt, T, D, d_eqbv + b0, d_eqlc, d_out, b0 != 0U);
+        check_cuda(cudaGetLastError(), "xlog/launch");
+    }
+
     check_cuda(cudaMemcpyAsync(out_t.data(), d_out, static_cast<size_t>(T) * sizeof(ExtField),
                                cudaMemcpyDeviceToHost, ctx.streams[0]), "xlog/D2H");
     check_cuda(cudaStreamSynchronize(ctx.streams[0]), "xlog/sync");
     guard.active = false;
+    return true;
 }
 
 bool cuda_attn_qk_tri_phase1(uint32_t H,
@@ -2981,7 +3114,9 @@ bool cuda_attn_qk_tri_phase1(uint32_t H,
         2ULL * align256(k1_elems * sizeof(ExtField));
 
     auto& ctx = pools_ctx();
-    const size_t eff_free = cuda_pools_free_vram_bytes() + ctx.d_scratch_cap;
+    const size_t reusable_scratch =
+        (need_bytes <= PoolsGpuContext::kMaxRetainScratchBytes) ? ctx.d_scratch_cap : 0ULL;
+    const size_t eff_free = cuda_pools_free_vram_bytes() + reusable_scratch;
     if (eff_free < need_bytes + (256ULL << 20)) {
         return false;
     }
@@ -3408,8 +3543,25 @@ bool cuda_rope_half_witness(uint32_t B_rope,
                             std::span<const int32_t> s_rot,
                             const RopeHalfOutSpans& out) {
     if (B_rope == 0U || T == 0U || D == 0U) return true;
+    ARCHZKP_CHECK((D & 1U) == 0U);
     const uint32_t Dh = D / 2U;
     const size_t tdh = static_cast<size_t>(T) * Dh;
+    const size_t nh_total = static_cast<size_t>(B_rope) * tdh;
+    ARCHZKP_CHECK(u_rope.size() == 2ULL * nh_total && rope_amp.size() == B_rope &&
+                  q_rot.size() == nh_total && phi_rot.size() == nh_total && lo_rot.size() == nh_total &&
+                  c_raw.size() == nh_total && s_raw.size() == nh_total &&
+                  c_rot.size() == nh_total && s_rot.size() == nh_total);
+    ARCHZKP_CHECK(out.qrot_lo.size() == nh_total && out.qrot_hi.size() == nh_total &&
+                  out.phi.size() == nh_total && out.lo.size() == nh_total &&
+                  out.cr_lo.size() == nh_total && out.cr_hi.size() == nh_total &&
+                  out.sr_lo.size() == nh_total && out.sr_hi.size() == nh_total &&
+                  out.r_crot.size() == nh_total && out.r_srot.size() == nh_total &&
+                  out.ye_s.size() == nh_total && out.ye_d0.size() == nh_total &&
+                  out.ye_d1.size() == nh_total && out.r_ye.size() == nh_total &&
+                  out.yo_s.size() == nh_total && out.yo_d0.size() == nh_total &&
+                  out.yo_d1.size() == nh_total && out.r_yo.size() == nh_total &&
+                  out.cos_idx.size() == nh_total && out.cos_val.size() == nh_total &&
+                  out.sin_idx.size() == nh_total && out.sin_val.size() == nh_total);
     const size_t per_u_bytes = tdh * (9ULL * sizeof(uint32_t) + 22ULL * sizeof(Fp)) + sizeof(uint32_t);
     const size_t budget = available_vram_budget();
     if (budget < per_u_bytes + 1024ULL) return false;
@@ -3504,6 +3656,14 @@ bool cuda_swiglu_witness(std::span<const int32_t> u_gate,
     const size_t n = u_gate.size();
     if (n == 0ULL) return true;
     ARCHZKP_CHECK(v_up.size() == n && s_silu.size() == n && t_fn_silu.size() >= T_FN_SILU_SIZE);
+    ARCHZKP_CHECK(out.u_gate_fp.size() == n && out.v_up_fp.size() == n &&
+                  out.x_lo.size() == n && out.x_hi.size() == n &&
+                  out.s_neg.size() == n && out.s_pos.size() == n &&
+                  out.sd0.size() == n && out.sd1.size() == n &&
+                  out.f_idx.size() == n && out.f_val.size() == n &&
+                  out.y_lo.size() == n && out.y_hi.size() == n &&
+                  out.r_p.size() == n && out.y_s.size() == n &&
+                  out.d0.size() == n && out.d1.size() == n && out.d2.size() == n);
 
     const size_t budget = available_vram_budget();
     if (budget < 16ULL * 1024ULL * 1024ULL) return false;
@@ -3579,6 +3739,16 @@ bool cuda_attn_feat3_witness(uint32_t B_attn,
                              const AttnFeat3OutSpans& out) {
     if (B_attn == 0U || T == 0U || D == 0U) return true;
     const size_t td = static_cast<size_t>(T) * D;
+    const size_t n_total = static_cast<size_t>(B_attn) * td;
+    const size_t ht_total = static_cast<size_t>(B_attn) * T;
+    ARCHZKP_CHECK(q_attn.size() == n_total && q_scale.size() == B_attn &&
+                  o_attn.size() == n_total && rem_attn.size() == n_total && z_attn.size() == ht_total);
+    ARCHZKP_CHECK(out.qh_ylo.size() == n_total && out.qh_yhi.size() == n_total &&
+                  out.qh_r.size() == n_total && out.qh_s.size() == n_total &&
+                  out.qh_d0.size() == n_total && out.qh_d1.size() == n_total &&
+                  out.oa_ylo.size() == n_total && out.oa_yhi.size() == n_total &&
+                  out.ra0.size() == n_total && out.ra1.size() == n_total && out.ra2.size() == n_total &&
+                  out.rg0.size() == n_total && out.rg1.size() == n_total && out.rg2.size() == n_total);
     const size_t per_h_bytes = td * (2ULL * sizeof(int32_t) + sizeof(uint64_t) + 14ULL * sizeof(Fp)) +
                                static_cast<size_t>(T) * sizeof(int64_t) + sizeof(uint32_t);
     const size_t budget = available_vram_budget();
@@ -3654,6 +3824,22 @@ bool cuda_attn_tri_fold_witness(uint32_t B_attn,
     const uint32_t Th = T / 2U;
     const size_t tt = static_cast<size_t>(T) * T;
     const size_t tht = static_cast<size_t>(Th) * T;
+    const size_t in_total = static_cast<size_t>(B_attn) * tt;
+    const size_t out_total = static_cast<size_t>(B_attn) * tht;
+    ARCHZKP_CHECK(in.m_win.size() == in_total && in.d_in.size() == in_total &&
+                  in.d_out.size() == in_total && in.b_big.size() == in_total &&
+                  in.u_idx.size() == in_total && in.raw_exp.size() == in_total &&
+                  in.e_attn.size() == in_total && in.s_qk.size() == in_total &&
+                  in.u_diff.size() == in_total && in.r_qk.size() == in_total && in.d_big.size() == in_total);
+    ARCHZKP_CHECK(out.m_win.size() == out_total && out.s_qk.size() == out_total &&
+                  out.u_diff.size() == out_total && out.b_big.size() == out_total &&
+                  out.e_tri.size() == out_total && out.din0.size() == out_total &&
+                  out.din1.size() == out_total && out.dout0.size() == out_total &&
+                  out.dout1.size() == out_total && out.sqk0.size() == out_total &&
+                  out.sqk1.size() == out_total && out.sqk2.size() == out_total &&
+                  out.r_qk.size() == out_total && out.u_idx.size() == out_total &&
+                  out.exp_idx.size() == out_total && out.exp_val.size() == out_total &&
+                  out.db0.size() == out_total && out.db1.size() == out_total && out.db2.size() == out_total);
     const size_t per_h_bytes = tt * (7ULL * sizeof(uint32_t) + 4ULL * sizeof(int64_t)) +
                                tht * (19ULL * sizeof(Fp));
     const size_t budget = available_vram_budget();
@@ -3756,6 +3942,17 @@ bool cuda_attn_diag_witness(uint32_t B_attn,
     if (B_attn == 0U || T < 2U) return true;
     const uint32_t Th = T / 2U;
     const size_t tt = static_cast<size_t>(T) * T;
+    const size_t in_total = static_cast<size_t>(B_attn) * tt;
+    const size_t out_total = static_cast<size_t>(B_attn) * Th;
+    ARCHZKP_CHECK(s_qk.size() == in_total && b_big.size() == in_total && e_attn.size() == in_total &&
+                  r_qk.size() == in_total && u_idx.size() == in_total && raw_exp.size() == in_total &&
+                  d_big.size() == in_total);
+    ARCHZKP_CHECK(out.sqk_d.size() == out_total && out.bbig_d.size() == out_total &&
+                  out.e_diag.size() == out_total && out.sqkd0.size() == out_total &&
+                  out.sqkd1.size() == out_total && out.sqkd2.size() == out_total &&
+                  out.r_qkd.size() == out_total && out.uidx_d.size() == out_total &&
+                  out.expd_idx.size() == out_total && out.expd_val.size() == out_total &&
+                  out.dbd0.size() == out_total && out.dbd1.size() == out_total && out.dbd2.size() == out_total);
     const size_t per_h_bytes = tt * (4ULL * sizeof(uint32_t) + 3ULL * sizeof(int64_t)) +
                                static_cast<size_t>(Th) * (13ULL * sizeof(Fp));
     const size_t budget = available_vram_budget();
@@ -3839,6 +4036,11 @@ bool cuda_attn_peak_route_witness(uint32_t B_attn,
     static_assert(sizeof(Fp) == sizeof(unsigned long long), "Fp must match unsigned long long");
     const uint32_t Th = T / 2U;
     const size_t tht = static_cast<size_t>(Th) * T;
+    const size_t r_total = static_cast<size_t>(B_attn) * T;
+    const size_t m_total = static_cast<size_t>(B_attn) * tht;
+    ARCHZKP_CHECK(j_peak.size() == r_total && bpk_tri.size() == r_total && apk.size() == r_total &&
+                  bpk.size() == r_total && dpk0.size() == r_total && dpk1.size() == r_total &&
+                  m_attn_peak.size() == m_total);
     const size_t per_h_bytes = static_cast<size_t>(T) * (sizeof(uint32_t) + 5ULL * sizeof(Fp)) +
                                tht * sizeof(unsigned long long);
     const size_t budget = available_vram_budget();

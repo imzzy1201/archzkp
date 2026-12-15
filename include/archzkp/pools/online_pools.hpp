@@ -765,13 +765,23 @@ bool cuda_fold_wb_tilde_from_cache(const GpuLinBarCache& cache,
                                    std::span<ExtField> out_wb_tilde);
 
 // GPU fold X_logit_t_fold[t] = sum_{b, c} eq_bv[b] * eq_lc[c] * X_sub[b, t, c] for X_sub[B_V, T, D].
-void cuda_auth_fold_x_logit_t(std::span<const int32_t> x_sub_btd,
+// Returns false if free VRAM is insufficient so the caller can fall back to CPU.
+bool cuda_auth_fold_x_logit_t(std::span<const int32_t> x_sub_btd,
                               uint32_t B_V,
                               uint32_t T,
                               uint32_t D,
                               std::span<const ExtField> eq_bv,
                               std::span<const ExtField> eq_lc,
                               std::span<ExtField> out_t);
+
+// Zero-H2D fold directly from HBM-resident Tree-1 T1_X slice d_x_sub_fp[B_V, T, D].
+bool cuda_auth_fold_x_logit_t_dev_fp(const Fp* d_x_sub_fp,
+                                     uint32_t B_V,
+                                     uint32_t T,
+                                     uint32_t D,
+                                     std::span<const ExtField> eq_bv,
+                                     std::span<const ExtField> eq_lc,
+                                     std::span<ExtField> out_t);
 
 // GPU Phase-1 (c-rounds r = 0 .. l_D - 1) for ZC[18] (s4/attn_qk_tri contracted prover).
 bool cuda_attn_qk_tri_phase1(uint32_t H,
