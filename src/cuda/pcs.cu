@@ -2644,6 +2644,29 @@ __global__ void merkle_top_fused_pcs_kernel(uint32_t* tree_words, size_t start_l
     }
 }
 
+// Undo the coset-batch and rolling CV plane layout before reducing canonical tiles.
+__global__ __launch_bounds__(256)
+void gather_master_leaf_tiles_kernel(const uint4* __restrict__ slices,
+                                     uint4* __restrict__ leaves,
+                                     size_t first_col,
+                                     uint32_t log_k_msg,
+                                     uint32_t log_rate_inv,
+                                     uint32_t log_outer_step,
+                                     uint32_t log_coset_batch,
+                                     uint32_t planes_per_lane) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t col = first_col + i;
+    const size_t q = col >> log_rate_inv;
+    const uint32_t c = static_cast<uint32_t>(col) & ((1U << log_rate_inv) - 1U);
+    const uint32_t group = c >> log_outer_step;
+    const uint32_t lane = (c & ((1U << log_outer_step) - 1U)) >> log_coset_batch;
+    const uint32_t local_c = c & ((1U << log_coset_batch) - 1U);
+    const size_t plane = static_cast<size_t>(lane) * planes_per_lane + group;
+    const size_t src = (plane << (log_k_msg + log_coset_batch)) + (q << log_coset_batch) + local_c;
+    leaves[2 * i] = slices[2 * src];
+    leaves[2 * i + 1] = slices[2 * src + 1];
+}
+
 __global__ void gather_merkle_nodes_kernel(const uint8_t* __restrict__ tree_bytes,
                                            const uint64_t* __restrict__ node_indices,
                                            uint32_t count,
@@ -3671,6 +3694,65 @@ Digest256 build_merkle_inplace_device(uint8_t* d_tree, uint64_t n_code) {
     Digest256 root{};
     check_cuda(cudaMemcpy(root.data(), d_tree + 32ULL, 32ULL, cudaMemcpyDeviceToHost), "D2H merkle root");
     return root;
+}
+
+using detail::HostMerkleTiles;
+constexpr size_t kHostMerkleBatchLeaves = size_t(1) << 23U;
+
+std::shared_ptr<HostMerkleTiles> allocate_host_merkle_tiles(size_t n_code) {
+    auto tiles = std::make_shared<HostMerkleTiles>();
+    tiles->leaves = AlignedDigestBuffer(n_code, false);
+    return tiles;
+}
+
+// Build just the tile roots on GPU. Each batch reuses a small Merkle heap, and
+// only its canonical leaves and tile roots are kept on the host.
+void build_host_merkle_tiles(GpuCommitResult& result, size_t n_code,
+                             const uint8_t* d_leaves = nullptr,
+                             uint32_t rate_inv = 1U, uint32_t outer_step = 1U,
+                             uint32_t coset_batch = 0U) {
+    if (!result.host_merkle_tiles) {
+        result.host_merkle_tiles = allocate_host_merkle_tiles(n_code);
+    }
+    auto& tiles = *result.host_merkle_tiles;
+    constexpr size_t kTileLeaves = HostMerkleTiles::kTileLeaves;
+    static_assert(HostMerkleTiles::kTileHeight % 5U == 0U);
+    constexpr size_t batch_leaves = kHostMerkleBatchLeaves;
+    const size_t batch_roots = batch_leaves / kTileLeaves;
+    const size_t batch_bytes = batch_leaves * sizeof(Digest256);
+    std::vector<Digest256> roots(n_code / kTileLeaves);
+    DeviceBuf<uint32_t> d_batch(2 * batch_leaves * 8, "malloc compact merkle heap");
+    uint32_t* const d_batch_leaves = d_batch.get() + batch_leaves * 8;
+
+    for (size_t col = 0; col < n_code; col += batch_leaves) {
+        if (d_leaves == nullptr) {
+            h2d_fast(d_batch_leaves, tiles.leaves.data() + col, batch_bytes, "H2D compact merkle leaves");
+        } else if (coset_batch == 0U) {
+            check_cuda(cudaMemcpyAsync(d_batch_leaves, d_leaves + col * sizeof(Digest256),
+                                       batch_bytes, cudaMemcpyDeviceToDevice), "D2D compact merkle leaves");
+        } else {
+            const unsigned grid = static_cast<unsigned>(batch_leaves / 256);
+            gather_master_leaf_tiles_kernel<<<grid, 256>>>(
+                reinterpret_cast<const uint4*>(d_leaves), reinterpret_cast<uint4*>(d_batch_leaves),
+                col, log2_exact_u64(n_code / rate_inv), log2_exact_u64(rate_inv),
+                log2_exact_u64(outer_step), log2_exact_u64(coset_batch), rate_inv / outer_step + 1U);
+            check_cuda(cudaGetLastError(), "gather_master_leaf_tiles_kernel launch");
+        }
+        size_t level = batch_leaves / 2;
+        for (uint32_t reduced = 0; reduced < HostMerkleTiles::kTileHeight; reduced += 5U) {
+            merkle_fused5_pcs_kernel<<<static_cast<unsigned>(level / 256), 256>>>(d_batch.get(), level);
+            check_cuda(cudaGetLastError(), "merkle_fused5_pcs_kernel compact launch");
+            level >>= 5U;
+        }
+        check_cuda(cudaMemcpy(roots.data() + col / kTileLeaves, d_batch.get() + batch_roots * 8,
+                              batch_roots * sizeof(Digest256), cudaMemcpyDeviceToHost),
+                   "D2H compact merkle tile roots");
+        if (d_leaves != nullptr) {
+            d2h_fast(tiles.leaves.data() + col, d_batch_leaves, batch_bytes, "D2H compact merkle leaves");
+        }
+    }
+    build_merkle_tree_from_leaves(roots, tiles.upper_nodes, /*prefer_cuda=*/false);
+    result.root = tiles.upper_nodes[1];
 }
 
 // Tiled fused-5-level GPU BLAKE3 Merkle builder when leaves are already stored in `tree_nodes_out[n_code .. 2*n_code)`.
@@ -6779,8 +6861,8 @@ bool cuda_commit_master_tree_impl(const JointMatrixLayout& layout,
         ARCHZKP_CHECK(periodic_mask_cw.size() == layout.n_zk_code);
     }
 
-    const uint64_t total_leaf_bytes =
-        (layout.has_periodic_mask ? 88ULL : 64ULL) + m_rows * sizeof(T);
+    const uint64_t header_bytes = layout.has_periodic_mask ? 88ULL : 64ULL;
+    const uint64_t total_leaf_bytes = header_bytes + m_rows * sizeof(T);
     const uint32_t req_slots = compute_blake3_state_slots(total_leaf_bytes);
     if (req_slots > kMaxB3StackDepth + 1U) {
         return false;
@@ -6833,10 +6915,9 @@ bool cuda_commit_master_tree_impl(const JointMatrixLayout& layout,
     // Supports three leaf placement modes:
     //   1. FullTree         : full 2*n_code Merkle heap resident in VRAM during final chunk.
     //   2. LeavesOnly       : monolithic n_code leaves in VRAM + post-chunk promote/tiled build.
-    //   3. SlicedHostLeaves : only a per-batch leaf slice (`cb * k_msg * 32 B`, e.g. 2-4 GiB vs 16-32 GiB)
-    //                         in VRAM, streamed directly into host_tree_nodes[n_code..2*n_code) via pinned D2H
-    //                         + OpenMP scatter! Frees 14-28 GiB VRAM on 1.5B T=256 / 8B T=128 to unlock
-    //                         outer_coset_step = 8 (1 pass) / 4 (2 passes) instead of outer_passes = 8!
+    //   3. SlicedHostLeaves : only a per-batch leaf slice (`cb * k_msg * 32 B`) has to fit
+    //                         alongside the working buffers. Its leaves can stream to the host
+    //                         or occupy finished CV planes until canonical tiles are assembled.
     uint64_t min_chunk_ws = max_cr * 3ULL * row_k_bytes + pm_bytes;
     if (max_rows > 8ULL &&
         (min_chunk_ws + (multi_chunk ? full_state_bytes : 0ULL) + full_tree_bytes > usable_vram)) {
@@ -6858,7 +6939,6 @@ bool cuda_commit_master_tree_impl(const JointMatrixLayout& layout,
     struct CommitVramPlan {
         bool valid = false;
         CommitLeafMode leaf_mode = CommitLeafMode::FullTree;
-        bool gpu_full_state = true;
         uint32_t outer_coset_step = 1U;
         uint32_t coset_batch = 1U;
         uint32_t outer_passes = 1U;
@@ -6868,7 +6948,7 @@ bool cuda_commit_master_tree_impl(const JointMatrixLayout& layout,
     const uint64_t stage_slot_bytes = static_cast<uint64_t>(max_cr) * k_data * sizeof(T);
     const uint64_t one_coset_leaf_bytes = k_msg * 32ULL;
 
-    auto eval_plan = [&](CommitLeafMode mode) -> CommitVramPlan {
+    auto eval_plan = [&](CommitLeafMode mode, bool split_cv_prefix = false) -> CommitVramPlan {
         CommitVramPlan plan{};
         plan.leaf_mode = mode;
         const uint64_t min_leaf_b =
@@ -6878,13 +6958,20 @@ bool cuda_commit_master_tree_impl(const JointMatrixLayout& layout,
         if (min_chunk_ws + min_leaf_b > usable_vram) {
             return plan;
         }
+        const auto state_bytes = [&](uint32_t ocs) {
+            if (split_cv_prefix) {
+                // One plane for every coset, plus an active-CV plane for the first suffix group.
+                return leaves_only_bytes + static_cast<uint64_t>(ocs) * one_coset_leaf_bytes;
+            }
+            return multi_chunk ? static_cast<uint64_t>(ocs) * k_msg * per_col_state_bytes : uint64_t(0);
+        };
         // 1. Maximize outer_coset_step (minimize outer_passes = PCIe sweeps of data_row_major!).
         uint32_t best_ocs = 0U;
         if (!multi_chunk) {
             best_ocs = rate_inv;
         } else {
             for (uint32_t ocs = rate_inv; ocs >= 1U; ocs >>= 1U) {
-                const uint64_t st_b = static_cast<uint64_t>(ocs) * k_msg * per_col_state_bytes;
+                const uint64_t st_b = state_bytes(ocs);
                 if (min_chunk_ws + st_b + min_leaf_b <= usable_vram) {
                     best_ocs = ocs;
                     break;
@@ -6895,7 +6982,7 @@ bool cuda_commit_master_tree_impl(const JointMatrixLayout& layout,
         if (best_ocs == 0U) {
             return plan;
         }
-        const uint64_t st_b = multi_chunk ? (static_cast<uint64_t>(best_ocs) * k_msg * per_col_state_bytes) : 0ULL;
+        const uint64_t st_b = state_bytes(best_ocs);
         const uint64_t reserve_stage =
             (mode == CommitLeafMode::SlicedHostLeaves && !keep_gpu_data && !has_existing_d_data && multi_chunk)
                 ? stage_slot_bytes
@@ -6916,7 +7003,6 @@ bool cuda_commit_master_tree_impl(const JointMatrixLayout& layout,
         }
         plan.valid = true;
         plan.outer_coset_step = best_ocs;
-        plan.gpu_full_state = (!multi_chunk || best_ocs == rate_inv);
         plan.coset_batch = best_cb;
         plan.outer_passes = rate_inv / best_ocs;
         plan.leaf_stage_bytes =
@@ -6956,12 +7042,38 @@ bool cuda_commit_master_tree_impl(const JointMatrixLayout& layout,
         return false;
     }
 
+    size_t prefix_chunk_count = 0;
+    constexpr uint64_t kBlake3ChunkBytes = 1024ULL;
+    if (req_slots == 2U && multi_chunk && chosen.outer_coset_step < rate_inv &&
+        k_data != 0ULL && !keep_gpu_data && !has_existing_d_data) {
+        const uint64_t prefix_rows = (kBlake3ChunkBytes - header_bytes) / sizeof(T);
+        const auto split = eval_plan(CommitLeafMode::SlicedHostLeaves, true);
+        const uint64_t suffix_rows = m_rows - prefix_rows;
+        if (split.valid && prefix_rows + suffix_rows * split.outer_passes < m_rows * chosen.outer_passes) {
+            chosen = split;
+            auto boundary = std::find_if(chunks.begin(), chunks.end(), [&](const CommitChunkPlan& ch) {
+                return ch.row_start + ch.chunk_rows > prefix_rows;
+            });
+            if (boundary->row_start < prefix_rows) {
+                const uint64_t rows = prefix_rows - boundary->row_start;
+                const CommitChunkPlan prefix{boundary->row_start, rows, boundary->is_first, false};
+                boundary->row_start += rows;
+                boundary->chunk_rows -= rows;
+                boundary->is_first = false;
+                boundary = chunks.insert(boundary, prefix) + 1;
+            }
+            prefix_chunk_count = static_cast<size_t>(boundary - chunks.begin());
+        }
+    }
+
+    const bool split_cv_prefix = prefix_chunk_count != 0;
     bool gpu_full_tree = (chosen.leaf_mode == CommitLeafMode::FullTree);
     const bool sliced_host_leaves = (chosen.leaf_mode == CommitLeafMode::SlicedHostLeaves);
-    const bool gpu_full_state = chosen.gpu_full_state;
     const uint32_t outer_coset_step = chosen.outer_coset_step;
     const uint32_t coset_batch = chosen.coset_batch;
     const uint64_t leaves_stage_bytes = chosen.leaf_stage_bytes;
+    const bool compact_merkle = n_code >= kHostMerkleBatchLeaves;
+    const bool retain_leaf_slices = compact_merkle && split_cv_prefix;
 
     const KeyedBlake3Init ks = make_keyed_blake3_init(prf_seed);
     const uint32_t log_k_msg = log2_exact_u64(k_msg);
@@ -6991,11 +7103,12 @@ bool cuda_commit_master_tree_impl(const JointMatrixLayout& layout,
     DeviceBuf<T> d_rs_scratch(static_cast<size_t>(max_cr * coset_batch * k_msg), "malloc commit d_rs_scratch");
 
     DeviceBuf<uint32_t> d_state_cv;
-    const uint64_t state_stride = gpu_full_state ? n_code : (static_cast<uint64_t>(outer_coset_step) * k_msg);
+    const uint64_t state_stride = static_cast<uint64_t>(split_cv_prefix ? coset_batch : outer_coset_step) * k_msg;
     if (multi_chunk) {
+        const uint64_t planes = split_cv_prefix ? (static_cast<uint64_t>(rate_inv) + outer_coset_step) / coset_batch
+                                               : req_slots;
         d_state_cv = DeviceBuf<uint32_t>(
-            static_cast<size_t>(req_slots) * 8ULL * static_cast<size_t>(state_stride),
-            "malloc commit d_state_cv");
+            static_cast<size_t>(planes * 8ULL * state_stride), "malloc commit d_state_cv");
     }
 
     // 1- or 2-slot device staging for async H2D/compute overlap when !keep_gpu_data && !has_existing_d_data!
@@ -7005,14 +7118,19 @@ bool cuda_commit_master_tree_impl(const JointMatrixLayout& layout,
     const bool want_stage =
         (!keep_gpu_data && !has_existing_d_data && k_data > 0ULL &&
          (chunks.size() > 1 || outer_coset_step < rate_inv));
-    int stage_slots = 0;
-    if (want_stage) {
-        if (2ULL * stage_slot_bytes + leaves_stage_bytes + (1ULL << 30) <= free_after_ws) {
-            stage_slots = 2;
-        } else if (stage_slot_bytes + leaves_stage_bytes + (1536ULL << 20) <= free_after_ws) {
-            stage_slots = 1;
+    const auto count_stage_slots = [&](uint64_t leaf_bytes) {
+        if (want_stage) {
+            if (2ULL * stage_slot_bytes + leaf_bytes + (1ULL << 30) <= free_after_ws) {
+                return 2;
+            }
+            if (stage_slot_bytes + leaf_bytes + (1536ULL << 20) <= free_after_ws) {
+                return 1;
+            }
         }
-    }
+        return 0;
+    };
+    const int suffix_stage_slots = count_stage_slots(leaves_stage_bytes);
+    int stage_slots = split_cv_prefix ? count_stage_slots(0) : suffix_stage_slots;
     DeviceBuf<T> d_in_stage[2];
     ScopedCudaEvent stage_h2d_done[2];
     ScopedCudaEvent stage_unpack_done[2];
@@ -7031,6 +7149,7 @@ bool cuda_commit_master_tree_impl(const JointMatrixLayout& layout,
     result_out.host_tree_nodes_aligned.reset();
     result_out.gpu_tree_nodes.reset();
     result_out.gpu_data.reset();
+    result_out.host_merkle_tiles.reset();
     Digest256* host_leaves_base = nullptr;
 
     std::vector<T> h_cw_tmp;
@@ -7049,10 +7168,10 @@ bool cuda_commit_master_tree_impl(const JointMatrixLayout& layout,
 
     const bool need_zero_pad_tail = !coeffs_out_optional.empty();
 
-    for (uint32_t outer_c0 = 0U; outer_c0 < rate_inv; outer_c0 += outer_coset_step) {
-        const uint32_t inner_c_end = std::min<uint32_t>(rate_inv, outer_c0 + outer_coset_step);
-        if (stage_slots > 0 && !chunks.empty()) {
-            const auto& ch0 = chunks[0];
+    auto commit_chunks = [&](uint32_t outer_c0, uint32_t inner_c_end, size_t chunk_begin,
+                             size_t chunk_end, uint64_t bytes_hashed, bool prefix_sweep) {
+        if (stage_slots > 0) {
+            const auto& ch0 = chunks[chunk_begin];
             if (stage_slot_used[0]) {
                 check_cuda(cudaStreamWaitEvent(copy_stream.get(), stage_unpack_done[0].get(), 0),
                            "wait commit stage_unpack0");
@@ -7063,17 +7182,16 @@ bool cuda_commit_master_tree_impl(const JointMatrixLayout& layout,
             check_cuda(cudaEventRecord(stage_h2d_done[0].get(), copy_stream.get()), "record commit stage_h2d0");
         }
 
-        uint64_t bytes_hashed = 0ULL;
-        for (size_t ci = 0; ci < chunks.size(); ++ci) {
+        for (size_t ci = chunk_begin; ci < chunk_end; ++ci) {
             const auto& ch = chunks[ci];
             const uint64_t cr = ch.chunk_rows;
             const uint64_t chunk_bytes =
-                (ch.is_first ? (layout.has_periodic_mask ? 88ULL : 64ULL) : 0ULL) + cr * sizeof(T);
+                (ch.is_first ? header_bytes : 0ULL) + cr * sizeof(T);
             if (!ch.is_last) {
                 ARCHZKP_CHECK(((bytes_hashed + chunk_bytes) % 64ULL) == 0ULL);
             }
             const uint64_t next_bytes = bytes_hashed + chunk_bytes;
-            const int cur_slot = (stage_slots == 2) ? static_cast<int>(ci & 1U) : 0;
+            const int cur_slot = (stage_slots == 2) ? static_cast<int>((ci - chunk_begin) & 1U) : 0;
             const int next_slot = (stage_slots == 2) ? (cur_slot ^ 1) : 0;
 
             // Allocate leaves destination once just in time for the final chunk of the first outer coset pass.
@@ -7088,13 +7206,18 @@ bool cuda_commit_master_tree_impl(const JointMatrixLayout& layout,
                     if (outer_c0 == 0U) {
                         d_leaf_slice = DeviceBuf<uint8_t>(static_cast<size_t>(leaves_stage_bytes),
                                                           "malloc commit d_leaf_slice");
-                        if (full_tree_bytes >= (16ULL << 20)) {
-                            result_out.host_tree_nodes_aligned =
-                                AlignedDigestBuffer(static_cast<size_t>(2ULL * n_code), false);
-                            host_leaves_base = result_out.host_tree_nodes_aligned.data() + static_cast<size_t>(n_code);
-                        } else {
-                            result_out.host_tree_nodes.resize(static_cast<size_t>(2ULL * n_code));
-                            host_leaves_base = result_out.host_tree_nodes.data() + static_cast<size_t>(n_code);
+                        if (!retain_leaf_slices) {
+                            if (compact_merkle) {
+                                result_out.host_merkle_tiles = allocate_host_merkle_tiles(n_code);
+                                host_leaves_base = result_out.host_merkle_tiles->leaves.data();
+                            } else if (full_tree_bytes >= (16ULL << 20)) {
+                                result_out.host_tree_nodes_aligned =
+                                    AlignedDigestBuffer(static_cast<size_t>(2ULL * n_code), false);
+                                host_leaves_base = result_out.host_tree_nodes_aligned.data() + n_code;
+                            } else {
+                                result_out.host_tree_nodes.resize(static_cast<size_t>(2ULL * n_code));
+                                host_leaves_base = result_out.host_tree_nodes.data() + n_code;
+                            }
                         }
                     }
                     d_leaves_dst = d_leaf_slice.get();
@@ -7168,7 +7291,7 @@ bool cuda_commit_master_tree_impl(const JointMatrixLayout& layout,
 
             // 4. Coset-batched fused in-VRAM RS encode + coalesced BLAKE3-256 leaf hashing on compute_stream!
             const bool touches_cv_stack =
-                (req_slots > 1U) && (ch.is_last || ((next_bytes >> 10U) > (bytes_hashed >> 10U)));
+                !prefix_sweep && (req_slots > 1U) && (ch.is_last || ((next_bytes >> 10U) > (bytes_hashed >> 10U)));
 
             for (uint32_t c0 = outer_c0; c0 < inner_c_end; c0 += coset_batch) {
                 const uint32_t gc_cnt = std::min<uint32_t>(coset_batch, inner_c_end - c0);
@@ -7203,7 +7326,20 @@ bool cuda_commit_master_tree_impl(const JointMatrixLayout& layout,
                     }
                 }
 
-                const uint32_t state_c_off = gpu_full_state ? c0 : (c0 - outer_c0);
+                uint32_t state_c_off = c0 - outer_c0;
+                uint32_t* d_batch_state = d_state_cv.get();
+                if (split_cv_prefix) {
+                    const uint32_t group = c0 / outer_coset_step;
+                    const uint32_t lane = (c0 % outer_coset_step) / coset_batch;
+                    const uint32_t planes_per_lane = chosen.outer_passes + 1U;
+                    // Each lane has [spare, prefix CV 0, prefix CV 1, ...].
+                    // The no-stack kernel stores a completed chunk in slot 0 at 1024 B.
+                    // During the suffix that same plane is slot 1 of the current pair.
+                    const uint64_t plane = static_cast<uint64_t>(lane) * planes_per_lane + group +
+                                           (prefix_sweep ? 1U : 0U);
+                    d_batch_state += plane * state_stride * 8ULL;
+                    state_c_off = 0U;
+                }
                 const uint32_t leaf_log_stride = sliced_host_leaves ? log2_exact_u64(gc_cnt) : log_rate_inv;
                 const uint32_t leaf_c_off = sliced_host_leaves ? 0U : c0;
                 const uint64_t total_cols = static_cast<uint64_t>(gc_cnt) * k_msg;
@@ -7218,7 +7354,7 @@ bool cuda_commit_master_tree_impl(const JointMatrixLayout& layout,
                                     log_rate_inv, n_code, c0, gc_cnt, (TP).log_tk2, (TP).log_tk1, (TP).log_tgc,           \
                                     state_stride, state_c_off, leaf_log_stride, leaf_c_off,                               \
                                     zk_mask, layout.has_periodic_mask, cr, ch.is_first,                                   \
-                                    ch.is_last, bytes_hashed, ks, d_coset_cw.get(), d_pm.get(), d_state_cv.get(),         \
+                                    ch.is_last, bytes_hashed, ks, d_coset_cw.get(), d_pm.get(), d_batch_state,            \
                                     d_leaves_dst);                                                                        \
                             check_cuda(cudaGetLastError(), "hash_master_cosets_chunk_fp_kernel");                         \
                         } else {                                                                                          \
@@ -7228,7 +7364,7 @@ bool cuda_commit_master_tree_impl(const JointMatrixLayout& layout,
                                     log_rate_inv, n_code, c0, gc_cnt, (TP).log_tk2, (TP).log_tk1, (TP).log_tgc,           \
                                     state_stride, state_c_off, leaf_log_stride, leaf_c_off,                               \
                                     zk_mask, layout.has_periodic_mask, cr, ch.is_first,                                   \
-                                    ch.is_last, bytes_hashed, ks, d_coset_cw.get(), d_pm.get(), d_state_cv.get(),         \
+                                    ch.is_last, bytes_hashed, ks, d_coset_cw.get(), d_pm.get(), d_batch_state,            \
                                     d_leaves_dst);                                                                        \
                             check_cuda(cudaGetLastError(), "hash_master_cosets_chunk_ext_kernel");                        \
                         }                                                                                                 \
@@ -7265,14 +7401,23 @@ bool cuda_commit_master_tree_impl(const JointMatrixLayout& layout,
                 #undef ARCHZKP_LAUNCH_MASTER_HASH
 
                 if (sliced_host_leaves && ch.is_last) {
-                    check_cuda(cudaStreamSynchronize(compute_stream.get()), "sync before D2H leaf slice");
-                    d2h_scatter_leaf_slice_fast(host_leaves_base, d_leaf_slice.get(),
-                                                k_msg, rate_inv, c0, gc_cnt, "D2H commit leaf slice");
+                    if (retain_leaf_slices) {
+                        // Only the next group's active/stack pair stays live. Preserve these
+                        // leaves in the plane just consumed by this batch on the same stream.
+                        check_cuda(cudaMemcpyAsync(d_batch_state, d_leaf_slice.get(),
+                                                   static_cast<size_t>(total_cols) * sizeof(Digest256),
+                                                   cudaMemcpyDeviceToDevice, compute_stream.get()),
+                                   "D2D commit leaf slice to retired CV plane");
+                    } else {
+                        check_cuda(cudaStreamSynchronize(compute_stream.get()), "sync before D2H leaf slice");
+                        d2h_scatter_leaf_slice_fast(host_leaves_base, d_leaf_slice.get(),
+                                                    k_msg, rate_inv, c0, gc_cnt, "D2H commit leaf slice");
+                    }
                 }
             }
 
             // Overlap next chunk's pinned H2D on copy_stream while GPU executes chunk ci on compute_stream!
-            if (ci + 1 < chunks.size()) {
+            if (ci + 1 < chunk_end) {
                 const auto& ch_next = chunks[ci + 1];
                 if (keep_gpu_data && outer_c0 == 0U) {
                     h2d_fast_stream(d_full_data.get() + static_cast<size_t>(ch_next.row_start * k_data),
@@ -7295,6 +7440,22 @@ bool cuda_commit_master_tree_impl(const JointMatrixLayout& layout,
 
             bytes_hashed = next_bytes;
         }
+    };
+
+    if (split_cv_prefix) {
+        commit_chunks(0U, rate_inv, 0, prefix_chunk_count, 0ULL, true);
+        if (stage_slots > suffix_stage_slots) {
+            check_cuda(cudaStreamSynchronize(compute_stream.get()), "sync commit prefix compute");
+            check_cuda(cudaStreamSynchronize(copy_stream.get()), "sync commit prefix copies");
+            for (int s = suffix_stage_slots; s < stage_slots; ++s) {
+                d_in_stage[s].reset();
+            }
+            stage_slots = suffix_stage_slots;
+        }
+    }
+    for (uint32_t outer_c0 = 0U; outer_c0 < rate_inv; outer_c0 += outer_coset_step) {
+        commit_chunks(outer_c0, outer_c0 + outer_coset_step, prefix_chunk_count, chunks.size(),
+                      split_cv_prefix ? kBlake3ChunkBytes : 0ULL, false);
     }
 
     // Free all chunk working buffers BEFORE building the Merkle tree!
@@ -7304,7 +7465,9 @@ bool cuda_commit_master_tree_impl(const JointMatrixLayout& layout,
     d_leaf_slice.reset();
     d_in_stage[0].reset();
     d_in_stage[1].reset();
-    d_state_cv.reset();
+    if (!retain_leaf_slices) {
+        d_state_cv.reset();
+    }
     d_coeffs.reset();
     d_coset_cw.reset();
     d_rs_scratch.reset();
@@ -7315,7 +7478,12 @@ bool cuda_commit_master_tree_impl(const JointMatrixLayout& layout,
     }
 
     if (sliced_host_leaves) {
-        if (full_tree_bytes >= (16ULL << 20)) {
+        if (retain_leaf_slices) {
+            build_host_merkle_tiles(result_out, n_code, reinterpret_cast<const uint8_t*>(d_state_cv.get()),
+                                    rate_inv, outer_coset_step, coset_batch);
+        } else if (compact_merkle) {
+            build_host_merkle_tiles(result_out, n_code);
+        } else if (full_tree_bytes >= (16ULL << 20)) {
             result_out.root = build_merkle_tiled_in_host_heap(result_out.host_tree_nodes_aligned.span(), n_code);
         } else {
             result_out.root = build_merkle_tiled_in_host_heap(result_out.host_tree_nodes, n_code);
@@ -7323,15 +7491,22 @@ bool cuda_commit_master_tree_impl(const JointMatrixLayout& layout,
         return true;
     }
 
-    // Now that chunk buffers & BLAKE3 state are freed, promote leaves-only into full in-VRAM Merkle heap if VRAM allows!
-    if (!gpu_full_tree && static_cast<uint64_t>(cuda_query_free_vram_bytes()) >= full_tree_bytes + (1ULL << 30)) {
-        d_tree_buf = DeviceBuf<uint8_t>(static_cast<size_t>(full_tree_bytes), "malloc commit promote d_tree");
-        check_cuda(cudaMemcpy(d_tree_buf.get() + static_cast<size_t>(n_code) * 32ULL,
-                              d_leaves_only.get(), static_cast<size_t>(leaves_only_bytes),
-                              cudaMemcpyDeviceToDevice),
-                   "D2D commit promote leaves");
-        d_leaves_only.reset();
-        gpu_full_tree = true;
+    // Promote leaves-only when the full heap fits, and for large trees only if
+    // it can stay resident after releasing the leaf plane.
+    const uint64_t tree_keep_floor = (full_tree_bytes >= (16ULL << 30)) ? (48ULL << 30) : (24ULL << 30);
+    if (!gpu_full_tree) {
+        const uint64_t free_after_chunks = cuda_query_free_vram_bytes();
+        const bool can_keep = allow_gpu_resident_tree &&
+                              free_after_chunks + leaves_only_bytes >= full_tree_bytes + tree_keep_floor;
+        if (free_after_chunks >= full_tree_bytes + (1ULL << 30) && (!compact_merkle || can_keep)) {
+            d_tree_buf = DeviceBuf<uint8_t>(static_cast<size_t>(full_tree_bytes), "malloc commit promote d_tree");
+            check_cuda(cudaMemcpy(d_tree_buf.get() + static_cast<size_t>(n_code) * 32ULL,
+                                  d_leaves_only.get(), static_cast<size_t>(leaves_only_bytes),
+                                  cudaMemcpyDeviceToDevice),
+                       "D2D commit promote leaves");
+            d_leaves_only.reset();
+            gpu_full_tree = true;
+        }
     }
 
     if (gpu_full_tree) {
@@ -7339,11 +7514,18 @@ bool cuda_commit_master_tree_impl(const JointMatrixLayout& layout,
         const uint64_t free_now = static_cast<uint64_t>(cuda_query_free_vram_bytes());
         // Never pin a >= 16 GiB Merkle heap unless >= 48 GiB free VRAM remains so downstream IOPs
         // and Step 2 b0_trees always have >= 50-60 GiB VRAM (eliminates VRAM pinning cliff & CPU b0 fallback!).
-        const uint64_t tree_keep_floor = (full_tree_bytes >= (16ULL << 30)) ? (48ULL << 30) : (24ULL << 30);
         const bool keep_gpu =
             allow_gpu_resident_tree && (n_code >= (1ULL << 20)) && (free_now >= tree_keep_floor);
         if (keep_gpu) {
             result_out.gpu_tree_nodes = make_gpu_buf_shared(d_tree_buf.release());
+        } else if (compact_merkle) {
+            auto tiles = allocate_host_merkle_tiles(n_code);
+            tiles->upper_nodes.resize(2 * n_code / HostMerkleTiles::kTileLeaves);
+            d2h_fast(tiles->upper_nodes.data() + 1, d_tree_buf.get() + sizeof(Digest256),
+                     (tiles->upper_nodes.size() - 1) * sizeof(Digest256), "D2H commit upper nodes");
+            d2h_fast(tiles->leaves.data(), d_tree_buf.get() + leaves_only_bytes,
+                     static_cast<size_t>(leaves_only_bytes), "D2H commit leaves");
+            result_out.host_merkle_tiles = std::move(tiles);
         } else if (full_tree_bytes >= (16ULL << 20)) {
             result_out.host_tree_nodes_aligned = AlignedDigestBuffer(static_cast<size_t>(2ULL * n_code), false);
             result_out.host_tree_nodes_aligned[0] = Digest256{};
@@ -7355,6 +7537,8 @@ bool cuda_commit_master_tree_impl(const JointMatrixLayout& layout,
             d2h_fast(result_out.host_tree_nodes.data() + 1, d_tree_buf.get() + 32ULL,
                      static_cast<size_t>(2ULL * n_code - 1ULL) * 32ULL, "D2H commit tree_nodes");
         }
+    } else if (compact_merkle) {
+        build_host_merkle_tiles(result_out, n_code, d_leaves_only.get());
     } else if (full_tree_bytes >= (16ULL << 20)) {
         result_out.host_tree_nodes_aligned = AlignedDigestBuffer(static_cast<size_t>(2ULL * n_code), false);
         d2h_fast(result_out.host_tree_nodes_aligned.data() + static_cast<size_t>(n_code), d_leaves_only.get(),
@@ -7739,6 +7923,7 @@ bool cuda_commit_master_tree_dual_fp(const JointMatrixLayout& layout0,
     auto finalize_one = [&](DeviceBuf<uint8_t>& d_lv, GpuCommitResult& res_out) {
         res_out.host_tree_nodes.clear();
         res_out.host_tree_nodes_aligned.reset();
+        res_out.host_merkle_tiles.reset();
         res_out.gpu_tree_nodes.reset();
         res_out.gpu_data = shared_gpu_data;
 
@@ -7935,6 +8120,7 @@ bool cuda_commit_aux_tree_ext(uint32_t tree_tag,
 
     result_out.host_tree_nodes.clear();
     result_out.host_tree_nodes_aligned.reset();
+    result_out.host_merkle_tiles.reset();
     result_out.gpu_tree_nodes.reset();
 
     bool aux_gpu_full_tree = gpu_full_tree;
@@ -8128,6 +8314,7 @@ bool cuda_commit_aux_b0_b1_ext_internal(uint32_t tree_tag,
 
     result_out.host_tree_nodes.clear();
     result_out.host_tree_nodes_aligned.reset();
+    result_out.host_merkle_tiles.reset();
     result_out.gpu_tree_nodes.reset();
 
     bool b0_gpu_full_tree = gpu_full_tree;
@@ -8671,7 +8858,6 @@ bool CudaCodeSwitchWorkspace::init_tree_b0_and_q(
     k_msg_ = k_msg;
     k_data_ = layout.k_data;
     check_cuda(cudaMalloc(&d_b0_, static_cast<size_t>(vec_bytes)), "malloc cs d_b0");
-    check_cuda(cudaMalloc(&d_q_cur_, static_cast<size_t>(vec_bytes)), "malloc cs d_q_cur");
 
     // 1. Generate B_0 directly on GPU via keyed BLAKE3 (0 H2D!)
     const KeyedBlake3Init ks = make_keyed_blake3_init(hedged_session_seed);
@@ -8680,15 +8866,18 @@ bool CudaCodeSwitchWorkspace::init_tree_b0_and_q(
     check_cuda(cudaGetLastError(), "fill_ext_stream_blinders_kernel cs b0");
 
     // 2. Commit B_0 (+ optional B_1) tree directly from d_b0_ in-VRAM!
+    // Count the deferred q buffer when deciding whether the heap can remain resident.
+    const uint64_t keep_floor = std::min(min_free_after_keep_gpu, free_vram) + vec_bytes;
     if (!cuda_commit_aux_b0_b1_ext(b0_tree_tag, k_msg, layout.k_zk, layout.rate_inv,
                                    hedged_session_seed, {}, d_b0_, b1_cw, {},
                                    allow_gpu_resident_tree, b0_commit_out,
-                                   min_free_after_keep_gpu, /*allow_drop_tree_nodes=*/true)) {
+                                   keep_floor, /*allow_drop_tree_nodes=*/true)) {
         release_all();
         return false;
     }
 
     // 3. Materialize folded q_col directly into d_q_cur_ on GPU!
+    check_cuda(cudaMalloc(&d_q_cur_, static_cast<size_t>(vec_bytes)), "malloc cs d_q_cur");
     materialize_folded_q_col_to_device(
         static_cast<size_t>(k_msg), static_cast<size_t>(k_data_), tensor_terms, dense_terms, d_q_cur_);
 

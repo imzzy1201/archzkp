@@ -105,27 +105,79 @@ __device__ __forceinline__ Fp dev_mul_w8_3(Fp x) {
     }
 }
 
+struct FpCosetNttInput {
+    const Fp* transposed;
+    const Fp* tw_lo;
+    const Fp* tw_hi;
+    uint32_t active_len;
+    uint32_t active_rows;
+    uint32_t log_n2;
+    uint32_t tw_lo_bits;
+    uint32_t coset_start;
+    uint32_t coset_count;
+};
+
+__device__ __forceinline__ Fp& dev_ext_limb(ExtField& x, uint32_t limb) {
+    return limb == 0U ? x.c0 : (limb == 1U ? x.c1 : x.c2);
+}
+
 // Single-block shared-memory XOR-swizzled Radix-8 (Fp) / Radix-4 (ExtField) DIF NTT.
 // Zero bank conflicts, zero dynamic % 192 shifts, 3x fewer __syncthreads() & SMEM passes for Fp (2x for ExtField).
 // Dynamic shared memory size must be N * sizeof(T).
-template <typename T, bool Inverse>
-__global__ void smem_ntt_batch_kernel(T* __restrict__ data,
+template <typename T, bool Inverse, typename Input>
+__global__ __launch_bounds__(512)
+void smem_ntt_batch_kernel(T* __restrict__ data,
                                       const Fp* __restrict__ stage_twiddles,
                                       const Fp* __restrict__ rad8_twiddles,
                                       size_t batch,
                                       uint32_t n,
                                       uint32_t log_n,
                                       bool apply_scale,
-                                      Fp inv_n) {
+                                      Fp inv_n,
+                                      Input input) {
     extern __shared__ __align__(16) uint8_t smem_raw[];
     T* smem = reinterpret_cast<T*>(smem_raw);
+    constexpr bool kExtLimbs = std::is_same_v<Input, ExtField*>;
 
     for (size_t b = blockIdx.x; b < batch; b += gridDim.x) {
-        T* row = data + b * static_cast<size_t>(n);
+        T* row = nullptr;
+        ExtField* ext_row = nullptr;
+        uint32_t limb = 0;
+        if constexpr (kExtLimbs) {
+            ext_row = input + (b / 3) * n;
+            limb = static_cast<uint32_t>(b % 3);
+        } else {
+            row = data + b * static_cast<size_t>(n);
+        }
 
-        // Coalesced global load into bank-conflict-free XOR-swizzled SMEM
-        for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
-            smem[dev_swiz16(i)] = row[i];
+        if constexpr (std::is_same_v<Input, FpCosetNttInput>) {
+            const size_t job = b >> input.log_n2;
+            const size_t message = job / input.coset_count;
+            const uint32_t c = input.coset_start + static_cast<uint32_t>(job - message * input.coset_count);
+            const uint32_t n2_mask = (1U << input.log_n2) - 1U;
+            const uint32_t j = static_cast<uint32_t>(b) & n2_mask;
+            const uint32_t active = (input.active_len >> input.log_n2) + (j < (input.active_len & n2_mask));
+            const Fp* src = input.transposed + (((message << input.log_n2) + j) * input.active_rows);
+            const uint32_t lo_mask = (1U << input.tw_lo_bits) - 1U;
+            for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
+                Fp val = Fp::zero();
+                if (i < active) {
+                    val = src[i];
+                    const uint32_t e = c * ((i << input.log_n2) + j);
+                    if (e != 0U) {
+                        val *= input.tw_lo[e & lo_mask] * input.tw_hi[e >> input.tw_lo_bits];
+                    }
+                }
+                smem[dev_swiz16(i)] = val;
+            }
+        } else if constexpr (kExtLimbs) {
+            for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
+                smem[dev_swiz16(i)] = dev_ext_limb(ext_row[i], limb);
+            }
+        } else {
+            for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
+                smem[dev_swiz16(i)] = row[i];
+            }
         }
         __syncthreads();
 
@@ -259,7 +311,11 @@ __global__ void smem_ntt_batch_kernel(T* __restrict__ data,
         }
 
         // Coalesced global write back reading bank-conflict-free bit-reversed XOR-swizzled SMEM
-        if (apply_scale) {
+        if constexpr (kExtLimbs) {
+            for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
+                dev_ext_limb(ext_row[i], limb) = smem[dev_swiz16(dev_bitrev(i, log_n))];
+            }
+        } else if (apply_scale) {
             for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
                 row[i] = dev_mul_fp(smem[dev_swiz16(dev_bitrev(i, log_n))], inv_n);
             }
@@ -442,16 +498,15 @@ __global__ void coset_scale_slice_kernel(const T* __restrict__ coeffs,
     }
 }
 
-// Fused coset-scaling + Step 1 transpose [num_rows, coset_count, N1, N2] -> [num_rows, coset_count, N2, N1]
-// while skipping reads/multiplies for zero-padded tail [active_len .. k_msg)!
-// Eliminates 2 full codeword HBM3 passes (~450 GiB on 1B Tree 1!).
-template <typename T>
-__global__ void coset_scale_transpose_kernel(const T* __restrict__ coeffs,
+// Transpose the scaled coset inputs, or pack just the active coefficient rows
+// once when the first shared-memory NTT applies scaling during its load.
+template <typename T, bool TransposeOnly = false>
+__global__ __launch_bounds__(kTileDim * kBlockRows)
+void coset_scale_transpose_kernel(const T* __restrict__ coeffs,
                                              T* __restrict__ out,
                                              const Fp* __restrict__ tw_lo,
                                              const Fp* __restrict__ tw_hi,
                                              uint32_t tw_lo_bits,
-                                             Fp omega_n,
                                              size_t num_rows,
                                              size_t active_len,
                                              size_t n1,
@@ -464,11 +519,10 @@ __global__ void coset_scale_transpose_kernel(const T* __restrict__ coeffs,
     const size_t tiles_x = (n2 + kTileDim - 1) / kTileDim;
     const size_t tiles_y = (n1 + kTileDim - 1) / kTileDim;
     const size_t tiles_per_mat = tiles_x * tiles_y;
-    const size_t batch = num_rows * static_cast<size_t>(coset_count);
+    const size_t batch = TransposeOnly ? num_rows : num_rows * static_cast<size_t>(coset_count);
     const size_t total_tiles = batch * tiles_per_mat;
-    const size_t mat_elems = size_t(1) << log_k_msg;
-    const uint64_t lo_mask = (1ULL << tw_lo_bits) - 1ULL;
-    const uint64_t max_table_exp = 1ULL << (2U * tw_lo_bits);
+    const size_t mat_elems = n1 * n2;
+    const uint32_t lo_mask = (1U << tw_lo_bits) - 1U;
 
     for (size_t blk = blockIdx.x; blk < total_tiles; blk += gridDim.x) {
         const size_t b = blk / tiles_per_mat;
@@ -476,7 +530,7 @@ __global__ void coset_scale_transpose_kernel(const T* __restrict__ coeffs,
         const size_t ty = rem / tiles_x;
         const size_t tx = rem - ty * tiles_x;
 
-        const size_t row = b / static_cast<size_t>(coset_count);
+        const size_t row = TransposeOnly ? b : b / static_cast<size_t>(coset_count);
         const uint32_t gc = static_cast<uint32_t>(b - row * static_cast<size_t>(coset_count));
         const uint32_t c = coset_start + gc;
 
@@ -508,12 +562,11 @@ __global__ void coset_scale_transpose_kernel(const T* __restrict__ coeffs,
                 T val = T::zero();
                 if (i < active_len) {
                     val = src_row[i];
-                    if (c != 0U && i != 0U) {
-                        const uint64_t e = static_cast<uint64_t>(c) * static_cast<uint64_t>(i);
-                        const Fp w = (e < max_table_exp)
-                                         ? (tw_lo[e & lo_mask] * tw_hi[e >> tw_lo_bits])
-                                         : omega_n.pow(e);
-                        val = dev_mul_fp(val, w);
+                    if constexpr (!TransposeOnly) {
+                        if (c != 0U && i != 0U) {
+                            const uint32_t e = c * static_cast<uint32_t>(i);
+                            val = dev_mul_fp(val, tw_lo[e & lo_mask] * tw_hi[e >> tw_lo_bits]);
+                        }
                     }
                 }
                 tile.store(threadIdx.y + off, threadIdx.x, val);
@@ -598,7 +651,7 @@ size_t get_max_optin_smem_bytes() {
 template <typename T>
 size_t smem_ntt_budget_for_max_smem(size_t max_smem) noexcept {
     // On Hopper (sm_90a, max_smem >= 200 KiB), unlock 192 KiB (196,608 B) SMEM for ExtField
-    // -> smem_log = 13 (N = 8192), unlocking 2-level fused NTT up to k_msg = 2^26!
+    // -> smem_log = 13 (N = 8192). A limb-wise second stage can use the Fp limit.
     // Fp keeps 128 KiB -> smem_log = 14 (N = 16384), 2-level fused NTT up to k_msg = 2^28.
     size_t budget = 49152;
     if constexpr (std::is_same_v<T, ExtField>) {
@@ -819,13 +872,15 @@ TwoTableDeviceEntry get_cached_two_table_pows_device(uint32_t log_n, bool invers
     return it->second;
 }
 
-template <typename T, bool Inverse>
+template <typename T, bool Inverse, typename Input>
 void ensure_smem_ntt_attr_configured(size_t smem_bytes) {
     if (smem_bytes <= 49152) {
         return;
     }
     const int dev = current_cuda_device_id();
-    const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(dev)) << 2) |
+    constexpr uint64_t input_kind = std::is_same_v<Input, std::nullptr_t> ? 0ULL :
+                                    (std::is_same_v<Input, FpCosetNttInput> ? 1ULL : 2ULL);
+    const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(dev)) << 4) | (input_kind << 2) |
                          (std::is_same_v<T, ExtField> ? 2ULL : 0ULL) |
                          (Inverse ? 1ULL : 0ULL);
     auto& cache = ntt_twiddle_cache();
@@ -836,7 +891,7 @@ void ensure_smem_ntt_attr_configured(size_t smem_bytes) {
     }
     const size_t budget = smem_ntt_budget_for_max_smem<T>(get_max_optin_smem_bytes_for_device(dev));
     const size_t target = std::max(smem_bytes, budget);
-    check_cuda(cudaFuncSetAttribute(smem_ntt_batch_kernel<T, Inverse>,
+    check_cuda(cudaFuncSetAttribute(smem_ntt_batch_kernel<T, Inverse, Input>,
                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
                                     static_cast<int>(target)),
                Inverse ? "cudaFuncSetAttribute smem_ntt_batch_kernel<true>"
@@ -844,9 +899,9 @@ void ensure_smem_ntt_attr_configured(size_t smem_bytes) {
     configured = target;
 }
 
-template <typename T>
+template <typename T, typename Input = std::nullptr_t>
 void launch_smem_ntt_batch(T* d_data, size_t batch, uint32_t n, bool inverse,
-                           bool apply_scale, Fp inv_n, cudaStream_t stream) {
+                           bool apply_scale, Fp inv_n, cudaStream_t stream, Input input = nullptr) {
     if (n <= 1U || batch == 0) {
         return;
     }
@@ -864,15 +919,18 @@ void launch_smem_ntt_batch(T* d_data, size_t batch, uint32_t n, bool inverse,
     const uint32_t threads = std::min(target_threads, 512U);
     const uint32_t grid = static_cast<uint32_t>(std::min<size_t>(batch, 1ULL << 20));
 
-    if (inverse) {
-        ensure_smem_ntt_attr_configured<T, true>(smem_bytes);
-        smem_ntt_batch_kernel<T, true><<<grid, threads, smem_bytes, stream>>>(
-            d_data, d_tw, d_rad8_tw, batch, n, log_n, apply_scale, inv_n);
-    } else {
-        ensure_smem_ntt_attr_configured<T, false>(smem_bytes);
-        smem_ntt_batch_kernel<T, false><<<grid, threads, smem_bytes, stream>>>(
-            d_data, d_tw, d_rad8_tw, batch, n, log_n, apply_scale, inv_n);
+    if constexpr (std::is_same_v<Input, std::nullptr_t>) {
+        if (inverse) {
+            ensure_smem_ntt_attr_configured<T, true, Input>(smem_bytes);
+            smem_ntt_batch_kernel<T, true, Input><<<grid, threads, smem_bytes, stream>>>(
+                d_data, d_tw, d_rad8_tw, batch, n, log_n, apply_scale, inv_n, input);
+            check_cuda(cudaGetLastError(), "smem_ntt_batch_kernel inverse launch");
+            return;
+        }
     }
+    ensure_smem_ntt_attr_configured<T, false, Input>(smem_bytes);
+    smem_ntt_batch_kernel<T, false, Input><<<grid, threads, smem_bytes, stream>>>(
+        d_data, d_tw, d_rad8_tw, batch, n, log_n, apply_scale, inv_n, input);
     check_cuda(cudaGetLastError(), "smem_ntt_batch_kernel launch");
 }
 
@@ -1110,68 +1168,91 @@ void cuda_rs_encode_cosets_device_fused_impl(const T* d_coeffs,
     if (num_rows == 0) {
         return;
     }
+    // Coset exponents are below the domain size, which the two tables cover.
+    constexpr uint64_t kMaxDomain = 1ULL << GOLDILOCKS_TWO_ADICITY;
+    if (k_msg > kMaxDomain / rate_inv) {
+        throw std::invalid_argument("cuda_rs_encode_cosets_device_fused: k_msg * rate_inv exceeds 2^32");
+    }
 
     const uint32_t smem_log = max_smem_log_n<T>();
-    // Fast fused 2-level Four-Step path when log_k fits in exactly one split (N1 <= 2^smem_log && N2 <= 2^smem_log)
-    // and caller supplied d_scratch (covers 100% of 1B & 8B Master/B0/Fold trees!).
-    if (d_scratch != nullptr && log_k > smem_log && log_k <= 2U * smem_log) {
+    const uint32_t second_smem_log = std::is_same_v<T, ExtField> ? max_smem_log_n<Fp>() : smem_log;
+    // The long second stage of ExtField transforms can use one Fp NTT per limb.
+    if (d_scratch != nullptr && log_k > smem_log && log_k <= smem_log + second_smem_log) {
         const uint32_t log_n1 = std::min(smem_log, log_k / 2U);
         const uint32_t log_n2 = log_k - log_n1;
-        if (log_n2 <= smem_log) {
-            const size_t n1 = size_t(1) << log_n1;
-            const size_t n2 = size_t(1) << log_n2;
-            const size_t batch = num_rows * static_cast<size_t>(coset_count);
-            const size_t eff_active = std::min(active_len, k_msg);
+        const size_t n1 = size_t(1) << log_n1;
+        const size_t n2 = size_t(1) << log_n2;
+        const size_t batch = num_rows * static_cast<size_t>(coset_count);
+        const size_t eff_active = std::min(active_len, k_msg);
 
-            const uint32_t log_n_code = log2_exact_u64(static_cast<uint64_t>(k_msg) * static_cast<uint64_t>(rate_inv));
-            const Fp omega_n = primitive_root_of_unity(log_n_code);
-            const TwoTableDeviceEntry tw_n = get_cached_two_table_pows_device(log_n_code, /*inverse=*/false, stream);
+        const uint32_t log_n_code = log_k + log2_exact_u64(rate_inv);
+        const TwoTableDeviceEntry tw_n = get_cached_two_table_pows_device(log_n_code, /*inverse=*/false, stream);
 
-            // Arrange buffers so result lands DIRECTLY in d_coset_cw with zero D2D copy!
-            T* d_step1_out = skip_final_transpose ? d_scratch : d_coset_cw;
-            T* d_step3_out = skip_final_transpose ? d_coset_cw : d_scratch;
+        T* d_step1_out = skip_final_transpose ? d_scratch : d_coset_cw;
+        T* d_step3_out = skip_final_transpose ? d_coset_cw : d_scratch;
 
-            // Fused Step 0+1: coset-scale + zero-tail skip + transpose [N1, N2] -> [N2, N1]
-            {
-                const size_t tiles_x = (n2 + kTileDim - 1) / kTileDim;
-                const size_t tiles_y = (n1 + kTileDim - 1) / kTileDim;
-                const size_t total_tiles = batch * tiles_x * tiles_y;
-                const uint32_t grid = static_cast<uint32_t>(std::min<size_t>(total_tiles, 1ULL << 20));
-                const dim3 block(kTileDim, kBlockRows);
-                coset_scale_transpose_kernel<T><<<grid, block, 0, stream>>>(
-                    d_coeffs, d_step1_out, tw_n.d_lo, tw_n.d_hi, tw_n.lo_bits, omega_n,
-                    num_rows, eff_active, n1, n2, log_k, coset_start, coset_count);
-                check_cuda(cudaGetLastError(), "coset_scale_transpose_kernel launch");
+        // For multiple cosets or a substantial zero tail, transpose active Fp
+        // coefficients once into the otherwise idle second-stage buffer.
+        const bool pack_active = std::is_same_v<T, Fp> &&
+                                 (coset_count > 1U || eff_active <= 3 * k_msg / 4);
+        const size_t transpose_rows = pack_active ? (eff_active + n2 - 1) / n2 : n1;
+        const size_t tiles_x = (n2 + kTileDim - 1) / kTileDim;
+        const size_t tiles_y = (transpose_rows + kTileDim - 1) / kTileDim;
+        const size_t total_tiles = (pack_active ? num_rows : batch) * tiles_x * tiles_y;
+        const uint32_t grid = static_cast<uint32_t>(std::min<size_t>(total_tiles, 1ULL << 20));
+        const dim3 block(kTileDim, kBlockRows);
+
+        if constexpr (std::is_same_v<T, Fp>) {
+            if (pack_active) {
+                if (grid != 0U) {
+                    coset_scale_transpose_kernel<Fp, true><<<grid, block, 0, stream>>>(
+                        d_coeffs, d_step3_out, nullptr, nullptr, 0U,
+                        num_rows, eff_active, transpose_rows, n2, log_k, 0U, 1U);
+                    check_cuda(cudaGetLastError(), "active coefficient transpose launch");
+                }
+                const FpCosetNttInput input{d_step3_out, tw_n.d_lo, tw_n.d_hi, static_cast<uint32_t>(eff_active),
+                                            static_cast<uint32_t>(transpose_rows), log_n2, tw_n.lo_bits,
+                                            coset_start, coset_count};
+                launch_smem_ntt_batch<Fp>(d_step1_out, batch * n2, static_cast<uint32_t>(n1),
+                                           false, false, Fp::one(), stream, input);
             }
-
-            // Step 2: Length-N1 SMEM NTTs in-place on d_step1_out
+        }
+        if (!pack_active) {
+            coset_scale_transpose_kernel<T><<<grid, block, 0, stream>>>(
+                d_coeffs, d_step1_out, tw_n.d_lo, tw_n.d_hi, tw_n.lo_bits,
+                num_rows, eff_active, n1, n2, log_k, coset_start, coset_count);
+            check_cuda(cudaGetLastError(), "coset_scale_transpose_kernel launch");
             launch_smem_ntt_batch<T>(d_step1_out, batch * n2, static_cast<uint32_t>(n1),
-                                     /*inverse=*/false, /*apply_scale=*/false, Fp::one(), stream);
+                                      false, false, Fp::one(), stream);
+        }
 
-            // Step 3: Twiddle multiply + transpose [N2, N1] -> [N1, N2] (d_step1_out -> d_step3_out)
-            const Fp omega_k = primitive_root_of_unity(log_k);
-            const TwoTableDeviceEntry tw_k = get_cached_two_table_pows_device(log_k, /*inverse=*/false, stream);
-            launch_transpose<T>(d_step1_out, d_step3_out, batch, n2, n1,
-                                true, tw_k.d_lo, tw_k.d_hi, tw_k.lo_bits, omega_k,
-                                false, Fp::one(), stream);
+        // Twiddle multiply + transpose [N2, N1] -> [N1, N2].
+        const Fp omega_k = primitive_root_of_unity(log_k);
+        const TwoTableDeviceEntry tw_k = get_cached_two_table_pows_device(log_k, /*inverse=*/false, stream);
+        launch_transpose<T>(d_step1_out, d_step3_out, batch, n2, n1,
+                            true, tw_k.d_lo, tw_k.d_hi, tw_k.lo_bits, omega_k,
+                            false, Fp::one(), stream);
 
-            // Step 4: Length-N2 SMEM NTTs in-place on d_step3_out
+        if (log_n2 <= smem_log) {
             launch_smem_ntt_batch<T>(d_step3_out, batch * n1, static_cast<uint32_t>(n2),
-                                     /*inverse=*/false, /*apply_scale=*/false, Fp::one(), stream);
+                                      false, false, Fp::one(), stream);
+        } else if constexpr (std::is_same_v<T, ExtField>) {
+            // Each CTA reads and writes only its own limb of a length-N2 row.
+            launch_smem_ntt_batch<Fp>(nullptr, batch * n1 * 3, static_cast<uint32_t>(n2),
+                                       false, false, Fp::one(), stream, d_step3_out);
+        }
 
-            if (skip_final_transpose) {
-                // Result is directly in d_coset_cw at transposed layout [k1, k2] -> q = (k2 << log_n1) | k1!
-                out_log_n1 = log_n1;
-                out_log_n2 = log_n2;
-                return;
-            }
-
-            // Step 5: Final transpose [N1, N2] -> [N2, N1] into d_coset_cw
-            launch_transpose<T>(d_step3_out, d_coset_cw, batch, n1, n2,
-                                false, nullptr, nullptr, 0U, Fp::one(),
-                                false, Fp::one(), stream);
+        if (skip_final_transpose) {
+            // The leaf hasher maps [k1, k2] to q = (k2 << log_n1) | k1.
+            out_log_n1 = log_n1;
+            out_log_n2 = log_n2;
             return;
         }
+
+        launch_transpose<T>(d_step3_out, d_coset_cw, batch, n1, n2,
+                            false, nullptr, nullptr, 0U, Fp::one(),
+                            false, Fp::one(), stream);
+        return;
     }
 
     cuda_rs_encode_cosets_device_impl<T>(

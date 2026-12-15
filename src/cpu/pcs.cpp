@@ -4162,6 +4162,7 @@ void JointMasterTree::finish_commit_fp() {
                 tree_nodes_aligned_ = std::make_shared<AlignedDigestBuffer>(std::move(gpu_res.host_tree_nodes_aligned));
             }
             gpu_tree_nodes_ = std::move(gpu_res.gpu_tree_nodes);
+            host_merkle_tiles_ = std::move(gpu_res.host_merkle_tiles);
             if (existing_d_data == nullptr) {
                 gpu_data_ = std::move(gpu_res.gpu_data);
             }
@@ -4592,6 +4593,7 @@ void JointMasterTree::finish_commit_ext() {
                 tree_nodes_aligned_ = std::make_shared<AlignedDigestBuffer>(std::move(gpu_res.host_tree_nodes_aligned));
             }
             gpu_tree_nodes_ = std::move(gpu_res.gpu_tree_nodes);
+            host_merkle_tiles_ = std::move(gpu_res.host_merkle_tiles);
             gpu_data_ = std::move(gpu_res.gpu_data);
             if (layout.has_static_ood_anchor) {
                 compute_static_ood_anchor();
@@ -4842,18 +4844,166 @@ JointMasterTree JointMasterTree::commit_ext(const JointMatrixLayout& layout,
     return commit_ext_owned(layout, prf_seed, std::move(vec), prefer_cuda);
 }
 
+#if defined(ARCHZKP_CUDA_ENABLED)
+namespace {
+
+using detail::HostMerkleTiles;
+
+// Hash one tile with the same parent function as the full heap. Small SIMD batches
+// let the caller parallelize over tiles without spawning teams for each level.
+void build_merkle_tile(std::span<const Digest256> leaves, size_t stop_level,
+                       std::vector<Digest256>& nodes) {
+    constexpr size_t kBatch = 256;
+    std::array<Digest256, kBatch> left, right;
+    const size_t bottom = leaves.size() / 2;
+    for (size_t level = bottom; level >= stop_level; level >>= 1U) {
+        const Digest256* children = level == bottom ? leaves.data() : nodes.data() + 2 * level;
+        for (size_t i = 0; i < level; i += kBatch) {
+            const size_t count = std::min(kBatch, level - i);
+            for (size_t j = 0; j < count; ++j) {
+                left[j] = children[2 * (i + j)];
+                right[j] = children[2 * (i + j) + 1];
+            }
+            blake3_merkle_nodes_batch(left.data(), right.data(), nodes.data() + level + i, count);
+        }
+    }
+}
+
+std::vector<Digest256> tiled_merkle_cap(const HostMerkleTiles& tree, uint32_t cap_depth) {
+    constexpr size_t kTileLeaves = HostMerkleTiles::kTileLeaves;
+    const size_t cap_size = size_t(1) << cap_depth;
+    const auto leaves = tree.leaves.span();
+    const size_t tile_count = leaves.size() / kTileLeaves;
+    if (cap_size <= tile_count) {
+        const auto* cap = tree.upper_nodes.data() + cap_size;
+        return std::vector<Digest256>(cap, cap + cap_size);
+    }
+    if (cap_size == leaves.size()) {
+        return std::vector<Digest256>(leaves.begin(), leaves.end());
+    }
+
+    const size_t cap_per_tile = cap_size / tile_count;
+    std::vector<Digest256> cap(cap_size);
+#if defined(_OPENMP)
+#pragma omp parallel
+#endif
+    {
+        std::vector<Digest256> nodes(kTileLeaves);
+#if defined(_OPENMP)
+#pragma omp for schedule(static)
+#endif
+        for (int64_t t = 0; t < static_cast<int64_t>(tile_count); ++t) {
+            const size_t tile = static_cast<size_t>(t);
+            build_merkle_tile(leaves.subspan(tile * kTileLeaves, kTileLeaves), cap_per_tile, nodes);
+            std::copy_n(nodes.data() + cap_per_tile, cap_per_tile, cap.data() + tile * cap_per_tile);
+        }
+    }
+    return cap;
+}
+
+CapMerkleOpening extract_tiled_merkle_opening(const HostMerkleTiles& tree,
+                                             uint32_t requested_cap_depth,
+                                             std::span<const uint64_t> col_indices,
+                                             std::span<const Salt128> salts) {
+    using Tiles = HostMerkleTiles;
+    const auto leaves = tree.leaves.span();
+    CapMerkleOpening op;
+    op.tree_depth = log2_exact_u64(leaves.size());
+    op.cap_depth = CapMerkleOpening::effective_cap_depth(op.tree_depth, requested_cap_depth);
+    op.cap_nodes = tiled_merkle_cap(tree, op.cap_depth);
+    op.col_salts.assign(salts.begin(), salts.end());
+    const size_t steps = op.tree_depth - op.cap_depth;
+    const size_t lower_steps = std::min<size_t>(steps, Tiles::kTileHeight);
+    op.sibling_hashes.resize(col_indices.size() * steps);
+    if (steps == 0 || col_indices.empty()) {
+        return op;
+    }
+
+    // Group queries by tile without changing caller order in the serialized paths.
+    std::vector<std::pair<size_t, size_t>> queries;
+    queries.reserve(col_indices.size());
+    for (size_t i = 0; i < col_indices.size(); ++i) {
+        const size_t pos = static_cast<size_t>(col_indices[i]);
+        queries.emplace_back(pos / Tiles::kTileLeaves, i);
+        size_t idx = (leaves.size() + pos) >> lower_steps;
+        for (size_t s = lower_steps; s < steps; ++s) {
+            op.sibling_hashes[i * steps + s] = tree.upper_nodes[idx ^ 1U];
+            idx >>= 1U;
+        }
+    }
+    std::sort(queries.begin(), queries.end());
+    std::vector<size_t> tile_starts{0};
+    for (size_t i = 1; i < queries.size(); ++i) {
+        if (queries[i].first != queries[i - 1].first) {
+            tile_starts.push_back(i);
+        }
+    }
+    tile_starts.push_back(queries.size());
+
+    const int64_t sampled_tiles = static_cast<int64_t>(tile_starts.size() - 1);
+    const size_t stop_level = Tiles::kTileLeaves >> (lower_steps - 1);
+#if defined(_OPENMP)
+    const int workers = static_cast<int>(std::min<int64_t>(sampled_tiles, omp_get_max_threads()));
+#pragma omp parallel num_threads(workers)
+#endif
+    {
+        std::vector<Digest256> nodes(Tiles::kTileLeaves);
+#if defined(_OPENMP)
+#pragma omp for schedule(static)
+#endif
+        for (int64_t t = 0; t < sampled_tiles; ++t) {
+            const size_t first = tile_starts[static_cast<size_t>(t)];
+            const size_t end = tile_starts[static_cast<size_t>(t) + 1];
+            const auto tile = leaves.subspan(queries[first].first * Tiles::kTileLeaves, Tiles::kTileLeaves);
+            build_merkle_tile(tile, stop_level, nodes);
+            for (size_t j = first; j < end; ++j) {
+                const size_t i = queries[j].second;
+                const size_t pos = static_cast<size_t>(col_indices[i]) % Tiles::kTileLeaves;
+                op.sibling_hashes[i * steps] = tile[pos ^ 1U];
+                size_t idx = (Tiles::kTileLeaves + pos) >> 1U;
+                for (size_t s = 1; s < lower_steps; ++s) {
+                    op.sibling_hashes[i * steps + s] = nodes[idx ^ 1U];
+                    idx >>= 1U;
+                }
+            }
+        }
+    }
+    return op;
+}
+
+}  // namespace
+#endif
+
 std::vector<Digest256> JointMasterTree::cap_layer(uint32_t requested_cap_depth) const {
+    const uint32_t h = CapMerkleOpening::effective_cap_depth(layout_.tree_depth, requested_cap_depth);
 #if defined(ARCHZKP_CUDA_ENABLED)
     if (gpu_tree_nodes_ != nullptr) {
         return cuda::cuda_extract_cap_layer_from_gpu_tree(
             gpu_tree_nodes_.get(), layout_.n_code, requested_cap_depth);
     }
+    if (host_merkle_tiles_) {
+        return tiled_merkle_cap(*host_merkle_tiles_, h);
+    }
 #endif
-    const uint32_t h = CapMerkleOpening::effective_cap_depth(layout_.tree_depth, requested_cap_depth);
     const size_t cap_start = size_t(1) << h;
     const auto tn = tree_nodes();
     return std::vector<Digest256>(tn.begin() + static_cast<ptrdiff_t>(cap_start),
                                   tn.begin() + static_cast<ptrdiff_t>(2 * cap_start));
+}
+
+CapMerkleOpening JointMasterTree::extract_merkle_opening(std::span<const uint64_t> col_indices,
+                                                        std::span<const Salt128> salts,
+                                                        uint32_t requested_cap_depth) const {
+#if defined(ARCHZKP_CUDA_ENABLED)
+    if (gpu_tree_nodes_ != nullptr) {
+        return cuda::cuda_extract_cap_merkle_opening_from_gpu_tree(
+            gpu_tree_nodes_.get(), layout_.n_code, requested_cap_depth, col_indices, salts);
+    }
+    if (host_merkle_tiles_) {
+        return extract_tiled_merkle_opening(*host_merkle_tiles_, requested_cap_depth, col_indices, salts);
+    }
+#endif
+    return extract_cap_merkle_opening(tree_nodes(), layout_.n_code, requested_cap_depth, col_indices, salts);
 }
 
 std::vector<Fp> JointMasterTree::extract_table_fp(uint32_t table_id) const {
@@ -4928,15 +5078,7 @@ void JointMasterTree::open_columns(std::span<const uint64_t> col_indices,
         ARCHZKP_CHECK(col_indices[k] < layout_.n_code);
         salts[k] = prf.derive_column_salt(layout_.tree_id, col_indices[k]);
     }
-#if defined(ARCHZKP_CUDA_ENABLED)
-    if (gpu_tree_nodes_ != nullptr) {
-        merkle_out = cuda::cuda_extract_cap_merkle_opening_from_gpu_tree(
-            gpu_tree_nodes_.get(), layout_.n_code, requested_cap_depth, col_indices, salts);
-    } else
-#endif
-    {
-        merkle_out = extract_cap_merkle_opening(tree_nodes(), layout_.n_code, requested_cap_depth, col_indices, salts);
-    }
+    merkle_out = extract_merkle_opening(col_indices, salts, requested_cap_depth);
 
     fp_cols_out.clear();
     ext_cols_out.clear();
@@ -5099,15 +5241,7 @@ void JointMasterTree::open_merkle_and_periodic_only(std::span<const uint64_t> co
         ARCHZKP_CHECK(col_indices[k] < layout_.n_code);
         salts[k] = prf.derive_column_salt(layout_.tree_id, col_indices[k]);
     }
-#if defined(ARCHZKP_CUDA_ENABLED)
-    if (gpu_tree_nodes_ != nullptr) {
-        merkle_out = cuda::cuda_extract_cap_merkle_opening_from_gpu_tree(
-            gpu_tree_nodes_.get(), layout_.n_code, requested_cap_depth, col_indices, salts);
-    } else
-#endif
-    {
-        merkle_out = extract_cap_merkle_opening(tree_nodes(), layout_.n_code, requested_cap_depth, col_indices, salts);
-    }
+    merkle_out = extract_merkle_opening(col_indices, salts, requested_cap_depth);
     periodic_mask_out.clear();
     if (layout_.has_periodic_mask) {
         periodic_mask_out.resize(q);

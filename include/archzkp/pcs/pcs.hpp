@@ -296,6 +296,18 @@ struct MasterTreeCommitment {
     std::vector<ExtField> static_ood_evals{};
 };
 
+namespace detail {
+
+struct HostMerkleTiles {
+    static constexpr uint32_t kTileHeight = 15U;
+    static constexpr size_t kTileLeaves = size_t(1) << kTileHeight;
+
+    AlignedDigestBuffer leaves;
+    std::vector<Digest256> upper_nodes;  // 1-indexed heap with one leaf per tile
+};
+
+}  // namespace detail
+
 class JointMasterTree {
 public:
     JointMasterTree() = default;
@@ -397,6 +409,7 @@ public:
     std::span<const Fp> coeffs_fp() const noexcept { return coeffs_fp_; }
     std::span<const ExtField> coeffs_ext() const noexcept { return coeffs_ext_; }
     std::span<const ExtField> periodic_mask_coeffs() const noexcept { return periodic_mask_coeffs_; }
+    // The full host heap is available only for trees stored in that form.
     std::span<const Digest256> tree_nodes() const noexcept {
         if (tree_nodes_aligned_) return tree_nodes_aligned_->span();
         return tree_nodes_;
@@ -437,6 +450,9 @@ public:
 private:
     void finish_commit_fp();
     void finish_commit_ext();
+    CapMerkleOpening extract_merkle_opening(std::span<const uint64_t> col_indices,
+                                           std::span<const Salt128> salts,
+                                           uint32_t requested_cap_depth) const;
 
     JointMatrixLayout layout_{};
     Seed256 prf_seed_{};
@@ -462,6 +478,7 @@ private:
 #if defined(ARCHZKP_CUDA_ENABLED)
     std::shared_ptr<void> gpu_tree_nodes_;    // Optional 2 * n_code GPU-resident Merkle heap (zero host RSS!)
     std::shared_ptr<void> gpu_data_;          // Optional m_rows * k_data HBM3-resident packed matrix!
+    std::shared_ptr<const detail::HostMerkleTiles> host_merkle_tiles_;
 #endif
 };
 
@@ -1030,6 +1047,7 @@ struct GpuCommitResult {
     AlignedDigestBuffer host_tree_nodes_aligned;     // THP-aligned storage for large host Merkle heaps (>= 16 MiB)
     std::shared_ptr<void> gpu_tree_nodes;            // Non-null iff 2*n_code Merkle heap kept in GPU VRAM
     std::shared_ptr<void> gpu_data;                  // Non-null iff m_rows*k_data packed matrix kept in HBM3
+    std::shared_ptr<detail::HostMerkleTiles> host_merkle_tiles;  // Compact host storage for large master trees
 };
 
 std::vector<Digest256> cuda_extract_cap_layer_from_gpu_tree(const void* d_tree_nodes,
