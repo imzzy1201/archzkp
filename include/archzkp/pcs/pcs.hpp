@@ -313,10 +313,15 @@ public:
         size_t count = 0;
         Codec codec = Codec::IMPLICIT_ZERO;
         std::span<const uint8_t> bytes;
+        // Device backing uses the same codec and starts at this segment's offset.
+        // A nonzero segment may omit host bytes if it has an owned device allocation.
+        const void* device_bytes = nullptr;
+        std::shared_ptr<void> device_owner{};
     };
 
-    // The backing must outlive the source. Pass owners when the source should
-    // retain that backing. The optional legacy view exposes only FP64 ranges.
+    // Host backing must outlive the source. Pass owners to retain it here.
+    // Host FP64 bytes must view live Fp objects. The optional legacy view
+    // exposes only FP64 ranges.
     CompactFpRowSource(size_t m_rows, size_t k_data, std::vector<Segment> segments,
                        std::vector<std::shared_ptr<const void>> owners = {},
                        std::span<const Fp> legacy_fp_view = {});
@@ -328,12 +333,33 @@ public:
 
     std::span<const Segment> segments_in_range(size_t offset, size_t count) const;
     std::span<const Fp> dense_span(size_t offset, size_t count) const;
+    // A bounded read may download the requested slice of a device-only segment.
     void read_fp(size_t offset, std::span<Fp> out) const;
 
+    // Worktree A (src/cpu/pcs.cpp). Returns a view only for a nonempty range
+    // wholly contained in one host-backed FP64 segment. Invalid ranges return {}.
+    std::span<const Fp> try_dense_fp_range(size_t elem_offset, size_t elem_count) const noexcept;
+
+    // Worktree A (src/cpu/pcs.cpp). True if any segment has device backing.
+    bool has_device_segments() const noexcept;
+    // Worktree A (src/cpu/pcs.cpp). Evicts device copies of host-backed segments.
+    // Device-only segments retain their backing. Serialize eviction and promotion
+    // with consumers of the segment metadata and outstanding device reads.
+    void release_device_segments() noexcept;
+    // Worktree A (src/cuda/pcs.cu, CPU-only fallback in src/cpu/pcs.cpp).
+    // Uploads missing codec bytes to the current device, preserving the requested
+    // free headroom. Returns true once all nonzero segments are resident.
+    // A failed promotion leaves existing residency intact.
+    bool try_promote_compact_to_device(size_t min_free_headroom_bytes) const;
+
 private:
+    friend class JointMasterTree;
+    // Worktree A (src/cpu/pcs.cpp). Shared eviction path for const-owned sources.
+    void evict_host_backed_device_segments() const noexcept;
+
     size_t m_rows_;
     size_t k_data_;
-    std::vector<Segment> segments_;
+    mutable std::vector<Segment> segments_;  // Const promotion mutates device backing only.
     std::vector<std::shared_ptr<const void>> owners_;
     std::span<const Fp> legacy_fp_view_;
 };
@@ -450,6 +476,11 @@ public:
     bool has_compact_source() const noexcept { return compact_source_ != nullptr; }
     const CompactFpRowSource* compact_source() const noexcept { return compact_source_.get(); }
 
+    // Worktree A (src/cpu/pcs.cpp). Promote the shared compact source, if present.
+    bool try_promote_compact_to_device(size_t min_free_headroom_bytes) const;
+    // Worktree A (src/cpu/pcs.cpp). Evicts host-backed device copies in the shared source.
+    void release_compact_device_cache() noexcept;
+
     // Dense trees expose the full row-major matrix. On compact trees this is
     // a legacy view for FP64 table slices only, or empty when no view was supplied.
     std::span<const Fp> data_fp() const noexcept {
@@ -491,6 +522,13 @@ public:
     // Extract raw data slice for a logical table_id (length = tables[table_id].num_elems).
     std::vector<Fp> extract_table_fp(uint32_t table_id) const;
     std::vector<ExtField> extract_table_ext(uint32_t table_id) const;
+
+    // Worktree A (src/cpu/pcs.cpp). Logical row-major range in the data matrix.
+    // For compact trees this uses the segment-checked query, bypassing the legacy view.
+    std::span<const Fp> try_dense_fp_range(size_t elem_offset, size_t elem_count) const noexcept;
+    // Worktree A (src/cpu/pcs.cpp). Decode exactly dst.size() elements from the
+    // table-local offset. Rejects extension trees, invalid IDs and out-of-table ranges.
+    void read_table_fp_range(uint32_t table_id, size_t local_offset, std::span<Fp> dst) const;
 
     // Evaluate MLE of logical table_id at LSB-first point.
     ExtField eval_table_mle(uint32_t table_id, std::span<const ExtField> point) const;
@@ -899,6 +937,16 @@ size_t cuda_vram_envelope_reserved_bytes() noexcept;
 
 size_t cuda_query_free_vram_bytes_with_reclaim(size_t reclaimable_bytes) noexcept;
 size_t cuda_query_free_vram_bytes() noexcept;
+
+// Worktree A (src/cuda/pcs.cu). Decode the logical range into d_out on cuda_stream
+// (nullptr selects the default stream). Device segments use D2D reads, host segments
+// use bounded H2D staging, and gaps decode to zero. False indicates that the range
+// could not be decoded. Keep src, its backing, and d_out alive through stream completion.
+bool cuda_decode_compact_fp_range(const CompactFpRowSource& src,
+                                  size_t elem_offset,
+                                  size_t elem_count,
+                                  Fp* d_out,
+                                  void* cuda_stream = nullptr);
 
 void cuda_hash_master_leaves_fp(const JointMatrixLayout& layout,
                                 std::span<const Fp> codeword_row_major,

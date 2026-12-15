@@ -191,6 +191,23 @@ struct StaticModelBundle {
     // Fast structural/routing validation (checks all 44 sizes & 43 metadata tables, skips 24GB W int20 scan)
     void validate_metadata(const TokenizerSpec& tok) const;
 
+    // A successful fused validation caches the canonical digest for this model.
+    // Clear the flag before changing any model header or table contents.
+    mutable bool has_canonical_static_digest = false;
+    mutable Digest256 cached_canonical_static_digest{};
+
+    // Worktree A (src/cpu/vm.cpp). Validate metadata, then check int20 bounds
+    // while hashing each 2 MiB weight shard in one OpenMP or std::thread pass.
+    // Validate weights by their global byte offsets even across shard boundaries.
+    // Publish the digest in canonical shard order after validation succeeds.
+    Digest256 validate_and_compute_static_digest(const TokenizerSpec& tok) const;
+
+    // Worktree A (src/cpu/vm.cpp). Aliases the first byte of the retained weights
+    // (w_packed_bytes() bytes at acquisition). The returned owner keeps that range
+    // alive after release_w_packed(), for both vector and mmap backing. Empty
+    // weights return an empty owner. Use the owner's pointer for retained spans.
+    std::shared_ptr<const void> w_packed_lifetime_owner() const;
+
     int32_t w_at(uint32_t block_id, uint32_t r, uint32_t c) const noexcept {
         const size_t D = tier.D;
         const size_t idx = (static_cast<size_t>(block_id) * D * D + static_cast<size_t>(r) * D + c) * 3ULL;

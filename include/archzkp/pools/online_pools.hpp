@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -808,6 +809,19 @@ void cuda_auth_fold_w_to_tree2(const Fp* d_st_w,
                               std::span<const uint32_t> first_op,
                               GpuLinBarCache& cache);
 
+// Worktree B (src/cuda/pools_stream.cu). Same fold and first_op convention,
+// reading first_op.size() * D * D weights from the source at elem_offset.
+// Uses resident codec bytes or bounded staging. False allows a CPU fallback.
+bool cuda_auth_fold_w_to_tree2(const CompactFpRowSource& source,
+                              size_t elem_offset,
+                              uint32_t D,
+                              std::span<const ExtField> eq_emb_c,
+                              std::span<const ExtField> eq_mm_c,
+                              std::span<ExtField> out_emb,
+                              std::span<ExtField> out_mm,
+                              std::span<const uint32_t> first_op,
+                              GpuLinBarCache& cache);
+
 // Gather the device folds into operation order for the MatMul zerocheck.
 bool cuda_retain_lin_mm_bars(const GpuLinBarCache& folds,
                             std::span<const uint32_t> src_X,
@@ -923,6 +937,20 @@ bool cuda_pack_tree1(const StaticModelBundle& model,
                      std::vector<int32_t>& logits,
                      std::shared_ptr<void>& device_matrix,
                      GpuTree1FnPlanes& fn_planes);
+
+// Worktree B (src/cuda/pools_stream.cu). Pack plan.tree1_layout in row-major
+// order and return owned device segments in their native codecs, or as FP64.
+// A successful call also returns the logits and function planes. False leaves
+// the outputs unchanged so the caller can use the existing packing path.
+bool cuda_pack_tree1_compact(const StaticModelBundle& model,
+                             const TokenizerSpec& tok,
+                             const BatchWitnessBus& bus,
+                             const OnlinePoolPlan& plan,
+                             uint32_t prompt_len,
+                             uint32_t response_len,
+                             std::vector<int32_t>& logits,
+                             std::shared_ptr<const CompactFpRowSource>& source,
+                             GpuTree1FnPlanes& fn_planes);
 
 struct AttnQkTriFoldedAb {
     bool complete = false;

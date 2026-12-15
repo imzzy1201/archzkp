@@ -13,6 +13,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -107,6 +108,18 @@ JointMasterTree commit_static_master_tree(const StaticModelBundle& model,
                                           const RegimeParams& regime,
                                           bool prefer_cuda = true);
 
+namespace detail {
+
+inline constexpr size_t kStaticWeightDigestShardBytes = 2ULL << 20;
+
+// Worktree A (src/cpu/setup_link.cpp). Assemble AZKP_STATIC_PACKED_MODEL_V1
+// using BLAKE3 digests of the raw W_packed shards in byte-offset order.
+// Each shard covers kStaticWeightDigestShardBytes, except the final partial shard.
+Digest256 canonical_static_model_digest_from_weight_shards(
+    const StaticModelBundle& model, std::span<const Digest256> weight_shards);
+
+}  // namespace detail
+
 struct PublicStaticCommitment {
     std::string protocol_version = PROTOCOL_VERSION;
     std::string tier_id;
@@ -144,6 +157,8 @@ struct PublicStaticCommitment {
 
 // Reuse a validated vault's private Merkle cache or reconstruct the static tree.
 // The model's in-memory packed weights must outlive the returned tree.
+// Wave 3 (Worktree A, src/cpu/setup_link.cpp) retains the packed backing in the
+// returned tree and reuses the fused digest when available.
 JointMasterTree load_or_commit_static_master_tree(const StaticModelBundle& model,
                                                  const PublicStaticCommitment& commitment,
                                                  const ModelVaultHeader& vault_header,

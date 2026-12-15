@@ -301,6 +301,19 @@ struct ZeroCheckOutput {
     std::vector<HiddenScalarRef> end_refs;   // Masked end scalar refs (useful for virtual GKR layers)
 };
 
+// Worktree B (src/cpu/iop.cpp and src/cuda/iop.cu). Non-owning logical Fp range.
+// A non-null source supplies elem_count physical elements starting at elem_offset
+// and must outlive its consumers. The consumer zero-pads to its projected domain.
+// For 2D padding, each row of row_elems is padded to row_stride. Both are zero for
+// 1D padding, which appends zeros after the range.
+struct CompactFpRange {
+    const CompactFpRowSource* source = nullptr;
+    size_t elem_offset = 0;
+    size_t elem_count = 0;
+    size_t row_elems = 0;
+    size_t row_stride = 0;
+};
+
 // Prover-side input for a virtual (non-PCS) column (e.g. internal LogUp-GKR layer or base-field slice).
 // Set `data` for ExtField virtual columns, or leave `data` empty and set `fp_data` for base-field virtual columns!
 struct VirtualExtColData {
@@ -310,6 +323,8 @@ struct VirtualExtColData {
     // Optional device-only base-field plane. Its owner must outlive the proof call.
     std::span<const Fp> device_fp_data{};
 #endif
+    // Optional compact base-field input. When set, all data spans are empty.
+    CompactFpRange compact_fp{};
 };
 
 struct JaggedTreeClaimSink;
@@ -593,8 +608,16 @@ struct JaggedTreeClaimSink {
     // Otherwise leaves `cl` untouched and returns false.
     bool try_intercept_claim(LinearForm& cl);
 
-    // Prover-side raw contiguous Fp slice into prover_tree->data_fp().
+    // Prover-side raw contiguous host Fp slice. Wave 3 returns {} for ranges
+    // that require decoding (Worktree B, src/cpu/iop.cpp).
     std::span<const Fp> raw_slice_fp(uint32_t table_id) const;
+
+    // Worktree B (src/cpu/iop.cpp). Locate the exact slice, with the padding
+    // geometry for expected_log2. Returns an empty descriptor for dense trees.
+    CompactFpRange compact_slice_fp(uint32_t table_id, uint32_t expected_log2) const;
+    // Worktree B (src/cpu/iop.cpp). Read from the exact, unpadded logical slice.
+    // local_offset and dst.size() must be within that slice, including for aliases.
+    void read_slice_fp(uint32_t table_id, size_t local_offset, std::span<Fp> dst) const;
 
     // Prover-side zero-padded logical vector of length (1ULL << expected_log2) (1D or 2D strided).
     std::vector<Fp> materialize_padded_fp(uint32_t table_id, uint32_t expected_log2) const;
@@ -877,6 +900,7 @@ private:
 // STRICT LIFETIME / IMMUTABILITY INVARIANT: every cached host span MUST remain immutable and alive
 // (neither mutated, freed, nor reallocated at the same virtual address) for the entire lifetime of the
 // cache entry (until release_span(), release(), or destruction).
+// Native compact ranges use the backing and owners in CompactFpRowSource.
 class ScopedGpuCompactFpCache {
 public:
     ScopedGpuCompactFpCache() = default;
@@ -917,6 +941,9 @@ struct GpuZeroCheckColInput {
     bool is_gpu_eq_point = false;
     std::span<const ExtField> eq_target_point{};
     std::span<const Fp> device_fp_data{};
+    // For compact input, is_fp is true and spans are empty. bit_dep_mask
+    // specifies the projected domain, including any zero padding.
+    CompactFpRange compact_fp{};
 };
 
 void cuda_download_zerocheck_fp(std::span<const Fp> device_data, std::span<Fp> host_data);
@@ -1005,6 +1032,9 @@ struct GpuLogUpColSource {
     std::span<const ExtField> kron_eq_lo{};
     std::span<const ExtField> kron_eq_hi{};
     uint32_t kron_m_lo = 0U;
+    // For compact input, is_fp is true, col_mode is 0, and spans are empty.
+    // This descriptor also applies to a private numerator column.
+    CompactFpRange compact_fp{};
 };
 
 // Host-side descriptor of one LogUp query or table segment (zero host ExtField leaf allocation!).
@@ -1017,6 +1047,12 @@ struct GpuLogUpSegmentSource {
     std::span<const ExtField> alphas{};
     ExtField gamma = ExtField::zero();
 };
+
+// Worktree B (src/cuda/iop.cu). Pass-1 peak additional VRAM for streaming
+// root reduction, including source staging and decode scratch. Existing device
+// backing and optional retained upper layers are outside this budget. Returns
+// UINT64_MAX for an unsupported source.
+uint64_t cuda_logup_gkr_estimate_root_vram_bytes(const GpuLogUpSegmentSource& src) noexcept;
 
 // Pass-1 streaming GPU root reduction directly from raw source columns (0 host ExtField leaf RAM!).
 // Sets pole_hit_out = true if any denominator (gamma - val_i) == 0.
@@ -1063,6 +1099,8 @@ public:
                                    uint64_t avail_vram_bytes) noexcept;
 
     // Include uncached source columns and their staging in admission for this segment.
+    // Wave 3 Pass 2 includes native compact-source decode scratch and accounts
+    // for resident backing (Worktree B, src/cuda/iop.cu).
     static uint64_t estimate_vram_bytes(const GpuLogUpSegmentSource& src, uint32_t rebuilt) noexcept;
     static uint32_t select_rebuilt(const GpuLogUpSegmentSource& src, uint64_t avail_vram_bytes) noexcept;
 
@@ -1255,6 +1293,12 @@ public:
     static std::unique_ptr<CudaJaggedReductionSession> try_create(
         std::span<const Fp> d_dense_fp, uint32_t ell, const GpuJaggedWeightPlan& plan);
 
+    // Worktree B (src/cuda/iop.cu). Read [0, n_pack) natively from the source
+    // for round 0 and zero-pad to 2^ell. The source must outlive the session.
+    // Returns nullptr when VRAM cannot admit a compact-source plan.
+    static std::unique_ptr<CudaJaggedReductionSession> try_create(
+        const CompactFpRowSource& source, size_t n_pack, uint32_t ell, const GpuJaggedWeightPlan& plan);
+
     CudaJaggedReductionSession(std::span<const Fp> d_dense_fp,
                                uint32_t ell,
                                const GpuJaggedWeightPlan& plan,
@@ -1278,6 +1322,8 @@ private:
                                bool force_stream_d_fp,
                                bool allow_no_plan);
     struct Impl;
+    // Worktree B (src/cuda/iop.cu). Adopt the compact factory's admitted plan.
+    explicit CudaJaggedReductionSession(std::unique_ptr<Impl> impl) noexcept;
     std::unique_ptr<Impl> impl_;
 };
 
