@@ -485,6 +485,10 @@ ProveInferenceResult prove_inference(const StaticModelBundle& model,
 
     // 3. Reconstruct or validate cached replica Static Master Tree (Tree 0) BEFORE consuming quota
     //    so a misconfigured --fast-test/q_pcs flag or wrong model file never burns a replica query!
+    if (model.w_packed_empty() && (precomputed_bus == nullptr || cached_static_tree == nullptr)) {
+        throw std::invalid_argument(
+            "prove_inference: released weights require a precomputed witness bus and a committed static tree");
+    }
     JointMasterTree owned_static_tree;
     const JointMasterTree* static_tree_ptr = cached_static_tree;
     if (static_tree_ptr == nullptr) {
@@ -502,8 +506,19 @@ ProveInferenceResult prove_inference(const StaticModelBundle& model,
             "prove_inference: reconstructed/cached static tree static_ood_evals mismatch with replica_cm");
     }
 
-    if (static_tree_ptr->has_compact_source() && model.w_packed_empty()) {
-        throw std::invalid_argument("prove_inference: compact static tree requires the packed model weights");
+    if (model.w_packed_empty()) {
+        const auto& lay = static_tree_ptr->layout();
+        const size_t D = model.tier.D;
+        const size_t count = static_cast<size_t>(model.tier.R_cap) * D * D;
+        const bool has_weight_table = !lay.is_ext && ST_W < lay.tables.size() && lay.tables[ST_W].num_elems == count;
+        if (!has_weight_table) {
+            throw std::invalid_argument("prove_inference: cached static tree is missing the weight table");
+        }
+        const auto& table = lay.tables[ST_W];
+        if (!static_tree_ptr->has_compact_source() &&
+            static_tree_ptr->try_dense_fp_range(table.row_start * lay.k_data + table.col_start, count).empty()) {
+            throw std::invalid_argument("prove_inference: cached static tree does not own the weights");
+        }
     }
 
     // 4. Compute exact full BatchWitnessBus (GPU or CPU) if not supplied

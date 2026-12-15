@@ -10,6 +10,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace archzkp::cuda {
@@ -177,6 +178,8 @@ struct IopGpuContext {
     ExtField* d_fold_w = nullptr;  // 128-ExtField multi-round eq weights for streamed folding (3 KiB, <= 7 rounds)
     uint32_t* d_pole = nullptr;
     bool aux_in_use = false;
+    static constexpr size_t kCompactPadElems = 1ULL << 20;
+    DeviceBuf<Fp> compact_pad[2];
 
     // Active zero-copy HBM3e host->device cached ranges (from ScopedGpuTreeDataCache / ScopedGpuFpSpanCache)
     std::vector<CachedRange> cached_ranges;
@@ -551,6 +554,7 @@ struct IopGpuContext {
             d_arena = nullptr;
             arena_cap = 0;
         }
+        for (auto& pad : compact_pad) pad.reset();
         if (!aux_in_use) {
             if (d_eq_lo != nullptr) {
                 (void)cudaFree(d_eq_lo);
@@ -4790,11 +4794,93 @@ struct PreparedLogUpStrip {
 // compact u8/u8_4k/u16 cached in HBM3 when Fp fits compactly, resident with pinned upload when small/broadcast,
 // or 2-slot async copy-streamed in strips when uncached & huge!)
 // Supports jagged zero-padded trailing slices where host_src.{fp,ext}_data.size() < logical_sub_sz!
+bool valid_compact_range(const CompactFpRange& range, size_t logical_size) noexcept {
+    if (range.source == nullptr || range.elem_count > logical_size) return false;
+    const size_t source_size = range.source->m_rows() * range.source->k_data();
+    if (range.elem_offset > source_size || range.elem_count > source_size - range.elem_offset) return false;
+    if (range.row_stride == 0) return range.row_elems == 0;
+    return range.row_elems != 0 && range.row_elems <= range.row_stride &&
+        range.elem_count % range.row_elems == 0 && range.elem_count / range.row_elems <= logical_size / range.row_stride;
+}
+
+__global__ __launch_bounds__(256) void scatter_compact_rows_kernel(
+    const Fp* packed, size_t count, size_t packed_start, size_t row_elems, size_t row_stride,
+    size_t first, Fp* out) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < count) {
+        const size_t elem = packed_start + i;
+        out[(elem / row_elems) * row_stride + elem % row_elems - first] = packed[i];
+    }
+}
+
+bool decode_projected_fp(const CompactFpRange& range, size_t first, size_t count, Fp* out,
+                         IopGpuContext& ctx, cudaStream_t stream) {
+    if (range.row_stride == range.row_elems) {
+        const size_t available = first < range.elem_count ? std::min(count, range.elem_count - first) : 0;
+        if (available && !cuda_decode_compact_fp_range(*range.source, range.elem_offset + first, available, out, stream)) {
+            return false;
+        }
+        if (available < count) {
+            check_cuda(cudaMemsetAsync(out + available, 0, (count - available) * sizeof(Fp), stream), "compact column tail");
+        }
+        return true;
+    }
+
+    // A logical strip maps to one contiguous physical interval, even when
+    // it starts or ends inside a row or its zero padding.
+    const auto packed_prefix = [&](size_t logical_pos) {
+        return std::min(range.elem_count, (logical_pos / range.row_stride) * range.row_elems +
+                        std::min(logical_pos % range.row_stride, range.row_elems));
+    };
+    const size_t begin = packed_prefix(first);
+    const size_t end = packed_prefix(first + count);
+    check_cuda(cudaMemsetAsync(out, 0, count * sizeof(Fp), stream), "compact column row padding");
+    if (begin == end) return true;
+    auto& scratch = ctx.compact_pad[stream == ctx.copy_stream ? 1 : 0];
+    scratch.ensure(IopGpuContext::kCompactPadElems, "compact padded column scratch");
+    for (size_t pos = begin; pos < end;) {
+        const size_t take = std::min(end - pos, IopGpuContext::kCompactPadElems);
+        if (!cuda_decode_compact_fp_range(*range.source, range.elem_offset + pos, take, scratch.get(), stream)) return false;
+        scatter_compact_rows_kernel<<<(take + 255) / 256, 256, 0, stream>>>(
+            scratch.get(), take, pos, range.row_elems, range.row_stride, first, out);
+        check_cuda(cudaGetLastError(), "compact column row scatter");
+        pos += take;
+    }
+    return true;
+}
+
+struct ResidentCompactFp {
+    const void* ptr = nullptr;
+    size_t count = 0;
+    uint8_t mode = 0;
+};
+
+ResidentCompactFp resident_compact_fp(const CompactFpRange& range) noexcept {
+    if (range.source == nullptr || range.row_elems != range.row_stride || range.elem_count == 0) return {};
+    const auto segments = range.source->segments_in_range(range.elem_offset, range.elem_count);
+    using Codec = CompactFpRowSource::Codec;
+    ResidentCompactFp resident;
+    for (const auto& seg : segments) {
+        if (seg.codec == Codec::IMPLICIT_ZERO) continue;
+        if (resident.ptr != nullptr || seg.device_bytes == nullptr || seg.offset > range.elem_offset) return {};
+        switch (seg.codec) {
+        case Codec::FP64: resident.mode = 0U; break;
+        case Codec::U8: resident.mode = 1U; break;
+        case Codec::U16: resident.mode = 3U; break;
+        default: return {};
+        }
+        const size_t off = range.elem_offset - seg.offset;
+        resident.count = std::min(range.elem_count, seg.count - off);
+        resident.ptr = static_cast<const uint8_t*>(seg.device_bytes) +
+            off * CompactFpRowSource::bytes_per_element(seg.codec);
+    }
+    return resident;
+}
+
 struct DeviceLogUpColHolder {
     GpuLogUpColSource host_src{};
     DeviceBuf<Fp> d_fp[2];
     DeviceBuf<ExtField> d_ext[2];
-    DeviceBuf<uint8_t> d_compact_owned;
     DeviceBuf<ExtField> d_kron_lo;
     DeviceBuf<ExtField> d_kron_hi;
     const Fp* cached_fp_ptr = nullptr;
@@ -4805,6 +4891,7 @@ struct DeviceLogUpColHolder {
     uint8_t stream_mode = 0U;  // 0=resident/cached/compact, 1=full-streamed, 2=half-streamed (depends on low ell-1 bits)
     uint32_t ell = 0U;
     uint64_t logical_sub_sz = 0ULL;
+    size_t valid_fp_elems = 0;
 
     template <typename T>
     static void copy_padded_strip_async(T* dst,
@@ -4826,16 +4913,23 @@ struct DeviceLogUpColHolder {
         }
     }
 
+    void load_fp_strip(Fp* dst, size_t start, size_t take, IopGpuContext& ctx, cudaStream_t stream) {
+        if (host_src.compact_fp.source != nullptr) {
+            ARCHZKP_CHECK(decode_projected_fp(host_src.compact_fp, start, take, dst, ctx, stream));
+        } else {
+            copy_padded_strip_async(dst, host_src.fp_data, start, take, ctx, stream, "logup Fp strip padding");
+        }
+    }
+
     void init(const GpuLogUpColSource& s,
               uint32_t tree_ell,
               bool allow_raw_resident,
-              bool allow_compact_cache,
-              uint64_t compact_headroom_bytes,
               size_t max_strip_take,
               IopGpuContext& ctx) {
         host_src = s;
         ell = tree_ell;
         logical_sub_sz = 1ULL << host_popcount_u64(s.bit_dep_mask);
+        valid_fp_elems = s.fp_data.size();
         cached_fp_ptr = nullptr;
         cached_ext_ptr = nullptr;
         compact_ptr = nullptr;
@@ -4854,7 +4948,19 @@ struct DeviceLogUpColHolder {
         if (s.col_mode == 2U) {
             return;
         }
-        if (s.is_fp) {
+        const bool native = s.compact_fp.source != nullptr;
+        if (native) {
+            ARCHZKP_CHECK(s.is_fp && s.fp_data.empty() && valid_compact_range(s.compact_fp, logical_sub_sz));
+            const auto resident = resident_compact_fp(s.compact_fp);
+            if (resident.ptr != nullptr) {
+                is_cached = true;
+                valid_fp_elems = resident.count;
+                compact_mode = resident.mode;
+                if (resident.mode == 0) cached_fp_ptr = static_cast<const Fp*>(resident.ptr);
+                else compact_ptr = resident.ptr;
+                return;
+            }
+        } else if (s.is_fp) {
             if (s.fp_data.size() <= static_cast<size_t>(logical_sub_sz)) {
                 cached_fp_ptr = ctx.lookup_cached_dev_ptr(s.fp_data.data(), s.fp_data.size());
                 if (cached_fp_ptr != nullptr) {
@@ -4881,24 +4987,7 @@ struct DeviceLogUpColHolder {
         const bool is_full = (s.bit_dep_mask == full_mask);
         const bool is_half_lo = (tree_ell >= 1U && s.bit_dep_mask == half_lo_mask);
 
-        if ((is_full || is_half_lo) && !allow_raw_resident) {
-            // Try automatic 1-pass compact u8/u8_4k/u16 HBM3 upload (4x-8x smaller than raw Fp!)
-            if (allow_compact_cache && s.is_fp &&
-                s.fp_data.size() >= (1ULL << 22) &&
-                s.fp_data.size() <= static_cast<size_t>(logical_sub_sz)) {
-                void* d_comp = nullptr;
-                uint8_t cmode = 0U;
-                if (ctx.try_compact_upload_fp(s.fp_data, compact_headroom_bytes, d_comp, cmode)) {
-                    const size_t elem_b = (cmode == 3U) ? 2ULL : 1ULL;
-                    d_compact_owned.adopt(static_cast<uint8_t*>(d_comp), s.fp_data.size() * elem_b);
-                    compact_ptr = d_compact_owned.get();
-                    compact_mode = cmode;
-                    is_cached = true;
-                    stream_mode = 0U;
-                    return;
-                }
-            }
-
+        if ((is_full || is_half_lo) && (!allow_raw_resident || native)) {
             if (is_full) {
                 stream_mode = 1U;
                 if (s.is_fp) {
@@ -4922,8 +5011,7 @@ struct DeviceLogUpColHolder {
             stream_mode = 0U;
             if (s.is_fp) {
                 d_fp[0].alloc(static_cast<size_t>(logical_sub_sz), "malloc logup res col fp");
-                copy_padded_strip_async(d_fp[0].get(), s.fp_data, 0ULL, static_cast<size_t>(logical_sub_sz),
-                                        ctx, ctx.stream, "memset logup res col fp");
+                load_fp_strip(d_fp[0].get(), 0, static_cast<size_t>(logical_sub_sz), ctx, ctx.stream);
             } else {
                 d_ext[0].alloc(static_cast<size_t>(logical_sub_sz), "malloc logup res col ext");
                 copy_padded_strip_async(d_ext[0].get(), s.ext_data, 0ULL, static_cast<size_t>(logical_sub_sz),
@@ -4999,11 +5087,11 @@ struct DeviceLogUpColHolder {
                 } else {
                     dev.u8_ptr = static_cast<const uint8_t*>(compact_ptr);
                 }
-                dev.valid_len = static_cast<uint64_t>(host_src.fp_data.size());
+                dev.valid_len = valid_fp_elems;
             } else {
                 dev.fp_ptr = cached_fp_ptr;
                 dev.ext_ptr = cached_ext_ptr;
-                dev.valid_len = host_src.is_fp ? static_cast<uint64_t>(host_src.fp_data.size())
+                dev.valid_len = host_src.is_fp ? valid_fp_elems
                                                : static_cast<uint64_t>(host_src.ext_data.size());
             }
             return dev;
@@ -5015,11 +5103,7 @@ struct DeviceLogUpColHolder {
             if (host_src.is_fp) {
                 d_fp[slot].ensure(tot, "ensure logup multi-strip col fp");
                 for (uint32_t s = 0U; s < num_stripes; ++s) {
-                    copy_padded_strip_async(
-                        d_fp[slot].get() + static_cast<size_t>(s) * take,
-                        host_src.fp_data,
-                        static_cast<uint64_t>(s) * stride_elems + off,
-                        take, ctx, st, "memset logup multi-strip fp");
+                    load_fp_strip(d_fp[slot].get() + static_cast<size_t>(s) * take, static_cast<uint64_t>(s) * stride_elems + off, take, ctx, st);
                 }
                 dev.fp_ptr = d_fp[slot].get();
             } else {
@@ -5043,11 +5127,7 @@ struct DeviceLogUpColHolder {
             if (host_src.is_fp) {
                 d_fp[slot].ensure(tot, "ensure logup half-strip col fp");
                 for (uint32_t s = 0U; s < half_stripes; ++s) {
-                    copy_padded_strip_async(
-                        d_fp[slot].get() + static_cast<size_t>(s) * take,
-                        host_src.fp_data,
-                        static_cast<uint64_t>(s) * stride_elems + off,
-                        take, ctx, st, "memset logup half-strip fp");
+                    load_fp_strip(d_fp[slot].get() + static_cast<size_t>(s) * take, static_cast<uint64_t>(s) * stride_elems + off, take, ctx, st);
                 }
                 dev.fp_ptr = d_fp[slot].get();
             } else {
@@ -5085,51 +5165,109 @@ constexpr uint64_t kLogUpSourceStripLeaves = 1ULL << 23;
 constexpr uint64_t kLogUpTreeHeadroom = 768ULL << 20;
 
 struct LogUpSourceVram {
-    uint64_t resident = 0ULL;
-    uint64_t streamed = 0ULL;
+    uint64_t resident = 0;
+    uint64_t streamed = 0;
+    bool uses_strips = false;
+    bool valid = true;
 
-    uint64_t resident_headroom() const noexcept {
-        return resident <= (256ULL << 20) ? kLogUpTreeHeadroom : (2ULL << 30);
-    }
     uint64_t required() const noexcept {
-        const uint64_t stream_need = streamed + kLogUpTreeHeadroom;
-        return resident <= (12ULL << 30) ? std::min(stream_need, resident + resident_headroom()) : stream_need;
+        return std::min(streamed, resident);
     }
 };
 
-LogUpSourceVram logup_source_vram(const GpuLogUpSegmentSource& src, const IopGpuContext& ctx) noexcept {
-    const uint64_t full_mask = src.num_rows - 1ULL;
-    const uint64_t half_mask = full_mask >> 1U;
-    const uint64_t strip_leaves = std::min(src.num_rows, kLogUpSourceStripLeaves);
+bool cached_logup_fp(const GpuLogUpColSource& col, const IopGpuContext& ctx,
+                     std::span<const Fp> prospective) noexcept {
+    if (col.fp_data.empty()) return false;
+    if (!prospective.empty() && col.fp_data.size() <= prospective.size()) {
+        const auto begin = reinterpret_cast<uintptr_t>(prospective.data());
+        const auto ptr = reinterpret_cast<uintptr_t>(col.fp_data.data());
+        if (ptr >= begin && ptr - begin <= prospective.size_bytes() - col.fp_data.size_bytes()) return true;
+    }
+    const void* compact = nullptr;
+    uint8_t mode = 0U;
+    return ctx.lookup_cached_dev_ptr(col.fp_data.data(), col.fp_data.size()) != nullptr ||
+        ctx.lookup_compact_dev_ptr(col.fp_data.data(), col.fp_data.size(), compact, mode);
+}
+
+LogUpSourceVram logup_source_vram(const GpuLogUpSegmentSource& src, const IopGpuContext& ctx,
+                                std::span<const Fp> prospective = {}) noexcept {
     LogUpSourceVram bytes;
+    if (src.num_rows < 2 || src.num_rows > (1ULL << 40) || !is_pow2_u64(src.num_rows) ||
+        src.val_cols.empty() || src.val_cols.size() > 16 || src.alphas.size() + 1 != src.val_cols.size()) {
+        bytes.valid = false;
+        return bytes;
+    }
+
+    const uint64_t full_mask = src.num_rows - 1;
+    const uint64_t half_mask = full_mask >> 1;
+    const uint64_t strip_leaves = std::min(src.num_rows, kLogUpSourceStripLeaves);
+    bool needs_host_decode = false;
+    bool needs_row_padding = false;
+    auto add_both = [&](uint64_t n) {
+        bytes.resident += n;
+        bytes.streamed += n;
+    };
     auto add_column = [&](const GpuLogUpColSource& col) {
-        if (col.col_mode == 2U) return;
-        if (col.col_mode == 1U) {
-            const size_t kron_bytes = (col.kron_eq_lo.size() + col.kron_eq_hi.size()) * sizeof(ExtField);
-            bytes.resident += kron_bytes;
-            bytes.streamed += kron_bytes;
+        const uint64_t len = 1ULL << host_popcount_u64(col.bit_dep_mask & full_mask);
+        if ((col.bit_dep_mask & ~full_mask) != 0) {
+            bytes.valid = false;
             return;
         }
-        const uint64_t len = 1ULL << host_popcount_u64(col.bit_dep_mask);
-        if (col.is_fp && col.fp_data.size() <= len) {
-            const void* compact = nullptr;
-            uint8_t mode = 0U;
-            if (ctx.lookup_cached_dev_ptr(col.fp_data.data(), col.fp_data.size()) != nullptr ||
-                ctx.lookup_compact_dev_ptr(col.fp_data.data(), col.fp_data.size(), compact, mode)) return;
+        if (col.col_mode == 2U) return;
+        if (col.col_mode == 1U) {
+            const uint64_t lo = col.kron_eq_lo.size();
+            const uint64_t hi = col.kron_eq_hi.size();
+            if (!is_pow2_u64(lo) || !is_pow2_u64(hi) || lo > len || len / lo != hi ||
+                col.kron_m_lo != log2_exact_u64(lo)) {
+                bytes.valid = false;
+                return;
+            }
+            add_both((lo + hi) * sizeof(ExtField));
+            return;
         }
-        if (!col.is_fp && col.ext_data.size() <= len &&
-            ctx.lookup_cached_dev_ptr(col.ext_data.data(), col.ext_data.size()) != nullptr) return;
+        const bool native = col.compact_fp.source != nullptr;
+        if (native) {
+            const auto& range = col.compact_fp;
+            if (!col.is_fp || !col.fp_data.empty() || !col.ext_data.empty() || !valid_compact_range(range, len)) {
+                bytes.valid = false;
+                return;
+            }
+            if (resident_compact_fp(range).ptr != nullptr) return;
+            needs_row_padding |= range.row_elems != range.row_stride;
+            for (const auto& seg : range.source->segments_in_range(range.elem_offset, range.elem_count)) {
+                needs_host_decode |= seg.device_bytes == nullptr && seg.codec != CompactFpRowSource::Codec::IMPLICIT_ZERO;
+            }
+        } else if (col.col_mode != 0U || (col.is_fp ? col.fp_data.size() : col.ext_data.size()) > len) {
+            bytes.valid = false;
+            return;
+        } else if (col.is_fp ? cached_logup_fp(col, ctx, prospective)
+                              : ctx.lookup_cached_dev_ptr(col.ext_data.data(), col.ext_data.size()) != nullptr) {
+            return;
+        }
 
-        const uint64_t elem_bytes = col.is_fp ? sizeof(Fp) : sizeof(ExtField);
-        bytes.resident += len * elem_bytes;
-        // Both slots are mandatory for full and low-half columns. All other
-        // masks, including large broadcast columns, always allocate a full plane.
-        const uint64_t stream_len = col.bit_dep_mask == full_mask ? 2ULL * strip_leaves
-                                    : col.bit_dep_mask == half_mask ? strip_leaves : len;
-        bytes.streamed += stream_len * elem_bytes;
+        const bool full = col.bit_dep_mask == full_mask;
+        const bool low_half = col.bit_dep_mask == half_mask;
+        const uint64_t width = col.is_fp ? sizeof(Fp) : sizeof(ExtField);
+        if (full || low_half) {
+            const uint64_t strip_bytes = (full ? 2 * strip_leaves : strip_leaves) * width;
+            bytes.streamed += strip_bytes;
+            bytes.resident += native ? strip_bytes : len * width;
+            bytes.uses_strips = true;
+        } else {
+            add_both(len * width);
+        }
     };
     for (const auto& col : src.val_cols) add_column(col);
     if (!src.p_is_const_one) add_column(src.p_col);
+    const bool unit_fp_fast = src.p_is_const_one && !src.negate_p && src.val_cols.size() == 1 &&
+        (src.val_cols[0].is_fp || src.val_cols[0].col_mode == 2U);
+    if (!unit_fp_fast) {
+        add_both(src.val_cols.size() * 2 * sizeof(GpuLogUpColDev) + src.alphas.size_bytes());
+    }
+    if (needs_row_padding) add_both(2 * IopGpuContext::kCompactPadElems * sizeof(Fp));
+    if (needs_host_decode) add_both(128ULL << 20);
+    // Include context allocations and allocation granularity for small source buffers.
+    add_both(2ULL << 20);
     return bytes;
 }
 
@@ -5173,20 +5311,18 @@ struct DeviceLogUpSourceBundle {
                            (src.val_cols[0].is_fp || src.val_cols[0].col_mode == 2U));
 
         const auto bytes = logup_source_vram(src, ctx);
-        const bool keep_res = allow_full_resident && bytes.resident <= (12ULL << 30) &&
-            cuda_iop_effective_free_vram_bytes() >= reserved_tree_vram + bytes.resident + bytes.resident_headroom();
-
-        const bool allow_compact = allow_full_resident;
-        const uint64_t compact_headroom = reserved_tree_vram + bytes.streamed + (2ULL << 30);
+        ARCHZKP_CHECK(bytes.valid);
+        const bool keep_res = allow_full_resident &&
+            cuda_iop_effective_free_vram_bytes() >= reserved_tree_vram + bytes.resident;
 
         any_streamed = false;
         val_holders.resize(src.val_cols.size());
         for (size_t c = 0; c < src.val_cols.size(); ++c) {
-            val_holders[c].init(src.val_cols[c], ell, keep_res, allow_compact, compact_headroom, max_strip_take, ctx);
+            val_holders[c].init(src.val_cols[c], ell, keep_res, max_strip_take, ctx);
             if (val_holders[c].stream_mode != 0U) any_streamed = true;
         }
         if (!p_is_const_one) {
-            p_holder.init(src.p_col, ell, keep_res, allow_compact, compact_headroom, max_strip_take, ctx);
+            p_holder.init(src.p_col, ell, keep_res, max_strip_take, ctx);
             if (p_holder.stream_mode != 0U) any_streamed = true;
         }
         if (!is_unit_fp_fast) {
@@ -6450,10 +6586,14 @@ void cuda_iop_release_scratch() noexcept {
     iop_ctx().release_scratch();
 }
 
-uint64_t cuda_iop_effective_free_vram_bytes() noexcept {
+uint64_t cuda_iop_effective_free_vram_bytes_with_reclaim(size_t reclaimable_bytes) noexcept {
     const auto& ctx = iop_ctx();
     const size_t reclaim = ctx.arena_in_use ? 0ULL : ctx.arena_cap;
-    return static_cast<uint64_t>(cuda_query_free_vram_bytes_with_reclaim(reclaim));
+    return static_cast<uint64_t>(cuda_query_free_vram_bytes_with_reclaim(reclaim + reclaimable_bytes));
+}
+
+uint64_t cuda_iop_effective_free_vram_bytes() noexcept {
+    return cuda_iop_effective_free_vram_bytes_with_reclaim(0);
 }
 
 struct ScopedGpuTreeDataCache::Impl {
@@ -7011,6 +7151,44 @@ void cuda_logup_gkr_round_evals(std::span<const ExtField> p0,
 // GPU-Resident + Multi-Round Streaming CudaZeroCheckSession (ell <= 36, 0 B spills)
 // ============================================================================
 
+namespace {
+
+__global__ __launch_bounds__(256) void compact_row_dots_kernel(
+    const Fp* data, size_t rows, size_t stride, const ExtField* weights, size_t cols, ExtField* dots) {
+    const size_t row = static_cast<size_t>(blockIdx.x) * (blockDim.x / 32) + threadIdx.x / 32;
+    if (row >= rows) return;
+    const unsigned lane = threadIdx.x & 31U;
+    ExtField sum = ExtField::zero();
+    for (size_t c = lane; c < cols; c += 32) sum += weights[c] * data[row * stride + c];
+    sum = dev_warp_reduce_ext(sum);
+    if (lane == 0) dots[row] = sum;
+}
+
+}  // namespace
+
+bool cuda_compact_fp_row_dots(const CompactFpRowSource& source, size_t offset, size_t row_stride,
+                              std::span<const ExtField> weights, std::span<ExtField> row_dots) {
+    const size_t need = row_dots.size() * row_stride;
+    const size_t bytes = need * sizeof(Fp) + weights.size_bytes() + row_dots.size_bytes();
+    if (cuda_query_free_vram_bytes() < bytes + (128ULL << 20)) return false;
+    DeviceBuf<Fp> data(need, "compact row projection data");
+    DeviceBuf<ExtField> eq(weights.size(), "compact row projection weights");
+    DeviceBuf<ExtField> dots(row_dots.size(), "compact row projection output");
+    auto& ctx = iop_ctx();
+    ctx.ensure_init();
+    DualStreamGuard guard{ctx};
+    if (!cuda_decode_compact_fp_range(source, offset, need, data.get(), ctx.stream)) return false;
+    ctx.upload_host_to_dev(eq.get(), weights.data(), weights.size_bytes(), false);
+    compact_row_dots_kernel<<<(row_dots.size() + 7) / 8, 256, 0, ctx.stream>>>(
+        data.get(), row_dots.size(), row_stride, eq.get(), weights.size(), dots.get());
+    check_cuda(cudaGetLastError(), "compact row projection");
+    check_cuda(cudaMemcpyAsync(row_dots.data(), dots.get(), row_dots.size_bytes(), cudaMemcpyDeviceToHost, ctx.stream),
+               "compact row projection D2H");
+    check_cuda(cudaStreamSynchronize(ctx.stream), "compact row projection finish");
+    guard.active = false;
+    return true;
+}
+
 void cuda_download_zerocheck_fp(std::span<const Fp> device_data, std::span<Fp> host_data) {
     ARCHZKP_CHECK(device_data.size() == host_data.size());
     check_cuda(cudaMemcpy(host_data.data(), device_data.data(), device_data.size_bytes(),
@@ -7019,6 +7197,11 @@ void cuda_download_zerocheck_fp(std::span<const Fp> device_data, std::span<Fp> h
 
 struct CudaZeroCheckSession::Impl {
     static const Fp* device_fp(const GpuZeroCheckColInput& col, const IopGpuContext& ctx) noexcept {
+        if (col.compact_fp.source != nullptr) {
+            const auto resident = resident_compact_fp(col.compact_fp);
+            const size_t expected = size_t(1) << host_popcount_u64(col.bit_dep_mask);
+            return resident.mode == 0 && resident.count == expected ? static_cast<const Fp*>(resident.ptr) : nullptr;
+        }
         if (!col.device_fp_data.empty()) return col.device_fp_data.data();
         return ctx.lookup_cached_dev_ptr(col.fp_data.data(), col.fp_data.size());
     }
@@ -7034,6 +7217,7 @@ struct CudaZeroCheckSession::Impl {
         bool is_streamed_host = false;
         uint8_t cur_bank = 0U;  // 0 = init_fp_ptr / init_ext_ptr, 1 = buf_a, 2 = buf_b
         const Fp* host_fp_ptr = nullptr;
+        CompactFpRange compact_fp{};
         const ExtField* host_ext_ptr = nullptr;
         const Fp* init_fp_ptr = nullptr;
         const ExtField* init_ext_ptr = nullptr;
@@ -7044,6 +7228,15 @@ struct CudaZeroCheckSession::Impl {
         ExtField* buf_b = nullptr;
         uint64_t last_hi_idx[2] = {UINT64_MAX, UINT64_MAX};
         uint64_t last_fold_hi_idx = UINT64_MAX;
+
+        void load_fp_strip(uint32_t slot, size_t offset, IopGpuContext& ctx, cudaStream_t stream) {
+            if (compact_fp.source != nullptr) {
+                ARCHZKP_CHECK(decode_projected_fp(compact_fp, offset, strip_len, d_strip_raw_fp[slot], ctx, stream));
+            } else {
+                ctx.upload_host_to_dev_on_stream(d_strip_raw_fp[slot], host_fp_ptr + offset,
+                                                 strip_len * sizeof(Fp), stream, false);
+            }
+        }
 
         const ExtField* cur_ext_ptr() const noexcept {
             if (cur_bank == 1U) return buf_a;
@@ -7378,9 +7571,7 @@ struct CudaZeroCheckSession::Impl {
                         if (c_hi_idx == col.last_hi_idx[slot]) continue;
                         const size_t raw_off = static_cast<size_t>(c_hi_idx) * col.strip_len;
                         if (col.is_fp) {
-                            ctx.upload_host_to_dev_on_stream(
-                                col.d_strip_raw_fp[slot], col.host_fp_ptr + raw_off,
-                                col.strip_len * sizeof(Fp), copy_st, false);
+                            col.load_fp_strip(slot, raw_off, ctx, copy_st);
                         } else {
                             ctx.upload_host_to_dev_on_stream(
                                 col.d_strip_raw_ext[slot], col.host_ext_ptr + raw_off,
@@ -7741,6 +7932,12 @@ CudaZeroCheckSession::CudaZeroCheckSession(uint32_t ell,
         const ExtField* cached_ext = nullptr;
         size_t expected = 0;
     };
+    using CompactKey = std::tuple<uintptr_t, size_t, size_t, size_t, size_t, size_t>;
+    const auto compact_key = [](const CompactFpRange& range, size_t expected) -> CompactKey {
+        return {reinterpret_cast<uintptr_t>(range.source), range.elem_offset, range.elem_count,
+                range.row_elems, range.row_stride, expected};
+    };
+    std::map<CompactKey, size_t> compact_offsets;
     auto plan_cols = [&](std::span<const GpuZeroCheckColInput> src, std::vector<ColPlan>& out_plans) {
         out_plans.resize(src.size());
         for (size_t c = 0; c < src.size(); ++c) {
@@ -7759,7 +7956,10 @@ CudaZeroCheckSession::CudaZeroCheckSession(uint32_t ell,
                     cp.off_pt = reserve(src[c].eq_target_point.size() * sizeof(ExtField));
                 }
             } else if (src[c].is_fp) {
-                if (src[c].device_fp_data.empty()) {
+                if (src[c].compact_fp.source != nullptr) {
+                    ARCHZKP_CHECK(src[c].fp_data.empty() && src[c].device_fp_data.empty() &&
+                                  valid_compact_range(src[c].compact_fp, cp.expected));
+                } else if (src[c].device_fp_data.empty()) {
                     ARCHZKP_CHECK(src[c].fp_data.size() == cp.expected);
                 } else {
                     ARCHZKP_CHECK(src[c].fp_data.empty() && src[c].device_fp_data.size() == cp.expected);
@@ -7771,6 +7971,10 @@ CudaZeroCheckSession::CudaZeroCheckSession(uint32_t ell,
                     cp.is_streamed_host = true;
                     cp.off_strip_raw[0] = reserve(cp.strip_len * sizeof(Fp));
                     cp.off_strip_raw[1] = reserve(cp.strip_len * sizeof(Fp));
+                } else if (src[c].compact_fp.source != nullptr) {
+                    auto [it, inserted] = compact_offsets.try_emplace(compact_key(src[c].compact_fp, cp.expected));
+                    if (inserted) it->second = reserve(cp.expected * sizeof(Fp));
+                    cp.off_init = it->second;
                 } else {
                     cp.off_init = reserve(cp.expected * sizeof(Fp));
                 }
@@ -7880,6 +8084,7 @@ CudaZeroCheckSession::CudaZeroCheckSession(uint32_t ell,
             dc.s_bits = cp.s_bits;
             dc.first_s_bit = cp.first_s_bit;
             dc.is_streamed_host = cp.is_streamed_host;
+            dc.compact_fp = src[c].compact_fp;
             dc.cur_bank = 0U;
             dc.buf_a = cp.has_buf_a ? reinterpret_cast<ExtField*>(base + cp.off_buf_a) : nullptr;
             dc.buf_b = cp.has_buf_b ? reinterpret_cast<ExtField*>(base + cp.off_buf_b) : nullptr;
@@ -7912,7 +8117,13 @@ CudaZeroCheckSession::CudaZeroCheckSession(uint32_t ell,
                 } else {
                     auto* dst_fp = reinterpret_cast<Fp*>(base + cp.off_init);
                     dc.init_fp_ptr = dst_fp;
-                    ctx.upload_host_to_dev(dst_fp, src[c].fp_data.data(), cp.expected * sizeof(Fp), false);
+                    if (dc.compact_fp.source != nullptr) {
+                        if (compact_offsets.erase(compact_key(dc.compact_fp, cp.expected)) != 0) {
+                            ARCHZKP_CHECK(decode_projected_fp(dc.compact_fp, 0, cp.expected, dst_fp, ctx, ctx.stream));
+                        }
+                    } else {
+                        ctx.upload_host_to_dev(dst_fp, src[c].fp_data.data(), cp.expected * sizeof(Fp), false);
+                    }
                 }
             } else {
                 dc.is_fp = false;
@@ -8032,9 +8243,7 @@ void CudaZeroCheckSession::fold_round(uint32_t r, ExtField gamma_r) {
                     const uint64_t c_hi_idx = host_compact_bits_u64(static_cast<uint64_t>(hi), hi_mask);
                     const size_t raw_off = static_cast<size_t>(c_hi_idx) * col.strip_len;
                     if (col.is_fp) {
-                        ctx.upload_host_to_dev_on_stream(
-                            col.d_strip_raw_fp[slot], col.host_fp_ptr + raw_off,
-                            col.strip_len * sizeof(Fp), copy_st, false);
+                        col.load_fp_strip(slot, raw_off, ctx, copy_st);
                     } else {
                         ctx.upload_host_to_dev_on_stream(
                             col.d_strip_raw_ext[slot], col.host_ext_ptr + raw_off,
@@ -8319,6 +8528,32 @@ void build_logup_layers(DeviceLogUpSourceBundle& bundle,
     }
 }
 
+uint32_t logup_root_depth(uint32_t ell) noexcept {
+    return ell >= 24U ? 5U : (ell >= 18U ? 4U : 1U);
+}
+
+size_t logup_root_strip_cap(uint64_t num_rows, uint32_t depth, bool streamed) noexcept {
+    return std::min<size_t>(num_rows >> depth, streamed ? kLogUpSourceStripLeaves >> depth : 1ULL << 22);
+}
+
+struct LogUpRootSlab {
+    size_t qa;
+    size_t pb;
+    size_t qb;
+    size_t bytes;
+
+    explicit LogUpRootSlab(size_t cap) noexcept
+        : qa(align_up_256(cap * sizeof(ExtField))),
+          pb(align_up_256(qa + cap * sizeof(ExtField))),
+          qb(align_up_256(pb + std::max<size_t>(1, cap >> 1) * sizeof(ExtField))),
+          bytes(align_up_256(qb + std::max<size_t>(1, cap >> 1) * sizeof(ExtField))) {}
+};
+
+uint64_t rounded_logup_arena(uint64_t bytes) noexcept {
+    constexpr auto gran = IopGpuContext::kArenaGranularity;
+    return ((bytes + gran - 1) / gran) * gran;
+}
+
 std::pair<ExtField, ExtField> reduce_logup_root(const GpuLogUpSegmentSource& src,
                                               bool& pole_hit_out,
                                               uint64_t cache_budget_bytes,
@@ -8330,7 +8565,11 @@ std::pair<ExtField, ExtField> reduce_logup_root(const GpuLogUpSegmentSource& src
     ctx.ensure_init();
 
     const uint32_t ell = log2_exact_u64(src.num_rows);
-    const uint32_t depth = (ell >= 24U) ? 5U : (ell >= 18U ? 4U : 1U);
+    const uint32_t depth = logup_root_depth(ell);
+    const auto source_budget = logup_source_vram(src, ctx);
+    if (!ctx.arena_in_use && ctx.arena_cap != 0 && cuda_query_free_vram_bytes() < source_budget.streamed) {
+        ctx.release_device_scratch();
+    }
     const size_t initial_cap = static_cast<size_t>(std::min(src.num_rows, kLogUpSourceStripLeaves) >> 1U);
     DeviceLogUpSourceBundle bundle;
     DualStreamGuard sync_on_error{ctx};
@@ -8371,23 +8610,18 @@ std::pair<ExtField, ExtField> reduce_logup_root(const GpuLogUpSegmentSource& src
         return std::pair{ctx.h_scalar_out[0], ctx.h_scalar_out[1]};
     };
     if (cached_slab.get() == nullptr) {
-        const size_t cap =
-            std::min<size_t>(top_len, bundle.any_streamed ? kLogUpSourceStripLeaves >> depth : 1ULL << 22);
-        const size_t half_cap = std::max<size_t>(1ULL, cap >> 1);
-        const size_t off_qa = align_up_256(cap * sizeof(ExtField));
-        const size_t off_pb = align_up_256(off_qa + cap * sizeof(ExtField));
-        const size_t off_qb = align_up_256(off_pb + half_cap * sizeof(ExtField));
-        const size_t bytes = align_up_256(off_qb + half_cap * sizeof(ExtField));
+        const size_t cap = logup_root_strip_cap(src.num_rows, depth, bundle.any_streamed);
+        const LogUpRootSlab layout(cap);
         DeviceBuf<uint8_t> owned;
         struct ArenaGuard {
             bool borrowed = false;
             ~ArenaGuard() { iop_ctx().release_arena(borrowed); }
         } arena;
-        auto* slab = ctx.acquire_arena(bytes, owned, arena.borrowed);
+        auto* slab = ctx.acquire_arena(layout.bytes, owned, arena.borrowed);
         auto* pa = reinterpret_cast<ExtField*>(slab);
-        auto* qa = reinterpret_cast<ExtField*>(slab + off_qa);
-        auto* pb = reinterpret_cast<ExtField*>(slab + off_pb);
-        auto* qb = reinterpret_cast<ExtField*>(slab + off_qb);
+        auto* qa = reinterpret_cast<ExtField*>(slab + layout.qa);
+        auto* pb = reinterpret_cast<ExtField*>(slab + layout.pb);
+        auto* qb = reinterpret_cast<ExtField*>(slab + layout.qb);
         DualStreamGuard sync_arena_on_error{ctx};
 
         const std::array<ExtField, 2> init_acc{ExtField::zero(), ExtField::one()};
@@ -8418,6 +8652,14 @@ std::pair<ExtField, ExtField> reduce_logup_root(const GpuLogUpSegmentSource& src
 }
 
 }  // namespace
+
+uint64_t cuda_logup_gkr_estimate_root_vram_bytes(const GpuLogUpSegmentSource& src) noexcept {
+    const auto source = logup_source_vram(src, iop_ctx());
+    if (!source.valid) return UINT64_MAX;
+    const uint32_t depth = logup_root_depth(log2_exact_u64(src.num_rows));
+    const LogUpRootSlab slab(logup_root_strip_cap(src.num_rows, depth, source.uses_strips));
+    return source.streamed + rounded_logup_arena(slab.bytes);
+}
 
 std::pair<ExtField, ExtField> cuda_logup_gkr_reduce_root_from_source(const GpuLogUpSegmentSource& src,
                                                                      bool& pole_hit_out) {
@@ -9048,21 +9290,26 @@ uint32_t CudaLogUpGkrTree::select_rebuilt(uint32_t ell, bool is_unit_p, uint64_t
     return UINT32_MAX;
 }
 
+uint64_t cuda_logup_gkr_estimate_compacted_vram_bytes(const GpuLogUpSegmentSource& src, uint32_t rebuilt,
+                                                      std::span<const Fp> compacted) noexcept {
+    const auto source = logup_source_vram(src, iop_ctx(), compacted);
+    if (!source.valid) return UINT64_MAX;
+    const uint64_t arena_and_headroom = CudaLogUpGkrTree::estimate_vram_bytes(
+        log2_exact_u64(src.num_rows), src.p_is_const_one && !src.negate_p, rebuilt);
+    const uint64_t arena = arena_and_headroom - kLogUpTreeHeadroom;
+    return rounded_logup_arena(arena) + source.required() + kLogUpTreeHeadroom;
+}
+
 uint64_t CudaLogUpGkrTree::estimate_vram_bytes(const GpuLogUpSegmentSource& src, uint32_t rebuilt) noexcept {
-    if (src.num_rows < 2ULL || src.num_rows > (1ULL << 40) || !is_pow2_u64(src.num_rows)) return ~0ULL;
-    const uint32_t ell = log2_exact_u64(src.num_rows);
-    const uint64_t arena = Impl::compute_arena_bytes(ell, src.p_is_const_one && !src.negate_p, rebuilt);
-    constexpr uint64_t gran = IopGpuContext::kArenaGranularity;
-    const uint64_t rounded_arena = ((arena + gran - 1ULL) / gran) * gran;
-    return rounded_arena + logup_source_vram(src, iop_ctx()).required();
+    return cuda_logup_gkr_estimate_compacted_vram_bytes(src, rebuilt, {});
 }
 
 uint32_t CudaLogUpGkrTree::select_rebuilt(const GpuLogUpSegmentSource& src, uint64_t avail_vram_bytes) noexcept {
-    if (src.num_rows < 2ULL || src.num_rows > (1ULL << 40) || !is_pow2_u64(src.num_rows)) return UINT32_MAX;
-    const uint64_t source_budget = logup_source_vram(src, iop_ctx()).required();
-    if (source_budget > avail_vram_bytes) return UINT32_MAX;
-    constexpr uint64_t gran = IopGpuContext::kArenaGranularity;
-    const uint64_t arena_budget = ((avail_vram_bytes - source_budget) / gran) * gran;
+    const auto source = logup_source_vram(src, iop_ctx());
+    if (!source.valid || source.required() > avail_vram_bytes) return UINT32_MAX;
+    constexpr auto gran = IopGpuContext::kArenaGranularity;
+    if (avail_vram_bytes - source.required() < kLogUpTreeHeadroom) return UINT32_MAX;
+    const uint64_t arena_budget = ((avail_vram_bytes - source.required() - kLogUpTreeHeadroom) / gran) * gran;
     return select_rebuilt(log2_exact_u64(src.num_rows), src.p_is_const_one && !src.negate_p,
                           arena_budget + kLogUpTreeHeadroom);
 }
@@ -9703,9 +9950,15 @@ std::array<ExtField, 4> CudaLogUpGkrLayerSession::fetch_endpoints() {
 // GPU LogUp* Pushforward Accumulator (Zero-Copy Cache + Pinned Staging)
 // ============================================================================
 
-void cuda_logup_star_accumulate_pushforward_batch(std::span<const GpuLogUpStarPushInput> inputs,
-                                                  std::span<ExtField> m_push_inout) {
-    if (inputs.empty()) return;
+static bool logup_star_accumulate_pushforward_batch(
+    std::span<const GpuLogUpStarPushInput> inputs, std::span<ExtField> m_push_inout,
+    std::span<const CompactFpRange> compact1 = {}, std::span<const CompactFpRange> compact2 = {}) {
+    if (inputs.empty()) return true;
+    ARCHZKP_CHECK(compact1.empty() || compact1.size() == inputs.size());
+    ARCHZKP_CHECK(compact2.empty() || compact2.size() == inputs.size());
+    auto count = [](std::span<const CompactFpRange> compact, size_t i, std::span<const Fp> dense) {
+        return compact.empty() || compact[i].source == nullptr ? dense.size() : compact[i].elem_count;
+    };
     const size_t table_size = m_push_inout.size();
     ARCHZKP_CHECK(table_size >= 1ULL && table_size <= (1ULL << 30));
 
@@ -9715,25 +9968,27 @@ void cuda_logup_star_accumulate_pushforward_batch(std::span<const GpuLogUpStarPu
     size_t total_n = 0ULL;
     size_t max_n = 0ULL;
     bool any_idx2 = false;
-    for (const auto& inp : inputs) {
-        const size_t n = inp.idx1_fp.size();
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        const auto& inp = inputs[i];
+        const size_t n = count(compact1, i, inp.idx1_fp);
         if (n == 0ULL) continue;
-        const bool has_idx2 = !inp.idx2_fp.empty();
-        ARCHZKP_CHECK(!has_idx2 || inp.idx2_fp.size() == n);
+        const bool has_idx2 = count(compact2, i, inp.idx2_fp) != 0;
+        ARCHZKP_CHECK(!has_idx2 || count(compact2, i, inp.idx2_fp) == n);
         ARCHZKP_CHECK(is_pow2_u64(inp.eq_lo.size()) && is_pow2_u64(inp.eq_hi.size()));
         ARCHZKP_CHECK(inp.eq_lo.size() * inp.eq_hi.size() >= n);
         total_n += n;
         max_n = std::max(max_n, n);
         any_idx2 = any_idx2 || has_idx2;
     }
-    if (total_n == 0ULL) return;
+    if (total_n == 0ULL) return true;
 
-    constexpr size_t kChunk = 1ULL << 24;
-    const size_t alloc_chunk = std::min(max_n, kChunk);
+    const size_t alloc_chunk = std::min<size_t>(max_n, 1ULL << (compact1.empty() ? 24U : 22U));
 
     const uint64_t free_vram = cuda_iop_effective_free_vram_bytes();
     const uint64_t work_reserve = static_cast<uint64_t>(alloc_chunk) * sizeof(Fp) * (any_idx2 ? 2ULL : 1ULL) +
                                   (256ULL << 20);
+
+    if (!compact1.empty() && free_vram < work_reserve + table_size * sizeof(ExtField)) return false;
 
     // Choose power-of-2 L2-resident replica count R in [1..32] targeting <= 38 MiB (fits inside Hopper 50 MiB L2!).
     // Each replica uses 36 B/entry (3*8B lo + 3*4B hi); 2^19 -> R=2 (36 MiB), 2^18 -> R=4 (36 MiB), 2^16 -> R=8 (18 MiB).
@@ -9751,6 +10006,20 @@ void cuda_logup_star_accumulate_pushforward_batch(std::span<const GpuLogUpStarPu
     DeviceBuf<Fp> d_idx1;
     DeviceBuf<Fp> d_idx2;
     std::vector<ExtField> h_eq_scaled;
+    auto load = [&](Fp* dst, std::span<const Fp> dense, std::span<const CompactFpRange> compact,
+                    size_t i, size_t off, size_t take) {
+        if (!compact.empty() && compact[i].source != nullptr) {
+            ARCHZKP_CHECK(compact[i].row_elems == 0);
+            if (!cuda_decode_compact_fp_range(*compact[i].source, compact[i].elem_offset + off,
+                                              take, dst, ctx.stream)) {
+                check_cuda(cudaStreamSynchronize(ctx.stream), "logup star compact decode fallback");
+                return false;
+            }
+        } else {
+            ctx.upload_host_to_dev(dst, dense.data() + off, take * sizeof(Fp), false);
+        }
+        return true;
+    };
 
     if (use_l2_carry) {
         const size_t acc_elems = static_cast<size_t>(num_replicas) * table_size * 3ULL;
@@ -9764,10 +10033,11 @@ void cuda_logup_star_accumulate_pushforward_batch(std::span<const GpuLogUpStarPu
         ctx.upload_host_to_dev(d_mpush.get(), m_push_inout.data(), table_size * sizeof(ExtField), false);
 
         const uint32_t replica_mask = num_replicas - 1U;
-        for (const auto& inp : inputs) {
-            const size_t n = inp.idx1_fp.size();
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            const auto& inp = inputs[i];
+            const size_t n = count(compact1, i, inp.idx1_fp);
             if (n == 0ULL) continue;
-            const bool has_idx2 = !inp.idx2_fp.empty();
+            const bool has_idx2 = count(compact2, i, inp.idx2_fp) != 0;
             const uint32_t log2_n_lo = log2_exact_u64(inp.eq_lo.size());
             const size_t lo_mask = inp.eq_lo.size() - 1ULL;
 
@@ -9804,13 +10074,13 @@ void cuda_logup_star_accumulate_pushforward_batch(std::span<const GpuLogUpStarPu
                     const size_t take = std::min(alloc_chunk, n - off);
                     const Fp* p1 = (c1 != nullptr) ? (c1 + off) : d_idx1.get();
                     if (c1 == nullptr) {
-                        ctx.upload_host_to_dev(d_idx1.get(), inp.idx1_fp.data() + off, take * sizeof(Fp), false);
+                        if (!load(d_idx1.get(), inp.idx1_fp, compact1, i, off, take)) return false;
                     }
                     const Fp* p2 = nullptr;
                     if (has_idx2) {
                         p2 = (c2 != nullptr) ? (c2 + off) : d_idx2.get();
                         if (c2 == nullptr) {
-                            ctx.upload_host_to_dev(d_idx2.get(), inp.idx2_fp.data() + off, take * sizeof(Fp), false);
+                            if (!load(d_idx2.get(), inp.idx2_fp, compact2, i, off, take)) return false;
                         }
                     }
                     const unsigned blocks = static_cast<unsigned>(std::min<size_t>((take + 255ULL) / 256ULL, 4096ULL));
@@ -9838,16 +10108,17 @@ void cuda_logup_star_accumulate_pushforward_batch(std::span<const GpuLogUpStarPu
         if (*ctx.h_pole_out != 0U) {
             throw std::invalid_argument("cuda_logup_star_accumulate_pushforward_batch: lookup index out of table range");
         }
-        return;
+        return true;
     }
 
     // Low-VRAM fallback: single-table atomic accumulation
     DeviceBuf<ExtField> d_mpush(table_size, "malloc lu_star d_mpush");
     ctx.upload_host_to_dev(d_mpush.get(), m_push_inout.data(), table_size * sizeof(ExtField), false);
-    for (const auto& inp : inputs) {
-        const size_t n = inp.idx1_fp.size();
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        const auto& inp = inputs[i];
+        const size_t n = count(compact1, i, inp.idx1_fp);
         if (n == 0ULL) continue;
-        const bool has_idx2 = !inp.idx2_fp.empty();
+        const bool has_idx2 = count(compact2, i, inp.idx2_fp) != 0;
         const uint32_t log2_n_lo = log2_exact_u64(inp.eq_lo.size());
         const size_t lo_mask = inp.eq_lo.size() - 1ULL;
 
@@ -9864,13 +10135,13 @@ void cuda_logup_star_accumulate_pushforward_batch(std::span<const GpuLogUpStarPu
             const size_t take = std::min(alloc_chunk, n - off);
             const Fp* p1 = (c1 != nullptr) ? (c1 + off) : d_idx1.get();
             if (c1 == nullptr) {
-                ctx.upload_host_to_dev(d_idx1.get(), inp.idx1_fp.data() + off, take * sizeof(Fp), false);
+                if (!load(d_idx1.get(), inp.idx1_fp, compact1, i, off, take)) return false;
             }
             const Fp* p2 = nullptr;
             if (has_idx2) {
                 p2 = (c2 != nullptr) ? (c2 + off) : d_idx2.get();
                 if (c2 == nullptr) {
-                    ctx.upload_host_to_dev(d_idx2.get(), inp.idx2_fp.data() + off, take * sizeof(Fp), false);
+                    if (!load(d_idx2.get(), inp.idx2_fp, compact2, i, off, take)) return false;
                 }
             }
             const unsigned blocks = static_cast<unsigned>(std::min<size_t>((take + 255ULL) / 256ULL, 4096ULL));
@@ -9892,6 +10163,18 @@ void cuda_logup_star_accumulate_pushforward_batch(std::span<const GpuLogUpStarPu
     if (*ctx.h_pole_out != 0U) {
         throw std::invalid_argument("cuda_logup_star_accumulate_pushforward_batch: lookup index out of table range");
     }
+    return true;
+}
+
+void cuda_logup_star_accumulate_pushforward_batch(std::span<const GpuLogUpStarPushInput> inputs,
+                                                  std::span<ExtField> m_push_inout) {
+    (void)logup_star_accumulate_pushforward_batch(inputs, m_push_inout);
+}
+
+bool cuda_logup_star_accumulate_compact_pushforward(
+    std::span<const GpuLogUpStarPushInput> inputs, std::span<const CompactFpRange> compact1,
+    std::span<const CompactFpRange> compact2, std::span<ExtField> m_push_inout) {
+    return logup_star_accumulate_pushforward_batch(inputs, m_push_inout, compact1, compact2);
 }
 
 void cuda_logup_star_accumulate_pushforward(std::span<const Fp> idx1_fp,
@@ -10101,6 +10384,7 @@ struct CudaJaggedReductionSession::Impl {
     };
 
     std::span<const Fp> host_d_fp{};
+    const CompactFpRowSource* compact_source = nullptr;
     const Fp* dense_fp_ptr = nullptr;
     const uint8_t* compact_fp_ptr = nullptr;
     uint8_t compact_mode = 0U;
@@ -10319,6 +10603,15 @@ struct CudaJaggedReductionSession::Impl {
     void for_each_chunk_pipelined(bool is_first_pass, bool reuse_staged_tail,
                                  IopGpuContext& ctx, LaunchFn&& launch_fn) {
         DualStreamGuard ds_guard{ctx};
+        if (compact_source != nullptr) {
+            for (size_t off = 0; off < n_pack; off += chunk_elems) {
+                const size_t take = std::min(chunk_elems, n_pack - off);
+                ARCHZKP_CHECK(cuda_decode_compact_fp_range(*compact_source, off, take, d_chunk_d[0].get(), ctx.stream));
+                launch_fn(off, take, d_chunk_d[0].get());
+            }
+            ds_guard.active = false;
+            return;
+        }
         if (compact_fp_ptr != nullptr) {
             for (size_t off = 0ULL; off < n_pack; off += chunk_elems) {
                 const size_t take = std::min(chunk_elems, n_pack - off);
@@ -10451,6 +10744,58 @@ std::unique_ptr<CudaJaggedReductionSession> CudaJaggedReductionSession::try_crea
         new CudaJaggedReductionSession(d_dense_fp, ell, plan, 0U, false, true));
     if (!session->impl_) session.reset();
     return session;
+}
+
+CudaJaggedReductionSession::CudaJaggedReductionSession(std::unique_ptr<Impl> impl) noexcept
+    : impl_(std::move(impl)) {}
+
+std::unique_ptr<CudaJaggedReductionSession> CudaJaggedReductionSession::try_create(
+    const CompactFpRowSource& source, size_t n_pack, uint32_t ell, const GpuJaggedWeightPlan& plan) {
+    if (n_pack == 0 || ell == 0 || ell >= sizeof(size_t) * 8 || n_pack > (size_t(1) << ell) ||
+        n_pack > source.m_rows() * source.k_data()) return nullptr;
+    auto impl = std::make_unique<Impl>();
+    impl->n_pack = n_pack;
+    impl->ell = ell;
+    impl->compact_source = &source;
+    const auto sweep = impl->build_sweep_table(plan);
+    uint64_t metadata_bytes = sweep.size_bytes() + plan.eq_slab.size() * sizeof(ExtField);
+    for (const auto& seg : source.segments_in_range(0, n_pack)) {
+        if (seg.device_bytes == nullptr && seg.codec != CompactFpRowSource::Codec::IMPLICIT_ZERO) {
+            metadata_bytes += 128ULL << 20;
+            break;
+        }
+    }
+    auto select = [&](uint64_t free) {
+        return Impl::select_plan(n_pack, ell, metadata_bytes, free, false, true);
+    };
+
+    auto& ctx = iop_ctx();
+    auto exec = select(cuda_query_free_vram_bytes());
+    if (!ctx.arena_in_use && ctx.d_arena != nullptr) {
+        const auto reclaim = select(cuda_iop_effective_free_vram_bytes());
+        if (reclaim.valid && (!exec.valid || reclaim.stream_rounds < exec.stream_rounds ||
+                              (reclaim.stream_rounds == exec.stream_rounds && reclaim.next_elems > exec.next_elems))) {
+            ctx.release_device_scratch();
+            exec = select(cuda_query_free_vram_bytes());
+        }
+    }
+    if (!exec.valid) return nullptr;
+
+    ctx.ensure_init();
+    impl->stream_rounds = exec.stream_rounds;
+    impl->chunk_elems = exec.chunk_elems;
+    impl->resident_elems = exec.resident_elems;
+    impl->next_elems = exec.next_elems;
+    DualStreamGuard guard{ctx};
+    if (!plan.eq_slab.empty()) {
+        impl->d_eq_slab.alloc(plan.eq_slab.size(), "compact Jagged weights");
+        ctx.upload_host_to_dev(impl->d_eq_slab.get(), plan.eq_slab.data(),
+                               plan.eq_slab.size() * sizeof(ExtField), false);
+    }
+    impl->upload_sweep_table(sweep, ctx);
+    impl->d_chunk_d[0].alloc(exec.chunk_elems, "compact Jagged decode stripe");
+    guard.active = false;
+    return std::unique_ptr<CudaJaggedReductionSession>(new CudaJaggedReductionSession(std::move(impl)));
 }
 
 CudaJaggedReductionSession::CudaJaggedReductionSession(std::span<const Fp> d_dense_fp,

@@ -372,6 +372,40 @@ void test_cuda_stream_kernel_parity() {
     ARCHZKP_CHECK(cpu_rd == gpu_rd);
     ARCHZKP_CHECK(cpu_r == gpu_r);
 
+    // Check packed host, packed resident, and generic compact ST_W reads.
+    const std::span<const uint8_t> packed_bytes(w_pack);
+    const size_t weight_count = static_cast<size_t>(R) * D * D;
+    constexpr size_t weight_offset = 3U;
+    using Codec = CompactFpRowSource::Codec;
+    const CompactFpRowSource packed_source(1U, weight_count + weight_offset,
+        {{weight_offset, weight_count, Codec::PACKED_INT20_SIGNED, packed_bytes}});
+    std::vector<int32_t> decoded_weights(weight_count);
+    for (size_t i = 0; i < weight_count; ++i) {
+        decoded_weights[i] = unpack_i24_3bytes(w_pack.data() + 3U * i);
+    }
+    const auto i32_bytes = std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(decoded_weights.data()),
+                                                   decoded_weights.size() * sizeof(int32_t));
+    const CompactFpRowSource generic_source(1U, weight_count + weight_offset,
+        {{weight_offset, weight_count, Codec::I32_MOD_P, i32_bytes}});
+    std::vector<uint32_t> first_op(R);
+    for (uint32_t r = 0; r < R; ++r) first_op[r] = R - 1U - r;
+    auto check_compact_fold = [&](const CompactFpRowSource& source) {
+        std::vector<ExtField> emb(cpu_rd.size()), mm(cpu_rd.size());
+        cuda::GpuLinBarCache cache;
+        ARCHZKP_CHECK(cuda::cuda_auth_fold_w_to_tree2(
+            source, weight_offset, D, eq_c, eq_c, emb, mm, first_op, cache));
+        ARCHZKP_CHECK(emb == cpu_rd);
+        for (uint32_t r = 0; r < R; ++r) {
+            for (uint32_t k = 0; k < D; ++k) {
+                ARCHZKP_CHECK(mm[first_op[r] * D + k] == cpu_rd[r * D + k]);
+            }
+        }
+    };
+    check_compact_fold(packed_source);
+    ARCHZKP_CHECK(packed_source.try_promote_compact_to_device(0U));
+    check_compact_fold(packed_source);
+    check_compact_fold(generic_source);
+
     // SatRoundShift12 GPU parity including extreme +/- saturation corners
     const std::vector<int64_t> accs = {
         0LL, 2047LL, 2048LL, -2048LL, -2049LL, 123456789LL, -987654321LL,
@@ -498,6 +532,52 @@ void test_tiny_heterogeneous_hiding_and_regimes(const fs::path& tmp_root) {
                 make_det_seed(static_cast<uint8_t>(100 + k)), /*prefer_cuda=*/false);
             ARCHZKP_CHECK(inf_cpu.query_index == 1ULL);
             verify_inference(r_dig, lk.replica_cm, tok, prompt, resp, max_new, nonce2, inf_cpu.proof, regime);
+
+            if (k == 0 && regime.regime == SecurityRegime::JOHNSON_OOD) {
+                auto model = models[k];
+                const auto bus = run_batch_witness_cpu(model, tok, prompt, resp, max_new, true);
+                const ModelVault vault(rvault);
+                const auto static_tree = commit_static_master_tree(
+                    model, vault.load().prf_seed, lk.replica_cm.max_openings, regime, true);
+                ARCHZKP_CHECK(static_tree.has_compact_source());
+                model.release_w_packed();
+                ARCHZKP_CHECK(model.w_packed_empty());
+
+#if defined(ARCHZKP_CUDA_ENABLED)
+                if (is_cuda_available()) {
+                    const auto plan = OnlinePoolPlan::build(tier, tok_dims, sdims, lk.replica_cm.max_openings, regime);
+                    std::vector<int32_t> logits;
+                    std::shared_ptr<const CompactFpRowSource> tree1;
+                    cuda::GpuTree1FnPlanes planes;
+                    ARCHZKP_CHECK(cuda::cuda_pack_tree1_compact(model, tok, bus, plan,
+                        sdims.prompt_len, sdims.response_len, logits, tree1, planes));
+                    const auto& x = plan.jagged_t1.slices[T1_X];
+                    const auto segs = tree1->segments_in_range(x.start_offset, x.exact_elems);
+                    ARCHZKP_CHECK(segs.size() == 1U && segs.front().codec == CompactFpRowSource::Codec::I32_MOD_P);
+                    ARCHZKP_CHECK(segs.front().device_bytes != nullptr || !segs.front().bytes.empty());
+                    std::array<Fp, 64> decoded{};
+                    tree1->read_fp(x.start_offset, decoded);
+                    for (size_t i = 0; i < decoded.size(); ++i) {
+                        ARCHZKP_CHECK(decoded[i] == Fp::from_signed(bus.X[i]));
+                    }
+                }
+#endif
+                const auto nonce3 = make_det_seed(190);
+                auto prove_from_bus = [&](const JointMasterTree* tree, const BatchWitnessBus* witness) {
+                    return prove_inference(model, tok, lk.replica_cm, rvault, prompt, resp, max_new,
+                        nonce3, regime, make_det_seed(191), make_det_seed(192), true, tree, witness);
+                };
+                ARCHZKP_CHECK(expect_throws([&]() { (void)prove_from_bus(&static_tree, nullptr); }));
+                ARCHZKP_CHECK(expect_throws([&]() { (void)prove_from_bus(nullptr, &bus); }));
+                ARCHZKP_CHECK(vault.used_queries() == 2ULL);
+
+                const auto inf_released = prove_from_bus(&static_tree, &bus);
+                ARCHZKP_CHECK(inf_released.query_index == 2ULL);
+                const auto released_digest = verify_full_chain(
+                    su.master_cm, su.proof, lk.replica_cm, lk.proof, tok, prompt, resp, max_new,
+                    nonce3, inf_released.proof, regime, &m_dig);
+                ARCHZKP_CHECK(constant_time_digest_eq(released_digest, r_dig));
+            }
 
             BinaryWriter w_cm, w_su, w_lk;
             lk.replica_cm.serialize(w_cm);
