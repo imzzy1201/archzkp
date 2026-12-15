@@ -2,8 +2,12 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstring>
 #include <cuda_runtime.h>
+#if defined(__AVX512F__)
+#include <immintrin.h>
+#endif
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -1725,7 +1729,7 @@ __global__ __launch_bounds__(256) void rope_half_witness_kernel(
     const uint32_t qr = in.q_rot[ih];
     const uint32_t pr = in.phi_rot[ih];
     const uint32_t lr = in.lo_rot[ih];
-    if (qr >= (1U << 24)) atomicOr(err_flag, 1U);
+    if (qr >= (1U << 24) || pr >= T_U16_SIZE || lr >= T_U16_SIZE) atomicOr(err_flag, 1U);
     out.qrot_lo[ih] = Fp::from_raw_unchecked(qr & 0xFFFFULL);
     out.qrot_hi[ih] = Fp::from_raw_unchecked((qr >> 16) & 0xFFULL);
     out.phi[ih] = Fp::from_raw_unchecked(pr);
@@ -1979,6 +1983,7 @@ __global__ __launch_bounds__(256) void attn_tri_fold_witness_kernel(
 
     {
         const uint32_t ui = in.u_idx[src_ij];
+        if (ui >= T_U16_SIZE) atomicOr(err_flag, 4U);
         out.u_idx[dst_ab] = Fp::from_raw_unchecked(ui);
         if (out.exp_idx != nullptr) {
             out.exp_idx[dst_ab] = Fp::from_raw_unchecked(static_cast<uint64_t>(T_FN_EXP18_OFFSET) + ui);
@@ -2043,8 +2048,10 @@ __global__ __launch_bounds__(256) void attn_diag_witness_kernel(
     out.sqkd1[dst_d] = Fp::from_raw_unchecked((sqk_sh >> 16) & 0xFFFFULL);
     out.sqkd2[dst_d] = Fp::from_raw_unchecked((sqk_sh >> 32) & 0xFFFFULL);
 
-    out.r_qkd[dst_d] = Fp::from_raw_unchecked(static_cast<uint64_t>(r_qk[src_ij]));
+    const int64_t rqk_v = r_qk[src_ij];
     const uint32_t ui = u_idx[src_ij];
+    if (rqk_v < 0LL || rqk_v >= 4096LL || ui >= T_U16_SIZE) atomicOr(err_flag, 2U);
+    out.r_qkd[dst_d] = Fp::from_raw_unchecked(static_cast<uint64_t>(rqk_v));
     out.uidx_d[dst_d] = Fp::from_raw_unchecked(ui);
     if (out.expd_idx != nullptr) {
         out.expd_idx[dst_d] = Fp::from_raw_unchecked(static_cast<uint64_t>(T_FN_EXP18_OFFSET) + ui);
@@ -2083,27 +2090,351 @@ __global__ __launch_bounds__(256) void attn_peak_route_witness_kernel(
     const uint32_t b_tri = (b_t_hi == 1U && jp == t) ? 0U : 1U;
     bpk_tri[ht] = Fp::from_raw_unchecked(b_tri);
 
-    if (b_tri == 1U) {
-        if (t < jp + b_t_hi) {
-            atomicOr(err_flag, 1U);
-            return;
-        }
-        const uint32_t apk = (b_t_hi == 0U) ? t : (T - 1U - t);
-        const uint32_t bpk = (b_t_hi == 0U) ? jp : (T - 1U - jp);
-        const uint32_t dpk = t - jp - b_t_hi;
-        apk_out[ht] = Fp::from_raw_unchecked(apk);
-        bpk_out[ht] = Fp::from_raw_unchecked(bpk);
-        dpk0[ht] = Fp::from_raw_unchecked(dpk & 0xFFFFU);
-        dpk1[ht] = Fp::from_raw_unchecked((dpk >> 16) & 0xFFU);
-        const size_t dst_ab = (((h_loc << log2_Th) + apk) << log2_T) + bpk;
-        atomicAdd(&m_attn_peak_u64[dst_ab], 1ULL);
+    const bool valid = jp < T && t >= jp + b_t_hi;
+    if (b_tri != 0U && !valid) atomicOr(err_flag, 1U);
+    const uint32_t count = b_tri * static_cast<uint32_t>(valid);
+    const uint32_t a = b_t_hi == 0U ? t : T - 1U - t;
+    const uint32_t b = b_t_hi == 0U ? jp : T - 1U - jp;
+    const uint32_t d = (t - jp - b_t_hi) * count;
+    apk_out[ht] = Fp::from_raw_unchecked(a * count);
+    bpk_out[ht] = Fp::from_raw_unchecked(b * count);
+    dpk0[ht] = Fp::from_raw_unchecked(d & 0xFFFFU);
+    dpk1[ht] = Fp::from_raw_unchecked((d >> 16) & 0xFFU);
+    // Give a diagonal peak a public, in-bounds destination for its zero count.
+    const size_t dst_ab = (((h_loc << log2_Th) + a) << log2_T) + (count != 0U ? b : t);
+    atomicAdd(&m_attn_peak_u64[dst_ab], static_cast<unsigned long long>(count));
+}
+
+struct Tree1LinearOut {
+    Fp *acc, *res, *q_lo, *q_hi, *q_r, *q_s, *q_d0, *q_d1, *q_d2;
+    Fp *y_lo, *y_hi, *y_s, *y_d0, *y_d1;
+};
+
+template <bool Derive>
+__global__ __launch_bounds__(256, 2) void tree1_linear_kernel(
+    size_t n, uint32_t log2_TD, uint32_t D, const int64_t* acc, const int32_t* res,
+    const int64_t* z_lin, const int32_t* bias, const uint32_t* res_en, Tree1LinearOut out) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int64_t a = acc[i];
+    const int64_t rv = res[i];
+    out.acc[i] = dev_fp_from_signed(a);
+    out.res[i] = dev_fp_from_signed(rv);
+    Fp lo, hi, r, s, d0, d1, d2;
+    dev_sat_round_shift12_elem(a, lo, hi, r, s, d0, d1, d2);
+    out.q_lo[i] = lo;
+    out.q_hi[i] = hi;
+    out.q_r[i] = r;
+    out.q_s[i] = s;
+    out.q_d0[i] = d0;
+    out.q_d1[i] = d1;
+    out.q_d2[i] = d2;
+    int64_t z;
+    if constexpr (Derive) {
+        const size_t u = i >> log2_TD;
+        const int64_t q = static_cast<int64_t>(lo.v + (hi.v << 16U)) - (INT24_MAX + 1LL);
+        z = q + static_cast<int64_t>(bias[u * D + (i & (D - 1U))]) + res_en[u] * rv;
     } else {
-        apk_out[ht] = Fp::zero();
-        bpk_out[ht] = Fp::zero();
-        dpk0[ht] = Fp::zero();
-        dpk1[ht] = Fp::zero();
+        z = z_lin[i];
+    }
+    dev_clamp_int24_elem(z, lo, hi, s, d0, d1);
+    out.y_lo[i] = lo;
+    out.y_hi[i] = hi;
+    out.y_s[i] = s;
+    out.y_d0[i] = d0;
+    out.y_d1[i] = d1;
+}
+
+struct Tree1U32Limbs {
+    Fp* lo;
+    Fp* hi;
+    __device__ __forceinline__ void store(size_t i, uint64_t value) const {
+        lo[i] = Fp::from_raw_unchecked(value & 0xffffULL);
+        hi[i] = Fp::from_raw_unchecked((value >> 16U) & 0xffffULL);
+    }
+};
+
+struct Tree1NormGroupOut {
+    Tree1U32Limbs sg, sgm, rs, gs, hh, ri, rm, gi;
+};
+
+__global__ __launch_bounds__(256, 2) void tree1_norm_group_kernel(
+    size_t n, const uint64_t* sigma, const uint64_t* sg_in, const uint64_t* hh,
+    const uint64_t* ri_in, const uint64_t* rm_in, Tree1NormGroupOut out, uint32_t* err) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const uint64_t sg = sg_in[i];
+    const uint64_t rs = sigma[i] - sg * sg;
+    const uint64_t gs = 2ULL * sg - rs;
+    const uint64_t ri = ri_in[i];
+    const uint64_t rm = rm_in[i];
+    constexpr uint64_t limit = 1ULL << 32U;
+    if (sg == 0 || sg >= limit || rm >= sg || ri >= limit || rs >= limit || gs >= limit) atomicOr(err, 1U);
+    out.sg.store(i, sg);
+    out.sgm.store(i, sg - 1ULL);
+    out.rs.store(i, rs);
+    out.gs.store(i, gs);
+    out.hh.store(i, hh[i]);
+    out.ri.store(i, ri);
+    out.rm.store(i, rm);
+    out.gi.store(i, sg - 1ULL - rm);
+}
+
+__global__ __launch_bounds__(256, 2) void tree1_greedy_kernel(
+    size_t n, size_t live, const int32_t* z, const int64_t* delta,
+    Fp* logit, Fp* lo, Fp* hi, uint32_t* err) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int64_t dg = i < live ? delta[i] : 0LL;
+    if (dg < 0LL || dg >= (1LL << 24U)) atomicOr(err, 1U);
+    logit[i] = i < live ? dev_fp_from_signed(z[i]) : Fp::zero();
+    lo[i] = Fp::from_raw_unchecked(static_cast<uint64_t>(dg) & 0xffffULL);
+    hi[i] = Fp::from_raw_unchecked((static_cast<uint64_t>(dg) >> 16U) & 0xffULL);
+}
+
+__global__ __launch_bounds__(256, 2) void tree1_rope_planes_kernel(
+    size_t n, size_t stride, const int32_t* u, const Fp* lo, const Fp* hi,
+    const int32_t* c, const int32_t* s, Fp* dst) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    dst[i] = dev_fp_from_signed(u[2ULL * i]);
+    dst[stride + i] = dev_fp_from_signed(u[2ULL * i + 1ULL]);
+    dst[2ULL * stride + i] = lo[2ULL * i];
+    dst[3ULL * stride + i] = hi[2ULL * i];
+    dst[4ULL * stride + i] = lo[2ULL * i + 1ULL];
+    dst[5ULL * stride + i] = hi[2ULL * i + 1ULL];
+    dst[6ULL * stride + i] = dev_fp_from_signed(c[i]);
+    dst[7ULL * stride + i] = dev_fp_from_signed(s[i]);
+}
+
+__global__ __launch_bounds__(256, 2) void tree1_attn_mmax_kernel(
+    size_t n, uint32_t T, uint32_t log2_Th, const int64_t* mmax, Fp* lo, Fp* rev, Fp* hi) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const uint32_t Th = T / 2U;
+    const size_t h = i >> log2_Th;
+    const size_t a = i & (Th - 1U);
+    lo[i] = dev_fp_from_signed(mmax[h * T + a]);
+    rev[i] = dev_fp_from_signed(mmax[h * T + (T - 1U - a)]);
+    hi[i] = dev_fp_from_signed(mmax[h * T + Th + a]);
+}
+
+__global__ __launch_bounds__(256, 2) void tree1_attn_ile_kernel(size_t n, uint32_t T, Fp* dst) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = Fp::from_raw_unchecked((i % T) <= (i / T));
+}
+
+constexpr size_t kTree1TileCells = 1ULL << 16U;
+constexpr size_t kTree1StageBytes = 16ULL << 20U;
+constexpr uint32_t kTree1Block = 256U;
+constexpr uint32_t kTree1HistShards = 32U;
+constexpr uint32_t kTree1Bins = T_U16_SIZE + T_U12_SIZE + 256U;
+
+uint32_t tree1_grid(size_t n) {
+    return static_cast<uint32_t>((n + kTree1Block - 1U) / kTree1Block);
+}
+
+struct Tree1HistInput {
+    const Fp* values;
+    size_t n;
+    uint32_t base;
+    uint32_t mask;
+};
+
+// One atomic per limb. Separate lanes even when every value is the same.
+__global__ __launch_bounds__(256, 2) void tree1_histogram_kernel(
+    const Tree1HistInput* inputs, uint32_t* counts, uint32_t* err) {
+    const auto col = inputs[blockIdx.y];
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= col.n) return;
+    const uint64_t v = col.values[i].v;
+    if (v > col.mask) atomicOr(err, 1U);
+    const uint32_t bin = col.base + (static_cast<uint32_t>(v) & col.mask);
+    const uint32_t shard = (threadIdx.x + blockIdx.x) & (kTree1HistShards - 1U);
+    atomicAdd(counts + bin * kTree1HistShards + shard, 1U);
+}
+
+__global__ __launch_bounds__(256, 2) void tree1_reduce_histogram_kernel(
+    const uint32_t* counts, uint64_t* sums, uint64_t pad16, uint64_t pad12, uint64_t pad8) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t bin = i / kTree1HistShards;
+    if (bin >= kTree1Bins) return;
+    uint64_t sum = counts[i];
+#pragma unroll
+    for (uint32_t d = kTree1HistShards / 2U; d != 0U; d >>= 1U) {
+        sum += __shfl_down_sync(0xffffffffU, sum, d);
+    }
+    if ((i & (kTree1HistShards - 1U)) == 0U) {
+        sum += bin == 0U ? pad16 : (bin == T_U16_SIZE ? pad12 : (bin == T_U16_SIZE + T_U12_SIZE ? pad8 : 0ULL));
+        sums[bin] = sum;
     }
 }
+
+__global__ __launch_bounds__(256, 2) void tree1_finalize_histogram_kernel(const uint64_t* sums, Fp* output) {
+    const uint32_t b = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= T_U16_SIZE) return;
+    const uint64_t* u12 = sums + T_U16_SIZE;
+    const uint64_t* u8 = u12 + T_U12_SIZE;
+    uint64_t count = sums[b];
+    if (b < T_U12_SIZE) count += u12[b];
+    if ((b & 15U) == 0U) count += u12[b / 16U];
+    if (b < 256U) count += u8[b];
+    if ((b & 255U) == 0U) count += u8[b / 256U];
+    output[b] = Fp(count);
+}
+
+void copy_tree1_to_host(uint8_t* dst, const uint8_t* src, size_t bytes) {
+#if defined(__AVX512F__)
+    if (bytes >= (64ULL << 10U)) {
+        const size_t prefix = (0ULL - reinterpret_cast<uintptr_t>(dst)) & 63ULL;
+        std::memcpy(dst, src, prefix);
+        size_t i = prefix;
+        for (; i + 64ULL <= bytes; i += 64ULL) {
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + i), _mm512_loadu_si512(src + i));
+        }
+        _mm_sfence();
+        std::memcpy(dst + i, src + i, bytes - i);
+        return;
+    }
+#endif
+    std::memcpy(dst, src, bytes);
+}
+
+struct Tree1TileSpan {
+    size_t matrix_offset;
+    size_t tile_offset;
+    size_t len;
+};
+
+__global__ __launch_bounds__(256, 2) void tree1_store_tile_kernel(
+    const Tree1TileSpan* spans, const uint8_t* packed, Fp* matrix) {
+    const auto& span = spans[blockIdx.y];
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < span.len) {
+        matrix[span.matrix_offset + i] = reinterpret_cast<const Fp*>(packed + span.tile_offset)[i];
+    }
+}
+
+struct Tree1PackTile {
+    struct RangeTally {
+        uint64_t cells = 0;
+        uint64_t per_shard_max = 0;
+    };
+
+    const OnlinePoolPlan& plan;
+    std::span<Fp> host_matrix;
+    Fp* device_matrix;
+    uint8_t* h_input;
+    uint8_t* h_output;
+    uint8_t* d_input;
+    uint8_t* d_output;
+    cudaStream_t stream;
+    std::array<RangeTally, 3>& ranges;
+    std::array<Tree1TileSpan, 40> outputs{};
+    std::array<Tree1HistInput, 24> limbs{};
+    size_t in_bytes = 0, out_bytes = 0, n_outputs = 0, n_limbs = 0;
+    size_t max_output_len = 0, max_limb_len = 0;
+    const Tree1TileSpan* d_spans = nullptr;
+    const Tree1HistInput* d_limbs = nullptr;
+
+    template <typename T, typename Fill>
+    const T* gather(size_t n, Fill fill) {
+        if (n == 0) return nullptr;
+        const size_t off = align256(in_bytes);
+        in_bytes = off + n * sizeof(T);
+        ARCHZKP_CHECK(in_bytes <= kTree1StageBytes);
+        fill(reinterpret_cast<T*>(h_input + off));
+        return reinterpret_cast<const T*>(d_input + off);
+    }
+
+    template <typename V>
+    auto input(const V& src, size_t offset, size_t n) {
+        using T = typename V::value_type;
+        ARCHZKP_CHECK(offset <= src.size() && n <= src.size() - offset);
+        return gather<T>(n, [&](T* dst) { std::memcpy(dst, src.data() + offset, n * sizeof(T)); });
+    }
+
+    Fp* output(size_t offset, size_t n) {
+        const size_t off = align256(out_bytes);
+        const size_t bytes = n * sizeof(Fp);
+        out_bytes = off + bytes;
+        ARCHZKP_CHECK(out_bytes <= kTree1StageBytes && n_outputs < outputs.size());
+        ARCHZKP_CHECK(offset <= host_matrix.size() && n <= host_matrix.size() - offset);
+        outputs[n_outputs++] = {offset, off, n};
+        max_output_len = std::max(max_output_len, n);
+        return reinterpret_cast<Fp*>(d_output + off);
+    }
+
+    Fp* table(uint32_t id, size_t offset, size_t n) {
+        const auto& slice = plan.jagged_t1.slices[id];
+        ARCHZKP_CHECK(offset <= slice.exact_elems && n <= slice.exact_elems - offset);
+        return output(slice.start_offset + offset, n);
+    }
+
+    Fp* range(uint32_t table_id, size_t offset, size_t n, unsigned kind) {
+        constexpr uint32_t bases[] = {0U, T_U16_SIZE, T_U16_SIZE + T_U12_SIZE};
+        constexpr uint32_t masks[] = {T_U16_SIZE - 1U, T_U12_SIZE - 1U, 255U};
+        Fp* dst = table(table_id, offset, n);
+        ARCHZKP_CHECK(n_limbs < limbs.size());
+        limbs[n_limbs++] = {dst, n, bases[kind], masks[kind]};
+        max_limb_len = std::max(max_limb_len, n);
+        ranges[kind].cells += n;
+        ranges[kind].per_shard_max += (n + kTree1HistShards - 1U) / kTree1HistShards;
+        return dst;
+    }
+
+    template <typename Id>
+    Fp* limb(Id id, size_t offset, size_t n) {
+        if constexpr (std::is_same_v<Id, U16SliceId>) {
+            const auto& s = plan.u16_plan.slice(id);
+            return range(plan.t1_u16_base + s.chunk_idx, s.offset + offset, n, 0U);
+        } else if constexpr (std::is_same_v<Id, U12SliceId>) {
+            const auto& s = plan.u12_plan.slice(id);
+            return range(plan.t1_u12_base + s.chunk_idx, s.offset + offset, n, 1U);
+        } else {
+            static_assert(std::is_same_v<Id, U8SliceId>);
+            const auto& s = plan.u8_plan.slice(id);
+            return range(plan.t1_u8_base + s.chunk_idx, s.offset + offset, n, 2U);
+        }
+    }
+
+    void upload() {
+        d_limbs = input(limbs, 0ULL, n_limbs);
+        if (device_matrix != nullptr) d_spans = input(outputs, 0ULL, n_outputs);
+        if (in_bytes != 0) {
+            check_cuda(cudaMemcpyAsync(d_input, h_input, in_bytes, cudaMemcpyHostToDevice, stream), "tree1 tile H2D");
+        }
+    }
+
+    void download(uint32_t* counts, uint32_t* err) {
+        check_cuda(cudaGetLastError(), "tree1 pack tile");
+        if (n_limbs != 0) {
+            tree1_histogram_kernel<<<dim3(tree1_grid(max_limb_len), static_cast<uint32_t>(n_limbs)), kTree1Block, 0, stream>>>(
+                d_limbs, counts, err);
+            check_cuda(cudaGetLastError(), "tree1 histogram tile");
+        }
+        if (device_matrix != nullptr) {
+            const dim3 grid(tree1_grid(max_output_len), static_cast<uint32_t>(n_outputs));
+            tree1_store_tile_kernel<<<grid, kTree1Block, 0, stream>>>(d_spans, d_output, device_matrix);
+            check_cuda(cudaGetLastError(), "tree1 retain packed tile");
+        }
+        check_cuda(cudaMemcpyAsync(h_output, d_output, out_bytes, cudaMemcpyDeviceToHost, stream), "tree1 tile D2H");
+    }
+
+    void drain() {
+        if (n_outputs == 0) return;
+        check_cuda(cudaStreamSynchronize(stream), "tree1 tile sync");
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) num_threads(4) if (n_outputs >= 4 && out_bytes >= (2ULL << 20U))
+#endif
+        for (int i = 0; i < static_cast<int>(n_outputs); ++i) {
+            const auto& o = outputs[static_cast<size_t>(i)];
+            copy_tree1_to_host(reinterpret_cast<uint8_t*>(host_matrix.data() + o.matrix_offset),
+                               h_output + o.tile_offset, o.len * sizeof(Fp));
+        }
+        in_bytes = out_bytes = n_outputs = n_limbs = max_output_len = max_limb_len = 0;
+    }
+};
 
 // ============================================================================
 // 3. Zero-Contention Warp-Aggregated & Shared-Memory Histogram Kernels
@@ -2188,6 +2519,445 @@ __global__ __launch_bounds__(256) void accumulate_histogram_large_kernel(
 }
 
 }  // namespace
+
+bool cuda_pack_tree1(const StaticModelBundle& model,
+                     const TokenizerSpec& tok,
+                     const BatchWitnessBus& bus,
+                     const OnlinePoolPlan& plan,
+                     uint32_t prompt_len,
+                     uint32_t response_len,
+                     std::span<Fp> host_matrix,
+                     std::vector<int32_t>& logits,
+                     std::shared_ptr<void>& device_matrix,
+                     GpuTree1FnPlanes& fn_planes) {
+    const auto& tier = model.tier;
+    const uint32_t T = bus.T, Th = T / 2U, D = tier.D;
+    const size_t tt = static_cast<size_t>(T) * T;
+    const size_t td = static_cast<size_t>(T) * D;
+    const size_t tri_per_head = tt / 2ULL;
+    if (T < 2U || (T & (T - 1U)) != 0U || D < 2U || (D & (D - 1U)) != 0U ||
+        D > kTree1TileCells || tri_per_head > kTree1TileCells ||
+        host_matrix.size_bytes() < (64ULL << 20U)) {
+        return false;
+    }
+    const uint32_t log2_T = host_log2_pow2(T), log2_Th = log2_T - 1U;
+    const uint32_t log2_D = host_log2_pow2(D), log2_TD = log2_T + log2_D;
+    const size_t rh = static_cast<size_t>(tier.B_rope) * (td / 2ULL);
+    const size_t hth = static_cast<size_t>(tier.B_attn) * Th;
+    const size_t atri = static_cast<size_t>(tier.B_attn) * tri_per_head;
+    const size_t tri_aux = tri_per_head + 2ULL * hth + atri;
+    const size_t fn_bytes = (8ULL * rh + bus.U_gate.size() + tri_aux + 2ULL * hth) * sizeof(Fp);
+    const size_t free_bytes = cuda_pools_free_vram_bytes();
+    if (free_bytes < fn_bytes + (512ULL << 20U)) return false;
+
+    auto alloc = [](size_t n) -> std::shared_ptr<Fp> {
+        if (n == 0) return {};
+        Fp* ptr = nullptr;
+        const cudaError_t status = cudaMalloc(&ptr, n * sizeof(Fp));
+        if (status == cudaErrorMemoryAllocation) {
+            (void)cudaGetLastError();
+            return {};
+        }
+        check_cuda(status, "tree1 allocation");
+        return {ptr, [](Fp* p) { (void)cudaFree(p); }};
+    };
+    GpuTree1FnPlanes planes{alloc(8ULL * rh), alloc(bus.U_gate.size()), alloc(tri_aux), alloc(2ULL * hth)};
+    if ((rh != 0 && !planes.rope) || (!bus.U_gate.empty() && !planes.swiglu) ||
+        !planes.attn_tri || (hth != 0 && !planes.attn_diag)) {
+        return false;
+    }
+    const auto& layout = plan.tree1_layout;
+    // Budget the smallest PCS chunk and one coset's BLAKE3 state and leaves.
+    const uint64_t chunk_rows = std::min<uint64_t>(layout.m_rows, 8ULL);
+    const uint64_t leaf_chunks = (88ULL + layout.m_rows * sizeof(Fp) + 1023ULL) / 1024ULL;
+    const uint64_t state_slots = layout.m_rows > chunk_rows ? 1ULL + std::bit_width(leaf_chunks - 1ULL) : 0ULL;
+    const uint64_t pcs_minimum = (2ULL << 30U) + layout.k_msg * (3ULL * chunk_rows * sizeof(Fp) + 32ULL * (1ULL + state_slots)) +
+                                 layout.n_zk_code * sizeof(ExtField);
+    const uint64_t resident_headroom = std::max<uint64_t>(32ULL << 30U, pcs_minimum);
+    auto matrix = host_matrix.size_bytes() + fn_bytes + resident_headroom <= free_bytes
+        ? alloc(host_matrix.size()) : std::shared_ptr<Fp>{};
+    const size_t tile_bytes = 2ULL * kTree1StageBytes;
+    auto scratch = alloc(2ULL * tile_bytes / sizeof(Fp));
+    if (!scratch) return false;
+
+    const auto& luts = PublicLuts::instance();
+    DeviceBuf<int32_t> d_silu(T_FN_SILU_SIZE, "tree1 SiLU table");
+    DeviceBuf<uint32_t> d_counts(static_cast<size_t>(kTree1Bins) * kTree1HistShards, "tree1 histogram");
+    DeviceBuf<uint64_t> d_sums(kTree1Bins, "tree1 histogram sums");
+    DeviceBuf<uint32_t> d_err(1U, "tree1 pack error");
+    auto& ctx = pools_ctx();
+    ctx.ensure_streams();
+    ctx.ensure_pin_in(kTree1StageBytes);
+    ctx.ensure_pin_out0(kTree1StageBytes);
+    uint32_t err = 0;
+    PoolsStreamSyncGuard guard{ctx};
+    const auto stream = ctx.streams[0];
+    check_cuda(cudaMemsetAsync(d_counts.get(), 0, sizeof(uint32_t) * kTree1Bins * kTree1HistShards, stream),
+               "tree1 histogram clear");
+    check_cuda(cudaMemsetAsync(d_err.get(), 0, sizeof(uint32_t), stream), "tree1 error clear");
+    check_cuda(cudaMemcpyAsync(d_silu.get(), luts.t_fn_out.data() + T_FN_SILU_OFFSET, T_FN_SILU_SIZE * sizeof(int32_t),
+                               cudaMemcpyHostToDevice, stream), "tree1 SiLU table H2D");
+    tree1_attn_ile_kernel<<<tree1_grid(tri_per_head), kTree1Block, 0, stream>>>(tri_per_head, T, planes.attn_tri.get());
+    check_cuda(cudaGetLastError(), "tree1 attention triangle selector");
+    check_cuda(cudaEventRecord(ctx.done_ev[0], stream), "tree1 scratch ready");
+    check_cuda(cudaStreamWaitEvent(ctx.streams[1], ctx.done_ev[0], 0U), "tree1 scratch wait");
+
+    std::array<Tree1PackTile::RangeTally, 3> range_tally{};
+    auto* const storage = reinterpret_cast<uint8_t*>(scratch.get());
+    Tree1PackTile tiles[] = {
+        {plan, host_matrix, matrix.get(), ctx.h_pin_in[0], ctx.h_pin_out0[0], storage,
+         storage + kTree1StageBytes, ctx.streams[0], range_tally},
+        {plan, host_matrix, matrix.get(), ctx.h_pin_in[1], ctx.h_pin_out0[1], storage + tile_bytes,
+         storage + tile_bytes + kTree1StageBytes, ctx.streams[1], range_tally},
+    };
+    unsigned slot = 0;
+    auto for_tiles = [&](size_t total, size_t group_width, auto pack) {
+        // Aligned groups keep broadcast slices compact. Oversized power-of-two groups split at tile boundaries.
+        const size_t stride = group_width > kTree1TileCells
+            ? kTree1TileCells : (kTree1TileCells / group_width) * group_width;
+        for (size_t i = 0; i < total; i += stride) {
+            auto& tile = tiles[slot];
+            slot ^= 1U;
+            tile.drain();
+            pack(tile, i, std::min(stride, total - i));
+            tile.download(d_counts.get(), d_err.get());
+        }
+    };
+    auto convert = [&](const auto& src, uint32_t table) {
+        ARCHZKP_CHECK(src.size() == plan.jagged_t1.slices[table].exact_elems);
+        using TIn = typename std::decay_t<decltype(src)>::value_type;
+        for_tiles(src.size(), 1ULL, [&](Tree1PackTile& tile, size_t i, size_t n) {
+            const TIn* in = tile.input(src, i, n);
+            Fp* out = tile.table(table, i, n);
+            tile.upload();
+            const dim3 grid(tree1_grid(n));
+            if constexpr (std::is_same_v<TIn, int32_t>) {
+                convert_i32_to_fp_kernel<<<grid, kTree1Block, 0, tile.stream>>>(in, n, out);
+            } else if constexpr (std::is_same_v<TIn, int64_t>) {
+                convert_i64_to_fp_kernel<<<grid, kTree1Block, 0, tile.stream>>>(in, n, out);
+            } else if constexpr (std::is_same_v<TIn, uint32_t>) {
+                convert_u32_to_fp_kernel<<<grid, kTree1Block, 0, tile.stream>>>(in, n, out);
+            } else {
+                static_assert(std::is_same_v<TIn, uint64_t>);
+                convert_u64_to_fp_kernel<<<grid, kTree1Block, 0, tile.stream>>>(in, n, out);
+            }
+        });
+    };
+    auto copy_rows = [&](auto* dst, const auto& src, size_t i, size_t n, size_t width,
+                         size_t source_stride, size_t source_base) {
+        for (size_t j = 0; j < n;) {
+            const size_t col = (i + j) % width;
+            const size_t take = std::min(n - j, width - col);
+            const size_t off = source_base + ((i + j) / width) * source_stride + col;
+            ARCHZKP_CHECK(off <= src.size() && take <= src.size() - off);
+            std::memcpy(dst + j, src.data() + off, take * sizeof(*dst));
+            j += take;
+        }
+    };
+
+    convert(bus.X, T1_X);
+    convert(bus.wid_emb, T1_WID_EMB);
+    convert(bus.Y_emb, T1_Y_EMB);
+    {
+        ARCHZKP_CHECK(prompt_len > 0U && response_len <= bus.K_pad && tok.V_tok <= tok.V_pad);
+        const size_t v = tok.V_tok;
+        const size_t live = static_cast<size_t>(response_len) * v;
+        const size_t start = prompt_len - 1ULL;
+        logits.assign(static_cast<size_t>(bus.K_pad) * v, 0);
+        for_tiles(bus.K_pad, 1ULL, [&](Tree1PackTile& tile, size_t i, size_t n) {
+            const size_t take = std::min<size_t>(i < response_len ? response_len - i : 0ULL, n);
+            const auto* z = tile.input(bus.z_star, start + std::min<size_t>(i, response_len), take);
+            auto* out = tile.table(T1_Z_STAR_K, i, n);
+            tile.upload();
+            check_cuda(cudaMemsetAsync(out, 0, n * sizeof(Fp), tile.stream), "tree1 greedy target clear");
+            if (take != 0) {
+                convert_i32_to_fp_kernel<<<tree1_grid(take), kTree1Block, 0, tile.stream>>>(z, take, out);
+            }
+        });
+        for_tiles(logits.size(), 1ULL, [&](Tree1PackTile& tile, size_t i, size_t n) {
+            const size_t take = std::min(i < live ? live - i : size_t{0}, n);
+            copy_rows(logits.data() + i, bus.Z_logit, i, take, v, tok.V_pad, start * tok.V_pad);
+            const auto* z = tile.input(logits, i, take);
+            const auto* delta = tile.gather<int64_t>(take, [&](int64_t* dst) {
+                copy_rows(dst, bus.delta_greedy, i, take, v, tok.V_pad, start * tok.V_pad);
+            });
+            auto* out = tile.table(T1_Z_LOGIT_K, i, n);
+            auto* lo = tile.range(plan.t1_u16_base + plan.dg_l0_chunk, plan.dg_l0_offset + i, n, 0U);
+            auto* hi = tile.range(plan.t1_u8_base + plan.dg_l1_chunk, plan.dg_l1_offset + i, n, 2U);
+            tile.upload();
+            tree1_greedy_kernel<<<tree1_grid(n), kTree1Block, 0, tile.stream>>>(
+                n, take, z, delta, out, lo, hi, d_err.get());
+        });
+    }
+
+    const size_t linear_cells = static_cast<size_t>(tier.N_lin) * td;
+    ARCHZKP_CHECK(bus.Acc_lin.size() == linear_cells);
+    for_tiles(linear_cells, td, [&](Tree1PackTile& tile, size_t i, size_t n) {
+        const auto* a = tile.input(bus.Acc_lin, i, n);
+        const int64_t* z = nullptr;
+        const int32_t* res = nullptr;
+        const int32_t* bias = nullptr;
+        const uint32_t* en = nullptr;
+        if (bus.derive_linear_from_acc_and_x) {
+            const size_t u_offset = i / td;
+            const size_t num_u = (n + td - 1ULL) / td;
+            bias = tile.input(model.beta, u_offset * D, num_u * D);
+            en = tile.input(model.res_en, u_offset, num_u);
+            res = tile.gather<int32_t>(n, [&](int32_t* dst) {
+                for (size_t j = 0; j < n;) {
+                    const size_t u = (i + j) / td;
+                    const size_t tdc = (i + j) % td;
+                    ARCHZKP_CHECK(u < model.src_res.size());
+                    const size_t off = static_cast<size_t>(model.src_res[u]) * td + tdc;
+                    const size_t take = std::min(n - j, td - tdc);
+                    ARCHZKP_CHECK(off <= bus.X.size() && take <= bus.X.size() - off);
+                    std::memcpy(dst + j, bus.X.data() + off, take * sizeof(int32_t));
+                    j += take;
+                }
+            });
+        } else {
+            z = tile.input(bus.Z_lin, i, n);
+            res = tile.input(bus.Res_lin, i, n);
+        }
+        Tree1LinearOut out{
+            tile.table(T1_ACC_LIN, i, n), tile.table(T1_RES_LIN, i, n),
+            tile.limb(U16_LIN_Q_YLO, i, n), tile.limb(U8_LIN_Q_YHI, i, n), tile.limb(U12_LIN_Q_R, i, n),
+            tile.table(T1_LIN_Q_S, i, n), tile.limb(U16_LIN_Q_D0, i, n), tile.limb(U16_LIN_Q_D1, i, n),
+            tile.limb(U16_LIN_Q_D2, i, n), tile.limb(U16_LIN_Y_LO, i, n), tile.limb(U8_LIN_Y_HI, i, n),
+            tile.table(T1_LIN_Y_S, i, n), tile.limb(U16_LIN_Y_D0, i, n), tile.limb(U16_LIN_Y_D1, i, n),
+        };
+        tile.upload();
+        if (bus.derive_linear_from_acc_and_x) {
+            tree1_linear_kernel<true><<<tree1_grid(n), kTree1Block, 0, tile.stream>>>(
+                n, log2_TD, D, a, res, nullptr, bias, en, out);
+        } else {
+            tree1_linear_kernel<false><<<tree1_grid(n), kTree1Block, 0, tile.stream>>>(
+                n, log2_TD, D, a, res, z, nullptr, nullptr, out);
+        }
+    });
+
+    convert(bus.U_norm, T1_U_NORM);
+    convert(bus.U_eff, T1_U_EFF);
+    convert(bus.sigma_part, T1_SIGMA_PART);
+    convert(bus.r_slot, T1_R_SLOT);
+    convert(bus.Sigma_grp, T1_SIGMA_GRP);
+    convert(bus.b_odd, T1_B_ODD);
+    convert(bus.r_inv, T1_NORM_R_INV);
+    for_tiles(static_cast<size_t>(tier.G_norm) * T, 1ULL, [&](Tree1PackTile& tile, size_t i, size_t n) {
+        const auto* sigma = tile.input(bus.Sigma_grp, i, n);
+        const auto* sg = tile.input(bus.sigma_grp, i, n);
+        const auto* hh = tile.input(bus.h_half, i, n);
+        const auto* ri = tile.input(bus.r_inv, i, n);
+        const auto* rm = tile.input(bus.rem_inv, i, n);
+        const Tree1NormGroupOut out{
+            {tile.limb(U16_NORM_SG_L0, i, n), tile.limb(U16_NORM_SG_L1, i, n)},
+            {tile.limb(U16_NORM_SGM1_L0, i, n), tile.limb(U16_NORM_SGM1_L1, i, n)},
+            {tile.limb(U16_NORM_RS_L0, i, n), tile.limb(U16_NORM_RS_L1, i, n)},
+            {tile.limb(U16_NORM_GS_L0, i, n), tile.limb(U16_NORM_GS_L1, i, n)},
+            {tile.limb(U16_NORM_HH_L0, i, n), tile.limb(U16_NORM_HH_L1, i, n)},
+            {tile.limb(U16_NORM_RI_L0, i, n), tile.limb(U16_NORM_RI_L1, i, n)},
+            {tile.limb(U16_NORM_RM_L0, i, n), tile.limb(U16_NORM_RM_L1, i, n)},
+            {tile.limb(U16_NORM_GI_L0, i, n), tile.limb(U16_NORM_GI_L1, i, n)},
+        };
+        tile.upload();
+        tree1_norm_group_kernel<<<tree1_grid(n), kTree1Block, 0, tile.stream>>>(
+            n, sigma, sg, hh, ri, rm, out, d_err.get());
+    });
+    for_tiles(static_cast<size_t>(tier.B_norm) * td, td, [&](Tree1PackTile& tile, size_t i, size_t n) {
+        const auto* u_eff = tile.input(bus.U_eff, i, n);
+        const auto* r_slot = tile.input(bus.r_slot, i / D, n / D);
+        const auto* n_mid = tile.input(bus.N_mid, i, n);
+        const auto* gamma = tile.input(model.gamma, (i / td) * D, ((n + td - 1ULL) / td) * D);
+        const NormSlot3DevOut out{
+            tile.limb(U16_NORM_NM_YLO, i, n), tile.limb(U8_NORM_NM_YHI, i, n), tile.limb(U12_NORM_NM_R, i, n),
+            tile.table(T1_NORM_NM_S, i, n), tile.limb(U16_NORM_NM_D0, i, n), tile.limb(U16_NORM_NM_D1, i, n),
+            tile.limb(U16_NORM_NM_D2, i, n), tile.limb(U16_NORM_YN_YLO, i, n), tile.limb(U8_NORM_YN_YHI, i, n),
+            tile.limb(U12_NORM_YN_R, i, n), tile.table(T1_NORM_YN_S, i, n),
+            tile.limb(U16_NORM_YN_D0, i, n), tile.limb(U16_NORM_YN_D1, i, n),
+        };
+        tile.upload();
+        norm_slot3_witness_kernel<<<tree1_grid(n), kTree1Block, 0, tile.stream>>>(
+            n, log2_D, log2_T, u_eff, r_slot, n_mid, gamma, out, d_err.get());
+    });
+
+    const size_t tdh = td / 2ULL;
+    for_tiles(rh, tdh, [&](Tree1PackTile& tile, size_t i, size_t n) {
+        const auto* u_rope = tile.input(bus.U_rope, 2ULL * i, 2ULL * n);
+        const auto* y_rope = tile.input(bus.Y_rope, 2ULL * i, 2ULL * n);
+        const RopeHalfDevIn in{
+            u_rope, tile.input(model.rope_amp, i / tdh, (n + tdh - 1ULL) / tdh),
+            tile.input(bus.q_rot, i, n), tile.input(bus.phi_rot, i, n), tile.input(bus.lo_rot, i, n),
+            tile.input(bus.c_raw, i, n), tile.input(bus.s_raw, i, n),
+            tile.input(bus.c_rot, i, n), tile.input(bus.s_rot, i, n),
+        };
+        auto* u = tile.table(T1_U_ROPE, 2ULL * i, 2ULL * n);
+        auto* yr_lo = tile.limb(U16_ROPE_Y_LO, 2ULL * i, 2ULL * n);
+        auto* yr_hi = tile.limb(U8_ROPE_Y_HI, 2ULL * i, 2ULL * n);
+        const RopeHalfDevOut out{
+            tile.limb(U16_ROPE_QROT_LO, i, n), tile.limb(U8_ROPE_QROT_HI, i, n),
+            tile.limb(U16_ROPE_PHI, i, n), tile.limb(U16_ROPE_LOROT, i, n),
+            tile.limb(U16_ROPE_CR_LO, i, n), tile.table(T1_ROPE_CR_HI, i, n),
+            tile.limb(U16_ROPE_SR_LO, i, n), tile.table(T1_ROPE_SR_HI, i, n),
+            tile.limb(U12_ROPE_R_CROT, i, n), tile.limb(U12_ROPE_R_SROT, i, n),
+            tile.table(T1_ROPE_YE_S, i, n), tile.limb(U16_ROPE_YE_D0, i, n),
+            tile.limb(U16_ROPE_YE_D1, i, n), tile.limb(U12_ROPE_R_YE, i, n),
+            tile.table(T1_ROPE_YO_S, i, n), tile.limb(U16_ROPE_YO_D0, i, n),
+            tile.limb(U16_ROPE_YO_D1, i, n), tile.limb(U12_ROPE_R_YO, i, n),
+            nullptr, nullptr, nullptr, nullptr,
+        };
+        tile.upload();
+        convert_i32_to_fp_kernel<<<tree1_grid(2ULL * n), kTree1Block, 0, tile.stream>>>(u_rope, 2ULL * n, u);
+        rope_y_split_witness_kernel<<<tree1_grid(2ULL * n), kTree1Block, 0, tile.stream>>>(
+            y_rope, 2ULL * n, yr_lo, yr_hi);
+        rope_half_witness_kernel<<<tree1_grid(n), kTree1Block, 0, tile.stream>>>(n, log2_TD - 1U, in, out, d_err.get());
+        tree1_rope_planes_kernel<<<tree1_grid(n), kTree1Block, 0, tile.stream>>>(
+            n, rh, u_rope, yr_lo, yr_hi, in.c_raw, in.s_raw, planes.rope.get() + i);
+    });
+
+    for_tiles(bus.U_gate.size(), 1ULL, [&](Tree1PackTile& tile, size_t i, size_t n) {
+        const auto* gate = tile.input(bus.U_gate, i, n);
+        const auto* up = tile.input(bus.V_up, i, n);
+        const auto* silu = tile.input(bus.S_silu, i, n);
+        const SwigluDevOut out{
+            tile.table(T1_U_GATE, i, n), tile.table(T1_V_UP, i, n),
+            tile.limb(U16_SWI_X_LO, i, n), tile.table(T1_SWI_X_HI, i, n),
+            tile.table(T1_SWI_S_NEG, i, n), tile.table(T1_SWI_S_POS, i, n),
+            tile.limb(U16_SWI_SD0, i, n), tile.limb(U16_SWI_SD1, i, n),
+            nullptr, planes.swiglu.get() + i,
+            tile.limb(U16_SWI_YLO, i, n), tile.limb(U8_SWI_YHI, i, n), tile.limb(U12_SWI_R, i, n),
+            tile.table(T1_SWI_Y_S, i, n), tile.limb(U16_SWI_D0, i, n),
+            tile.limb(U16_SWI_D1, i, n), tile.limb(U8_SWI_D2, i, n),
+        };
+        tile.upload();
+        swiglu_witness_kernel<<<tree1_grid(n), kTree1Block, 0, tile.stream>>>(
+            n, gate, up, silu, d_silu.get(), out, d_err.get());
+    });
+
+    convert(bus.K_attn, T1_K_ATTN);
+    convert(bus.V_attn, T1_V_ATTN);
+    convert(bus.Acc_attn, T1_ACC_ATTN);
+    convert(bus.Z_attn, T1_ATTN_Z);
+    for_tiles(static_cast<size_t>(tier.B_attn) * td, td, [&](Tree1PackTile& tile, size_t i, size_t n) {
+        const auto* q = tile.input(bus.Q_attn, i, n);
+        const auto* scale = tile.input(model.q_scale, i / td, (n + td - 1ULL) / td);
+        const auto* o = tile.input(bus.O_attn, i, n);
+        const auto* rem = tile.input(bus.rem_attn, i, n);
+        const auto* z = tile.input(bus.Z_attn, i / D, n / D);
+        auto* q_fp = tile.table(T1_Q_ATTN, i, n);
+        const AttnFeat3DevOut out{
+            tile.limb(U16_ATTN_QH_YLO, i, n), tile.limb(U8_ATTN_QH_YHI, i, n), tile.limb(U12_ATTN_QH_R, i, n),
+            tile.table(T1_ATTN_QH_S, i, n), tile.limb(U16_ATTN_QH_D0, i, n), tile.limb(U16_ATTN_QH_D1, i, n),
+            tile.limb(U16_ATTN_OA_YLO, i, n), tile.limb(U8_ATTN_OA_YHI, i, n),
+            tile.limb(U16_ATTN_RA_L0, i, n), tile.limb(U16_ATTN_RA_L1, i, n), tile.limb(U8_ATTN_RA_L2, i, n),
+            tile.limb(U16_ATTN_RG_L0, i, n), tile.limb(U16_ATTN_RG_L1, i, n), tile.limb(U8_ATTN_RG_L2, i, n),
+        };
+        tile.upload();
+        convert_i32_to_fp_kernel<<<tree1_grid(n), kTree1Block, 0, tile.stream>>>(q, n, q_fp);
+        attn_feat3_witness_kernel<<<tree1_grid(n), kTree1Block, 0, tile.stream>>>(
+            n, log2_D, log2_T, q, scale, o, rem, z, out, d_err.get());
+    });
+
+    for_tiles(atri, tri_per_head, [&](Tree1PackTile& tile, size_t i, size_t n) {
+        const size_t d = i / T, nd = n / T;
+        const size_t row = 2ULL * d, nr = 2ULL * nd;
+        const size_t src = 2ULL * i, ns = 2ULL * n;
+        const AttnTriDevIn in{
+            tile.input(bus.M_win, src, ns), tile.input(bus.d_in, src, ns), tile.input(bus.d_out, src, ns),
+            tile.input(bus.b_big, src, ns), tile.input(bus.u_idx, src, ns), tile.input(bus.raw_exp, src, ns),
+            tile.input(bus.E_attn, src, ns), tile.input(bus.S_qk, src, ns), tile.input(bus.u_diff, src, ns),
+            tile.input(bus.r_qk, src, ns), tile.input(bus.d_big, src, ns),
+        };
+        const auto* jp = tile.input(bus.j_peak, row, nr);
+        const auto* mmax = tile.input(bus.m_max, row, nr);
+        auto* jp_fp = tile.table(T1_ATTN_JPEAK, row, nr);
+        auto* mmax_fp = tile.table(T1_ATTN_MMAX, row, nr);
+        auto* mmax_lo = planes.attn_tri.get() + tri_per_head + d;
+        auto* mmax_rev = mmax_lo + hth;
+        auto* mmax_hi = planes.attn_diag.get() + d;
+        const AttnTriDevOut tri{
+            tile.table(T1_ATTN_MWIN, i, n), tile.table(T1_ATTN_SQK, i, n), tile.table(T1_ATTN_UDIFF, i, n),
+            tile.table(T1_ATTN_BBIG, i, n), tile.table(T1_ATTN_E_TRI, i, n),
+            tile.limb(U16_ATTN_DIN_L0, i, n), tile.limb(U8_ATTN_DIN_L1, i, n),
+            tile.limb(U16_ATTN_DOUT_L0, i, n), tile.limb(U8_ATTN_DOUT_L1, i, n),
+            tile.limb(U16_ATTN_SQK_L0, i, n), tile.limb(U16_ATTN_SQK_L1, i, n), tile.limb(U16_ATTN_SQK_L2, i, n),
+            tile.limb(U12_ATTN_R_QK, i, n), tile.limb(U16_ATTN_UIDX, i, n),
+            nullptr, planes.attn_tri.get() + tri_per_head + 2ULL * hth + i,
+            tile.limb(U16_ATTN_DBIG_L0, i, n), tile.limb(U16_ATTN_DBIG_L1, i, n), tile.limb(U16_ATTN_DBIG_L2, i, n),
+        };
+        const AttnDiagDevOut diag{
+            tile.table(T1_ATTN_SQK_DIAG, d, nd), tile.table(T1_ATTN_BBIG_DIAG, d, nd), tile.table(T1_ATTN_E_DIAG, d, nd),
+            tile.limb(U16_ATTN_SQKD_L0, d, nd), tile.limb(U16_ATTN_SQKD_L1, d, nd), tile.limb(U16_ATTN_SQKD_L2, d, nd),
+            tile.limb(U12_ATTN_R_QK_DIAG, d, nd), tile.limb(U16_ATTN_UIDX_D, d, nd),
+            nullptr, mmax_hi + hth,
+            tile.limb(U16_ATTN_DBIGD_L0, d, nd), tile.limb(U16_ATTN_DBIGD_L1, d, nd), tile.limb(U16_ATTN_DBIGD_L2, d, nd),
+        };
+        auto* bpk_tri = tile.table(T1_ATTN_BPK_TRI, row, nr);
+        auto* apk = tile.table(T1_ATTN_APK, row, nr);
+        auto* bpk = tile.table(T1_ATTN_BPK, row, nr);
+        auto* dpk0 = tile.limb(U16_ATTN_DPK_L0, row, nr);
+        auto* dpk1 = tile.limb(U8_ATTN_DPK_L1, row, nr);
+        auto* m_peak = tile.table(T1_M_ATTN_PEAK, i, n);
+        tile.upload();
+        attn_tri_fold_witness_kernel<<<tree1_grid(n), kTree1Block, 0, tile.stream>>>(
+            n, T, log2_T, log2_Th, in, tri, d_err.get());
+        attn_diag_witness_kernel<<<tree1_grid(nd), kTree1Block, 0, tile.stream>>>(
+            nd, Th, log2_T, log2_Th, in.s_qk, in.b_big, in.e_attn, in.r_qk, in.u_idx,
+            in.raw_exp, in.d_big, diag, d_err.get());
+        check_cuda(cudaMemsetAsync(m_peak, 0, n * sizeof(Fp), tile.stream), "tree1 peak multiplicity clear");
+        attn_peak_route_witness_kernel<<<tree1_grid(nr), kTree1Block, 0, tile.stream>>>(
+            nr, T, Th, log2_T, log2_Th, jp, bpk_tri, apk, bpk, dpk0, dpk1,
+            reinterpret_cast<unsigned long long*>(m_peak), d_err.get());
+        convert_u32_to_fp_kernel<<<tree1_grid(nr), kTree1Block, 0, tile.stream>>>(jp, nr, jp_fp);
+        convert_i64_to_fp_kernel<<<tree1_grid(nr), kTree1Block, 0, tile.stream>>>(mmax, nr, mmax_fp);
+        tree1_attn_mmax_kernel<<<tree1_grid(nd), kTree1Block, 0, tile.stream>>>(
+            nd, T, log2_Th, mmax, mmax_lo, mmax_rev, mmax_hi);
+    });
+
+    auto slack = [&](const FlatPackPlan& ranges, size_t kind) {
+        uint64_t unused = 0, used = 0;
+        for (size_t c = 0; c < ranges.num_chunks(); ++c) {
+            unused += ranges.chunk_lens[c] - ranges.chunk_used[c];
+            used += ranges.chunk_used[c];
+        }
+        ARCHZKP_CHECK(range_tally[kind].cells == used);
+        // Each lane owns at most ceil(tile_len / 32) increments from a limb span.
+        ARCHZKP_CHECK(range_tally[kind].per_shard_max < (1ULL << 32U));
+        return unused;
+    };
+    const uint64_t pad16 = slack(plan.u16_plan, 0U), pad12 = slack(plan.u12_plan, 1U), pad8 = slack(plan.u8_plan, 2U);
+    for (auto& tile : tiles) tile.drain();
+    auto& last = tiles[0];
+    tree1_reduce_histogram_kernel<<<tree1_grid(kTree1Bins * kTree1HistShards), kTree1Block, 0, stream>>>(
+        d_counts.get(), d_sums.get(), pad16, pad12, pad8);
+    Fp* out = last.table(T1_M_U16, 0ULL, T_U16_SIZE);
+    last.upload();
+    tree1_finalize_histogram_kernel<<<tree1_grid(T_U16_SIZE), kTree1Block, 0, stream>>>(d_sums.get(), out);
+    last.download(d_counts.get(), d_err.get());
+    if (matrix) {
+        constexpr uint32_t host_tables[] = {T1_M_EMB, T1_M_LIN_SRC_X, T1_M_LIN_WID, T1_M_LIN_SLOT,
+                                            T1_M_NORM_GRP, T1_M_BUS_READS};
+        for (uint32_t id : host_tables) {
+            const auto& s = plan.jagged_t1.slices[id];
+            if (s.exact_elems != 0) {
+                check_cuda(cudaMemcpyAsync(matrix.get() + s.start_offset, host_matrix.data() + s.start_offset,
+                                           s.exact_elems * sizeof(Fp), cudaMemcpyHostToDevice, stream),
+                           "tree1 multiplicities H2D");
+            }
+        }
+        const size_t end = plan.jagged_t1.total_packed_elems;
+        if (end < host_matrix.size()) {
+            check_cuda(cudaMemsetAsync(matrix.get() + end, 0, (host_matrix.size() - end) * sizeof(Fp), stream),
+                       "tree1 matrix pad");
+        }
+    }
+    check_cuda(cudaMemcpyAsync(&err, d_err.get(), sizeof(err), cudaMemcpyDeviceToHost, stream), "tree1 pack status");
+    last.drain();
+    guard.active = false;
+    ARCHZKP_CHECK(err == 0U);
+    device_matrix = std::move(matrix);
+    fn_planes = std::move(planes);
+    return true;
+}
 
 void cuda_pools_release_scratch() noexcept {
     pools_ctx().release();
@@ -3702,6 +4472,7 @@ struct AttnQkDeviceFolds {
 
 constexpr unsigned kAttnEvalMaxBlocks = 512U;
 constexpr unsigned kAttnAbBlock = 256U;
+constexpr size_t kAttnAbCpuTailPairs = 16384ULL;
 using AttnRoundCommit = std::function<ExtField(uint32_t, const std::array<ExtField, 4>&)>;
 
 unsigned attn_ab_grid(size_t n) noexcept {
@@ -3795,6 +4566,7 @@ AttnQkDeviceFolds fold_attn_qk_ab(uint32_t H,
     for (uint32_t j = 0, cols = T; j < l_T; ++j, cols >>= 1U) {
         const uint32_t n_blk = cols >> 1U;
         const size_t pairs = static_cast<size_t>(H) * n_blk;
+        if (pairs < kAttnAbCpuTailPairs) break;
         const unsigned blocks = attn_ab_eval_blocks(pairs);
         check_cuda(cudaMemcpyAsync(d_eqb, b_eq.data(), b_eq.size() * sizeof(ExtField),
                                    cudaMemcpyHostToDevice, st), "zc18/b eq");
@@ -3809,6 +4581,7 @@ AttnQkDeviceFolds fold_attn_qk_ab(uint32_t H,
             pairs, cols, d_eqh, d_eqb, d_ahi, cur.krev, nullptr, false, d_hi);
         check_cuda(cudaGetLastError(), "zc18/b eval hi");
         const ExtField g = finish_round(l_D + j, blocks, ExtField::one());
+        ++ab.b_rounds;
         r_b[j] = g;
         fold_host_pairs(b_eq, g);
         fold_device_pairs(pairs, g, cur.kcur, cur.krev, next.kcur, next.krev);
@@ -3825,6 +4598,19 @@ AttnQkDeviceFolds fold_attn_qk_ab(uint32_t H,
         }
     }
 
+    if (ab.b_rounds < l_T) {
+        const size_t n = hth >> ab.b_rounds;
+        const ExtField* summary[] = {lo.sums, lo.diag, hi.sums, hi.diag};
+        for (size_t i = 0; i < ab.b_summary.size(); ++i) {
+            ab.b_summary[i].resize(n);
+            check_cuda(cudaMemcpyAsync(ab.b_summary[i].data(), summary[i], n * sizeof(ExtField),
+                                       cudaMemcpyDeviceToHost, st), "zc18/b summary D2H");
+        }
+        // The caller synchronizes these copies with the folded Q/K buffers.
+        guard.active = false;
+        return cur;
+    }
+
     const ExtField one = ExtField::one();
     ile[0] = one;
     for (uint32_t j = 0; j < l_Th; ++j) {
@@ -3839,6 +4625,7 @@ AttnQkDeviceFolds fold_attn_qk_ab(uint32_t H,
     const ExtField om_b_msb = one - r_b[l_Th];
     for (auto& v : ile) v *= om_b_msb;
 
+    // The last b-round had H pairs. Every a-round has at least as many.
     for (uint32_t j = 0, cols = Th; j < l_Th; ++j, cols >>= 1U) {
         const size_t pairs = static_cast<size_t>(H) * (cols / 2U);
         const unsigned blocks = attn_ab_eval_blocks(pairs);
@@ -3856,7 +4643,9 @@ AttnQkDeviceFolds fold_attn_qk_ab(uint32_t H,
         fold_host_pairs(ile, g);
         fold_device_pairs(pairs, g, cur.qlo, cur.qhi, next.qlo, next.qhi);
     }
-    ab = {true, ile[0], a_eq[0] * b_eq[0]};
+    ab.complete = true;
+    ab.i_le = ile[0];
+    ab.eq_ab = a_eq[0] * b_eq[0];
     // Every transfer from host scratch has completed at the last round sync.
     // The last device-only fold is ordered before the caller's endpoint D2H.
     guard.active = false;
@@ -4049,13 +4838,14 @@ static bool attn_qk_tri_fold(uint32_t H,
     size_t q_out = static_cast<size_t>(H) * Th;
     size_t k_out = static_cast<size_t>(H) * T;
     AttnQkDeviceFolds endpoints{cur_qlo, cur_qhi, cur_kcur, cur_krev};
-    if (ab != nullptr && cuda_pools_free_vram_bytes() >= (8ULL << 30) &&
+    if (ab != nullptr && q_out >= kAttnAbCpuTailPairs && cuda_pools_free_vram_bytes() >= (8ULL << 30) &&
         attn_ab_scratch_bytes(q_out, k_out, Th) <= 2ULL * align256(i32_bytes)) {
         endpoints = fold_attn_qk_ab(
             H, T, l_D, eq_a, eq_b, d_eqh, d_eqa, d_eqb,
             endpoints, {nxt_qlo, nxt_qhi, nxt_kcur, nxt_krev},
             BumpAlloc{reinterpret_cast<uint8_t*>(d_qh), 0ULL}, commit_round, *ab, ctx);
-        q_out = k_out = H;
+        if (ab->complete) q_out = H;
+        k_out >>= ab->b_rounds;
     }
     qlo_out.resize(q_out);
     qhi_out.resize(q_out);

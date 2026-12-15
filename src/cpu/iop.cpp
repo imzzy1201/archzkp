@@ -2031,7 +2031,11 @@ std::pair<ZeroCheckProof, ZeroCheckOutput> prove_gruen_zerocheck(
                 if (priv_cols[i].is_virtual) {
                     ARCHZKP_CHECK(virt_cursor < virtual_cols.size());
                     const auto& vc = virtual_cols[virt_cursor++];
-                    if (!vc.fp_data.empty()) {
+                    if (!vc.device_fp_data.empty()) {
+                        ARCHZKP_CHECK(vc.data.empty() && vc.fp_data.empty() && vc.device_fp_data.size() == expected_sub_sz);
+                        gpu_priv[i].is_fp = true;
+                        gpu_priv[i].device_fp_data = vc.device_fp_data;
+                    } else if (!vc.fp_data.empty()) {
                         ARCHZKP_CHECK(vc.data.empty() && vc.fp_data.size() == expected_sub_sz);
                         gpu_priv[i].is_fp = true;
                         gpu_priv[i].fp_data = vc.fp_data;
@@ -2225,6 +2229,14 @@ std::pair<ZeroCheckProof, ZeroCheckOutput> prove_gruen_zerocheck(
             if (priv_cols[i].is_virtual) {
                 ARCHZKP_CHECK(virt_cursor < virtual_cols.size());
                 const auto& vc = virtual_cols[virt_cursor++];
+#if defined(ARCHZKP_CUDA_ENABLED)
+                if (!vc.device_fp_data.empty()) {
+                    ARCHZKP_CHECK(vc.data.empty() && vc.fp_data.empty() && vc.device_fp_data.size() == expected_sub_sz);
+                    priv_fp[i].resize(static_cast<size_t>(expected_sub_sz));
+                    cuda::cuda_download_zerocheck_fp(vc.device_fp_data, priv_fp[i]);
+                    continue;
+                }
+#endif
                 if (!vc.fp_data.empty()) {
                     ARCHZKP_CHECK(vc.data.empty() && vc.fp_data.size() == expected_sub_sz);
                     priv_fp[i].assign(vc.fp_data.begin(), vc.fp_data.end());
@@ -4247,13 +4259,11 @@ LogUpGkrProof prove_logup_gkr(std::string_view stmt_id,
             (void)compact_fp_cache.try_cache_compact_fp(gs.span, kPass1Headroom);
         }
     };
-    auto prepare_step_giants_pass2 = [&](size_t step, uint32_t seg_ell, bool seg_unit_p,
+    auto prepare_step_giants_pass2 = [&](size_t step, const cuda::GpuLogUpSegmentSource& src,
                                         uint64_t upper_bytes) {
         if (giant_spans.empty()) return;
         const uint64_t min_tree_headroom =
-            cuda::CudaLogUpGkrTree::estimate_vram_bytes(
-                std::max<uint32_t>(seg_ell, 1U), seg_unit_p, cuda::CudaLogUpGkrTree::kMaxRebuilt) +
-            (2ULL << 30);
+            cuda::CudaLogUpGkrTree::estimate_vram_bytes(src, cuda::CudaLogUpGkrTree::kMaxRebuilt);
         // 1. Ensure every giant span needed by this step is compact-cached (evicting non-needed spans if needed).
         for (size_t gid : step_giant_ids[step]) {
             if (upper_bytes != 0ULL) break;  // The upper layers need no source columns.
@@ -4273,7 +4283,7 @@ LogUpGkrProof prove_logup_gkr(std::string_view stmt_id,
         // 2. Evict currently-cached giant spans NOT used by this step ONLY if freeing them strictly
         //    lowers CudaLogUpGkrTree::rebuilt (e.g. upgrading 8B su/lu_u16 from rb=4 -> rb=3!).
         const uint64_t eff_now = cuda::cuda_iop_effective_free_vram_bytes() + upper_bytes;
-        const uint32_t rb_now = cuda::CudaLogUpGkrTree::select_rebuilt(seg_ell, seg_unit_p, eff_now);
+        const uint32_t rb_now = cuda::CudaLogUpGkrTree::select_rebuilt(src, eff_now);
         std::vector<std::pair<uint64_t, size_t>> evictable;
         uint64_t total_evictable = 0ULL;
         for (size_t og = 0; og < giant_spans.size(); ++og) {
@@ -4286,7 +4296,7 @@ LogUpGkrProof prove_logup_gkr(std::string_view stmt_id,
         }
         if (total_evictable > 0ULL) {
             const uint32_t rb_best =
-                cuda::CudaLogUpGkrTree::select_rebuilt(seg_ell, seg_unit_p, eff_now + total_evictable);
+                cuda::CudaLogUpGkrTree::select_rebuilt(src, eff_now + total_evictable);
             if (rb_best < rb_now) {
                 std::sort(evictable.begin(), evictable.end(),
                           [](const auto& a, const auto& b) { return a.first > b.first; });
@@ -4294,7 +4304,7 @@ LogUpGkrProof prove_logup_gkr(std::string_view stmt_id,
                     (void)ob;
                     (void)compact_fp_cache.release_span(giant_spans[og].span);
                     if (cuda::CudaLogUpGkrTree::select_rebuilt(
-                            seg_ell, seg_unit_p, cuda::cuda_iop_effective_free_vram_bytes() + upper_bytes) <= rb_best) {
+                            src, cuda::cuda_iop_effective_free_vram_bytes() + upper_bytes) <= rb_best) {
                         break;
                     }
                 }
@@ -4319,20 +4329,23 @@ LogUpGkrProof prove_logup_gkr(std::string_view stmt_id,
         upper_cache_budget -= upper.size_bytes();
         return root;
     };
-    auto select_proof_rebuilt = [&](size_t step, uint32_t ell, bool unit_p) {
-        prepare_step_giants_pass2(step, ell, unit_p, cached_upper[step].size_bytes());
-        auto select = [&] {
-            return cuda::CudaLogUpGkrTree::select_rebuilt(
-                ell, unit_p, cuda::cuda_iop_effective_free_vram_bytes() + cached_upper[step].size_bytes());
+    auto select_proof_rebuilt = [&](size_t step, uint32_t ell, bool unit_p,
+                                    const cuda::GpuLogUpSegmentSource& src) {
+        const uint64_t upper_bytes = cached_upper[step].size_bytes();
+        prepare_step_giants_pass2(step, src, upper_bytes);
+        auto available = [&] {
+            return cuda::cuda_iop_effective_free_vram_bytes() + upper_bytes;
         };
-        uint32_t rb = select();
-        for (size_t future = K; rb == UINT32_MAX && future > step; --future) {
+        const uint32_t preferred_rb = cuda::CudaLogUpGkrTree::select_rebuilt(ell, unit_p, available());
+        const uint32_t target_rb = preferred_rb != UINT32_MAX ? preferred_rb : cuda::CudaLogUpGkrTree::kMaxRebuilt;
+        // [AUD1-B1] Leave room for mandatory sources when keeping future slabs.
+        const uint64_t required = cuda::CudaLogUpGkrTree::estimate_vram_bytes(src, target_rb);
+        for (size_t future = K; required > available() && future > step; --future) {
             if (cached_upper[future].size_bytes() != 0ULL) {
                 cached_upper[future].reset();
-                rb = select();
             }
         }
-        return rb;
+        return cuda::CudaLogUpGkrTree::select_rebuilt(src, available());
     };
 
     std::vector<std::unique_ptr<OwnedGpuLogUpSegment>> cached_q_segs(K);
@@ -4618,9 +4631,9 @@ LogUpGkrProof prove_logup_gkr(std::string_view stmt_id,
             unpin_step_giants(s);
             used_gpu_tree = true;
         } else if (pcs.prefer_cuda() && q_ell >= 12U && d_col <= 8U && is_cuda_available()) {
-            const uint32_t rb = select_proof_rebuilt(s, q_ell, q_unit_p);
+            const auto seg = build_gpu_query_segment(queries[s], alphas, gamma, pcs, jagged_sink);
+            const uint32_t rb = select_proof_rebuilt(s, q_ell, q_unit_p, seg.src);
             if (rb != UINT32_MAX) {
-                const auto seg = build_gpu_query_segment(queries[s], alphas, gamma, pcs, jagged_sink);
                 cuda::CudaLogUpGkrTree gpu_tree(seg.src, sid, rb, cached_upper[s]);
                 prf.query_trees[s] = prove_single_gkr_tree_gpu(
                     sid + "/q" + std::to_string(s), gpu_tree,
@@ -4678,9 +4691,9 @@ LogUpGkrProof prove_logup_gkr(std::string_view stmt_id,
             unpin_step_giants(K);
             used_gpu_tree = true;
         } else if (pcs.prefer_cuda() && t_ell >= 12U && d_col <= 8U && is_cuda_available()) {
-            const uint32_t rb = select_proof_rebuilt(K, t_ell, false);
+            const auto seg = build_gpu_table_segment(table, alphas, gamma, pcs, jagged_sink);
+            const uint32_t rb = select_proof_rebuilt(K, t_ell, false, seg.src);
             if (rb != UINT32_MAX) {
-                const auto seg = build_gpu_table_segment(table, alphas, gamma, pcs, jagged_sink);
                 cuda::CudaLogUpGkrTree gpu_tree(seg.src, sid, rb, cached_upper[K]);
                 prf.table_tree = prove_single_gkr_tree_gpu(
                     sid + "/tbl", gpu_tree,

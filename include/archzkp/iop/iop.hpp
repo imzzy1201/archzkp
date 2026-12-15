@@ -306,6 +306,10 @@ struct ZeroCheckOutput {
 struct VirtualExtColData {
     std::span<const ExtField> data{};  // Length = sub-domain size matching PcsColRef::kept_axes
     std::span<const Fp> fp_data{};     // Optional base-field virtual data (zero host ExtField lift!)
+#if defined(ARCHZKP_CUDA_ENABLED)
+    // Optional device-only base-field plane. Its owner must outlive the proof call.
+    std::span<const Fp> device_fp_data{};
+#endif
 };
 
 struct JaggedTreeClaimSink;
@@ -912,7 +916,10 @@ struct GpuZeroCheckColInput {
     // Optional GPU-generated PublicCol::EQ_POINT (zero CPU build_eq_table, < 1 KB H2D!).
     bool is_gpu_eq_point = false;
     std::span<const ExtField> eq_target_point{};
+    std::span<const Fp> device_fp_data{};
 };
+
+void cuda_download_zerocheck_fp(std::span<const Fp> device_data, std::span<Fp> host_data);
 
 // GPU-resident Gruen ZeroCheck session: keeps all private/public columns in HBM3 across rounds 0..ell-1
 // with zero intermediate H2D/D2H round-trips and 0 B register spills on sm_90a!
@@ -1054,6 +1061,10 @@ public:
     static uint32_t select_rebuilt(uint32_t ell,
                                    bool is_unit_p,
                                    uint64_t avail_vram_bytes) noexcept;
+
+    // Include uncached source columns and their staging in admission for this segment.
+    static uint64_t estimate_vram_bytes(const GpuLogUpSegmentSource& src, uint32_t rebuilt) noexcept;
+    static uint32_t select_rebuilt(const GpuLogUpSegmentSource& src, uint64_t avail_vram_bytes) noexcept;
 
     // Build layers 0..(ell-1-rebuilt) directly on GPU from raw source columns.
     // Throws LogUpPoleAbortError if any denominator pole is detected.

@@ -906,14 +906,36 @@ bool cuda_attn_qk_tri_phase1(uint32_t H,
                              std::vector<ExtField>& kcur_out,
                              std::vector<ExtField>& krev_out);
 
+struct GpuTree1FnPlanes {
+    std::shared_ptr<Fp> rope;
+    std::shared_ptr<Fp> swiglu;
+    std::shared_ptr<Fp> attn_tri;
+    std::shared_ptr<Fp> attn_diag;
+};
+
+bool cuda_pack_tree1(const StaticModelBundle& model,
+                     const TokenizerSpec& tok,
+                     const BatchWitnessBus& bus,
+                     const OnlinePoolPlan& plan,
+                     uint32_t prompt_len,
+                     uint32_t response_len,
+                     std::span<Fp> host_matrix,
+                     std::vector<int32_t>& logits,
+                     std::shared_ptr<void>& device_matrix,
+                     GpuTree1FnPlanes& fn_planes);
+
 struct AttnQkTriFoldedAb {
     bool complete = false;
     ExtField i_le;
     ExtField eq_ab;
+    // Prefix already committed when the remaining b/a rounds move to the CPU.
+    uint32_t b_rounds = 0;
+    std::array<std::vector<ExtField>, 4> b_summary;
 };
 
 // With sufficient headroom, continue through the b- and a-rounds in the same
 // device scratch and return the per-head endpoints. Otherwise return phase 1.
+// A CPU tail after a device prefix receives the folded state and round counts.
 bool cuda_attn_qk_tri_fold(uint32_t H,
                            uint32_t T,
                            uint32_t D,
