@@ -390,7 +390,7 @@ int main(int argc, char** argv) {
         }
 
         // 1. Validate model bundle upfront before any VM or tree work.
-        model.validate(tok);
+        (void)model.validate_and_compute_static_digest(tok);
 
         // 2. Run VM generation (if needed) + batch witness BEFORE committing Tree 0
         //    so CudaVmEngine never overlaps with Tree 0's Host/VRAM footprint, then release CudaVmEngine.

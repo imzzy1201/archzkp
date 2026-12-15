@@ -14,6 +14,14 @@
 #include <string>
 #include <vector>
 
+#if defined(ARCHZKP_CUDA_ENABLED)
+namespace archzkp::cuda {
+uint64_t cuda_logup_gkr_estimate_compacted_vram_bytes(const GpuLogUpSegmentSource& src,
+                                                      uint32_t rebuilt,
+                                                      std::span<const Fp> compacted) noexcept;
+}
+#endif
+
 namespace {
 
 using namespace archzkp;
@@ -2257,6 +2265,236 @@ void test_logup_star_and_jagged_reduction_v2() {
               << std::flush;
 }
 
+void test_compact_iop_proof_parity() {
+    const auto reg = RegimeParams::make_fast_test();
+    constexpr size_t kData = 256U, kRows = 64U, kCols = 61U;
+    std::vector<uint16_t> u16(15U * kData);
+    std::vector<int32_t> i32(kRows * kCols);
+    std::vector<Fp> fp64(32U);
+    const std::array specs = {
+        JaggedTableSpec::make(0U, "u16", u16.size(), 12U),
+        JaggedTableSpec::make(1U, "i32", i32.size(), 12U),
+        JaggedTableSpec::make(2U, "fp64", fp64.size(), 5U),
+    };
+    const auto plan = JaggedPackPlan::build(specs, kData);
+    const auto regs = build_jagged_row_block_registrations(plan.m_rows_packed, kData);
+    const auto layout = JointMatrixLayout::build(0U, false, regs, kData, 256U, reg, true, 4096U);
+    std::vector<Fp> dense(layout.m_rows * layout.k_data, Fp::zero());
+    for (size_t i = 0; i < u16.size(); ++i) {
+        u16[i] = static_cast<uint16_t>((i * 17U) % 1021U);
+        dense[plan.slices[0].start_offset + i] = Fp::from_raw_unchecked(u16[i]);
+    }
+    for (size_t i = 0; i < i32.size(); ++i) {
+        i32[i] = static_cast<int32_t>(i % 257U) - 128;
+        dense[plan.slices[1].start_offset + i] = Fp::from_signed(i32[i]);
+    }
+    for (size_t i = 0; i < fp64.size(); ++i) {
+        fp64[i] = Fp::from_signed(-static_cast<int64_t>(i));
+        dense[plan.slices[2].start_offset + i] = fp64[i];
+    }
+
+    const auto bytes = []<typename T>(const std::vector<T>& values) {
+        return std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(values.data()),
+                                        values.size() * sizeof(T));
+    };
+    using Codec = CompactFpRowSource::Codec;
+    std::vector<CompactFpRowSource::Segment> segments = {
+        {plan.slices[0].start_offset, u16.size(), Codec::U16, bytes(u16)},
+        {plan.slices[1].start_offset, i32.size(), Codec::I32_MOD_P, bytes(i32)},
+        {plan.slices[2].start_offset, fp64.size(), Codec::FP64, bytes(fp64)},
+    };
+    const auto source = std::make_shared<CompactFpRowSource>(
+        layout.m_rows, layout.k_data, std::move(segments),
+        std::vector<std::shared_ptr<const void>>{}, std::span<const Fp>(dense));
+    std::vector<std::span<const Fp>> row_blocks;
+    size_t offset = 0;
+    for (const auto& r : regs) {
+        row_blocks.push_back(std::span<const Fp>(dense).subspan(offset, r.num_elems));
+        offset += r.num_elems;
+    }
+    const auto dense_tree = JointMasterTree::commit_fp(layout, make_seed(242), row_blocks, false);
+    const auto compact_tree = JointMasterTree::commit_fp_compact(layout, make_seed(242), source, false);
+    ARCHZKP_CHECK(compact_tree.commitment().root == dense_tree.commitment().root);
+
+    auto make_sink = [&](const JointMasterTree* tree) {
+        auto sink = JaggedTreeClaimSink::create(0U, plan, tree);
+        sink.set_2d_strided(1U, kRows, kCols, 6U);
+        (void)sink.add_subslice_alias(1U, 5U, 123U, 7U);
+        return sink;
+    };
+    const auto compact_sink = make_sink(&compact_tree);
+    const auto dense_sink = make_sink(&dense_tree);
+    ARCHZKP_CHECK(compact_sink.raw_slice_fp(0U).empty() && compact_sink.raw_slice_fp(1U).empty());
+    ARCHZKP_CHECK(compact_sink.raw_slice_fp(2U).data() == fp64.data());
+    const auto alias = compact_sink.compact_slice_fp(3U, 7U);
+    ARCHZKP_CHECK(alias.elem_offset == plan.slices[1].start_offset + 5U);
+    std::array<Fp, 20> read{};
+    compact_sink.read_slice_fp(3U, 3U, read);
+    for (size_t i = 0; i < read.size(); ++i) {
+        ARCHZKP_CHECK(read[i] == Fp::from_signed(i32[8U + i]));
+    }
+    const auto padded_1d = dense_sink.materialize_padded_fp(0U, 12U);
+    const auto padded_2d = dense_sink.materialize_padded_fp(1U, 12U);
+    ARCHZKP_CHECK(compact_sink.materialize_padded_fp(0U, 12U) == padded_1d);
+    ARCHZKP_CHECK(compact_sink.materialize_padded_fp(1U, 12U) == padded_2d);
+    ARCHZKP_CHECK(padded_1d.back() == Fp::zero() && padded_2d[kCols] == Fp::zero());
+    ARCHZKP_CHECK(padded_2d[64U] == Fp::from_signed(i32[kCols]));
+
+    const std::array<PcsColRef, 1> physical{{
+        {"row_block", 0U, 0U, regs[0].shape, {}, false, false, false},
+    }};
+    std::vector<ExtField> q_row(layout.m_rows, ExtField::zero());
+    const auto& block = layout.tables[0];
+    for (size_t r = block.row_start; r < block.row_start + block.num_rows; ++r) {
+        q_row[r] = ExtField::one();
+    }
+    std::vector<ExtField> q_col(kData, ExtField::one());
+    LinearForm start;
+    start.add_bilinear(0U, q_row, q_col, ExtField::one());
+    PointwisePolyCallback sum;
+    sum.degree = 1U;
+    sum.priv_degree = 1U;
+    sum.eval_fp = [](const Fp* p, const Fp*) { return p[0]; };
+    sum.eval_ext = [](const ExtField* p, const ExtField*) { return p[0]; };
+    sum.gpu_prog = {GpuPolyInst::load_priv(0U)};
+    PointwisePolyCallback equal;
+    equal.degree = 1U;
+    equal.priv_degree = 1U;
+    equal.eval_fp = [](const Fp* p, const Fp*) { return p[0] - p[1]; };
+    equal.eval_ext = [](const ExtField* p, const ExtField*) { return p[0] - p[1]; };
+
+    equal.gpu_prog = {GpuPolyInst::load_priv(0U), GpuPolyInst::load_priv(1U), GpuPolyInst::sub()};
+
+    const std::array<PcsColRef, 2> one_d{{
+        {"u16", 0U, 0U, {4096U}, {}, false, false, false},
+        {"u16_virtual", 0U, 0U, {4096U}, {}, false, false, true},
+    }};
+    const std::array<PcsColRef, 2> two_d{{
+        {"i32", 0U, 1U, {64U, 64U}, {}, false, false, false},
+        {"i32_virtual", 0U, 0U, {64U, 64U}, {}, false, false, true},
+    }};
+    LogUpQuerySpec query;
+    query.label = "compact_query";
+    query.full_shape = two_d[0].full_shape;
+    query.cols = {LookupAffineCol::from_priv(two_d[0])};
+    query.mu_is_public = false;
+    query.mu_priv = two_d[0];
+    LogUpTableSpec table;
+    table.label = "compact_table";
+    table.full_shape = query.full_shape;
+    table.cols = query.cols;
+    table.mult_priv = query.mu_priv;
+    const std::array queries{query};
+
+    auto run = [&](const JointMasterTree& tree, bool prefer_cuda) {
+        Transcript tp("COMPACT_IOP_PARITY");
+        ProverPcsSession pp(reg, make_seed(243), prefer_cuda);
+        pp.register_tree(&tree, &tp);
+        auto psink = make_sink(&tree);
+        const auto sum_proof = prove_gruen_zerocheck("bilinear", ZeroCheckMode::SUM,
+            physical[0].full_shape, physical, {}, sum, pp, tp, &start).first;
+        auto prove_padding = [&](const auto& cols, std::span<const Fp> padded) {
+            std::array<VirtualExtColData, 1> input{};
+            if (tree.has_compact_source()) {
+                input[0].compact_fp = psink.compact_slice_fp(cols[0].table_id, 12U);
+            } else {
+                input[0].fp_data = padded;
+            }
+            return prove_gruen_zerocheck(cols[0].label, ZeroCheckMode::POINTWISE,
+                cols[0].full_shape, cols, {}, equal, pp, tp, nullptr, {}, input, &psink).first;
+        };
+        const auto zc_1d = prove_padding(one_d, padded_1d);
+        const auto zc_2d = prove_padding(two_d, padded_2d);
+        const auto logup = prove_logup_gkr("compact_lookup", queries, table, pp, tp, &psink);
+        const auto jagged = prove_jagged_reduction("compact_jagged", psink, pp, tp);
+        const auto pcs = pp.finalize_and_prove(tp);
+
+        Transcript tv("COMPACT_IOP_PARITY");
+        VerifierPcsSession pv(reg);
+        pv.register_tree(dense_tree.commitment(), &tv);
+        auto vsink = make_sink(nullptr);
+        (void)verify_gruen_zerocheck("bilinear", ZeroCheckMode::SUM, physical[0].full_shape,
+                                    physical, {}, sum, sum_proof, pv, tv, &start);
+        (void)verify_gruen_zerocheck(one_d[0].label, ZeroCheckMode::POINTWISE, one_d[0].full_shape,
+                                    one_d, {}, equal, zc_1d, pv, tv, nullptr, {}, &vsink);
+        (void)verify_gruen_zerocheck(two_d[0].label, ZeroCheckMode::POINTWISE, two_d[0].full_shape,
+                                    two_d, {}, equal, zc_2d, pv, tv, nullptr, {}, &vsink);
+        verify_logup_gkr("compact_lookup", queries, table, logup, pv, tv, &vsink);
+        verify_jagged_reduction("compact_jagged", vsink, jagged, pv, tv);
+        pv.finalize_and_verify(pcs, tv);
+        ARCHZKP_CHECK(tp.state() == tv.state());
+
+        BinaryWriter wire;
+        sum_proof.serialize(wire);
+        zc_1d.serialize(wire);
+        zc_2d.serialize(wire);
+        logup.serialize(wire);
+        jagged.serialize(wire);
+        pcs.serialize(wire);
+        return wire.data();
+    };
+
+    const auto expected = run(dense_tree, false);
+    ARCHZKP_CHECK(run(compact_tree, false) == expected);
+#if defined(ARCHZKP_CUDA_ENABLED)
+    if (is_cuda_available()) {
+        ARCHZKP_CHECK(run(compact_tree, true) == expected);
+        ARCHZKP_CHECK(compact_tree.try_promote_compact_to_device(0U));
+        ARCHZKP_CHECK(run(compact_tree, true) == expected);
+    }
+#endif
+    std::cout << "  [OK] Compact IOP, Jagged, and PCS proof parity\n";
+}
+
+void test_cuda_logup_source_admission() {
+#if defined(ARCHZKP_CUDA_ENABLED)
+    constexpr uint32_t ell = 12U;
+    constexpr size_t n = size_t{1} << ell;
+    std::vector<Fp> fp(n, Fp::from_raw_unchecked(6U));
+    std::vector<ExtField> broadcast(n / 4U, ExtField::one());
+    std::vector<ExtField> eq_lo(8U, ExtField::one()), eq_hi(n / 8U, ExtField::one());
+    const std::array<ExtField, 3> alphas{ExtField::one(), ExtField::one(), ExtField::one()};
+
+    cuda::GpuLogUpSegmentSource src;
+    src.num_rows = n;
+    src.val_cols.resize(4U);
+    src.alphas = alphas;
+    src.val_cols[0].bit_dep_mask = n - 1U;
+    src.val_cols[0].fp_data = fp;
+    src.val_cols[1].is_fp = false;
+    src.val_cols[1].bit_dep_mask = n / 4U - 1U;
+    src.val_cols[1].ext_data = broadcast;
+    src.val_cols[2].col_mode = 1U;
+    src.val_cols[2].bit_dep_mask = n - 1U;
+    src.val_cols[2].kron_eq_lo = eq_lo;
+    src.val_cols[2].kron_eq_hi = eq_hi;
+    src.val_cols[2].kron_m_lo = 3U;
+    src.val_cols[3] = src.val_cols[0];
+    src.p_col.bit_dep_mask = n / 2U - 1U;
+    src.p_col.fp_data = std::span<const Fp>(fp).first(n / 2U);
+
+    auto indexes = src;
+    indexes.val_cols[1].col_mode = indexes.val_cols[2].col_mode = 2U;
+    const uint64_t root_bytes = cuda::cuda_logup_gkr_estimate_root_vram_bytes(src);
+    const uint64_t public_bytes = (broadcast.size() + eq_lo.size() + eq_hi.size()) * sizeof(ExtField);
+    ARCHZKP_CHECK(root_bytes == cuda::cuda_logup_gkr_estimate_root_vram_bytes(indexes) + public_bytes);
+    const uint64_t budget = cuda::CudaLogUpGkrTree::estimate_vram_bytes(src, 0U);
+    ARCHZKP_CHECK(cuda::CudaLogUpGkrTree::select_rebuilt(src, budget) == 0U);
+    ARCHZKP_CHECK(cuda::CudaLogUpGkrTree::select_rebuilt(src, budget - public_bytes) != 0U);
+    ARCHZKP_CHECK(root_bytes < budget);
+
+    const uint64_t compacted = cuda::cuda_logup_gkr_estimate_compacted_vram_bytes(src, 0U, fp);
+    ARCHZKP_CHECK(compacted < budget);
+    if (is_cuda_available()) {
+        cuda::ScopedGpuCompactFpCache cache;
+        ARCHZKP_CHECK(cache.try_cache_compact_fp(fp, 0U));
+        ARCHZKP_CHECK(cuda::CudaLogUpGkrTree::estimate_vram_bytes(src, 0U) == compacted);
+        ARCHZKP_CHECK(cuda::CudaLogUpGkrTree::select_rebuilt(src, compacted) == 0U);
+    }
+    std::cout << "  [OK] Source-aware LogUp VRAM admission and prospective cache parity\n";
+#endif
+}
+
 void test_cuda_rebuilt_gkr_and_streaming_jagged_parity() {
 #if defined(ARCHZKP_CUDA_ENABLED)
     if (!is_cuda_available()) {
@@ -2678,21 +2916,33 @@ void test_cuda_rebuilt_gkr_and_streaming_jagged_parity() {
         ARCHZKP_CHECK(d_cur.size() == 1ULL && w_cur.size() == 1ULL);
         const std::pair<ExtField, ExtField> cpu_end = {d_cur[0], w_cur[0]};
 
+        auto check_jagged_session = [&](cuda::CudaJaggedReductionSession& session) {
+            for (uint32_t r = 0U; r < kEll; ++r) {
+                std::array<ExtField, 3> ev_gpu{};
+                session.eval_round(r, ev_gpu);
+                ARCHZKP_CHECK(ev_gpu == cpu_evals[r]);
+                session.fold_round(r, gammas[r]);
+            }
+            ARCHZKP_CHECK(session.fetch_endpoints() == cpu_end);
+        };
         auto run_gpu_jagged = [&](uint32_t forced_rs, bool force_stream_d) {
             ARCHZKP_CHECK(cuda::CudaJaggedReductionSession::can_fit_vram(
                 kNPack, kEll, plan.eq_slab.size(), d_dense.data()));
-            cuda::CudaJaggedReductionSession sess(d_dense, kEll, plan, forced_rs, force_stream_d);
+            cuda::CudaJaggedReductionSession session(d_dense, kEll, plan, forced_rs, force_stream_d);
             if (forced_rs > 0U) {
-                ARCHZKP_CHECK(sess.stream_rounds() == forced_rs);
+                ARCHZKP_CHECK(session.stream_rounds() == forced_rs);
             }
-            for (uint32_t r = 0U; r < kEll; ++r) {
-                std::array<ExtField, 3> ev_gpu{};
-                sess.eval_round(r, ev_gpu);
-                ARCHZKP_CHECK(ev_gpu == cpu_evals[r]);
-                sess.fold_round(r, gammas[r]);
-            }
-            ARCHZKP_CHECK(sess.fetch_endpoints() == cpu_end);
+            check_jagged_session(session);
         };
+        {
+            const auto bytes = std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(d_dense.data()),
+                                                        d_dense.size() * sizeof(Fp));
+            CompactFpRowSource compact(1U, size_t{1} << kEll,
+                {{0U, kNPack, CompactFpRowSource::Codec::FP64, bytes}});
+            auto session = cuda::CudaJaggedReductionSession::try_create(compact, kNPack, kEll, plan);
+            ARCHZKP_CHECK(session != nullptr);
+            check_jagged_session(*session);
+        }
 
         // Uncached D_fp: auto (single_chunk), plus forced_stream_rounds = 1..7 x {resident, streamed}
         run_gpu_jagged(0U, false);
@@ -2984,6 +3234,8 @@ int main() {
     test_audit_regressions_m3();
     test_round1_iop_audit_regressions();
     test_logup_star_and_jagged_reduction_v2();
+    test_compact_iop_proof_parity();
+    test_cuda_logup_source_admission();
     test_cuda_rebuilt_gkr_and_streaming_jagged_parity();
 
     std::cout << "[PASS] test_m3_iop_logupgkr_gadgets\n";
