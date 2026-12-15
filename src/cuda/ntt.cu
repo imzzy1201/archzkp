@@ -112,6 +112,7 @@ __device__ __forceinline__ Fp dev_mul_w8_3(Fp x) {
 template <typename T, bool Inverse>
 __global__ void smem_ntt_batch_kernel(T* __restrict__ data,
                                       const Fp* __restrict__ stage_twiddles,
+                                      const Fp* __restrict__ rad8_twiddles,
                                       size_t batch,
                                       uint32_t n,
                                       uint32_t log_n,
@@ -178,21 +179,14 @@ __global__ void smem_ntt_batch_kernel(T* __restrict__ data,
                         Fp y6 = u6 + u7;
                         Fp y7 = u6 - u7;
 
-                        if (m_bits > 0U && j != 0U) {
-                            const Fp w1 = stage_twiddles[(4U * m) + j];
-                            const Fp w2 = stage_twiddles[(2U * m) + j];
-                            const Fp w4 = stage_twiddles[m + j];
-                            const Fp w3 = w1 * w2;
-                            const Fp w5 = w1 * w4;
-                            const Fp w6 = w2 * w4;
-                            const Fp w7 = w3 * w4;
-                            y1 = y1 * w4;
-                            y2 = y2 * w2;
-                            y3 = y3 * w6;
-                            y4 = y4 * w1;
-                            y5 = y5 * w5;
-                            y6 = y6 * w3;
-                            y7 = y7 * w7;
+                        if (m_bits > 0U) {
+                            y1 = y1 * rad8_twiddles[(4U * m) + j];
+                            y2 = y2 * rad8_twiddles[(2U * m) + j];
+                            y3 = y3 * rad8_twiddles[(6U * m) + j];
+                            y4 = y4 * rad8_twiddles[m + j];
+                            y5 = y5 * rad8_twiddles[(5U * m) + j];
+                            y6 = y6 * rad8_twiddles[(3U * m) + j];
+                            y7 = y7 * rad8_twiddles[(7U * m) + j];
                         }
 
                         smem[dev_swiz16(base)] = y0;
@@ -234,7 +228,7 @@ __global__ void smem_ntt_batch_kernel(T* __restrict__ data,
                     T y2 = s2 + s3;
                     T y3 = s2 - s3;
 
-                    if (m_bits > 0U && j != 0U) {
+                    if (m_bits > 0U) {
                         const Fp w1 = stage_twiddles[(2U * m) + j];
                         const Fp w2 = stage_twiddles[m + j];
                         const Fp w3 = w1 * w2;
@@ -581,6 +575,42 @@ std::vector<Fp> build_stage_twiddles_host(uint32_t n, bool inverse) {
     return tbl;
 }
 
+// Build flat Radix-8 DIF twiddle table of size N for Fp smem_ntt_batch_kernel:
+// For each Radix-8 stage with rem >= 5 (m = 1 << (rem - 3) >= 4):
+//   tbl[k * m + j] = omega_{8*m}^{k * j}  for k in [1..7], j in [0..m).
+// Since m shrinks by 8x each stage, intervals [m, 8*m) are pairwise disjoint inside [0, N).
+std::vector<Fp> build_rad8_twiddles_host(uint32_t n, bool inverse) {
+    std::vector<Fp> tbl(n, Fp::one());
+    uint32_t rem = log2_exact_u64(n);
+    while (rem >= 5U) {
+        const uint32_t m_bits = rem - 3U;
+        const uint32_t m = 1U << m_bits;
+        Fp w_step = primitive_root_of_unity(rem);
+        if (inverse) {
+            w_step = w_step.inv();
+        }
+        Fp w1 = Fp::one();
+        for (uint32_t j = 0U; j < m; ++j) {
+            const Fp w2 = w1 * w1;
+            const Fp w3 = w1 * w2;
+            const Fp w4 = w2 * w2;
+            const Fp w5 = w1 * w4;
+            const Fp w6 = w2 * w4;
+            const Fp w7 = w3 * w4;
+            tbl[m + j] = w1;
+            tbl[(2U * m) + j] = w2;
+            tbl[(3U * m) + j] = w3;
+            tbl[(4U * m) + j] = w4;
+            tbl[(5U * m) + j] = w5;
+            tbl[(6U * m) + j] = w6;
+            tbl[(7U * m) + j] = w7;
+            w1 *= w_step;
+        }
+        rem -= 3U;
+    }
+    return tbl;
+}
+
 // Persistent per-device twiddle table cache (< 4 MiB total across all log_n; eliminates
 // per-chunk cudaMalloc/H2D/cudaDeviceSynchronize/cudaFree overhead in Four-Step NTT & RS encode).
 struct TwoTableDeviceEntry {
@@ -592,6 +622,7 @@ struct TwoTableDeviceEntry {
 struct NttTwiddleCache {
     std::mutex mu;
     std::unordered_map<uint64_t, const Fp*> stage_tw;
+    std::unordered_map<uint64_t, const Fp*> rad8_tw;
     std::unordered_map<uint64_t, TwoTableDeviceEntry> two_tbl;
 };
 
@@ -633,6 +664,32 @@ const Fp* get_cached_stage_twiddles_device(uint32_t n, uint32_t log_n, bool inve
     return it->second;
 }
 
+const Fp* get_cached_rad8_twiddles_device(uint32_t n, uint32_t log_n, bool inverse, cudaStream_t stream) {
+    const int dev = current_cuda_device_id();
+    const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(dev)) << 16) |
+                         (static_cast<uint64_t>(log_n) << 1) |
+                         (inverse ? 1ULL : 0ULL);
+    auto& cache = ntt_twiddle_cache();
+    {
+        std::lock_guard<std::mutex> lk(cache.mu);
+        const auto it = cache.rad8_tw.find(key);
+        if (it != cache.rad8_tw.end()) {
+            return it->second;
+        }
+    }
+    const auto h_tw = build_rad8_twiddles_host(n, inverse);
+    DeviceBuf<Fp> d_buf(h_tw.size(), "cudaMalloc cached rad8_twiddles");
+    check_cuda(cudaMemcpyAsync(d_buf.ptr, h_tw.data(), h_tw.size() * sizeof(Fp), cudaMemcpyHostToDevice, stream),
+               "H2D cached rad8_twiddles");
+    check_cuda(cudaStreamSynchronize(stream), "sync cached rad8_twiddles");
+    std::lock_guard<std::mutex> lk(cache.mu);
+    const auto [it, inserted] = cache.rad8_tw.emplace(key, d_buf.ptr);
+    if (inserted) {
+        d_buf.ptr = nullptr;
+    }
+    return it->second;
+}
+
 TwoTableDeviceEntry get_cached_two_table_pows_device(uint32_t log_n, bool inverse, cudaStream_t stream) {
     const int dev = current_cuda_device_id();
     const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(dev)) << 16) |
@@ -650,7 +707,7 @@ TwoTableDeviceEntry get_cached_two_table_pows_device(uint32_t log_n, bool invers
     if (inverse) {
         omega = omega.inv();
     }
-    const uint32_t lo_bits = std::min<uint32_t>((log_n + 1U) / 2U, 14U);
+    const uint32_t lo_bits = std::min<uint32_t>((log_n + 1U) / 2U, 16U);
     const size_t sz = 1ULL << lo_bits;
     std::vector<Fp> h_lo(sz);
     std::vector<Fp> h_hi(sz);
@@ -694,8 +751,11 @@ void launch_smem_ntt_batch(T* d_data, size_t batch, uint32_t n, bool inverse,
     const uint32_t log_n = log2_exact_u64(n);
     const size_t smem_bytes = static_cast<size_t>(n) * sizeof(T);
 
-    // Prepare cached stage twiddles if log_n > 2 (final radix-8/4/2 stage uses compile-time shift-twiddles!)
+    // Prepare cached stage & Radix-8 twiddles (final radix-8/4/2 stage uses compile-time shift-twiddles!)
     const Fp* d_tw = (log_n > 2U) ? get_cached_stage_twiddles_device(n, log_n, inverse, stream) : nullptr;
+    const Fp* d_rad8_tw = (std::is_same_v<T, Fp> && log_n >= 5U)
+                              ? get_cached_rad8_twiddles_device(n, log_n, inverse, stream)
+                              : nullptr;
 
     // Radix-8 (Fp) uses n/8 butterflies; Radix-4 (ExtField) uses n/4 butterflies.
     const uint32_t target_threads = std::is_same_v<T, Fp> ? std::max(n / 8U, 32U) : std::max(n / 4U, 32U);
@@ -710,7 +770,7 @@ void launch_smem_ntt_batch(T* d_data, size_t batch, uint32_t n, bool inverse,
                        "cudaFuncSetAttribute smem_ntt_batch_kernel<true>");
         }
         smem_ntt_batch_kernel<T, true><<<grid, threads, smem_bytes, stream>>>(
-            d_data, d_tw, batch, n, log_n, apply_scale, inv_n);
+            d_data, d_tw, d_rad8_tw, batch, n, log_n, apply_scale, inv_n);
     } else {
         if (smem_bytes > 49152) {
             check_cuda(cudaFuncSetAttribute(smem_ntt_batch_kernel<T, false>,
@@ -719,7 +779,7 @@ void launch_smem_ntt_batch(T* d_data, size_t batch, uint32_t n, bool inverse,
                        "cudaFuncSetAttribute smem_ntt_batch_kernel<false>");
         }
         smem_ntt_batch_kernel<T, false><<<grid, threads, smem_bytes, stream>>>(
-            d_data, d_tw, batch, n, log_n, apply_scale, inv_n);
+            d_data, d_tw, d_rad8_tw, batch, n, log_n, apply_scale, inv_n);
     }
     check_cuda(cudaGetLastError(), "smem_ntt_batch_kernel launch");
 }

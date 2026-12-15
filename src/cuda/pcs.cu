@@ -16,6 +16,9 @@
 
 namespace archzkp::cuda {
 
+// Multi-threaded OpenMP host memcpy compiled with -fopenmp in src/cpu/iop.cpp (saturates PCIe Gen5 H2D/D2H!).
+void iop_host_parallel_memcpy(void* dst, const void* src, size_t bytes) noexcept;
+
 namespace {
 
 inline void check_cuda(cudaError_t err, const char* what) {
@@ -100,28 +103,7 @@ PinnedStagingPool& pinned_stage_pool() {
 }
 
 inline void parallel_host_memcpy(void* dst, const void* src, size_t bytes) noexcept {
-    if (bytes == 0) return;
-#if defined(_OPENMP)
-    if (bytes >= (4ULL << 20)) {
-        auto* d = static_cast<uint8_t*>(dst);
-        const auto* s = static_cast<const uint8_t*>(src);
-        const int nthreads = std::min<int>(omp_get_max_threads(), 16);
-#pragma omp parallel num_threads(nthreads)
-        {
-            const int tid = omp_get_thread_num();
-            const int nt = omp_get_num_threads();
-            const size_t begin = ((bytes * static_cast<size_t>(tid)) / static_cast<size_t>(nt)) & ~size_t(63);
-            const size_t end = (tid + 1 == nt)
-                                   ? bytes
-                                   : (((bytes * static_cast<size_t>(tid + 1)) / static_cast<size_t>(nt)) & ~size_t(63));
-            if (end > begin) {
-                std::memcpy(d + begin, s + begin, end - begin);
-            }
-        }
-        return;
-    }
-#endif
-    std::memcpy(dst, src, bytes);
+    iop_host_parallel_memcpy(dst, src, bytes);
 }
 
 void h2d_fast_on_stream(void* d_dst, const void* h_src, size_t bytes, cudaStream_t stream, const char* what) {

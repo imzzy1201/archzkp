@@ -2551,12 +2551,20 @@ void JointMasterTree::finish_commit_fp_() {
                                      periodic_mask_cw_, prefer_cuda);
     }
 
-    // Cache full coeffs_fp_ ONLY for small/medium trees (<= 16M elems)
-    const bool cache_coeffs = (static_cast<uint64_t>(m_rows) * static_cast<uint64_t>(k_msg) <= kMaxCachedCoeffsElems);
+    // Cache full coeffs_fp_ / codeword_fp_ on host ONLY for small unit-test trees (<= 2^18 coeffs)
+    // or when executing the CPU path; GPU-resident trees open directly from gpu_data_fp_ without host copies!
+    bool will_try_gpu = false;
+#if defined(ARCHZKP_CUDA_ENABLED)
+    will_try_gpu = prefer_cuda && n_code >= 256 && k_msg >= 2 && is_cuda_available();
+#endif
+    const uint64_t total_msg_elems = static_cast<uint64_t>(m_rows) * static_cast<uint64_t>(k_msg);
+    const bool cache_coeffs =
+        (!will_try_gpu || total_msg_elems <= (1ULL << 18)) && (total_msg_elems <= kMaxCachedCoeffsElems);
     if (cache_coeffs) {
         coeffs_fp_.resize(m_rows * k_msg);
     }
-    const bool cache_cw = (static_cast<uint64_t>(m_rows) * static_cast<uint64_t>(n_code) <= kMaxCachedCodewordElems);
+    const bool cache_cw =
+        !will_try_gpu && (static_cast<uint64_t>(m_rows) * static_cast<uint64_t>(n_code) <= kMaxCachedCodewordElems);
     if (cache_cw) {
         codeword_fp_.resize(m_rows * n_code);
     }
@@ -2825,11 +2833,19 @@ void JointMasterTree::finish_commit_ext_() {
                                      periodic_mask_cw_, prefer_cuda);
     }
 
-    const bool cache_coeffs = (static_cast<uint64_t>(m_rows) * static_cast<uint64_t>(k_msg) * 3ULL <= kMaxCachedCoeffsElems);
+    bool will_try_gpu = false;
+#if defined(ARCHZKP_CUDA_ENABLED)
+    will_try_gpu = prefer_cuda && n_code >= 256 && k_msg >= 2 && is_cuda_available();
+#endif
+    const uint64_t total_msg_elems = static_cast<uint64_t>(m_rows) * static_cast<uint64_t>(k_msg);
+    const bool cache_coeffs =
+        (!will_try_gpu || total_msg_elems <= (1ULL << 18)) && (total_msg_elems * 3ULL <= kMaxCachedCoeffsElems);
     if (cache_coeffs) {
         coeffs_ext_.resize(m_rows * k_msg);
     }
-    const bool cache_cw = (static_cast<uint64_t>(m_rows) * static_cast<uint64_t>(n_code) * 3ULL <= kMaxCachedCodewordElems);
+    const bool cache_cw =
+        !will_try_gpu &&
+        (static_cast<uint64_t>(m_rows) * static_cast<uint64_t>(n_code) * 3ULL <= kMaxCachedCodewordElems);
     if (cache_cw) {
         codeword_ext_.resize(m_rows * n_code);
     }

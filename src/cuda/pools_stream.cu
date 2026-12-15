@@ -883,6 +883,107 @@ __global__ __launch_bounds__(256) void auth_fold_int_bc_kernel(
     }
 }
 
+// Zero-H2D dual 1-axis AuthFold directly over HBM-resident Tree-0 ST_W (Fp[R_cap * D * D]):
+// 1 warp (32 lanes) per (r, k) row, 100% coalesced 8-byte Fp reads.
+__global__ __launch_bounds__(256) void auth_fold_w_fp_1axis_pair_kernel(
+    const Fp* __restrict__ w_fp,
+    size_t total_rk,
+    uint32_t D,
+    const ExtField* __restrict__ eq_c0,
+    const ExtField* __restrict__ eq_c1,
+    ExtField* __restrict__ out_rd0,
+    ExtField* __restrict__ out_rd1) {
+    const size_t warp_id = (static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5U;
+    if (warp_id >= total_rk) return;
+    const uint32_t lane = threadIdx.x & 31U;
+
+    const Fp* p = w_fp + warp_id * static_cast<size_t>(D);
+    ExtField acc0 = ExtField::zero();
+    ExtField acc1 = ExtField::zero();
+    for (uint32_t c = lane; c < D; c += 32U) {
+        const Fp wf = p[c];
+        if (wf.v != 0ULL) {
+            acc0 += eq_c0[c] * wf;
+            acc1 += eq_c1[c] * wf;
+        }
+    }
+    acc0 = warp_reduce_sum_ext(acc0);
+    acc1 = warp_reduce_sum_ext(acc1);
+    if (lane == 0U) {
+        out_rd0[warp_id] = acc0;
+        out_rd1[warp_id] = acc1;
+    }
+}
+
+__global__ __launch_bounds__(256) void auth_fold_fp_bc_kernel(
+    const Fp* __restrict__ src,
+    uint32_t A,
+    uint32_t B,
+    uint32_t C,
+    const ExtField* __restrict__ eq_b,
+    const ExtField* __restrict__ eq_c,
+    ExtField* __restrict__ out_a) {
+    const uint32_t a = blockIdx.x;
+    if (a >= A) return;
+
+    __shared__ ExtField s_warp[8];
+    const uint32_t tid = threadIdx.x;
+    const Fp* p_a = src + static_cast<size_t>(a) * static_cast<size_t>(B) * static_cast<size_t>(C);
+
+    ExtField acc = ExtField::zero();
+    if (C <= 256U && (256U % C) == 0U) {
+        const uint32_t c = tid & (C - 1U);
+        const uint32_t b0 = tid / C;
+        const uint32_t b_step = 256U / C;
+        for (uint32_t b = b0; b < B; b += b_step) {
+            const Fp v = p_a[static_cast<size_t>(b) * C + c];
+            if (v.v != 0ULL) {
+                acc += eq_b[b] * v;
+            }
+        }
+        acc = acc * eq_c[c];
+    } else {
+        const size_t bc = static_cast<size_t>(B) * static_cast<size_t>(C);
+        for (size_t idx = tid; idx < bc; idx += 256ULL) {
+            const Fp v = p_a[idx];
+            if (v.v != 0ULL) {
+                const uint32_t b = static_cast<uint32_t>(idx / C);
+                const uint32_t c = static_cast<uint32_t>(idx - static_cast<size_t>(b) * C);
+                acc += (eq_b[b] * eq_c[c]) * v;
+            }
+        }
+    }
+
+    const ExtField total = block_reduce_sum_ext(acc, s_warp);
+    if (tid == 0U) {
+        out_a[a] = total;
+    }
+}
+
+__global__ __launch_bounds__(256) void auth_fold_fp_b_kernel(
+    const Fp* __restrict__ src,
+    uint32_t A_chunk,
+    uint32_t B,
+    uint32_t C,
+    const ExtField* __restrict__ eq_b,
+    ExtField* __restrict__ out_ac) {
+    const size_t ac = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t total = static_cast<size_t>(A_chunk) * static_cast<size_t>(C);
+    if (ac >= total) return;
+
+    const size_t a = ac / static_cast<size_t>(C);
+    const size_t c = ac - a * static_cast<size_t>(C);
+    const Fp* p_a = src + a * static_cast<size_t>(B) * static_cast<size_t>(C) + c;
+    ExtField acc = ExtField::zero();
+    for (uint32_t b = 0; b < B; ++b) {
+        const Fp v = p_a[static_cast<size_t>(b) * static_cast<size_t>(C)];
+        if (v.v != 0ULL) {
+            acc += eq_b[b] * v;
+        }
+    }
+    out_ac[ac] = acc;
+}
+
 __global__ __launch_bounds__(256) void auth_fold_i32_b_kernel(
     const int32_t* __restrict__ src,
     uint32_t A_chunk,
@@ -1863,6 +1964,130 @@ void cuda_auth_fold_w_packed_dual_1axis(std::span<const uint8_t> w_packed,
     guard.active = false;
 }
 
+void cuda_auth_fold_w_dev_fp_dual_1axis(const Fp* d_st_w,
+                                        uint32_t R_cap,
+                                        uint32_t D,
+                                        std::span<const ExtField> eq_emb_c,
+                                        std::span<const ExtField> eq_mm_c,
+                                        std::span<ExtField> out_emb_rd,
+                                        std::span<ExtField> out_mm_rd,
+                                        GpuLinBarCache* retain_mm_cache_opt) {
+    if (R_cap == 0U || D == 0U) return;
+    ARCHZKP_CHECK(d_st_w != nullptr);
+    const size_t total_out_elems = static_cast<size_t>(R_cap) * D;
+    ARCHZKP_CHECK(eq_emb_c.size() == D && eq_mm_c.size() == D &&
+                  out_emb_rd.size() == total_out_elems && out_mm_rd.size() == total_out_elems);
+
+    auto& ctx = pools_ctx();
+    ctx.ensure_streams();
+    PoolsStreamSyncGuard guard{ctx};
+
+    ExtField* d_w_bar_retained = nullptr;
+    if (retain_mm_cache_opt != nullptr) {
+        const size_t wbar_bytes = total_out_elems * sizeof(ExtField);
+        if (cuda_pools_free_vram_bytes() >= wbar_bytes + (512ULL << 20)) {
+            if (retain_mm_cache_opt->impl == nullptr) {
+                retain_mm_cache_opt->impl = new GpuLinBarCacheImpl();
+            }
+            auto* ci = static_cast<GpuLinBarCacheImpl*>(retain_mm_cache_opt->impl);
+            if (ci->d_w_bar != nullptr) {
+                (void)cudaFree(ci->d_w_bar);
+                ci->d_w_bar = nullptr;
+            }
+            if (cudaMalloc(&ci->d_w_bar, wbar_bytes) == cudaSuccess) {
+                ci->w_R = R_cap;
+                ci->w_D = D;
+                d_w_bar_retained = ci->d_w_bar;
+            }
+        }
+    }
+
+    const size_t out_per_r = static_cast<size_t>(D) * sizeof(ExtField);
+    const uint32_t r_lim_out =
+        static_cast<uint32_t>(std::max<size_t>(1ULL, PoolsGpuContext::kMaxPinOutBytes / out_per_r));
+    const uint32_t r_alloc = std::min<uint32_t>(R_cap, r_lim_out);
+    const size_t chunk_out_b = static_cast<size_t>(r_alloc) * out_per_r;
+    const bool use_pinned = (chunk_out_b <= PoolsGpuContext::kMaxPinOutBytes);
+    if (use_pinned) {
+        ctx.ensure_pin_out0(chunk_out_b);
+        ctx.ensure_pin_out1(chunk_out_b);
+    }
+
+    const size_t need_dev = 2ULL * align256(static_cast<size_t>(D) * sizeof(ExtField)) +
+                            2ULL * (align256(chunk_out_b) +
+                                    (d_w_bar_retained == nullptr ? align256(chunk_out_b) : 0ULL));
+    DeviceBuf<uint8_t> overflow;
+    BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow), 0ULL};
+    ExtField* d_eq_emb = ba.take<ExtField>(D);
+    ExtField* d_eq_mm = ba.take<ExtField>(D);
+    ExtField* d_out_emb[2] = {ba.take<ExtField>(static_cast<size_t>(r_alloc) * D),
+                              ba.take<ExtField>(static_cast<size_t>(r_alloc) * D)};
+    ExtField* d_out_mm[2] = {
+        (d_w_bar_retained == nullptr) ? ba.take<ExtField>(static_cast<size_t>(r_alloc) * D) : nullptr,
+        (d_w_bar_retained == nullptr) ? ba.take<ExtField>(static_cast<size_t>(r_alloc) * D) : nullptr,
+    };
+
+    check_cuda(cudaMemcpyAsync(d_eq_emb, eq_emb_c.data(), static_cast<size_t>(D) * sizeof(ExtField),
+                               cudaMemcpyHostToDevice, ctx.streams[0]), "w_dev_dual/H2D eq_emb");
+    check_cuda(cudaMemcpyAsync(d_eq_mm, eq_mm_c.data(), static_cast<size_t>(D) * sizeof(ExtField),
+                               cudaMemcpyHostToDevice, ctx.streams[0]), "w_dev_dual/H2D eq_mm");
+    check_cuda(cudaStreamSynchronize(ctx.streams[0]), "w_dev_dual/sync eq");
+
+    constexpr unsigned kBlock = 256U;
+    constexpr unsigned kWarpsPerBlock = kBlock / 32U;
+    const size_t dd = static_cast<size_t>(D) * static_cast<size_t>(D);
+    bool pending[2] = {false, false};
+    uint32_t pend_r0[2] = {0U, 0U};
+    uint32_t pend_cnt[2] = {0U, 0U};
+
+    auto flush_slot = [&](int slot) {
+        if (!pending[slot]) return;
+        check_cuda(cudaEventSynchronize(ctx.done_ev[slot]), "w_dev_dual/evSync");
+        if (use_pinned) {
+            const size_t off = static_cast<size_t>(pend_r0[slot]) * D;
+            const size_t bytes = static_cast<size_t>(pend_cnt[slot]) * out_per_r;
+            pools_host_parallel_memcpy(out_emb_rd.data() + off, ctx.h_pin_out0[slot], bytes);
+            pools_host_parallel_memcpy(out_mm_rd.data() + off, ctx.h_pin_out1[slot], bytes);
+        }
+        pending[slot] = false;
+    };
+
+    int slot = 0;
+    for (uint32_t r0 = 0U; r0 < R_cap; r0 += r_alloc) {
+        flush_slot(slot);
+        const uint32_t r_cnt = std::min<uint32_t>(r_alloc, R_cap - r0);
+        const size_t total_rk = static_cast<size_t>(r_cnt) * D;
+        const size_t o_bytes = total_rk * sizeof(ExtField);
+        ExtField* d_mm_dst = (d_w_bar_retained != nullptr)
+                                 ? (d_w_bar_retained + static_cast<size_t>(r0) * D)
+                                 : d_out_mm[slot];
+        const unsigned grid = static_cast<unsigned>((total_rk + kWarpsPerBlock - 1ULL) / kWarpsPerBlock);
+        auth_fold_w_fp_1axis_pair_kernel<<<grid, kBlock, 0, ctx.streams[slot]>>>(
+            d_st_w + static_cast<size_t>(r0) * dd, total_rk, D, d_eq_emb, d_eq_mm,
+            d_out_emb[slot], d_mm_dst);
+        check_cuda(cudaGetLastError(), "w_dev_dual/launch");
+        if (use_pinned) {
+            check_cuda(cudaMemcpyAsync(ctx.h_pin_out0[slot], d_out_emb[slot], o_bytes,
+                                       cudaMemcpyDeviceToHost, ctx.streams[slot]), "w_dev_dual/D2H emb");
+            check_cuda(cudaMemcpyAsync(ctx.h_pin_out1[slot], d_mm_dst, o_bytes,
+                                       cudaMemcpyDeviceToHost, ctx.streams[slot]), "w_dev_dual/D2H mm");
+        } else {
+            check_cuda(cudaMemcpyAsync(out_emb_rd.data() + static_cast<size_t>(r0) * D, d_out_emb[slot],
+                                       o_bytes, cudaMemcpyDeviceToHost, ctx.streams[slot]), "w_dev_dual/D2H emb");
+            check_cuda(cudaMemcpyAsync(out_mm_rd.data() + static_cast<size_t>(r0) * D, d_mm_dst,
+                                       o_bytes, cudaMemcpyDeviceToHost, ctx.streams[slot]), "w_dev_dual/D2H mm");
+        }
+        check_cuda(cudaEventRecord(ctx.done_ev[slot], ctx.streams[slot]), "w_dev_dual/evRec");
+        pending[slot] = true;
+        pend_r0[slot] = r0;
+        pend_cnt[slot] = r_cnt;
+        slot ^= 1;
+    }
+    flush_slot(0);
+    flush_slot(1);
+    guard.active = false;
+}
+
 void cuda_auth_fold_w_packed_2axis(std::span<const uint8_t> w_packed,
                                    uint32_t R_cap,
                                    uint32_t D,
@@ -2072,6 +2297,152 @@ void cuda_auth_fold_i64_bc(std::span<const int64_t> src_abc,
                            std::span<const ExtField> eq_c,
                            std::span<ExtField> out_a) {
     run_auth_fold_int_bc<int64_t>(src_abc, A, B, C, eq_b, eq_c, out_a);
+}
+
+void cuda_auth_fold_dev_fp_bc(const Fp* d_src_abc,
+                              uint32_t A,
+                              uint32_t B,
+                              uint32_t C,
+                              std::span<const ExtField> eq_b,
+                              std::span<const ExtField> eq_c,
+                              std::span<ExtField> out_a) {
+    if (A == 0U || B == 0U || C == 0U) return;
+    ARCHZKP_CHECK(d_src_abc != nullptr);
+    ARCHZKP_CHECK(eq_b.size() == B && eq_c.size() == C && out_a.size() == A);
+
+    auto& ctx = pools_ctx();
+    ctx.ensure_streams();
+    PoolsStreamSyncGuard guard{ctx};
+
+    const size_t out_b = static_cast<size_t>(A) * sizeof(ExtField);
+    const size_t need_dev = align256(static_cast<size_t>(B) * sizeof(ExtField)) +
+                            align256(static_cast<size_t>(C) * sizeof(ExtField)) +
+                            align256(out_b);
+    DeviceBuf<uint8_t> overflow;
+    BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow), 0ULL};
+    ExtField* d_eqb = ba.take<ExtField>(B);
+    ExtField* d_eqc = ba.take<ExtField>(C);
+    ExtField* d_out = ba.take<ExtField>(A);
+
+    check_cuda(cudaMemcpyAsync(d_eqb, eq_b.data(), static_cast<size_t>(B) * sizeof(ExtField),
+                               cudaMemcpyHostToDevice, ctx.streams[0]), "fold_dev_bc/H2D eq_b");
+    check_cuda(cudaMemcpyAsync(d_eqc, eq_c.data(), static_cast<size_t>(C) * sizeof(ExtField),
+                               cudaMemcpyHostToDevice, ctx.streams[0]), "fold_dev_bc/H2D eq_c");
+    auth_fold_fp_bc_kernel<<<A, 256U, 0, ctx.streams[0]>>>(
+        d_src_abc, A, B, C, d_eqb, d_eqc, d_out);
+    check_cuda(cudaGetLastError(), "fold_dev_bc/launch");
+    check_cuda(cudaMemcpyAsync(out_a.data(), d_out, out_b,
+                               cudaMemcpyDeviceToHost, ctx.streams[0]), "fold_dev_bc/D2H out");
+    check_cuda(cudaStreamSynchronize(ctx.streams[0]), "fold_dev_bc/sync");
+    guard.active = false;
+}
+
+void cuda_auth_fold_x_bar_dev_fp_b(const Fp* d_x_fp,
+                                   uint32_t S_cap,
+                                   uint32_t T,
+                                   uint32_t D,
+                                   std::span<const ExtField> eq_t,
+                                   std::span<ExtField> out_sd,
+                                   GpuLinBarCache* retain_x_cache_opt) {
+    if (S_cap == 0U || T == 0U || D == 0U) return;
+    ARCHZKP_CHECK(d_x_fp != nullptr);
+    const size_t bc = static_cast<size_t>(T) * static_cast<size_t>(D);
+    const size_t total_out_elems = static_cast<size_t>(S_cap) * D;
+    ARCHZKP_CHECK(eq_t.size() == T && out_sd.size() == total_out_elems);
+
+    auto& ctx = pools_ctx();
+    ctx.ensure_streams();
+    PoolsStreamSyncGuard guard{ctx};
+
+    ExtField* d_x_bar_retained = nullptr;
+    if (retain_x_cache_opt != nullptr) {
+        const size_t xbar_bytes = total_out_elems * sizeof(ExtField);
+        if (cuda_pools_free_vram_bytes() >= xbar_bytes + (512ULL << 20)) {
+            if (retain_x_cache_opt->impl == nullptr) {
+                retain_x_cache_opt->impl = new GpuLinBarCacheImpl();
+            }
+            auto* ci = static_cast<GpuLinBarCacheImpl*>(retain_x_cache_opt->impl);
+            if (ci->d_x_bar != nullptr) {
+                (void)cudaFree(ci->d_x_bar);
+                ci->d_x_bar = nullptr;
+            }
+            if (cudaMalloc(&ci->d_x_bar, xbar_bytes) == cudaSuccess) {
+                ci->x_S = S_cap;
+                ci->x_D = D;
+                d_x_bar_retained = ci->d_x_bar;
+            }
+        }
+    }
+
+    const size_t out_per_a = static_cast<size_t>(D) * sizeof(ExtField);
+    const uint32_t a_lim_out =
+        static_cast<uint32_t>(std::max<size_t>(1ULL, PoolsGpuContext::kMaxPinOutBytes / out_per_a));
+    const uint32_t a_alloc = std::min<uint32_t>(S_cap, a_lim_out);
+    const size_t chunk_out_b = static_cast<size_t>(a_alloc) * out_per_a;
+    const bool use_pinned = (chunk_out_b <= PoolsGpuContext::kMaxPinOutBytes);
+    if (use_pinned) {
+        ctx.ensure_pin_out0(chunk_out_b);
+    }
+
+    const size_t need_dev = align256(static_cast<size_t>(T) * sizeof(ExtField)) +
+                            2ULL * (d_x_bar_retained == nullptr ? align256(chunk_out_b) : 0ULL);
+    DeviceBuf<uint8_t> overflow;
+    BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow), 0ULL};
+    ExtField* d_eqb = ba.take<ExtField>(T);
+    ExtField* d_out[2] = {
+        (d_x_bar_retained == nullptr) ? ba.take<ExtField>(static_cast<size_t>(a_alloc) * D) : nullptr,
+        (d_x_bar_retained == nullptr) ? ba.take<ExtField>(static_cast<size_t>(a_alloc) * D) : nullptr,
+    };
+
+    check_cuda(cudaMemcpyAsync(d_eqb, eq_t.data(), static_cast<size_t>(T) * sizeof(ExtField),
+                               cudaMemcpyHostToDevice, ctx.streams[0]), "fold_dev_b/H2D eq_b");
+    check_cuda(cudaStreamSynchronize(ctx.streams[0]), "fold_dev_b/sync eq_b");
+
+    constexpr unsigned kBlock = 256U;
+    bool pending[2] = {false, false};
+    uint32_t pend_a0[2] = {0U, 0U};
+    uint32_t pend_cnt[2] = {0U, 0U};
+
+    auto flush_slot = [&](int slot) {
+        if (!pending[slot]) return;
+        check_cuda(cudaEventSynchronize(ctx.done_ev[slot]), "fold_dev_b/evSync");
+        if (use_pinned) {
+            pools_host_parallel_memcpy(out_sd.data() + static_cast<size_t>(pend_a0[slot]) * D,
+                                       ctx.h_pin_out0[slot],
+                                       static_cast<size_t>(pend_cnt[slot]) * out_per_a);
+        }
+        pending[slot] = false;
+    };
+
+    int slot = 0;
+    for (uint32_t a0 = 0U; a0 < S_cap; a0 += a_alloc) {
+        flush_slot(slot);
+        const uint32_t a_cnt = std::min<uint32_t>(a_alloc, S_cap - a0);
+        const size_t total = static_cast<size_t>(a_cnt) * D;
+        const size_t out_b = total * sizeof(ExtField);
+        ExtField* d_dst = (d_x_bar_retained != nullptr)
+                              ? (d_x_bar_retained + static_cast<size_t>(a0) * D)
+                              : d_out[slot];
+        const unsigned grid = static_cast<unsigned>((total + kBlock - 1ULL) / kBlock);
+        auth_fold_fp_b_kernel<<<grid, kBlock, 0, ctx.streams[slot]>>>(
+            d_x_fp + static_cast<size_t>(a0) * bc, a_cnt, T, D, d_eqb, d_dst);
+        check_cuda(cudaGetLastError(), "fold_dev_b/launch");
+        if (use_pinned) {
+            check_cuda(cudaMemcpyAsync(ctx.h_pin_out0[slot], d_dst, out_b,
+                                       cudaMemcpyDeviceToHost, ctx.streams[slot]), "fold_dev_b/D2H out");
+        } else {
+            check_cuda(cudaMemcpyAsync(out_sd.data() + static_cast<size_t>(a0) * D, d_dst,
+                                       out_b, cudaMemcpyDeviceToHost, ctx.streams[slot]), "fold_dev_b/D2H out");
+        }
+        check_cuda(cudaEventRecord(ctx.done_ev[slot], ctx.streams[slot]), "fold_dev_b/evRec");
+        pending[slot] = true;
+        pend_a0[slot] = a0;
+        pend_cnt[slot] = a_cnt;
+        slot ^= 1;
+    }
+    flush_slot(0);
+    flush_slot(1);
+    guard.active = false;
 }
 
 void cuda_auth_fold_x_bar_b(std::span<const int32_t> x_src,
