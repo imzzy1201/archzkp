@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -914,7 +915,7 @@ public:
 
 private:
     struct Impl;
-    Impl* impl_ = nullptr;
+    std::unique_ptr<Impl> impl_;
 };
 
 // Host-side descriptor of one affine lookup column for GPU LogUp-GKR leaf materialization.
@@ -1027,7 +1028,7 @@ public:
 
 private:
     struct Impl;
-    Impl* impl_ = nullptr;
+    std::unique_ptr<Impl> impl_;
 };
 
 // Standalone per-layer GPU-resident prover helper (used when full tree exceeds VRAM, but single layer fits!).
@@ -1166,7 +1167,7 @@ public:
 
 private:
     struct Impl;
-    Impl* impl_ = nullptr;
+    std::unique_ptr<Impl> impl_;
 };
 
 // Fused single-pass dual 1-axis AuthFold over W_packed (implemented in src/cuda/pools_stream.cu):

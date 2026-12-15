@@ -1171,17 +1171,22 @@ public:
 
     void open_b0_columns(std::span<const Fp> eval_xs, std::span<ExtField> out_evals) const;
 
+    // Copy resident d_b0_ coefficients to host (used for CPU fallback if VRAM is too tight to rebuild B_0 Merkle on GPU).
+    void download_b0(std::vector<ExtField>& b0_out) const;
+
     // Recompute B_0 (+ optional B_1) Merkle tree on GPU from resident d_b0_ and extract cap-layer opening
     // when Step 2 dropped the persistent B_0 Merkle heap to preserve VRAM for Step 3 Code-Switch.
-    CapMerkleOpening recompute_and_open_b0_merkle(uint32_t tree_tag,
-                                                  uint64_t k_zk,
-                                                  uint32_t rate_inv,
-                                                  const Seed256& hedged_session_seed,
-                                                  std::span<const ExtField> b1_cw,
-                                                  uint32_t cap_depth,
-                                                  std::span<const uint64_t> col_indices,
-                                                  std::span<const Salt128> col_salts,
-                                                  const Digest256& expected_root) const;
+    // Releases any remaining Step-3 fold buffers first; returns false if VRAM is still too tight so caller can fall back to CPU.
+    bool recompute_and_open_b0_merkle(uint32_t tree_tag,
+                                      uint64_t k_zk,
+                                      uint32_t rate_inv,
+                                      const Seed256& hedged_session_seed,
+                                      std::span<const ExtField> b1_cw,
+                                      uint32_t cap_depth,
+                                      std::span<const uint64_t> col_indices,
+                                      std::span<const Salt128> col_salts,
+                                      const Digest256& expected_root,
+                                      CapMerkleOpening& opening_out);
 
     void release_fold_buffers() noexcept;
     void release_all() noexcept;

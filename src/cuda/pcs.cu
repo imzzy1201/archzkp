@@ -6583,28 +6583,42 @@ void CudaCodeSwitchWorkspace::open_b0_columns(std::span<const Fp> eval_xs, std::
     cuda_eval_rows_ext_device(d_b0_, 1ULL, k_msg_, eval_xs, out_evals);
 }
 
-CapMerkleOpening CudaCodeSwitchWorkspace::recompute_and_open_b0_merkle(uint32_t tree_tag,
-                                                                       uint64_t k_zk,
-                                                                       uint32_t rate_inv,
-                                                                       const Seed256& hedged_session_seed,
-                                                                       std::span<const ExtField> b1_cw,
-                                                                       uint32_t cap_depth,
-                                                                       std::span<const uint64_t> col_indices,
-                                                                       std::span<const Salt128> col_salts,
-                                                                       const Digest256& expected_root) const {
+void CudaCodeSwitchWorkspace::download_b0(std::vector<ExtField>& b0_out) const {
     ARCHZKP_CHECK(active_ && d_b0_ != nullptr);
+    b0_out.resize(static_cast<size_t>(k_msg_));
+    d2h_fast(b0_out.data(), d_b0_, static_cast<size_t>(k_msg_) * sizeof(ExtField), "D2H cs d_b0 fallback");
+}
+
+bool CudaCodeSwitchWorkspace::recompute_and_open_b0_merkle(uint32_t tree_tag,
+                                                           uint64_t k_zk,
+                                                           uint32_t rate_inv,
+                                                           const Seed256& hedged_session_seed,
+                                                           std::span<const ExtField> b1_cw,
+                                                           uint32_t cap_depth,
+                                                           std::span<const uint64_t> col_indices,
+                                                           std::span<const Salt128> col_salts,
+                                                           const Digest256& expected_root,
+                                                           CapMerkleOpening& opening_out) {
+    ARCHZKP_CHECK(active_ && d_b0_ != nullptr);
+    // Release any remaining Step-3 non-d_b0_ scratch buffers before rebuilding B_0 Merkle tree.
+    release_fold_buffers();
     GpuCommitResult res;
     const bool ok = cuda_commit_aux_b0_b1_ext(
         tree_tag, k_msg_, k_zk, rate_inv, hedged_session_seed,
         {}, d_b0_, b1_cw, {}, /*allow_gpu_resident_tree=*/true, res,
         /*min_free_after_keep_gpu=*/0ULL, /*allow_drop_tree_nodes=*/false);
-    ARCHZKP_CHECK(ok && res.root == expected_root);
+    if (!ok) {
+        return false;
+    }
+    ARCHZKP_CHECK(res.root == expected_root);
     const uint64_t n_code = k_msg_ * static_cast<uint64_t>(rate_inv);
     if (res.gpu_tree_nodes != nullptr) {
-        return cuda_extract_cap_merkle_opening_from_gpu_tree(
+        opening_out = cuda_extract_cap_merkle_opening_from_gpu_tree(
             res.gpu_tree_nodes.get(), n_code, cap_depth, col_indices, col_salts);
+    } else {
+        opening_out = extract_cap_merkle_opening(res.host_tree_nodes, n_code, cap_depth, col_indices, col_salts);
     }
-    return extract_cap_merkle_opening(res.host_tree_nodes, n_code, cap_depth, col_indices, col_salts);
+    return true;
 }
 
 }  // namespace archzkp::cuda

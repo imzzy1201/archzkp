@@ -364,21 +364,28 @@ public:
             }
             free_list_.push_back(Extent{cur_addr, cur_sz, sid});
 
-            // When all allocations are freed, release idle physical pages beyond kMaxRetainedBytes.
+            // When all allocations are freed, retain up to kMaxRetainedBytes only in the primary slab (id 0)
+            // and release all committed physical pages in secondary slabs via MADV_DONTNEED.
             // Execute MADV_DONTNEED while holding mu_ so no concurrent alloc() can reuse and write
             // into [keep_end, committed_end) before the kernel zeroes those pages (fixes MEDIUM #A1).
-            if (live_allocs_.empty() && sit != slabs_.end()) {
-                const uintptr_t keep_end = sit->second.usable_base + kMaxRetainedBytes;
-                if (sit->second.committed_end > keep_end) {
-                    const uintptr_t trim_addr = keep_end;
-                    const size_t trim_len = static_cast<size_t>(sit->second.committed_end - keep_end);
-                    sit->second.committed_end = keep_end;
+            if (live_allocs_.empty()) {
+                for (auto& kv : slabs_) {
+                    auto& slab = kv.second;
+                    const uintptr_t keep_end =
+                        (kv.first == 0ULL)
+                            ? (slab.usable_base + std::min<size_t>(kMaxRetainedBytes, slab.usable_size))
+                            : slab.usable_base;
+                    if (slab.committed_end > keep_end) {
+                        const uintptr_t trim_addr = keep_end;
+                        const size_t trim_len = static_cast<size_t>(slab.committed_end - keep_end);
+                        slab.committed_end = keep_end;
 #if defined(MADV_DONTNEED)
-                    (void)::madvise(reinterpret_cast<void*>(trim_addr), trim_len, MADV_DONTNEED);
+                        (void)::madvise(reinterpret_cast<void*>(trim_addr), trim_len, MADV_DONTNEED);
 #else
-                    (void)trim_addr;
-                    (void)trim_len;
+                        (void)trim_addr;
+                        (void)trim_len;
 #endif
+                    }
                 }
             }
         }

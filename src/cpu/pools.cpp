@@ -3278,13 +3278,21 @@ Tree2And3BuildOutput build_and_commit_tree2_and_tree3(const StaticModelBundle& m
         const uint32_t s_base = tier.S_cap - tok.B_V;
         const size_t x_sub_off = static_cast<size_t>(s_base) * T * D;
         const size_t x_sub_len = static_cast<size_t>(tok.B_V) * T * D;
-        if (use_cuda && x_sub_len >= 16384ULL) {
+        bool did_gpu_x_logit = false;
 #if defined(ARCHZKP_CUDA_ENABLED)
-            cuda::cuda_auth_fold_x_logit_t(
-                std::span<const int32_t>(bus.X.data() + x_sub_off, x_sub_len),
-                tok.B_V, T, D, V_tok, eq_bv, eq_lc, t2[T2_X_LOGIT_T_FOLD]);
+        if (use_cuda && x_sub_len >= 16384ULL) {
+            if (const Fp* d_x_fp = t1_dev_ptr(T1_X, bus.X.size()); d_x_fp != nullptr) {
+                did_gpu_x_logit = cuda::cuda_auth_fold_x_logit_t_dev_fp(
+                    d_x_fp + x_sub_off, tok.B_V, T, D, V_tok, eq_bv, eq_lc, t2[T2_X_LOGIT_T_FOLD]);
+            }
+            if (!did_gpu_x_logit) {
+                did_gpu_x_logit = cuda::cuda_auth_fold_x_logit_t(
+                    std::span<const int32_t>(bus.X.data() + x_sub_off, x_sub_len),
+                    tok.B_V, T, D, V_tok, eq_bv, eq_lc, t2[T2_X_LOGIT_T_FOLD]);
+            }
+        }
 #endif
-        } else {
+        if (!did_gpu_x_logit) {
             const uint32_t l_D = log2_exact_u64(D);
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) if (T >= 4U)

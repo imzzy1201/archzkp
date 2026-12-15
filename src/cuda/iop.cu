@@ -2914,7 +2914,9 @@ struct DeviceLogUpSourceBundle {
         bool keep_res = false;
         if (allow_full_resident) {
             if (uncached_src_bytes <= (256ULL << 20)) {
-                keep_res = true;
+                const uint64_t eff_free = cuda_iop_effective_free_vram_bytes();
+                const uint64_t need_b = reserved_tree_vram + uncached_src_bytes + (512ULL << 20);
+                keep_res = (eff_free >= need_b);
             } else if (uncached_src_bytes <= (12ULL << 30)) {
                 const uint64_t eff_free = cuda_iop_effective_free_vram_bytes();
                 const uint64_t need_b = reserved_tree_vram + uncached_src_bytes + (2ULL << 30);
@@ -3208,42 +3210,55 @@ __global__ __launch_bounds__(128) void logup_star_pushforward_warp_priv_kernel(
     const size_t gid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
 
-    for (size_t local_i = gid; local_i < count; local_i += stride) {
-        Fp k_fp = idx1[local_i] * scale1 + shift;
-        if (idx2 != nullptr) {
-            k_fp += idx2[local_i] * scale2;
-        }
-        const uint64_t k = k_fp.v;
-        if (k >= table_size) {
-            atomicOr(d_oob, 1U);
-            continue;
-        }
-        const uint64_t global_i = base_off + static_cast<uint64_t>(local_i);
-        const ExtField w = eq_lo[global_i & lo_mask] * eq_hi[global_i >> log2_n_lo];
-        const uint32_t kb = static_cast<uint32_t>(k);
+    const size_t warp_base_gid = gid & ~size_t(31);
+    const size_t count_aligned = (count + 31ULL) & ~size_t(31);
 
-        const unsigned active = __activemask();
-        const unsigned peers = __match_any_sync(active, kb);
-        const unsigned leader = static_cast<unsigned>(__ffs(peers) - 1);
-        ExtField sum = w;
-        unsigned rem = peers & ~(1U << leader);
-        while (rem != 0U) {
-            const unsigned src_lane = static_cast<unsigned>(__ffs(rem) - 1);
-            const uint64_t r0 = __shfl_sync(peers, w.c0.v, static_cast<int>(src_lane));
-            const uint64_t r1 = __shfl_sync(peers, w.c1.v, static_cast<int>(src_lane));
-            const uint64_t r2 = __shfl_sync(peers, w.c2.v, static_cast<int>(src_lane));
-            if (lane == leader) {
-                sum.c0 += Fp::from_raw_unchecked(r0);
-                sum.c1 += Fp::from_raw_unchecked(r1);
-                sum.c2 += Fp::from_raw_unchecked(r2);
+    for (size_t base_i = warp_base_gid; base_i < count_aligned; base_i += stride) {
+        const size_t local_i = base_i + lane;
+        bool valid = (local_i < count);
+        uint32_t kb = 0U;
+        ExtField w = ExtField::zero();
+        if (valid) {
+            Fp k_fp = idx1[local_i] * scale1 + shift;
+            if (idx2 != nullptr) {
+                k_fp += idx2[local_i] * scale2;
             }
-            rem &= (rem - 1U);
+            const uint64_t k = k_fp.v;
+            if (k >= table_size) {
+                atomicOr(d_oob, 1U);
+                valid = false;
+            } else {
+                const uint64_t global_i = base_off + static_cast<uint64_t>(local_i);
+                w = eq_lo[global_i & lo_mask] * eq_hi[global_i >> log2_n_lo];
+                kb = static_cast<uint32_t>(k);
+            }
         }
-        if (lane == leader) {
-            ExtField cur = my_tbl[kb];
-            cur += sum;
-            my_tbl[kb] = cur;
+
+        const unsigned valid_mask = __ballot_sync(0xFFFFFFFFU, valid);
+        if (valid) {
+            const unsigned peers = __match_any_sync(valid_mask, kb);
+            const unsigned leader = static_cast<unsigned>(__ffs(peers) - 1);
+            ExtField sum = w;
+            unsigned rem = peers & ~(1U << leader);
+            while (rem != 0U) {
+                const unsigned src_lane = static_cast<unsigned>(__ffs(rem) - 1);
+                const uint64_t r0 = __shfl_sync(peers, w.c0.v, static_cast<int>(src_lane));
+                const uint64_t r1 = __shfl_sync(peers, w.c1.v, static_cast<int>(src_lane));
+                const uint64_t r2 = __shfl_sync(peers, w.c2.v, static_cast<int>(src_lane));
+                if (lane == leader) {
+                    sum.c0 += Fp::from_raw_unchecked(r0);
+                    sum.c1 += Fp::from_raw_unchecked(r1);
+                    sum.c2 += Fp::from_raw_unchecked(r2);
+                }
+                rem &= (rem - 1U);
+            }
+            if (lane == leader) {
+                ExtField cur = my_tbl[kb];
+                cur += sum;
+                my_tbl[kb] = cur;
+            }
         }
+        __syncwarp(0xFFFFFFFFU);
     }
 }
 
@@ -4266,7 +4281,7 @@ CudaZeroCheckSession::CudaZeroCheckSession(uint32_t ell,
                                            std::span<const GpuZeroCheckColInput> pub_cols,
                                            std::span<const GpuPolyInst> prog,
                                            std::span<const ExtField> tau)
-    : impl_(new Impl()) {
+    : impl_(std::make_unique<Impl>()) {
     ARCHZKP_CHECK(ell >= 1U && degree >= 1U && degree <= 3U);
     ARCHZKP_CHECK(priv_cols.size() <= kMaxPrivCols && pub_cols.size() <= kMaxPubCols);
     ARCHZKP_CHECK(!prog.empty() && prog.size() <= kMaxProgLen);
@@ -4441,9 +4456,7 @@ CudaZeroCheckSession::CudaZeroCheckSession(uint32_t ell,
     impl_->h_pub_meta.resize(pub_cols.size());
 }
 
-CudaZeroCheckSession::~CudaZeroCheckSession() {
-    delete impl_;
-}
+CudaZeroCheckSession::~CudaZeroCheckSession() = default;
 
 void CudaZeroCheckSession::eval_round(uint32_t r,
                                       std::span<const ExtField> eq_lo,
@@ -4599,6 +4612,8 @@ void CudaZeroCheckSession::fetch_endpoints(std::span<ExtField> priv_end_out,
     ARCHZKP_CHECK(pub_end_out.size() == impl_->pub_cols.size());
     auto& ctx = iop_ctx();
     std::vector<std::pair<size_t, Fp>> fp_priv_vals, fp_pub_vals;
+    fp_priv_vals.reserve(impl_->priv_cols.size());
+    fp_pub_vals.reserve(impl_->pub_cols.size());
 
     for (size_t c = 0; c < impl_->priv_cols.size(); ++c) {
         const auto& col = impl_->priv_cols[c];
@@ -5154,7 +5169,7 @@ uint32_t CudaLogUpGkrTree::select_rebuilt(uint32_t ell, bool is_unit_p, uint64_t
 CudaLogUpGkrTree::CudaLogUpGkrTree(const GpuLogUpSegmentSource& src,
                                    std::string_view stmt_id,
                                    uint32_t rebuilt)
-    : impl_(new Impl()) {
+    : impl_(std::make_unique<Impl>()) {
     ARCHZKP_CHECK(src.num_rows >= 2ULL && is_pow2_u64(src.num_rows));
     auto& ctx = iop_ctx();
     ctx.ensure_init();
@@ -5168,13 +5183,15 @@ CudaLogUpGkrTree::CudaLogUpGkrTree(const GpuLogUpSegmentSource& src,
     const size_t arena_bytes = static_cast<size_t>(Impl::compute_arena_bytes(impl_->ell, tree_is_unit_p, impl_->rebuilt));
     impl_->arena_bytes = arena_bytes;
 
+    // Acquire the tree arena BEFORE initializing src_bundle so uncached-source residency checks
+    // measure true remaining VRAM after the arena is reserved.
+    impl_->arena_base = ctx.acquire_arena(arena_bytes, impl_->owned_arena, impl_->borrowed_arena);
+    impl_->setup_phase_a_slab_ptrs();
+
     const uint32_t reduce_depth = impl_->rebuilt + 1U;
     const uint64_t top_len = src.num_rows >> reduce_depth;
     const size_t init_strip_cap = static_cast<size_t>(std::min<uint64_t>(src.num_rows >> 1, Impl::kStripCapS1));
-    impl_->src_bundle.init(src, /*allow_full_resident=*/true, init_strip_cap, arena_bytes, ctx);
-
-    impl_->arena_base = ctx.acquire_arena(arena_bytes, impl_->owned_arena, impl_->borrowed_arena);
-    impl_->setup_phase_a_slab_ptrs();
+    impl_->src_bundle.init(src, /*allow_full_resident=*/true, init_strip_cap, /*reserved_tree_vram=*/0ULL, ctx);
 
     check_cuda(cudaMemsetAsync(ctx.d_pole, 0, sizeof(uint32_t), ctx.stream), "memset gkr_tree d_pole");
 
@@ -5210,15 +5227,12 @@ CudaLogUpGkrTree::CudaLogUpGkrTree(const GpuLogUpSegmentSource& src,
                "memcpy gkr_tree pole");
     check_cuda(cudaStreamSynchronize(ctx.stream), "sync gkr_tree build");
     if (*ctx.h_pole_out != 0U) {
-        delete impl_;
-        impl_ = nullptr;
+        impl_.reset();
         throw LogUpPoleAbortError("LogUp-GKR denominator pole detected on GPU in " + std::string(stmt_id));
     }
 }
 
-CudaLogUpGkrTree::~CudaLogUpGkrTree() {
-    delete impl_;
-}
+CudaLogUpGkrTree::~CudaLogUpGkrTree() = default;
 
 uint32_t CudaLogUpGkrTree::ell() const noexcept {
     return impl_->ell;
@@ -6250,7 +6264,7 @@ CudaJaggedReductionSession::CudaJaggedReductionSession(std::span<const Fp> d_den
                                                        const GpuJaggedWeightPlan& plan,
                                                        uint32_t forced_stream_rounds,
                                                        bool force_stream_d_fp)
-    : impl_(new Impl()) {
+    : impl_(std::make_unique<Impl>()) {
     ARCHZKP_CHECK(!d_dense_fp.empty() && ell >= 1U);
     auto& ctx = iop_ctx();
     ctx.ensure_init();
@@ -6307,9 +6321,7 @@ CudaJaggedReductionSession::CudaJaggedReductionSession(std::span<const Fp> d_den
     }
 }
 
-CudaJaggedReductionSession::~CudaJaggedReductionSession() {
-    delete impl_;
-}
+CudaJaggedReductionSession::~CudaJaggedReductionSession() = default;
 
 uint32_t CudaJaggedReductionSession::stream_rounds() const noexcept {
     return impl_->stream_rounds;

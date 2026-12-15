@@ -5107,6 +5107,19 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
                                 tp.master_opened_fp, tp.master_opened_ext, tp.master_opened_periodic,
                                 prefer_cuda_ ? 1 : 0);
 
+        // Open and release Step-3 fold_trees BEFORE B_0 Merkle opening so any GPU-resident
+        // fold trees are freed before recompute_and_open_b0_merkle needs VRAM headroom.
+        for (size_t r = 0; r < sched.size(); ++r) {
+            const uint64_t n_next = sched[r].n_next;
+            std::vector<uint64_t> col_r(regime_.q_pcs);
+            for (uint32_t k = 0; k < regime_.q_pcs; ++k) {
+                col_r[k] = col0[k] & (n_next - 1ULL);
+            }
+            fold_trees[t][r].open_columns(
+                col_r, regime_.cap_depth, tp.rounds[r].merkle, tp.rounds[r].opened_cols, prefer_cuda_);
+            fold_trees[t][r].release();
+        }
+
 #if defined(ARCHZKP_CUDA_ENABLED)
         if (cs_ws[t].active()) {
             const auto& bt = b0_trees[t];
@@ -5123,9 +5136,29 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
                 tp.b0_merkle = extract_cap_merkle_opening(
                     bt.tree_nodes, lay.n_code, regime_.cap_depth, col0, opened_salts);
             } else {
-                tp.b0_merkle = cs_ws[t].recompute_and_open_b0_merkle(
-                    bt.tree_tag, lay.k_zk, lay.rate_inv, hedged_session_seed, bt.b1_cw,
-                    regime_.cap_depth, col0, opened_salts, bt.root);
+                cs_ws[t].release_fold_buffers();
+                if (!cs_ws[t].recompute_and_open_b0_merkle(
+                        bt.tree_tag, lay.k_zk, lay.rate_inv, hedged_session_seed, bt.b1_cw,
+                        regime_.cap_depth, col0, opened_salts, bt.root, tp.b0_merkle)) {
+                    // Tight VRAM fallback: D2H copy d_b0_ and rebuild B_0 (+ optional B_1) Merkle on CPU.
+                    std::vector<ExtField> b0_host;
+                    cs_ws[t].download_b0(b0_host);
+                    std::vector<ExtField> b1_poly_fb;
+                    if (lay.has_periodic_mask) {
+                        const uint32_t b1_stream = 0x11000000U | static_cast<uint32_t>(t);
+                        b1_poly_fb.resize(static_cast<size_t>(lay.k_zk));
+                        for (uint64_t i = 0; i < lay.k_zk; ++i) {
+                            b1_poly_fb[static_cast<size_t>(i)] = sess_prf.derive_ext_blinder(b1_stream, i);
+                        }
+                    }
+                    AuxExtTree b0_fb = AuxExtTree::commit_b0_b1(
+                        bt.tree_tag, b0_host, b1_poly_fb, lay.k_msg, lay.k_zk, lay.rate_inv,
+                        sess_prf, /*prefer_cuda=*/false);
+                    ARCHZKP_CHECK(b0_fb.root == bt.root);
+                    tp.b0_merkle = extract_cap_merkle_opening(
+                        b0_fb.tree_nodes, lay.n_code, regime_.cap_depth, col0, opened_salts);
+                    b0_fb.release();
+                }
             }
             tp.b0_opened.resize(regime_.q_pcs);
             cs_ws[t].open_b0_columns(xs, tp.b0_opened);
@@ -5154,17 +5187,6 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
             }
         }
         b0_trees[t].release();
-
-        for (size_t r = 0; r < sched.size(); ++r) {
-            const uint64_t n_next = sched[r].n_next;
-            std::vector<uint64_t> col_r(regime_.q_pcs);
-            for (uint32_t k = 0; k < regime_.q_pcs; ++k) {
-                col_r[k] = col0[k] & (n_next - 1ULL);
-            }
-            fold_trees[t][r].open_columns(
-                col_r, regime_.cap_depth, tp.rounds[r].merkle, tp.rounds[r].opened_cols, prefer_cuda_);
-            fold_trees[t][r].release();
-        }
     }
 
     return proof;

@@ -4182,6 +4182,7 @@ struct CudaVmEngine::Impl {
                     h_stage[0].ptr, d_stage[0].ptr, step, cudaMemcpyDeviceToHost, d2h_stream));
                 rem -= step;
             }
+            AZKP_CUDA_CHECK(cudaEventRecord(ev_d2h_done[0], d2h_stream));
         }
     }
 };
@@ -4969,6 +4970,8 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
             (imp.stage_cap_bytes - 512ULL) / std::max<size_t>(static_cast<size_t>(T) * sizeof(uint64_t), 1ULL),
             1ULL, static_cast<size_t>(tier.B_norm)));
         imp.ensure_stage(static_cast<size_t>(u_batch) * T * sizeof(uint64_t));
+        // Wait for any in-flight G8 idle-complement D2H reads of d_stage[0] before overwriting it.
+        AZKP_CUDA_CHECK(cudaStreamWaitEvent(imp.compute_stream, imp.ev_d2h_done[0], 0));
         for (uint32_t u_off = 0U; u_off < tier.B_norm; u_off += u_batch) {
             const uint32_t u_cnt = std::min<uint32_t>(u_batch, tier.B_norm - u_off);
             kernel_dense_norm_slot_part_compact<<<dim3(T, u_cnt), D, 0, imp.compute_stream>>>(
