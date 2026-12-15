@@ -3977,6 +3977,15 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
     std::vector<cuda::CudaCodeSwitchWorkspace> cs_ws(num_trees);
 #endif
 
+    // Reserve enough VRAM after keeping b0_trees[t] in HBM3 so subsequent Step-2 b0_trees AND Step-3
+    // recursive CodeSwitch fold buffers (d_u_cur + d_mat + d_u_alt + d_q_alt + fold_tree) stay 100% on GPU!
+    uint64_t max_step3_ws = 4ULL << 30;
+    for (size_t j = 0; j < num_trees; ++j) {
+        const auto& lj = trees_[j]->layout();
+        const uint64_t vec_b = lj.k_msg * sizeof(ExtField);
+        const uint64_t r0_tree_b = (lj.n_code >= 16ULL) ? (2ULL * (lj.n_code / 16ULL) * 32ULL) : 0ULL;
+        max_step3_ws = std::max<uint64_t>(max_step3_ws, 6ULL * vec_b + r0_tree_b + (4ULL << 30));
+    }
     proof.tau_init = ExtField::zero();
     for (size_t t = 0; t < num_trees; ++t) {
         const auto& lay = trees_[t]->layout();
@@ -4034,11 +4043,17 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
                     fd_terms.emplace_back(eff, std::span<const ExtField>(dm.q_col));
                 }
             }
+            uint64_t rem_step2_b0 = 0ULL;
+            for (size_t j = t + 1U; j < num_trees; ++j) {
+                rem_step2_b0 += 2ULL * trees_[j]->layout().k_msg * sizeof(ExtField);
+            }
+            const uint64_t min_free_keep_b0 = max_step3_ws + rem_step2_b0;
             cuda::GpuCommitResult b0_res;
             ExtField b0_dot_q = ExtField::zero();
             if (cs_ws[t].init_tree_b0_and_q(
                     lay, hedged_session_seed, b0_stream, b0_tree_tag, b1_cw,
-                    ft_terms, fd_terms, /*allow_gpu_resident_tree=*/true, b0_res, b0_dot_q)) {
+                    ft_terms, fd_terms, /*allow_gpu_resident_tree=*/true, b0_res, b0_dot_q,
+                    min_free_keep_b0)) {
                 auto& bt = b0_trees[t];
                 bt.tree_tag = b0_tree_tag;
                 bt.num_rows = lay.has_periodic_mask ? 2U : 1U;
@@ -4464,9 +4479,13 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
             if (bt.gpu_tree_nodes != nullptr) {
                 tp.b0_merkle = cuda::cuda_extract_cap_merkle_opening_from_gpu_tree(
                     bt.gpu_tree_nodes.get(), lay.n_code, regime_.cap_depth, col0, opened_salts);
-            } else {
+            } else if (!bt.tree_nodes.empty()) {
                 tp.b0_merkle = extract_cap_merkle_opening(
                     bt.tree_nodes, lay.n_code, regime_.cap_depth, col0, opened_salts);
+            } else {
+                tp.b0_merkle = cs_ws[t].recompute_and_open_b0_merkle(
+                    bt.tree_tag, lay.k_zk, lay.rate_inv, hedged_session_seed, bt.b1_cw,
+                    regime_.cap_depth, col0, opened_salts, bt.root);
             }
             tp.b0_opened.resize(regime_.q_pcs);
             cs_ws[t].open_b0_columns(xs, tp.b0_opened);

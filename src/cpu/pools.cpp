@@ -4162,10 +4162,11 @@ void run_online_constraints(const TierConfig& tier,
             for (uint64_t len : plan.u8_plan.chunk_lens) max_u_ell = std::max(max_u_ell, log2_exact_u64(len));
             for (uint64_t len : plan.fn_plan.chunk_lens) max_u_ell = std::max(max_u_ell, log2_exact_u64(len));
             const uint32_t tbl_emb_ell = log2_exact_u64(static_cast<uint64_t>(tier.R_cap) * D);
+            const uint32_t max_u_rebuilt = (max_u_ell >= 30U) ? 3U : 0U;
             const uint64_t peak_vram =
-                std::max(cuda::CudaLogUpGkrTree::estimate_vram_bytes(max_u_ell, true),
-                         cuda::CudaLogUpGkrTree::estimate_vram_bytes(tbl_emb_ell, false)) +
-                (2ULL << 30);
+                std::max(cuda::CudaLogUpGkrTree::estimate_vram_bytes(max_u_ell, true, max_u_rebuilt),
+                         cuda::CudaLogUpGkrTree::estimate_vram_bytes(tbl_emb_ell, false, 0U)) +
+                (1ULL << 30);
             // Cache ONLY the occupied table prefix of Tree 1 (Fp), Tree 2 (Ext), and Tree 3 (Ext) in HBM3e.
             // Skip Tree 0 (static_tree) because ST_W is unused by online ZeroChecks/LogUps.
             auto occupied_prefix_len = [](const JointMatrixLayout& lay, size_t total_len) -> size_t {

@@ -1891,22 +1891,32 @@ std::pair<ZeroCheckProof, ZeroCheckOutput> prove_gruen_zerocheck(
                 }
             }
 
-            const uint64_t need_vram = cuda::CudaZeroCheckSession::estimate_vram_bytes(ell, gpu_priv, gpu_pub);
-            if (cuda::cuda_iop_effective_free_vram_bytes() >= need_vram) {
-                const uint32_t r_handoff = (ell > 10U) ? (ell - 10U) : ell;
+            const uint32_t zc_stream_rounds = cuda::CudaZeroCheckSession::select_stream_rounds(
+                ell, gpu_priv, gpu_pub, cuda::cuda_iop_effective_free_vram_bytes());
+            if (zc_stream_rounds != UINT32_MAX) {
                 std::vector<std::vector<ExtField>> tail_priv_ext;
                 std::vector<std::vector<ExtField>> tail_pub_ext;
+                uint32_t r_handoff = ell;
                 {
-                    cuda::CudaZeroCheckSession gpu_sess(ell, d, is_eq_mode, gpu_priv, gpu_pub, eff_prog, tau);
-                    // Release temporary host public vectors immediately now that GPU holds them
-                    pub_fp_owned.clear();
-                    pub_ext_owned.clear();
+                    cuda::CudaZeroCheckSession gpu_sess(
+                        ell, d, is_eq_mode, gpu_priv, gpu_pub, eff_prog, tau, zc_stream_rounds);
+                    const uint32_t active_s = gpu_sess.stream_rounds();
+                    // Release temporary host public vectors immediately only when GPU holds full initial copies.
+                    if (active_s == 0U) {
+                        pub_fp_owned.clear();
+                        pub_ext_owned.clear();
+                    }
+                    r_handoff = (ell > 10U) ? std::max(ell - 10U, std::min(ell, active_s)) : ell;
 
                     for (uint32_t r = 0; r < r_handoff; ++r) {
                         std::array<ExtField, 4> f_ev{};
                         gpu_sess.eval_round_gpu_eq(r, f_ev);
                         const ExtField gamma_r = finish_round_transcript(r, f_ev);
                         gpu_sess.fold_round(r, gamma_r);
+                        if (active_s > 0U && r + 1U == active_s) {
+                            pub_fp_owned.clear();
+                            pub_ext_owned.clear();
+                        }
                     }
                     if (r_handoff == ell) {
                         gpu_sess.fetch_endpoints(end_priv_vals, end_pub_vals);
@@ -3096,8 +3106,8 @@ GkrTreeProof prove_single_gkr_tree_gpu_with_tree(std::string_view prefix,
             return (v[0] * v[3] + v[2] * v[1]) + lam_k * (v[1] * v[3]);
         };
 
-        // Small upper layers (k < 12 and strictly above bottom layer ell-1): copy tiny layer <= 4096 elems to host.
-        if (k < 12U && (k + 1U) < ell) {
+        // Small upper layers (k < 12 and resident in Phase-A slab): copy tiny layer <= 4096 elems to host.
+        if (k < 12U && (k + 1U) <= gpu_tree.slab_max_layer()) {
             const size_t half = size_t(1) << k;
             std::vector<ExtField> pc_s, qc_s;
             gpu_tree.copy_layer_to_host(k + 1U, pc_s, qc_s);
@@ -3156,7 +3166,8 @@ GkrTreeProof prove_single_gkr_tree_gpu_with_tree(std::string_view prefix,
 
         gpu_tree.begin_layer_with_tau(k, r_cur);
         std::vector<ExtField> gammas(k);
-        const uint32_t r_handoff = (k >= 11U) ? (k - 10U) : k;
+        const uint32_t min_gpu_rounds = gpu_tree.active_stream_rounds();
+        const uint32_t r_handoff = (k >= 11U) ? std::max(k - 10U, std::min(k, min_gpu_rounds)) : k;
         for (uint32_t r = 0; r < r_handoff; ++r) {
             std::array<ExtField, 3> f_ev{};
             gpu_tree.eval_layer_round_gpu_eq(r, lam_k, f_ev);
@@ -3288,8 +3299,9 @@ GkrTreeProof prove_single_gkr_tree_gpu(std::string_view prefix,
                                        Transcript& tr,
                                        std::vector<ExtField>& leaf_point_out,
                                        LinearForm& leaf_cp_out,
-                                       LinearForm& leaf_cq_out) {
-    cuda::CudaLogUpGkrTree gpu_tree(src, sid);
+                                       LinearForm& leaf_cq_out,
+                                       uint32_t rebuilt = 0U) {
+    cuda::CudaLogUpGkrTree gpu_tree(src, sid, rebuilt);
     return prove_single_gkr_tree_gpu_with_tree(
         prefix, gpu_tree, std::move(c_p_cur), std::move(c_q_cur), pcs, tr,
         leaf_point_out, leaf_cp_out, leaf_cq_out);
@@ -3770,9 +3782,12 @@ LogUpGkrProof prove_logup_gkr(std::string_view stmt_id,
             if (K == 1U && s == 0U && queries[0].num_rows() >= table.num_rows()) {
                 cached_q0_seg = build_gpu_query_segment(queries[0], alphas, gamma, pcs);
                 const bool is_unit_p = cached_q0_seg.src.p_is_const_one && !cached_q0_seg.src.negate_p;
-                if (cuda::cuda_iop_effective_free_vram_bytes() >=
-                    cuda::CudaLogUpGkrTree::estimate_vram_bytes(q_ell, is_unit_p)) {
-                    cached_q0_tree = std::make_unique<cuda::CudaLogUpGkrTree>(cached_q0_seg.src, sid);
+                const uint64_t avail = cuda::cuda_iop_effective_free_vram_bytes();
+                // Reserve 1 GiB headroom so Pass-1 table streaming root reduction still stays on GPU.
+                const uint64_t cache_budget = (avail > (1024ULL << 20)) ? (avail - (1024ULL << 20)) : 0ULL;
+                const uint32_t q_rebuilt = cuda::CudaLogUpGkrTree::select_rebuilt(q_ell, is_unit_p, cache_budget);
+                if (q_rebuilt != UINT32_MAX) {
+                    cached_q0_tree = std::make_unique<cuda::CudaLogUpGkrTree>(cached_q0_seg.src, sid, q_rebuilt);
                     std::tie(ra, rb) = cached_q0_tree->root_values();
                     used_gpu_root = true;
                 }
@@ -3809,13 +3824,15 @@ LogUpGkrProof prove_logup_gkr(std::string_view stmt_id,
 #if defined(ARCHZKP_CUDA_ENABLED)
         const uint32_t t_ell = table.log2_rows();
         if (pcs.prefer_cuda() && t_ell >= 12U && d_col <= 16U && is_cuda_available()) {
-            if (!cached_q0_tree &&
-                cuda::cuda_iop_effective_free_vram_bytes() >=
-                    cuda::CudaLogUpGkrTree::estimate_vram_bytes(t_ell, false)) {
-                cached_tbl_seg = build_gpu_table_segment(table, alphas, gamma, pcs);
-                cached_tbl_tree = std::make_unique<cuda::CudaLogUpGkrTree>(cached_tbl_seg.src, sid);
-                std::tie(ta, tb) = cached_tbl_tree->root_values();
-                used_gpu_root = true;
+            if (!cached_q0_tree) {
+                const uint32_t t_rebuilt = cuda::CudaLogUpGkrTree::select_rebuilt(
+                    t_ell, false, cuda::cuda_iop_effective_free_vram_bytes());
+                if (t_rebuilt != UINT32_MAX) {
+                    cached_tbl_seg = build_gpu_table_segment(table, alphas, gamma, pcs);
+                    cached_tbl_tree = std::make_unique<cuda::CudaLogUpGkrTree>(cached_tbl_seg.src, sid, t_rebuilt);
+                    std::tie(ta, tb) = cached_tbl_tree->root_values();
+                    used_gpu_root = true;
+                }
             }
             if (!used_gpu_root && cuda::cuda_iop_effective_free_vram_bytes() >= (1024ULL << 20)) {
                 const auto seg = build_gpu_table_segment(table, alphas, gamma, pcs);
@@ -4000,15 +4017,17 @@ LogUpGkrProof prove_logup_gkr(std::string_view stmt_id,
             const uint32_t q_ell = queries[s].log2_rows();
             const bool is_unit_p = (queries[s].mu_is_public && queries[s].mu_pub.kind == PublicColKind::CONST_FP &&
                                     queries[s].mu_pub.const_fp_val == Fp::one());
-            if (pcs.prefer_cuda() && q_ell >= 12U && d_col <= 16U && is_cuda_available() &&
-                cuda::cuda_iop_effective_free_vram_bytes() >=
-                    cuda::CudaLogUpGkrTree::estimate_vram_bytes(q_ell, is_unit_p)) {
-                const auto seg = build_gpu_query_segment(queries[s], alphas, gamma, pcs);
-                prf.query_trees[s] = prove_single_gkr_tree_gpu(
-                    sid + "/q" + std::to_string(s), seg.src, sid,
-                    std::move(seg_root_a[s]), std::move(seg_root_b[s]),
-                    pcs, tr, r_leaf, cp_leaf, cq_leaf);
-                used_gpu_tree = true;
+            if (pcs.prefer_cuda() && q_ell >= 12U && d_col <= 16U && is_cuda_available()) {
+                const uint32_t q_rebuilt = cuda::CudaLogUpGkrTree::select_rebuilt(
+                    q_ell, is_unit_p, cuda::cuda_iop_effective_free_vram_bytes());
+                if (q_rebuilt != UINT32_MAX) {
+                    const auto seg = build_gpu_query_segment(queries[s], alphas, gamma, pcs);
+                    prf.query_trees[s] = prove_single_gkr_tree_gpu(
+                        sid + "/q" + std::to_string(s), seg.src, sid,
+                        std::move(seg_root_a[s]), std::move(seg_root_b[s]),
+                        pcs, tr, r_leaf, cp_leaf, cq_leaf, q_rebuilt);
+                    used_gpu_tree = true;
+                }
             }
         }
 #endif
@@ -4057,15 +4076,17 @@ LogUpGkrProof prove_logup_gkr(std::string_view stmt_id,
             used_gpu_tree = true;
         } else {
             const uint32_t t_ell = table.log2_rows();
-            if (pcs.prefer_cuda() && t_ell >= 12U && d_col <= 16U && is_cuda_available() &&
-                cuda::cuda_iop_effective_free_vram_bytes() >=
-                    cuda::CudaLogUpGkrTree::estimate_vram_bytes(t_ell, false)) {
-                const auto seg = build_gpu_table_segment(table, alphas, gamma, pcs);
-                prf.table_tree = prove_single_gkr_tree_gpu(
-                    sid + "/tbl", seg.src, sid,
-                    std::move(tbl_root_a), std::move(tbl_root_b),
-                    pcs, tr, r_leaf, cp_leaf, cq_leaf);
-                used_gpu_tree = true;
+            if (pcs.prefer_cuda() && t_ell >= 12U && d_col <= 16U && is_cuda_available()) {
+                const uint32_t t_rebuilt = cuda::CudaLogUpGkrTree::select_rebuilt(
+                    t_ell, false, cuda::cuda_iop_effective_free_vram_bytes());
+                if (t_rebuilt != UINT32_MAX) {
+                    const auto seg = build_gpu_table_segment(table, alphas, gamma, pcs);
+                    prf.table_tree = prove_single_gkr_tree_gpu(
+                        sid + "/tbl", seg.src, sid,
+                        std::move(tbl_root_a), std::move(tbl_root_b),
+                        pcs, tr, r_leaf, cp_leaf, cq_leaf, t_rebuilt);
+                    used_gpu_tree = true;
+                }
             }
         }
 #endif

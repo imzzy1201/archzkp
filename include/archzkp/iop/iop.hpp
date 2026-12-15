@@ -672,11 +672,20 @@ public:
     static constexpr size_t kMaxPrivCols = 64;
     static constexpr size_t kMaxPubCols = 16;
     static constexpr size_t kMaxProgLen = 256;
+    static constexpr uint32_t kMaxStreamRounds = 4U;
 
-    // Query exact VRAM bytes required to host this session on GPU (including 512 MiB headroom).
+    // Query exact VRAM bytes required to host this session on GPU (including 256 MiB headroom).
     static uint64_t estimate_vram_bytes(uint32_t ell,
                                         std::span<const GpuZeroCheckColInput> priv_cols,
-                                        std::span<const GpuZeroCheckColInput> pub_cols) noexcept;
+                                        std::span<const GpuZeroCheckColInput> pub_cols,
+                                        uint32_t stream_rounds = 0U) noexcept;
+
+    // Auto-select smallest stream_rounds in [0 .. kMaxStreamRounds] fitting in avail_vram_bytes
+    // (returns UINT32_MAX if even kMaxStreamRounds exceeds avail_vram_bytes).
+    static uint32_t select_stream_rounds(uint32_t ell,
+                                         std::span<const GpuZeroCheckColInput> priv_cols,
+                                         std::span<const GpuZeroCheckColInput> pub_cols,
+                                         uint64_t avail_vram_bytes) noexcept;
 
     CudaZeroCheckSession(uint32_t ell,
                          uint32_t degree,
@@ -684,10 +693,13 @@ public:
                          std::span<const GpuZeroCheckColInput> priv_cols,
                          std::span<const GpuZeroCheckColInput> pub_cols,
                          std::span<const GpuPolyInst> prog,
-                         std::span<const ExtField> tau = {});
+                         std::span<const ExtField> tau = {},
+                         uint32_t stream_rounds = 0U);
     CudaZeroCheckSession(const CudaZeroCheckSession&) = delete;
     CudaZeroCheckSession& operator=(const CudaZeroCheckSession&) = delete;
     ~CudaZeroCheckSession();
+
+    uint32_t stream_rounds() const noexcept;
 
     // Evaluate round r (r in [0..ell-1]) sums f_ev[0..degree] on GPU.
     // For eq_mode, pass eq_lo & eq_hi (empty spans for SUM mode).
@@ -741,21 +753,38 @@ struct GpuLogUpSegmentSource {
 std::pair<ExtField, ExtField> cuda_logup_gkr_reduce_root_from_source(const GpuLogUpSegmentSource& src,
                                                                      bool& pole_hit_out);
 
-// Persistent-HBM3 GPU LogUp-GKR engine for one tree (rebuilt = 1: stores layers 0..ell-1 in HBM3,
-// recomputes bottom layer ell on the fly from compact source columns, 0 host ExtField layers!).
+// Persistent-HBM3 GPU LogUp-GKR engine with dynamic FlashProve-style `rebuilt in [0 .. 4]`:
+//   rebuilt = 0: stores layers 0..ell-1 in HBM3 (48*N slab), recomputes layer ell on the fly.
+//   rebuilt = r: stores layers 0..ell-1-r in HBM3 ((48*N)>>r slab), recomputes bottom (r+1) layers on GPU
+//   with multi-round Phase-B strip streaming so peak VRAM scales down to (48*N)>>r with 0 host ExtField RAM!
 class CudaLogUpGkrTree {
 public:
-    // Estimate peak HBM3 VRAM bytes required for a tree of size 2^ell (including 1 GiB headroom).
-    static uint64_t estimate_vram_bytes(uint32_t ell, bool is_unit_p = false) noexcept;
+    static constexpr uint32_t kMaxRebuilt = 4U;
 
-    // Build layers 0..ell-1 directly on GPU from raw source columns.
+    // Estimate peak HBM3 VRAM bytes required for a tree of size 2^ell at `rebuilt` (including 768 MiB headroom).
+    static uint64_t estimate_vram_bytes(uint32_t ell,
+                                        bool is_unit_p = false,
+                                        uint32_t rebuilt = 0U) noexcept;
+
+    // Auto-select smallest rebuilt in [0 .. kMaxRebuilt] fitting in avail_vram_bytes
+    // (returns UINT32_MAX if even kMaxRebuilt exceeds avail_vram_bytes).
+    static uint32_t select_rebuilt(uint32_t ell,
+                                   bool is_unit_p,
+                                   uint64_t avail_vram_bytes) noexcept;
+
+    // Build layers 0..(ell-1-rebuilt) directly on GPU from raw source columns.
     // Throws LogUpPoleAbortError if any denominator pole is detected.
-    CudaLogUpGkrTree(const GpuLogUpSegmentSource& src, std::string_view stmt_id);
+    CudaLogUpGkrTree(const GpuLogUpSegmentSource& src,
+                     std::string_view stmt_id,
+                     uint32_t rebuilt = 0U);
     CudaLogUpGkrTree(const CudaLogUpGkrTree&) = delete;
     CudaLogUpGkrTree& operator=(const CudaLogUpGkrTree&) = delete;
     ~CudaLogUpGkrTree();
 
     uint32_t ell() const noexcept;
+    uint32_t rebuilt() const noexcept;
+    uint32_t slab_max_layer() const noexcept;
+    uint32_t active_stream_rounds() const noexcept;
 
     // Read root fraction (A_root, B_root) directly from HBM3 layer 0 (eliminates redundant Pass-1 rebuild!).
     std::pair<ExtField, ExtField> root_values() const;

@@ -4816,7 +4816,9 @@ bool cuda_commit_aux_b0_b1_ext(uint32_t tree_tag,
                                std::span<const ExtField> h_b1_cw,
                                std::span<ExtField> cw_out_optional,
                                bool allow_gpu_resident_tree,
-                               GpuCommitResult& result_out) {
+                               GpuCommitResult& result_out,
+                               uint64_t min_free_after_keep_gpu,
+                               bool allow_drop_tree_nodes) {
     const uint64_t n_code = k_msg * static_cast<uint64_t>(rate_inv);
     if (k_msg < 2ULL || n_code < 256ULL) {
         return false;
@@ -4938,10 +4940,10 @@ bool cuda_commit_aux_b0_b1_ext(uint32_t tree_tag,
         result_out.root = build_merkle_inplace_device(d_tree_buf.get(), n_code);
         const uint64_t free_now = static_cast<uint64_t>(cuda_query_free_vram_bytes());
         const bool keep_gpu =
-            allow_gpu_resident_tree && (n_code >= (1ULL << 20)) && (free_now >= (4ULL << 30));
+            allow_gpu_resident_tree && (n_code >= (1ULL << 20)) && (free_now >= min_free_after_keep_gpu);
         if (keep_gpu) {
             result_out.gpu_tree_nodes = make_gpu_buf_shared(d_tree_buf.release());
-        } else {
+        } else if (!allow_drop_tree_nodes) {
             result_out.host_tree_nodes.resize(static_cast<size_t>(2ULL * n_code));
             result_out.host_tree_nodes[0] = Digest256{};
             d2h_fast(result_out.host_tree_nodes.data() + 1, d_tree_buf.get() + 32ULL,
@@ -5404,7 +5406,8 @@ bool CudaCodeSwitchWorkspace::init_tree_b0_and_q(
     std::span<const std::pair<ExtField, std::span<const ExtField>>> dense_terms,
     bool allow_gpu_resident_tree,
     GpuCommitResult& b0_commit_out,
-    ExtField& b0_dot_q_out) {
+    ExtField& b0_dot_q_out,
+    uint64_t min_free_after_keep_gpu) {
     release_all();
     const uint64_t k_msg = layout.k_msg;
     const uint64_t n_code = layout.n_code;
@@ -5431,9 +5434,11 @@ bool CudaCodeSwitchWorkspace::init_tree_b0_and_q(
     check_cuda(cudaGetLastError(), "fill_ext_stream_blinders_kernel cs b0");
 
     // 2. Commit B_0 (+ optional B_1) tree directly from d_b0_ in-VRAM!
+    //    Allow dropping large b0_tree nodes when keeping them would starve Step-3 CodeSwitch fold VRAM!
     if (!cuda_commit_aux_b0_b1_ext(b0_tree_tag, k_msg, layout.k_zk, layout.rate_inv,
                                    hedged_session_seed, {}, d_b0_, b1_cw, {},
-                                   allow_gpu_resident_tree, b0_commit_out)) {
+                                   allow_gpu_resident_tree, b0_commit_out,
+                                   min_free_after_keep_gpu, /*allow_drop_tree_nodes=*/true)) {
         release_all();
         return false;
     }
@@ -5663,6 +5668,30 @@ void CudaCodeSwitchWorkspace::extract_base(uint64_t k_base,
 void CudaCodeSwitchWorkspace::open_b0_columns(std::span<const Fp> eval_xs, std::span<ExtField> out_evals) const {
     ARCHZKP_CHECK(active_ && d_b0_ != nullptr);
     cuda_eval_rows_ext_device(d_b0_, 1ULL, k_msg_, eval_xs, out_evals);
+}
+
+CapMerkleOpening CudaCodeSwitchWorkspace::recompute_and_open_b0_merkle(uint32_t tree_tag,
+                                                                       uint64_t k_zk,
+                                                                       uint32_t rate_inv,
+                                                                       const Seed256& hedged_session_seed,
+                                                                       std::span<const ExtField> b1_cw,
+                                                                       uint32_t cap_depth,
+                                                                       std::span<const uint64_t> col_indices,
+                                                                       std::span<const Salt128> col_salts,
+                                                                       const Digest256& expected_root) const {
+    ARCHZKP_CHECK(active_ && d_b0_ != nullptr);
+    GpuCommitResult res;
+    const bool ok = cuda_commit_aux_b0_b1_ext(
+        tree_tag, k_msg_, k_zk, rate_inv, hedged_session_seed,
+        {}, d_b0_, b1_cw, {}, /*allow_gpu_resident_tree=*/true, res,
+        /*min_free_after_keep_gpu=*/0ULL, /*allow_drop_tree_nodes=*/false);
+    ARCHZKP_CHECK(ok && res.root == expected_root);
+    const uint64_t n_code = k_msg_ * static_cast<uint64_t>(rate_inv);
+    if (res.gpu_tree_nodes != nullptr) {
+        return cuda_extract_cap_merkle_opening_from_gpu_tree(
+            res.gpu_tree_nodes.get(), n_code, cap_depth, col_indices, col_salts);
+    }
+    return extract_cap_merkle_opening(res.host_tree_nodes, n_code, cap_depth, col_indices, col_salts);
 }
 
 }  // namespace archzkp::cuda

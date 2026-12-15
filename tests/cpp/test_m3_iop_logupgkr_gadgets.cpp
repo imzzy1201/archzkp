@@ -8,6 +8,8 @@
 #include "archzkp/pcs/pcs.hpp"
 
 #include <array>
+#include <cstddef>
+#include <cstdint>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -1766,6 +1768,460 @@ void test_round1_iop_audit_regressions() {
               << std::flush;
 }
 
+#if defined(ARCHZKP_CUDA_ENABLED)
+void test_cuda_rebuilt_gkr_and_streamed_zerocheck_parity() {
+    if (!is_cuda_available()) {
+        std::cout << "  [SKIP] CUDA unavailable; skipping rebuilt GKR / streamed ZeroCheck parity tests\n" << std::flush;
+        return;
+    }
+
+    // 1. Estimator & auto-selection monotonicity checks for ell = 30, 31, 32
+    {
+        for (uint32_t ell : {30U, 31U, 32U}) {
+            uint64_t prev = cuda::CudaLogUpGkrTree::estimate_vram_bytes(ell, true, 0U);
+            for (uint32_t rb = 1U; rb <= cuda::CudaLogUpGkrTree::kMaxRebuilt; ++rb) {
+                const uint64_t cur = cuda::CudaLogUpGkrTree::estimate_vram_bytes(ell, true, rb);
+                ARCHZKP_CHECK(cur < prev);
+                prev = cur;
+            }
+        }
+        ARCHZKP_CHECK(cuda::CudaLogUpGkrTree::estimate_vram_bytes(31U, true, 2U) <= (26ULL << 30));
+        ARCHZKP_CHECK(cuda::CudaLogUpGkrTree::estimate_vram_bytes(32U, true, 3U) <= (26ULL << 30));
+        ARCHZKP_CHECK(cuda::CudaLogUpGkrTree::select_rebuilt(30U, true, 60ULL << 30) == 0U);
+        ARCHZKP_CHECK(cuda::CudaLogUpGkrTree::select_rebuilt(30U, true, 47ULL << 30) == 1U);
+        ARCHZKP_CHECK(cuda::CudaLogUpGkrTree::select_rebuilt(31U, true, 30ULL << 30) == 2U);
+        ARCHZKP_CHECK(cuda::CudaLogUpGkrTree::select_rebuilt(32U, true, 30ULL << 30) == 3U);
+        ARCHZKP_CHECK(cuda::CudaLogUpGkrTree::select_rebuilt(30U, true, 1ULL << 20) == UINT32_MAX);
+    }
+
+    // Helper: deterministic ExtField & split-eq generator on CPU
+    auto make_ext = [](uint64_t s) -> ExtField {
+        const uint64_t a = (s * 0x9E3779B97F4A7C15ULL + 17ULL) % GOLDILOCKS_P;
+        const uint64_t b = ((s ^ 0xBF58476D1CE4E5B9ULL) * 0x94D049BB133111EBULL + 31ULL) % GOLDILOCKS_P;
+        const uint64_t c = ((s + 1337ULL) * 0xD6E8FEB86659FD93ULL + 53ULL) % GOLDILOCKS_P;
+        return ExtField(Fp::from_raw_unchecked(a), Fp::from_raw_unchecked(b), Fp::from_raw_unchecked(c));
+    };
+    auto build_eq_cpu = [](std::span<const ExtField> pt) -> std::vector<ExtField> {
+        std::vector<ExtField> eq(size_t(1) << pt.size(), ExtField::one());
+        size_t len = 1;
+        const ExtField one = ExtField::one();
+        for (const ExtField& t : pt) {
+            const ExtField om = one - t;
+            for (size_t i = len; i > 0; --i) {
+                const ExtField v = eq[i - 1];
+                eq[i - 1] = v * om;
+                eq[len + (i - 1)] = v * t;
+            }
+            len <<= 1;
+        }
+        return eq;
+    };
+
+    // 2. CudaLogUpGkrTree bit-exact CPU == CUDA parity for rebuilt = 0, 1, 2, 3, 4
+    //    across unit_fp, unit_p multi-col, and general negated private-p (cached & uncached)!
+    {
+        constexpr uint32_t kEll = 14U;
+        constexpr size_t kN = size_t(1) << kEll;
+        std::vector<Fp> col0_fp(kN);
+        std::vector<ExtField> col1_ext(kN);
+        std::vector<Fp> mult_fp(kN);
+        for (size_t i = 0; i < kN; ++i) {
+            col0_fp[i] = Fp::from_raw_unchecked((i * 1315423911ULL + 7ULL) % 65536ULL);
+            col1_ext[i] = make_ext(i + 10000ULL);
+            mult_fp[i] = Fp::from_raw_unchecked((i * 2654435761ULL + 3ULL) % 257ULL);
+        }
+        const ExtField gamma = make_ext(999991ULL);
+        const std::array<ExtField, 1> alphas = {make_ext(777773ULL)};
+
+        auto check_gkr_case = [&](int mode, bool use_cache, std::span<const uint32_t> rebuilts) {
+            // mode 0 = unit_fp (1 Fp col, mu=1), mode 1 = unit_p multi-col (Fp + Ext, mu=1),
+            // mode 2 = general table (Fp + Ext, private mult, negate_p=true)
+            cuda::ScopedGpuTreeDataCache cache;
+            if (use_cache) {
+                ARCHZKP_CHECK(cache.try_cache_fp(col0_fp, 0ULL));
+                if (mode >= 1) ARCHZKP_CHECK(cache.try_cache_ext(col1_ext, 0ULL));
+                if (mode == 2) ARCHZKP_CHECK(cache.try_cache_fp(mult_fp, 0ULL));
+            }
+
+            // Build exact CPU reference layers (half-strided pairing)
+            std::vector<std::vector<ExtField>> cpu_p(kEll + 1U), cpu_q(kEll + 1U);
+            cpu_p[kEll].resize(kN);
+            cpu_q[kEll].resize(kN);
+            for (size_t i = 0; i < kN; ++i) {
+                ExtField val(col0_fp[i]);
+                if (mode >= 1) val += alphas[0] * col1_ext[i];
+                cpu_q[kEll][i] = gamma - val;
+                ARCHZKP_CHECK(!cpu_q[kEll][i].is_zero());
+                cpu_p[kEll][i] = (mode == 2) ? (-ExtField(mult_fp[i])) : ExtField::one();
+            }
+            for (int lv = static_cast<int>(kEll) - 1; lv >= 0; --lv) {
+                const size_t half = size_t(1) << static_cast<uint32_t>(lv);
+                cpu_p[lv].resize(half);
+                cpu_q[lv].resize(half);
+                for (size_t x = 0; x < half; ++x) {
+                    const ExtField p0 = cpu_p[lv + 1][x];
+                    const ExtField q0 = cpu_q[lv + 1][x];
+                    const ExtField p1 = cpu_p[lv + 1][x + half];
+                    const ExtField q1 = cpu_q[lv + 1][x + half];
+                    cpu_p[lv][x] = p0 * q1 + p1 * q0;
+                    cpu_q[lv][x] = q0 * q1;
+                }
+            }
+
+            cuda::GpuLogUpSegmentSource src;
+            src.num_rows = kN;
+            src.gamma = gamma;
+            src.p_is_const_one = (mode != 2);
+            src.negate_p = (mode == 2);
+            constexpr uint64_t kFullMask = (1ULL << kEll) - 1ULL;
+            cuda::GpuLogUpColSource c0;
+            c0.is_fp = true;
+            c0.bit_dep_mask = kFullMask;
+            c0.fp_data = col0_fp;
+            src.val_cols.push_back(c0);
+            if (mode >= 1) {
+                src.alphas = alphas;
+                cuda::GpuLogUpColSource c1;
+                c1.is_fp = false;
+                c1.bit_dep_mask = kFullMask;
+                c1.ext_data = col1_ext;
+                src.val_cols.push_back(c1);
+            }
+            if (mode == 2) {
+                src.p_col.is_fp = true;
+                src.p_col.bit_dep_mask = kFullMask;
+                src.p_col.fp_data = mult_fp;
+            }
+
+            for (uint32_t rb : rebuilts) {
+                cuda::CudaLogUpGkrTree tree(src, "test_rb", rb);
+                ARCHZKP_CHECK(tree.ell() == kEll);
+                ARCHZKP_CHECK(tree.rebuilt() == rb);
+                ARCHZKP_CHECK(tree.slab_max_layer() == kEll - 1U - rb);
+
+                const auto [rp, rq] = tree.root_values();
+                ARCHZKP_CHECK(rp == cpu_p[0][0]);
+                ARCHZKP_CHECK(rq == cpu_q[0][0]);
+
+                // Verify slab layers via copy_layer_to_host
+                for (uint32_t lv = 1U; lv <= std::min<uint32_t>(3U, tree.slab_max_layer()); ++lv) {
+                    std::vector<ExtField> hp, hq;
+                    tree.copy_layer_to_host(lv, hp, hq);
+                    ARCHZKP_CHECK(hp == cpu_p[lv]);
+                    ARCHZKP_CHECK(hq == cpu_q[lv]);
+                }
+
+                // Verify EVERY GKR layer k = 1 .. ell - 1 (both Phase A and Phase B!)
+                for (uint32_t k = 1U; k < kEll; ++k) {
+                    const size_t half_k = size_t(1) << k;
+                    std::vector<ExtField> tau_k(k);
+                    std::vector<ExtField> gammas_k(k);
+                    for (uint32_t r = 0U; r < k; ++r) {
+                        tau_k[r] = make_ext(50000ULL + k * 97ULL + r);
+                        gammas_k[r] = make_ext(80000ULL + k * 131ULL + r);
+                    }
+                    const ExtField lam_k = make_ext(30000ULL + k * 29ULL);
+
+                    // CPU layer arrays
+                    std::vector<ExtField> cp0(cpu_p[k + 1].begin(), cpu_p[k + 1].begin() + static_cast<ptrdiff_t>(half_k));
+                    std::vector<ExtField> cq0(cpu_q[k + 1].begin(), cpu_q[k + 1].begin() + static_cast<ptrdiff_t>(half_k));
+                    std::vector<ExtField> cp1(cpu_p[k + 1].begin() + static_cast<ptrdiff_t>(half_k), cpu_p[k + 1].end());
+                    std::vector<ExtField> cq1(cpu_q[k + 1].begin() + static_cast<ptrdiff_t>(half_k), cpu_q[k + 1].end());
+
+                    tree.begin_layer_with_tau(k, tau_k);
+                    const bool test_partial_dl = (k == kEll - 1U && rb >= 1U);
+                    const uint32_t r_stop = test_partial_dl
+                        ? std::max<uint32_t>(k - 3U, std::min<uint32_t>(k, tree.active_stream_rounds()))
+                        : k;
+
+                    for (uint32_t r = 0U; r < r_stop; ++r) {
+                        const uint32_t rem = k - 1U - r;
+                        const size_t h = size_t(1) << rem;
+                        const auto eq_tbl = build_eq_cpu(std::span<const ExtField>(tau_k).subspan(r + 1U, rem));
+                        std::array<ExtField, 3> cpu_ev = {ExtField::zero(), ExtField::zero(), ExtField::zero()};
+                        for (size_t idx = 0; idx < h; ++idx) {
+                            const ExtField w = eq_tbl[idx];
+                            const size_t i0 = 2 * idx;
+                            const size_t i1 = i0 + 1;
+                            const ExtField t0 = cp0[i0] + lam_k * cq0[i0];
+                            const ExtField t1 = cp0[i1] + lam_k * cq0[i1];
+                            const ExtField t2 = (t1 + t1) - t0;
+                            const ExtField q0_2 = (cq0[i1] + cq0[i1]) - cq0[i0];
+                            const ExtField q1_2 = (cq1[i1] + cq1[i1]) - cq1[i0];
+                            const ExtField p1_2 = (cp1[i1] + cp1[i1]) - cp1[i0];
+                            cpu_ev[0] += w * (t0 * cq1[i0] + cp1[i0] * cq0[i0]);
+                            cpu_ev[1] += w * (t1 * cq1[i1] + cp1[i1] * cq0[i1]);
+                            cpu_ev[2] += w * (t2 * q1_2 + p1_2 * q0_2);
+                        }
+
+                        std::array<ExtField, 3> gpu_ev{};
+                        if (k == kEll - 1U && r == 0U && rem >= 2U) {
+                            // Exercise explicit eval_layer_round with asymmetric (eq_lo = full, eq_hi = 1) split!
+                            const std::array<ExtField, 1> eq_hi_one = {ExtField::one()};
+                            tree.eval_layer_round(r, eq_tbl, eq_hi_one, lam_k, gpu_ev);
+                        } else {
+                            tree.eval_layer_round_gpu_eq(r, lam_k, gpu_ev);
+                        }
+                        ARCHZKP_CHECK(gpu_ev[0] == cpu_ev[0]);
+                        ARCHZKP_CHECK(gpu_ev[1] == cpu_ev[1]);
+                        ARCHZKP_CHECK(gpu_ev[2] == cpu_ev[2]);
+
+                        const ExtField gr = gammas_k[r];
+                        tree.fold_layer_round(r, gr);
+                        for (size_t i = 0; i < h; ++i) {
+                            cp0[i] = cp0[2 * i] + gr * (cp0[2 * i + 1] - cp0[2 * i]);
+                            cq0[i] = cq0[2 * i] + gr * (cq0[2 * i + 1] - cq0[2 * i]);
+                            cp1[i] = cp1[2 * i] + gr * (cp1[2 * i + 1] - cp1[2 * i]);
+                            cq1[i] = cq1[2 * i] + gr * (cq1[2 * i + 1] - cq1[2 * i]);
+                        }
+                        cp0.resize(h);
+                        cq0.resize(h);
+                        cp1.resize(h);
+                        cq1.resize(h);
+                    }
+
+                    if (r_stop == k) {
+                        const auto gpu_end = tree.finish_layer();
+                        ARCHZKP_CHECK(gpu_end[0] == cp0[0]);
+                        ARCHZKP_CHECK(gpu_end[1] == cq0[0]);
+                        ARCHZKP_CHECK(gpu_end[2] == cp1[0]);
+                        ARCHZKP_CHECK(gpu_end[3] == cq1[0]);
+                    } else {
+                        std::vector<ExtField> dp0, dq0, dp1, dq1;
+                        tree.download_active_layer(dp0, dq0, dp1, dq1);
+                        ARCHZKP_CHECK(dp0 == cp0);
+                        ARCHZKP_CHECK(dq0 == cq0);
+                        ARCHZKP_CHECK(dp1 == cp1);
+                        ARCHZKP_CHECK(dq1 == cq1);
+                    }
+                }
+            }
+        };
+
+        const std::array<uint32_t, 5> rb_all = {0U, 1U, 2U, 3U, 4U};
+        const std::array<uint32_t, 4> rb_03 = {0U, 1U, 2U, 3U};
+        check_gkr_case(0, false, rb_all);
+        check_gkr_case(0, true, rb_all);
+        check_gkr_case(1, false, rb_03);
+        check_gkr_case(1, true, rb_03);
+        check_gkr_case(2, false, rb_03);
+        check_gkr_case(2, true, rb_03);
+
+        // Pole detection parity across rebuilt = 0, 1, 2, 3 (unit_fp AND general)
+        {
+            std::vector<Fp> pole_col(4096, Fp::from_raw_unchecked(11ULL));
+            pole_col[3117] = Fp::from_raw_unchecked(42ULL);
+            cuda::GpuLogUpSegmentSource psrc;
+            psrc.num_rows = 4096ULL;
+            psrc.gamma = ExtField(Fp::from_raw_unchecked(42ULL));
+            psrc.p_is_const_one = true;
+            cuda::GpuLogUpColSource pc0;
+            pc0.is_fp = true;
+            pc0.bit_dep_mask = (1ULL << 12U) - 1ULL;
+            pc0.fp_data = pole_col;
+            psrc.val_cols.push_back(pc0);
+            for (uint32_t rb : rb_03) {
+                bool threw_pole = false;
+                try {
+                    cuda::CudaLogUpGkrTree bad_tree(psrc, "pole_ufp", rb);
+                } catch (const LogUpPoleAbortError&) {
+                    threw_pole = true;
+                }
+                ARCHZKP_CHECK(threw_pole);
+            }
+            psrc.p_is_const_one = false;
+            psrc.negate_p = true;
+            psrc.p_col = pc0;
+            for (uint32_t rb : rb_03) {
+                bool threw_pole = false;
+                try {
+                    cuda::CudaLogUpGkrTree bad_tree(psrc, "pole_gen", rb);
+                } catch (const LogUpPoleAbortError&) {
+                    threw_pole = true;
+                }
+                ARCHZKP_CHECK(threw_pole);
+            }
+        }
+    }
+
+    // 3. CudaZeroCheckSession bit-exact stream_rounds = 0..4 parity
+    //    (Horner-Fp POINTWISE + broadcast + gpu_eq_point, Pure-Fp SUM, Ext EQ_EVAL, AND 2^21 multi-strip!)
+    {
+        auto run_zc_parity = [&](uint32_t ell,
+                                 uint32_t degree,
+                                 bool is_eq_mode,
+                                 std::span<const cuda::GpuZeroCheckColInput> priv_in,
+                                 std::span<const cuda::GpuZeroCheckColInput> pub_in,
+                                 std::span<const GpuPolyInst> prog,
+                                 std::span<const ExtField> tau,
+                                 std::span<const uint32_t> stream_list,
+                                 bool check_mono) {
+            if (check_mono) {
+                uint64_t prev_vram = cuda::CudaZeroCheckSession::estimate_vram_bytes(ell, priv_in, pub_in, 0U);
+                for (uint32_t s = 1U; s <= cuda::CudaZeroCheckSession::kMaxStreamRounds; ++s) {
+                    const uint64_t cur_vram = cuda::CudaZeroCheckSession::estimate_vram_bytes(ell, priv_in, pub_in, s);
+                    ARCHZKP_CHECK(cur_vram <= prev_vram);
+                    prev_vram = cur_vram;
+                }
+            }
+            std::vector<ExtField> gammas(ell);
+            for (uint32_t r = 0U; r < ell; ++r) gammas[r] = make_ext(700000ULL + ell * 37ULL + r);
+
+            std::vector<std::array<ExtField, 4>> ref_evals(ell);
+            std::vector<ExtField> ref_pe(priv_in.size()), ref_be(pub_in.size());
+            {
+                cuda::CudaZeroCheckSession ref_sess(ell, degree, is_eq_mode, priv_in, pub_in, prog, tau, 0U);
+                ARCHZKP_CHECK(ref_sess.stream_rounds() == 0U);
+                for (uint32_t r = 0U; r < ell; ++r) {
+                    ref_sess.eval_round_gpu_eq(r, ref_evals[r]);
+                    ref_sess.fold_round(r, gammas[r]);
+                }
+                ref_sess.fetch_endpoints(ref_pe, ref_be);
+            }
+
+            for (uint32_t s : stream_list) {
+                cuda::CudaZeroCheckSession sess(ell, degree, is_eq_mode, priv_in, pub_in, prog, tau, s);
+                ARCHZKP_CHECK(sess.stream_rounds() == s);
+                for (uint32_t r = 0U; r < ell; ++r) {
+                    std::array<ExtField, 4> ev{};
+                    sess.eval_round_gpu_eq(r, ev);
+                    for (uint32_t k = 0U; k <= degree; ++k) {
+                        ARCHZKP_CHECK(ev[k] == ref_evals[r][k]);
+                    }
+                    sess.fold_round(r, gammas[r]);
+                }
+                std::vector<ExtField> pe(priv_in.size()), be(pub_in.size());
+                sess.fetch_endpoints(pe, be);
+                ARCHZKP_CHECK(pe == ref_pe);
+                ARCHZKP_CHECK(be == ref_be);
+            }
+        };
+
+        // 3a. Horner-batched pure-Fp POINTWISE (ell = 12, deg = 3) with broadcast priv col + gpu_eq pub col + full pub col
+        {
+            constexpr uint32_t kEll = 12U;
+            constexpr size_t kN = size_t(1) << kEll;
+            constexpr uint64_t kFullMask = (1ULL << kEll) - 1ULL;
+            constexpr uint64_t kBcastMask = 0x3C3ULL;  // 6 non-contiguous bits -> size 64
+            std::vector<Fp> p0(kN), p1(kN), p2(64), b1(kN);
+            for (size_t i = 0; i < kN; ++i) {
+                p0[i] = Fp::from_raw_unchecked((i * 17ULL + 5ULL) % 10007ULL);
+                p1[i] = Fp::from_raw_unchecked((i * 31ULL + 11ULL) % 10007ULL);
+                b1[i] = Fp::from_raw_unchecked((i * 13ULL + 29ULL) % 10007ULL);
+            }
+            for (size_t i = 0; i < 64; ++i) p2[i] = Fp::from_raw_unchecked(i * 41ULL + 3ULL);
+
+            std::vector<ExtField> tau(kEll);
+            for (uint32_t r = 0U; r < kEll; ++r) tau[r] = make_ext(110000ULL + r);
+            std::vector<ExtField> eq_pt(4);
+            for (uint32_t j = 0U; j < 4U; ++j) eq_pt[j] = make_ext(120000ULL + j);
+
+            std::array<cuda::GpuZeroCheckColInput, 3> priv_in{};
+            priv_in[0] = {kFullMask, true, p0, {}, false, {}};
+            priv_in[1] = {kFullMask, true, p1, {}, false, {}};
+            priv_in[2] = {kBcastMask, true, p2, {}, false, {}};
+            std::array<cuda::GpuZeroCheckColInput, 2> pub_in{};
+            pub_in[0] = {0x0FULL, false, {}, {}, true, eq_pt};
+            pub_in[1] = {kFullMask, true, b1, {}, false, {}};
+
+            // Relation 0: p0*p1*p2 - b1; Relation 1: (p0 - p1)^2 + b1; Horner batched with eta
+            const ExtField eta = make_ext(130000ULL);
+            const std::vector<GpuPolyInst> prog_horner = {
+                {GpuPolyOp::LOAD_PRIV, 0U, ExtField::zero()},
+                {GpuPolyOp::LOAD_PRIV, 1U, ExtField::zero()},
+                {GpuPolyOp::MUL, 0U, ExtField::zero()},
+                {GpuPolyOp::LOAD_PRIV, 2U, ExtField::zero()},
+                {GpuPolyOp::MUL, 0U, ExtField::zero()},
+                {GpuPolyOp::LOAD_PUB, 1U, ExtField::zero()},
+                {GpuPolyOp::SUB, 0U, ExtField::zero()},
+                {GpuPolyOp::LOAD_PRIV, 0U, ExtField::zero()},
+                {GpuPolyOp::LOAD_PRIV, 1U, ExtField::zero()},
+                {GpuPolyOp::SUB, 0U, ExtField::zero()},
+                {GpuPolyOp::SQUARE, 0U, ExtField::zero()},
+                {GpuPolyOp::LOAD_PUB, 1U, ExtField::zero()},
+                {GpuPolyOp::ADD, 0U, ExtField::zero()},
+                {GpuPolyOp::HORNER_STEP, 0U, eta},
+            };
+            const std::array<uint32_t, 4> s14 = {1U, 2U, 3U, 4U};
+            // Pure-Fp Horner (pub[0] unused in prog_horner -> test both with only Fp pub AND with Ext gpu_eq pub!)
+            const std::array<cuda::GpuZeroCheckColInput, 1> pub_fp_only = {pub_in[1]};
+            std::vector<GpuPolyInst> prog_horner_pub0 = prog_horner;
+            for (auto& ins : prog_horner_pub0) {
+                if (ins.op == GpuPolyOp::LOAD_PUB) ins.arg = 0U;
+            }
+            run_zc_parity(kEll, 3U, true, priv_in, pub_fp_only, prog_horner_pub0, tau, s14, false);
+            {
+                cuda::ScopedGpuTreeDataCache zc_cache;
+                ARCHZKP_CHECK(zc_cache.try_cache_fp(p0, 0ULL));
+                ARCHZKP_CHECK(zc_cache.try_cache_fp(p1, 0ULL));
+                ARCHZKP_CHECK(zc_cache.try_cache_fp(b1, 0ULL));
+                run_zc_parity(kEll, 3U, true, priv_in, pub_fp_only, prog_horner_pub0, tau, s14, false);
+            }
+            // Also test SUM mode (is_eq_mode = false, pure Fp) with broadcast col
+            const std::vector<GpuPolyInst> prog_sum = {
+                {GpuPolyOp::LOAD_PRIV, 0U, ExtField::zero()},
+                {GpuPolyOp::LOAD_PRIV, 2U, ExtField::zero()},
+                {GpuPolyOp::MUL, 0U, ExtField::zero()},
+                {GpuPolyOp::LOAD_PRIV, 1U, ExtField::zero()},
+                {GpuPolyOp::ADD, 0U, ExtField::zero()},
+            };
+            run_zc_parity(kEll, 2U, false, priv_in, {}, prog_sum, {}, s14, false);
+
+            // Also test ExtField program using GPU eq_point pub col + full-domain Ext col
+            std::vector<ExtField> pe0(kN);
+            for (size_t i = 0; i < kN; ++i) pe0[i] = make_ext(150000ULL + i);
+            std::array<cuda::GpuZeroCheckColInput, 2> priv_ext = {{
+                {kFullMask, false, {}, pe0, false, {}},
+                {kBcastMask, true, p2, {}, false, {}},
+            }};
+            const std::vector<GpuPolyInst> prog_ext = {
+                {GpuPolyOp::LOAD_PRIV, 0U, ExtField::zero()},
+                {GpuPolyOp::LOAD_PUB, 0U, ExtField::zero()},
+                {GpuPolyOp::MUL, 0U, ExtField::zero()},
+                {GpuPolyOp::LOAD_PRIV, 1U, ExtField::zero()},
+                {GpuPolyOp::ADD, 0U, ExtField::zero()},
+            };
+            run_zc_parity(kEll, 2U, true, priv_ext, pub_in, prog_ext, tau, s14, false);
+        }
+
+        // 3b. Multi-strip ZeroCheck parity (ell = 21 -> 2M elems > kZcStripElems = 1M, both uncached and cached!)
+        {
+            constexpr uint32_t kEll = 21U;
+            constexpr size_t kN = size_t(1) << kEll;
+            constexpr uint64_t kFullMask = (1ULL << kEll) - 1ULL;
+            std::vector<Fp> a(kN), b(kN);
+            for (size_t i = 0; i < kN; ++i) {
+                a[i] = Fp::from_raw_unchecked((i * 2654435761ULL + 1ULL) % 65537ULL);
+                b[i] = Fp::from_raw_unchecked((i * 2246822519ULL + 9ULL) % 65537ULL);
+            }
+            std::vector<ExtField> tau(kEll);
+            for (uint32_t r = 0U; r < kEll; ++r) tau[r] = make_ext(210000ULL + r);
+            std::array<cuda::GpuZeroCheckColInput, 2> priv_2m = {{
+                {kFullMask, true, a, {}, false, {}},
+                {kFullMask, true, b, {}, false, {}},
+            }};
+            const std::vector<GpuPolyInst> prog_2m = {
+                {GpuPolyOp::LOAD_PRIV, 0U, ExtField::zero()},
+                {GpuPolyOp::LOAD_PRIV, 1U, ExtField::zero()},
+                {GpuPolyOp::MUL, 0U, ExtField::zero()},
+            };
+            const std::array<uint32_t, 2> s12 = {1U, 2U};
+            run_zc_parity(kEll, 2U, true, priv_2m, {}, prog_2m, tau, s12, true);
+            {
+                cuda::ScopedGpuTreeDataCache cache_2m;
+                ARCHZKP_CHECK(cache_2m.try_cache_fp(a, 0ULL));
+                ARCHZKP_CHECK(cache_2m.try_cache_fp(b, 0ULL));
+                run_zc_parity(kEll, 2U, true, priv_2m, {}, prog_2m, tau, s12, false);
+            }
+        }
+    }
+
+    cuda::cuda_iop_release_scratch();
+    std::cout << "  [OK] CUDA rebuilt=0..4 LogUp-GKR & stream_rounds=0..4 ZeroCheck bit-exact parity + poles passed\n"
+              << std::flush;
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -1777,6 +2233,9 @@ int main() {
     test_sat_round_shift12_boundaries_attacks_and_cuda_parity();
     test_audit_regressions_m3();
     test_round1_iop_audit_regressions();
+#if defined(ARCHZKP_CUDA_ENABLED)
+    test_cuda_rebuilt_gkr_and_streamed_zerocheck_parity();
+#endif
 
     std::cout << "[PASS] test_m3_iop_logupgkr_gadgets\n";
     return 0;
