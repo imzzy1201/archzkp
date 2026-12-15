@@ -1,4 +1,5 @@
 #include "archzkp/vm/vm.hpp"
+#include "archzkp/pools/setup_link.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -6,7 +7,9 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
 
 #ifdef _OPENMP
@@ -24,6 +27,40 @@
 namespace archzkp {
 
 namespace {
+
+struct ValidatedWeightShards {
+    const uint8_t* data;
+    size_t size;
+    std::vector<Digest256> digests;
+};
+
+struct WeightMappingDeleter {
+    struct Cache {
+        std::mutex mutex;
+        std::shared_ptr<const ValidatedWeightShards> shards;
+    };
+    std::shared_ptr<Cache> cache = std::make_shared<Cache>();
+
+    void operator()(StaticModelBundle::WPackedMmapBacking* mapping) const noexcept { delete mapping; }
+};
+
+WeightMappingDeleter::Cache* mapped_weight_cache(const StaticModelBundle& model) noexcept {
+    if (!model.W_packed.empty()) return nullptr;
+    const auto* owner = std::get_deleter<WeightMappingDeleter>(model.w_packed_mmap_);
+    return owner ? owner->cache.get() : nullptr;
+}
+
+std::mutex& static_digest_mutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+bool valid_packed_int20(const uint8_t* last) noexcept {
+    const uint8_t high = *last;
+    const bool sign_extended = (high <= 0x07) | (high >= 0xf8);
+    const bool excluded_minimum = (high == 0xf8) & ((last[-2] | last[-1]) == 0);
+    return sign_extended & !excluded_minimum;
+}
 
 // Self-contained RFC 7693 BLAKE2b-256 with 16-byte personalization (matches hashlib.blake2b(digest_size=32, person=...))
 struct Blake2b256Person {
@@ -284,7 +321,9 @@ void read_w_packed_table(
                 }
                 const size_t map_len = delta + total_bytes;
                 // Allocate RAII owner BEFORE ::mmap so std::bad_alloc can never leak a mapping.
-                auto backing = std::make_shared<StaticModelBundle::WPackedMmapBacking>();
+                WeightMappingDeleter deleter;
+                auto backing = std::shared_ptr<StaticModelBundle::WPackedMmapBacking>(
+                    new StaticModelBundle::WPackedMmapBacking, std::move(deleter));
                 void* map_base = ::mmap(
                     nullptr, map_len, PROT_READ, MAP_PRIVATE, sfd.fd, static_cast<off_t>(aligned_off));
                 sfd.close_now();
@@ -894,7 +933,7 @@ void StaticModelBundle::validate_metadata(const TokenizerSpec& tok) const {
 
 void StaticModelBundle::validate(const TokenizerSpec& tok) const {
     validate_metadata(tok);
-    // Full int20 range scan over W_packed (byte2 signed int8 must lie in [-8, 7] <=> uint8_t(t2 + 8) <= 15U)
+    // Check the signed 20-bit range with the excluded -2^19 endpoint.
     const uint32_t D = tier.D;
     const size_t total_w_elems = static_cast<size_t>(tier.R_cap) * D * D;
     const uint8_t* __restrict__ w_ptr = w_packed_span().data();
@@ -903,10 +942,114 @@ void StaticModelBundle::validate(const TokenizerSpec& tok) const {
 #pragma omp parallel for reduction(| : bad) schedule(static)
 #endif
     for (int64_t i = 0; i < static_cast<int64_t>(total_w_elems); ++i) {
-        const int8_t t2 = static_cast<int8_t>(w_ptr[static_cast<size_t>(i) * 3ULL + 2ULL]);
-        bad |= static_cast<uint8_t>(static_cast<uint8_t>(t2 + 8) > 15U);
+        bad |= static_cast<uint8_t>(!valid_packed_int20(w_ptr + static_cast<size_t>(i) * 3ULL + 2ULL));
     }
     ARCHZKP_CHECK(bad == 0U);
+}
+
+std::shared_ptr<const void> StaticModelBundle::w_packed_lifetime_owner() const {
+    const auto weights = w_packed_span();
+    if (weights.empty()) return {};
+    if (W_packed.empty()) return {w_packed_mmap_, weights.data()};
+
+    // W_packed is a public vector with value semantics. Retain a snapshot while
+    // leaving its storage available to existing callers of the const bundle.
+    auto owned = std::make_shared<const std::vector<uint8_t>>(weights.begin(), weights.end());
+    return {owned, owned->data()};
+}
+
+namespace detail {
+
+bool try_cached_static_model_digest(const StaticModelBundle& model, Digest256& digest) {
+    auto* cache = mapped_weight_cache(model);
+    if (!cache) return false;
+    const auto weights = model.w_packed_span();
+    std::shared_ptr<const ValidatedWeightShards> entry;
+    {
+        std::scoped_lock lock(static_digest_mutex(), cache->mutex);
+        if (!model.has_canonical_static_digest || !cache->shards ||
+            cache->shards->data != weights.data() || cache->shards->size != weights.size()) return false;
+        entry = cache->shards;
+    }
+    // Copies of the bundle can share immutable weights and have different metadata.
+    digest = canonical_static_model_digest_from_weight_shards(model, entry->digests);
+    return true;
+}
+
+}  // namespace detail
+
+Digest256 StaticModelBundle::validate_and_compute_static_digest(const TokenizerSpec& tok) const {
+    validate_metadata(tok);
+    Digest256 digest;
+    if (detail::try_cached_static_model_digest(*this, digest)) {
+        std::lock_guard lock(static_digest_mutex());
+        cached_canonical_static_digest = digest;
+        return digest;
+    }
+    {
+        std::lock_guard lock(static_digest_mutex());
+        has_canonical_static_digest = false;
+    }
+
+    const auto weights = w_packed_span();
+    constexpr size_t kShardBytes = detail::kStaticWeightDigestShardBytes;
+    const size_t count = weights.size() / kShardBytes + (weights.size() % kShardBytes != 0);
+    std::vector<Digest256> shards(count);
+    std::vector<uint8_t> invalid(count, 0);
+    const auto hash_and_validate = [&](size_t shard) {
+        const size_t start = shard * kShardBytes;
+        const size_t end = start + std::min(kShardBytes, weights.size() - start);
+        size_t last = start + (2 - start % 3);
+        Blake3State hash;
+        hash.init();
+        uint8_t bad = 0;
+        // Hash and check cache-sized pieces in order. Each weight belongs to
+        // the shard containing its final byte, including weights crossing a boundary.
+        constexpr size_t kPieceBytes = 16ULL << 10;
+        for (size_t pos = start; pos < end;) {
+            const size_t len = std::min(kPieceBytes, end - pos);
+            hash.update(weights.subspan(pos, len));
+            pos += len;
+            for (; last < pos; last += 3) {
+                bad |= static_cast<uint8_t>(!valid_packed_int20(weights.data() + last));
+            }
+        }
+        invalid[shard] = bad;
+        shards[shard] = hash.finalize_256();
+    };
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (count > 1)
+    for (int64_t shard = 0; shard < static_cast<int64_t>(count); ++shard) {
+        hash_and_validate(static_cast<size_t>(shard));
+    }
+#else
+    const size_t workers = std::min({count, size_t{32},
+                                     static_cast<size_t>(std::max(1U, std::thread::hardware_concurrency()))});
+    const auto run = [&](size_t worker) {
+        for (size_t shard = worker; shard < count; shard += workers) hash_and_validate(shard);
+    };
+    {
+        std::vector<std::jthread> threads;
+        for (size_t worker = 1; worker < workers; ++worker) threads.emplace_back(run, worker);
+        run(0);
+    }
+#endif
+    ARCHZKP_CHECK(std::none_of(invalid.begin(), invalid.end(), [](uint8_t value) { return value != 0; }));
+
+    digest = detail::canonical_static_model_digest_from_weight_shards(*this, shards);
+    if (auto* cache = mapped_weight_cache(*this)) {
+        auto entry = std::make_shared<const ValidatedWeightShards>(
+            ValidatedWeightShards{weights.data(), weights.size(), std::move(shards)});
+        std::scoped_lock lock(static_digest_mutex(), cache->mutex);
+        cache->shards = std::move(entry);
+        cached_canonical_static_digest = digest;
+        has_canonical_static_digest = true;
+    } else {
+        std::lock_guard lock(static_digest_mutex());
+        cached_canonical_static_digest = digest;
+        has_canonical_static_digest = true;
+    }
+    return digest;
 }
 
 // ============================================================================

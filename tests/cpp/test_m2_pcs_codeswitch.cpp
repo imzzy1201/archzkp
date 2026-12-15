@@ -6,10 +6,13 @@
 #include "archzkp/ntt/ntt.hpp"
 #include "archzkp/pcs/pcs.hpp"
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <stdexcept>
@@ -53,6 +56,147 @@ bool expect_throws(Fn&& fn) {
     } catch (const std::exception&) {
         return true;
     }
+}
+
+void test_compact_fp_ranges_and_residency() {
+    using Codec = CompactFpRowSource::Codec;
+    const auto reg = RegimeParams::make_fast_test(SecurityRegime::JOHNSON_OOD);
+    const std::array regs{TableRegistration::make("mixed", {2U, 128U})};
+    const auto b_tail = reg.per_opening_blinding_slots() + 3ULL * reg.num_ood_samples;
+    const auto layout = JointMatrixLayout::build(0, false, regs, 128, b_tail, reg, false, 0, true);
+    const size_t total = layout.m_rows * layout.k_data;
+    const std::array fp{Fp(17), Fp(23), Fp(66)};
+    const std::array<uint8_t, 2> u8{37, 255};
+    const std::array<uint32_t, 2> u32{60000, UINT32_MAX};
+    const std::array<int32_t, 2> i32{INT32_MIN, 70};
+    const std::array<uint8_t, 9> packed{1, 0, 0xf8, 0xff, 0xff, 7, 0xff, 0xff, 0xff};
+    const auto bytes = [](const auto& values) {
+        return std::span(reinterpret_cast<const uint8_t*>(values.data()), sizeof(values));
+    };
+    const std::vector<CompactFpRowSource::Segment> segments{
+        {1, 2, Codec::FP64, bytes(fp).first(2 * sizeof(Fp))},
+        {3, 1, Codec::FP64, bytes(fp).last(sizeof(Fp))},
+        {5, 1, Codec::IMPLICIT_ZERO, {}},
+        {7, 2, Codec::U8, bytes(u8)},
+        {9, 2, Codec::U16, bytes(packed).subspan(1, 4)},
+        {11, 2, Codec::U32, bytes(u32)},
+        {13, 2, Codec::I32_MOD_P, bytes(i32)},
+        {15, 3, Codec::PACKED_INT20_SIGNED, bytes(packed)},
+        {18, 3, Codec::PACKED_INT20_BIAS_LO16, bytes(packed)},
+        {127, 3, Codec::PACKED_INT20_BIAS_HI4, bytes(packed)},
+    };
+    std::vector<Fp> legacy(total, Fp(99));
+    auto source = std::make_shared<CompactFpRowSource>(layout.m_rows, layout.k_data, segments,
+                                                     std::vector<std::shared_ptr<const void>>{}, legacy);
+    auto expect = std::vector<Fp>(total);
+    std::copy(fp.begin(), fp.end(), expect.begin() + 1);
+    expect[7] = Fp(37);
+    expect[8] = Fp(255);
+    for (size_t i = 0; i < 2; ++i) {
+        uint16_t v;
+        std::memcpy(&v, packed.data() + 1 + 2 * i, sizeof(v));
+        expect[9 + i] = Fp(v);
+        expect[11 + i] = Fp(u32[i]);
+        expect[13 + i] = Fp::from_signed(i32[i]);
+    }
+    expect[15] = Fp::from_signed(-524287);
+    expect[16] = Fp(524287);
+    expect[17] = Fp::from_signed(-1);
+    expect[18] = Fp(1);
+    expect[19] = expect[20] = Fp(65535);
+    expect[128] = Fp(15);
+    expect[129] = Fp(7);
+
+    ARCHZKP_CHECK(source->try_dense_fp_range(1, 2).data() == fp.data());
+    for (auto [offset, count] : std::array<std::pair<size_t, size_t>, 10>{{
+             {0, 1}, {1, 0}, {2, 2}, {5, 1}, {7, 2}, {11, 1}, {15, 1}, {127, 3},
+             {total, 1}, {1, SIZE_MAX}}}) {
+        ARCHZKP_CHECK(source->try_dense_fp_range(offset, count).empty());
+    }
+    std::vector<Fp> read(total, Fp(99));
+    source->read_fp(0, read);
+    ARCHZKP_CHECK(read == expect);
+    source->read_fp(total, {});
+    ARCHZKP_CHECK(expect_throws([&] { source->read_fp(total, std::span<Fp>(read).first(1)); }));
+
+    const std::array<std::span<const Fp>, 1> data{expect};
+    const auto seed = make_seed(43);
+    const auto ref = JointMasterTree::commit_fp(layout, seed, data, false);
+    auto compact = JointMasterTree::commit_fp_compact(layout, seed, source, false);
+    ARCHZKP_CHECK(compact.root() == ref.root() && compact.static_ood_evals() == ref.static_ood_evals());
+    ARCHZKP_CHECK(compact.try_dense_fp_range(7, 1).empty());
+    ARCHZKP_CHECK(compact.try_dense_fp_range(3, 1).data() == fp.data() + 2);
+    compact.read_table_fp_range(0, 124, std::span<Fp>(read).first(9));
+    ARCHZKP_CHECK(std::equal(read.begin(), read.begin() + 9, expect.begin() + 124));
+    ARCHZKP_CHECK(expect_throws([&] { compact.read_table_fp_range(0, SIZE_MAX, {}); }));
+    ARCHZKP_CHECK(!compact.try_promote_compact_to_device(SIZE_MAX) && !source->has_device_segments());
+
+#if defined(ARCHZKP_CUDA_ENABLED)
+    if (is_cuda_available()) {
+        Fp* d_out = nullptr;
+        cudaStream_t stream = nullptr;
+        ARCHZKP_CHECK(cudaMalloc(&d_out, read.size() * sizeof(Fp)) == cudaSuccess);
+        ARCHZKP_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) == cudaSuccess);
+        const auto check_device_decode = [&](const CompactFpRowSource& src) {
+            const size_t count = read.size() - 1;
+            ARCHZKP_CHECK(cuda::cuda_decode_compact_fp_range(src, 1, count, d_out, stream));
+            ARCHZKP_CHECK(cudaStreamSynchronize(stream) == cudaSuccess);
+            ARCHZKP_CHECK(cudaMemcpy(read.data(), d_out, count * sizeof(Fp), cudaMemcpyDeviceToHost) == cudaSuccess);
+            ARCHZKP_CHECK(std::equal(read.begin(), read.begin() + count, expect.begin() + 1));
+            ARCHZKP_CHECK(!cuda::cuda_decode_compact_fp_range(src, 1, SIZE_MAX, d_out, stream));
+        };
+        check_device_decode(*source);
+        ARCHZKP_CHECK(compact.try_promote_compact_to_device(0) && source->has_device_segments());
+        const auto promoted = source->segments_in_range(0, total);
+        const auto* d_packed = static_cast<const uint8_t*>(promoted[7].device_bytes);
+        ARCHZKP_CHECK(d_packed && promoted[4].device_bytes == d_packed + 1 &&
+                      promoted[8].device_bytes == d_packed && promoted[9].device_bytes == d_packed);
+        check_device_decode(*source);
+
+        auto mixed_segments = std::vector(promoted.begin(), promoted.end());
+        mixed_segments[0].bytes = {};
+        mixed_segments[7].bytes = {};
+        auto mixed = std::make_shared<CompactFpRowSource>(layout.m_rows, layout.k_data, std::move(mixed_segments));
+        mixed->release_device_segments();
+        ARCHZKP_CHECK(mixed->has_device_segments() && mixed->try_dense_fp_range(1, 1).empty());
+        ARCHZKP_CHECK(!mixed->try_promote_compact_to_device(SIZE_MAX));
+        const auto evicted = mixed->segments_in_range(0, total);
+        ARCHZKP_CHECK(evicted[0].device_bytes == promoted[0].device_bytes && evicted[7].device_bytes == d_packed);
+        ARCHZKP_CHECK(evicted[8].device_bytes == nullptr && !evicted[8].device_owner);
+        check_device_decode(*mixed);
+        mixed->read_fp(0, read);
+        ARCHZKP_CHECK(read == expect);
+
+        auto device_segments = std::vector(promoted.begin(), promoted.end());
+        for (auto& segment : device_segments) segment.bytes = {};
+        auto device_only = std::make_shared<CompactFpRowSource>(layout.m_rows, layout.k_data,
+                                                               std::move(device_segments));
+        compact.release_compact_device_cache();
+        device_only->release_device_segments();
+        ARCHZKP_CHECK(!source->has_device_segments() && device_only->has_device_segments());
+        check_device_decode(*device_only);
+        device_only->read_fp(0, read);
+        ARCHZKP_CHECK(read == expect);
+        const auto seed1 = make_seed(44);
+        auto pair = JointMasterTree::commit_fp_compact_pair(layout, seed, layout, seed1, device_only, true);
+        const auto gpu = JointMasterTree::commit_fp_compact(layout, seed, device_only, true);
+        ARCHZKP_CHECK(gpu.root() == ref.root() && gpu.static_ood_evals() == ref.static_ood_evals());
+        std::array<Fp, 17> slice;
+        gpu.read_table_fp_range(0, 2, slice);
+        ARCHZKP_CHECK(std::equal(slice.begin(), slice.end(), expect.begin() + 2));
+        ARCHZKP_CHECK(pair.first.root() == ref.root() && pair.second.root() ==
+                      JointMasterTree::commit_fp(layout, seed1, data, false).root());
+        const std::array<uint64_t, 3> cols{0, 5, 29};
+        CapMerkleOpening want_path, gpu_path;
+        std::vector<Fp> want_cols, gpu_cols;
+        std::vector<ExtField> ext_cols, mask_cols;
+        ref.open_columns(cols, reg.cap_depth, want_path, want_cols, ext_cols, mask_cols, 0);
+        gpu.open_columns(cols, reg.cap_depth, gpu_path, gpu_cols, ext_cols, mask_cols, 1);
+        ARCHZKP_CHECK(want_cols == gpu_cols && want_path.sibling_hashes == gpu_path.sibling_hashes);
+        ARCHZKP_CHECK(cudaStreamDestroy(stream) == cudaSuccess && cudaFree(d_out) == cudaSuccess);
+    }
+#endif
+    std::cout << "  [OK] Compact PCS ranges, codecs, gaps and residency\n";
 }
 
 // Compute matrix rank over F_P via Gaussian elimination (for Vandermonde blinding audit).
@@ -2221,6 +2365,7 @@ void test_wave4_hbm_pcs_parity() {
 int main() {
     std::cout << "[RUN] test_m2_pcs_codeswitch (CUDA available=" << (is_cuda_available() ? "yes" : "no") << ")\n";
 
+    test_compact_fp_ranges_and_residency();
     test_joint_packing_and_tensor_weights();
     test_johnson_ood_zero_round_base_case();
     test_static_ood_anchor_and_split_brain_equivocation();

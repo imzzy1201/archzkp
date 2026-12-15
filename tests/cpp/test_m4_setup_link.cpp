@@ -1,9 +1,12 @@
 #include "archzkp/pools/setup_link.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <mutex>
@@ -358,6 +361,163 @@ private:
     static inline uint64_t counter_ = 1;
 };
 
+void check_published_static_cache(const fs::path& vault) {
+    ARCHZKP_CHECK(fs::is_regular_file(vault / "static_merkle.cache"));
+    for (const auto& entry : fs::directory_iterator(vault)) {
+        ARCHZKP_CHECK(!entry.path().filename().string().starts_with("static_merkle.cache.tmp."));
+    }
+}
+
+void corrupt_small_cache_leaves(const fs::path& cache, size_t n_code) {
+    ARCHZKP_CHECK(n_code < (1ULL << 20));  // Full format ends with the contiguous leaf slab.
+    const std::vector<char> zero_leaves(n_code * sizeof(Digest256));
+    const auto offset = fs::file_size(cache) - zero_leaves.size();
+    std::fstream out(cache, std::ios::in | std::ios::out | std::ios::binary);
+    out.seekp(static_cast<std::streamoff>(offset));
+    out.write(zero_leaves.data(), static_cast<std::streamsize>(zero_leaves.size()));
+    out.close();
+    ARCHZKP_CHECK(out.good());
+}
+
+void test_checked_static_cache_reads(uint32_t table_width) {
+    const auto reg = RegimeParams::make_fast_test(SecurityRegime::JOHNSON_OOD);
+    const std::array regs{TableRegistration::make("cache_fixture", {table_width})};
+    const auto b_tail = reg.static_blinding_tail_for_openings(1);
+    const auto layout = JointMatrixLayout::build(0, false, regs, table_width, b_tail, reg, false, 0, true);
+    auto data = std::make_shared<std::vector<Fp>>(layout.m_rows * layout.k_data, Fp(37));
+    const auto source = std::make_shared<const CompactFpRowSource>(layout.m_rows, layout.k_data,
+        std::vector<CompactFpRowSource::Segment>{{0, data->size(), CompactFpRowSource::Codec::FP64,
+            {reinterpret_cast<const uint8_t*>(data->data()), data->size() * sizeof(Fp)}}},
+        std::vector<std::shared_ptr<const void>>{data});
+    const auto tree = JointMasterTree::commit_fp_compact(layout, make_det_seed(8), source, false);
+    ModelVaultHeader header;
+    header.prf_seed = tree.prf_seed();
+    header.root = tree.root();
+    header.tier_id = "TINY";
+    header.regime = reg.regime;
+    header.pow_bits = reg.pow_bits;
+    header.max_queries = 1;
+    header.cap_depth = CapMerkleOpening::effective_cap_depth(layout.tree_depth, reg.cap_depth);
+    header.cap_nodes = tree.cap_layer(header.cap_depth);
+    const auto digest = [] { return make_det_seed(9); };
+    const std::array<uint64_t, 4> cols{123, layout.n_code - 1, 124, layout.n_code / 2};
+    CapMerkleOpening expect_opening;
+    std::vector<Fp> expect_cols;
+    std::vector<ExtField> ext, mask;
+    tree.open_columns(cols, reg.cap_depth, expect_opening, expect_cols, ext, mask, 0);
+
+    TempDirGuard tmp("pread");
+    const auto vault = tmp.sub("vault");
+    fs::create_directory(vault);
+    const auto file = fs::path(vault) / "static_merkle.cache";
+    const size_t tile_count = layout.n_code / detail::HostMerkleTiles::kTileLeaves;
+    const bool tiled = layout.n_code >= (1ULL << 20) && tile_count >= header.cap_nodes.size();
+    const size_t trailing_upper_bytes = tiled ? 2 * tile_count * sizeof(Digest256) : 0;
+    auto load = [&] {
+        auto cached = JointMasterTree::load_static_merkle_cache(
+            vault, header, false, layout, tree.root(), tree.static_ood_evals(), source, digest, false);
+        ARCHZKP_CHECK(cached && cached->tree_nodes().empty());
+        return std::move(*cached);
+    };
+    const auto check_opening = [&](const JointMasterTree& cached) {
+        CapMerkleOpening opening;
+        std::vector<Fp> fp_cols;
+        cached.open_columns(cols, reg.cap_depth, opening, fp_cols, ext, mask, 0);
+        ARCHZKP_CHECK(fp_cols == expect_cols && opening.cap_nodes == expect_opening.cap_nodes &&
+                      opening.col_salts == expect_opening.col_salts &&
+                      opening.sibling_hashes == expect_opening.sibling_hashes);
+    };
+
+    ARCHZKP_CHECK(tree.save_static_merkle_cache(vault, header, false, digest));
+    const auto full_cap = tree.cap_layer(layout.tree_depth);
+    {
+        auto cached = load();
+        check_opening(cached);
+        // Truncate the open descriptor's file before its next tile read.
+        fs::resize_file(file, fs::file_size(file) - trailing_upper_bytes - 1);
+        check_opening(cached);
+        (*data)[0] += Fp::one();
+        ARCHZKP_CHECK(cached.cap_layer(layout.tree_depth) == full_cap);  // Reuse the authenticated repair.
+        (*data)[0] -= Fp::one();
+    }
+
+    ARCHZKP_CHECK(tree.save_static_merkle_cache(vault, header, false, digest));
+    {
+        const auto leaves_offset = fs::file_size(file) - trailing_upper_bytes - layout.n_code * sizeof(Digest256);
+        std::fstream out(file, std::ios::in | std::ios::out | std::ios::binary);
+        const Digest256 invalid{};
+        out.seekp(static_cast<std::streamoff>(leaves_offset + cols[0] * sizeof(Digest256)));
+        out.write(reinterpret_cast<const char*>(invalid.data()), invalid.size());
+        out.close();
+        ARCHZKP_CHECK(out.good());
+    }
+    const auto corrupted = load();  // The header and upper slab still authenticate.
+    check_opening(corrupted);
+    ARCHZKP_CHECK(corrupted.cap_layer(layout.tree_depth) == full_cap);
+    std::cout << "[PASS] Checked " << (tiled ? "tiled" : "full")
+              << " static cache reads and reuse after truncation or corrupt leaves\n";
+}
+
+void test_fused_weight_validation_and_owner(const StaticModelBundle& good_model, const TokenizerSpec& tok) {
+    auto boundary_model = good_model;
+    constexpr size_t shard_bytes = detail::kStaticWeightDigestShardBytes;
+    constexpr size_t straddling_word = (shard_bytes / 3) * 3;
+    static_assert(straddling_word < shard_bytes && straddling_word + 2 == shard_bytes);
+    boundary_model.tier.R_cap = 4096;
+    boundary_model.W_packed.resize(size_t(boundary_model.tier.R_cap) * tok.D * tok.D * 3);
+    pack_int20(-524287, boundary_model.W_packed.data() + straddling_word);
+    pack_int20(524287, boundary_model.W_packed.data() + straddling_word + 3);
+
+    boundary_model.validate(tok);
+    const auto weights = boundary_model.w_packed_span();
+    std::vector<Digest256> legacy_shards;
+    for (size_t pos = 0; pos < weights.size(); pos += shard_bytes) {
+        legacy_shards.push_back(blake3_256(weights.subspan(pos, std::min(shard_bytes, weights.size() - pos))));
+    }
+    const auto expected = detail::canonical_static_model_digest_from_weight_shards(boundary_model, legacy_shards);
+    ARCHZKP_CHECK(boundary_model.validate_and_compute_static_digest(tok) == expected);
+    ARCHZKP_CHECK(boundary_model.has_canonical_static_digest && boundary_model.cached_canonical_static_digest == expected);
+
+    const auto owner = boundary_model.w_packed_lifetime_owner();
+    const auto* retained = static_cast<const uint8_t*>(owner.get());
+    pack_int20(-524288, boundary_model.W_packed.data() + straddling_word);
+    ARCHZKP_CHECK(expect_throws([&] { (void)boundary_model.validate_and_compute_static_digest(tok); }));
+    ARCHZKP_CHECK(!boundary_model.has_canonical_static_digest);
+    boundary_model.release_w_packed();
+    ARCHZKP_CHECK(boundary_model.w_packed_empty() && !boundary_model.w_packed_lifetime_owner());
+    ARCHZKP_CHECK(unpack_i24_3bytes(retained + straddling_word) == -524287);
+    ARCHZKP_CHECK(unpack_i24_3bytes(retained + straddling_word + 3) == 524287);
+
+    auto model = good_model;
+    const auto original = model.w_at(1, 0, 0);
+    const auto reg = RegimeParams::make_fast_test(SecurityRegime::JOHNSON_OOD);
+    const auto tree = commit_static_master_tree(model, make_det_seed(10), 2, reg, false);
+    model.release_w_packed();
+    std::array<Fp, 1> value;
+    tree.read_table_fp_range(ST_W, size_t(tok.D) * tok.D, value);
+    ARCHZKP_CHECK(value[0] == Fp::from_signed(original));
+
+#if defined(__linux__)
+    auto mapped_model = good_model;
+    auto backing = std::make_shared<StaticModelBundle::WPackedMmapBacking>();
+    backing->map_len = mapped_model.w_packed_bytes();
+    void* map = ::mmap(nullptr, backing->map_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ARCHZKP_CHECK(map != MAP_FAILED);
+    backing->map_base = map;
+    backing->data_ptr = static_cast<const uint8_t*>(map);
+    backing->data_len = backing->map_len;
+    std::memcpy(map, mapped_model.W_packed.data(), backing->map_len);
+    ARCHZKP_CHECK(::mprotect(map, backing->map_len, PROT_READ) == 0);
+    mapped_model.release_w_packed();
+    mapped_model.w_packed_mmap_ = std::move(backing);
+    const auto mapped_owner = mapped_model.w_packed_lifetime_owner();
+    ARCHZKP_CHECK(mapped_owner.get() == mapped_model.w_packed_span().data());
+    mapped_model.release_w_packed();
+    ARCHZKP_CHECK(unpack_i24_3bytes(static_cast<const uint8_t*>(mapped_owner.get()) + 3 * tok.D * tok.D) == original);
+#endif
+    std::cout << "[PASS] Fused int20 and digest validation across shards, and packed-weight lifetime\n";
+}
+
 void test_tokenizer_and_commitment_wire() {
     const auto tok = make_tokenizer(32U, 16U);
     const auto tier = TierConfig::get("TINY");
@@ -637,9 +797,15 @@ void test_negative_setup_and_tamper_rejection(const StaticModelBundle& good_mode
     {
         auto bad = good_model;
         bad.W_packed[0] ^= 0x01U;
+        const auto vault = tmp.sub("w0");
         ARCHZKP_CHECK(expect_throws([&]() {
-            (void)prove_setup(bad, tok, tmp.sub("w0"), 2, reg, make_det_seed(57), make_det_seed(58), prefer_cuda);
+            (void)prove_setup(bad, tok, vault, 2, reg, make_det_seed(57), make_det_seed(58), prefer_cuda);
         }));
+        if (fs::is_directory(vault)) {
+            for (const auto& entry : fs::directory_iterator(vault)) {
+                ARCHZKP_CHECK(!entry.path().filename().string().starts_with("static_merkle.cache"));
+            }
+        }
     }
 
     // 5. RMSNorm pivot-barrier violation: set pivot_norm[g] = src_norm[u] (violates src_norm < pivot_norm)
@@ -1373,6 +1539,7 @@ void test_audit_m4_regressions(const StaticModelBundle& good_model,
         const Digest256 m_r2_dig = verify_setup(su_r2.master_cm, tok, su_r2.proof, reg);
         const ModelVault mv_r2_h(mv_r2);
         ARCHZKP_CHECK(mv_r2_h.used_queries() == 0ULL);
+        check_published_static_cache(mv_r2);
 
         ARCHZKP_CHECK(expect_throws([&]() {
             (void)prove_replica_link(good_model, su_r2.master_cm, mv_r2, tmp.sub("r2_overflow_rep"),
@@ -1381,7 +1548,10 @@ void test_audit_m4_regressions(const StaticModelBundle& good_model,
         }));
         ARCHZKP_CHECK(mv_r2_h.used_queries() == 0ULL);
 
-        // 4. Two concurrent threads racing on the SAME replica_vault_dir consume ONLY 1 master link!
+        // The upper slab still authenticates on both cache hits. Only the reservation winner
+        // reaches the corrupt leaf tile and repairs the master, using the same link quota slot.
+        const auto master_layout = build_static_master_layout(good_model.tier, su_r2.master_cm.max_openings, reg);
+        corrupt_small_cache_leaves(fs::path(mv_r2) / "static_merkle.cache", master_layout.n_code);
         const std::string shared_rv = tmp.sub("r2_race_same_rv");
         std::atomic<int> ok_count{0};
         std::atomic<int> err_count{0};
@@ -1409,6 +1579,7 @@ void test_audit_m4_regressions(const StaticModelBundle& good_model,
         for (auto& th : racers) th.join();
         ARCHZKP_CHECK(ok_count.load() == 1 && err_count.load() == 1);
         ARCHZKP_CHECK(mv_r2_h.used_queries() == 1ULL);
+        check_published_static_cache(shared_rv);
         ARCHZKP_CHECK(verify_replica_link(m_r2_dig, su_r2.master_cm, winner_res.replica_cm, winner_res.proof, reg) ==
                       winner_res.replica_digest);
     }
@@ -1571,6 +1742,9 @@ int main(int argc, char** argv) {
         tiny_models.emplace_back("Mini-Llama", build_heterogeneous_model("TINY", tiny_tok, 0, 1001ULL));
         tiny_models.emplace_back("Mini-Qwen2", build_heterogeneous_model("TINY", tiny_tok, 1, 2002ULL));
         tiny_models.emplace_back("Mini-Qwen3", build_heterogeneous_model("TINY", tiny_tok, 2, 3003ULL));
+        test_fused_weight_validation_and_owner(tiny_models[0].second, tiny_tok);
+        test_checked_static_cache_reads(512);
+        test_checked_static_cache_reads(1U << 16);
 
         // Positive heterogeneous byte-identical hiding test under JOHNSON_OOD, CA_D2, and STRICT_D3
         test_heterogeneous_tiny_hiding_and_link(

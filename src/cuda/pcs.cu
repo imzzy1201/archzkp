@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cuda_runtime.h>
 #include <cstring>
+#include <functional>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -97,13 +98,20 @@ struct PinnedStagingPool {
 
     void ensure_init() {
         if (initialized) return;
-        for (int i = 0; i < 2; ++i) {
-            check_cuda(cudaHostAlloc(&slots[i], kSlotBytes, cudaHostAllocDefault), "cudaHostAlloc pinned stage");
-            check_cuda(cudaEventCreateWithFlags(&events[i], cudaEventDisableTiming), "cudaEventCreate stage");
+        try {
+            for (int i = 0; i < 2; ++i) {
+                check_cuda(cudaHostAlloc(&slots[i], kSlotBytes, cudaHostAllocDefault), "cudaHostAlloc pinned stage");
+                check_cuda(cudaEventCreateWithFlags(&events[i], cudaEventDisableTiming), "cudaEventCreate stage");
+            }
+            // Preserve implicit ordering with legacy stream-0 kernels.
+            check_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamDefault), "cudaStreamCreate stage");
+        } catch (...) {
+            for (int i = 0; i < 2; ++i) {
+                if (events[i]) (void)cudaEventDestroy(std::exchange(events[i], nullptr));
+                if (slots[i]) (void)cudaFreeHost(std::exchange(slots[i], nullptr));
+            }
+            throw;
         }
-        // Use cudaStreamDefault (blocking with legacy stream 0) so H2D/D2H transfers are
-        // strictly ordered with all stream-0 kernels while overlapping host memcpy with PCIe DMA.
-        check_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamDefault), "cudaStreamCreate stage");
         initialized = true;
     }
 };
@@ -117,9 +125,10 @@ inline void parallel_host_memcpy(void* dst, const void* src, size_t bytes) noexc
     parallel_host_memcpy_omp(dst, src, bytes);
 }
 
-void h2d_fast_stream(void* d_dst, const void* h_src, size_t bytes, cudaStream_t stream, const char* what) {
+void h2d_fast_stream(void* d_dst, const void* h_src, size_t bytes, cudaStream_t stream, const char* what,
+                     bool compact_staging = false) {
     if (bytes == 0) return;
-    if (bytes <= (4ULL << 20)) {
+    if (!compact_staging && bytes <= (4ULL << 20)) {
         if (stream != nullptr) {
             check_cuda(cudaMemcpyAsync(d_dst, h_src, bytes, cudaMemcpyHostToDevice, stream), what);
             check_cuda(cudaStreamSynchronize(stream), what);
@@ -131,27 +140,33 @@ void h2d_fast_stream(void* d_dst, const void* h_src, size_t bytes, cudaStream_t 
     auto& pool = pinned_stage_pool();
     std::lock_guard<std::mutex> lk(pool.mu);
     pool.ensure_init();
-    cudaStream_t eff_stream = (stream != nullptr) ? stream : pool.stream;
-    auto* dst_b = static_cast<uint8_t*>(d_dst);
-    const auto* src_b = static_cast<const uint8_t*>(h_src);
-    bool slot_pending[2] = {false, false};
-    int cur = 0;
-    for (size_t off = 0; off < bytes; off += PinnedStagingPool::kSlotBytes) {
-        const size_t chunk = std::min(PinnedStagingPool::kSlotBytes, bytes - off);
-        if (slot_pending[cur]) {
-            check_cuda(cudaEventSynchronize(pool.events[cur]), what);
-            slot_pending[cur] = false;
+    const cudaStream_t eff_stream = (stream != nullptr || compact_staging) ? stream : pool.stream;
+    try {
+        auto* dst_b = static_cast<uint8_t*>(d_dst);
+        const auto* src_b = static_cast<const uint8_t*>(h_src);
+        bool slot_pending[2] = {false, false};
+        int cur = 0;
+        for (size_t off = 0; off < bytes; off += PinnedStagingPool::kSlotBytes) {
+            const size_t chunk = std::min(PinnedStagingPool::kSlotBytes, bytes - off);
+            if (slot_pending[cur]) {
+                check_cuda(cudaEventSynchronize(pool.events[cur]), what);
+                slot_pending[cur] = false;
+            }
+            parallel_host_memcpy(pool.slots[cur], src_b + off, chunk);
+            check_cuda(cudaMemcpyAsync(dst_b + off, pool.slots[cur], chunk, cudaMemcpyHostToDevice, eff_stream), what);
+            check_cuda(cudaEventRecord(pool.events[cur], eff_stream), what);
+            slot_pending[cur] = true;
+            cur ^= 1;
         }
-        parallel_host_memcpy(pool.slots[cur], src_b + off, chunk);
-        check_cuda(cudaMemcpyAsync(dst_b + off, pool.slots[cur], chunk, cudaMemcpyHostToDevice, eff_stream), what);
-        check_cuda(cudaEventRecord(pool.events[cur], eff_stream), what);
-        slot_pending[cur] = true;
-        cur ^= 1;
-    }
-    for (int i = 0; i < 2; ++i) {
-        if (slot_pending[i]) {
-            check_cuda(cudaEventSynchronize(pool.events[i]), what);
+        for (int i = 0; i < 2; ++i) {
+            if (slot_pending[i]) {
+                check_cuda(cudaEventSynchronize(pool.events[i]), what);
+            }
         }
+    } catch (...) {
+        // A failed event or copy must not leave the shared pinned slots in flight.
+        (void)cudaStreamSynchronize(eff_stream);
+        throw;
     }
 }
 
@@ -166,18 +181,32 @@ __device__ __forceinline__ uint64_t compact_i32_to_fp(int32_t value) {
     return wide < 0 ? GOLDILOCKS_P - static_cast<uint64_t>(-wide) : static_cast<uint64_t>(wide);
 }
 
-template <FpCodec codec>
+template <typename T, bool aligned>
+__device__ __forceinline__ T load_compact_integer(const uint8_t* bytes, uint32_t i) {
+    if constexpr (aligned) {
+        return reinterpret_cast<const T*>(bytes)[i];
+    } else {
+        const uint8_t* p = bytes + static_cast<size_t>(i) * sizeof(T);
+        uint32_t value = static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8);
+        if constexpr (sizeof(T) == 4) {
+            value |= (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+        }
+        return static_cast<T>(value);
+    }
+}
+
+template <FpCodec codec, bool aligned>
 __global__ void unpack_compact_fp_kernel(const uint8_t* bytes, uint32_t count, Fp* out) {
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) return;
     if constexpr (codec == FpCodec::U8) {
         out[i].v = bytes[i];
     } else if constexpr (codec == FpCodec::U16) {
-        out[i].v = reinterpret_cast<const uint16_t*>(bytes)[i];
+        out[i].v = load_compact_integer<uint16_t, aligned>(bytes, i);
     } else if constexpr (codec == FpCodec::U32) {
-        out[i].v = reinterpret_cast<const uint32_t*>(bytes)[i];
+        out[i].v = load_compact_integer<uint32_t, aligned>(bytes, i);
     } else if constexpr (codec == FpCodec::I32_MOD_P) {
-        out[i].v = compact_i32_to_fp(reinterpret_cast<const int32_t*>(bytes)[i]);
+        out[i].v = compact_i32_to_fp(load_compact_integer<int32_t, aligned>(bytes, i));
     } else {
         const int32_t w = unpack_i24_3bytes(bytes + 3U * i);
         if constexpr (codec == FpCodec::PACKED_INT20_SIGNED) {
@@ -193,10 +222,91 @@ __global__ void unpack_compact_fp_kernel(const uint8_t* bytes, uint32_t count, F
     }
 }
 
-template <FpCodec codec>
+template <FpCodec codec, size_t alignment = 1>
 void launch_unpack_compact_fp(const uint8_t* bytes, uint32_t count, Fp* out, cudaStream_t stream) {
-    unpack_compact_fp_kernel<codec><<<(count + 255U) / 256U, 256, 0, stream>>>(bytes, count, out);
+    const unsigned blocks = (count + 255U) / 256U;
+    if constexpr (alignment > 1) {
+        if (reinterpret_cast<uintptr_t>(bytes) % alignment != 0) {
+            unpack_compact_fp_kernel<codec, false><<<blocks, 256, 0, stream>>>(bytes, count, out);
+            return;
+        }
+    }
+    unpack_compact_fp_kernel<codec, true><<<blocks, 256, 0, stream>>>(bytes, count, out);
 }
+
+void launch_compact_decode(const uint8_t* bytes, uint32_t count, Fp* out,
+                           FpCodec codec, cudaStream_t stream) {
+    switch (codec) {
+        case FpCodec::U8: launch_unpack_compact_fp<FpCodec::U8>(bytes, count, out, stream); break;
+        case FpCodec::U16: launch_unpack_compact_fp<FpCodec::U16, 2>(bytes, count, out, stream); break;
+        case FpCodec::U32: launch_unpack_compact_fp<FpCodec::U32, 4>(bytes, count, out, stream); break;
+        case FpCodec::I32_MOD_P: launch_unpack_compact_fp<FpCodec::I32_MOD_P, 4>(bytes, count, out, stream); break;
+        case FpCodec::PACKED_INT20_SIGNED:
+            launch_unpack_compact_fp<FpCodec::PACKED_INT20_SIGNED>(bytes, count, out, stream); break;
+        case FpCodec::PACKED_INT20_BIAS_LO16:
+            launch_unpack_compact_fp<FpCodec::PACKED_INT20_BIAS_LO16>(bytes, count, out, stream); break;
+        case FpCodec::PACKED_INT20_BIAS_HI4:
+            launch_unpack_compact_fp<FpCodec::PACKED_INT20_BIAS_HI4>(bytes, count, out, stream); break;
+        case FpCodec::FP64:
+        case FpCodec::IMPLICIT_ZERO: throw std::logic_error("Invalid compact CUDA decode codec");
+    }
+    check_cuda(cudaGetLastError(), "unpack_compact_fp_kernel");
+}
+
+class CompactFpUpload {
+public:
+    void copy(const CompactFpRowSource& compact, Fp* dst, size_t first, size_t count,
+              cudaStream_t stream, const char* what) {
+        auto zero = [&](size_t off, size_t len) {
+            if (len != 0) check_cuda(cudaMemsetAsync(dst + off, 0, len * sizeof(Fp), stream), what);
+        };
+        size_t filled = 0;
+        for (const auto& segment : compact.segments_in_range(first, count)) {
+            const size_t offset = std::max(first, segment.offset);
+            const size_t len = std::min(first + count, segment.offset + segment.count) - offset;
+            const size_t dst_off = offset - first;
+            zero(filled, dst_off - filled);
+            if (segment.codec == FpCodec::IMPLICIT_ZERO) {
+                zero(dst_off, len);
+            } else {
+                const size_t width = CompactFpRowSource::bytes_per_element(segment.codec);
+                const auto* device = static_cast<const uint8_t*>(segment.device_bytes);
+                const auto* src = (device ? device : segment.bytes.data()) + (offset - segment.offset) * width;
+                Fp* out = dst + dst_off;
+                if (segment.codec == FpCodec::FP64) {
+                    if (!device) {
+                        h2d_fast_stream(out, src, len * sizeof(Fp), stream, what, true);
+                    } else if (static_cast<const void*>(out) != src) {
+                        check_cuda(cudaMemcpyAsync(out, src, len * sizeof(Fp), cudaMemcpyDeviceToDevice, stream), what);
+                    }
+                } else {
+                    if (!device && encoded_.get() == nullptr) {
+                        encoded_bytes_ = std::min(PinnedStagingPool::kSlotBytes / 4, compact.m_rows() * compact.k_data()) * 4;
+                        encoded_ = DeviceBuf<uint8_t>(encoded_bytes_, "malloc compact Fp staging");
+                    }
+                    const size_t step = device ? PinnedStagingPool::kSlotBytes / width : encoded_bytes_ / width;
+                    for (size_t off = 0; off < len; off += step) {
+                        const auto n = static_cast<uint32_t>(std::min(step, len - off));
+                        const auto* bytes = src + off * width;
+                        if (!device) {
+                            h2d_fast_stream(encoded_.get(), bytes, n * width, stream, what, true);
+                            bytes = encoded_.get();
+                        }
+                        launch_compact_decode(bytes, n, out + off, segment.codec, stream);
+                    }
+                }
+            }
+            filled = dst_off + len;
+        }
+        zero(filled, count - filled);
+    }
+
+    void release_scratch() noexcept { encoded_.reset(); }
+
+private:
+    DeviceBuf<uint8_t> encoded_;
+    size_t encoded_bytes_ = 0;
+};
 
 // The caller orders copies and consumers with its existing stream events.
 // Each instance uses a single stream for encoded staging throughout a sweep.
@@ -220,79 +330,20 @@ public:
         if (count == 0) return;
         if constexpr (std::is_same_v<T, Fp>) {
             if (compact_) {
-                copy_compact(dst, first, count, stream, what);
+                compact_upload_.copy(*compact_, dst, first, count, stream, what);
                 return;
             }
         }
         h2d_fast_stream(dst, dense_.data() + first, count * sizeof(T), stream, what);
     }
 
-    void release_scratch() noexcept { encoded_.reset(); }
+    void release_scratch() noexcept { compact_upload_.release_scratch(); }
 
 private:
-    void copy_compact(Fp* dst, size_t first, size_t count, cudaStream_t stream, const char* what) {
-        size_t filled = 0;
-        for (const auto& segment : compact_->segments_in_range(first, count)) {
-            const size_t offset = std::max(first, segment.offset);
-            const size_t len = std::min(first + count, segment.offset + segment.count) - offset;
-            const size_t dst_off = offset - first;
-            if (filled < dst_off) {
-                check_cuda(cudaMemsetAsync(dst + filled, 0, (dst_off - filled) * sizeof(Fp), stream), what);
-            }
-            const size_t width = CompactFpRowSource::bytes_per_element(segment.codec);
-            if (segment.codec == FpCodec::IMPLICIT_ZERO) {
-                check_cuda(cudaMemsetAsync(dst + dst_off, 0, len * sizeof(Fp), stream), what);
-            } else {
-                const auto* src = segment.bytes.data() + (offset - segment.offset) * width;
-                if (segment.codec == FpCodec::FP64) {
-                    h2d_fast_stream(dst + dst_off, src, len * sizeof(Fp), stream, what);
-                } else {
-                    decode(dst + dst_off, src, len, width, segment.codec, stream, what);
-                }
-            }
-            filled = dst_off + len;
-        }
-        if (filled < count) {
-            check_cuda(cudaMemsetAsync(dst + filled, 0, (count - filled) * sizeof(Fp), stream), what);
-        }
-    }
-
-    void decode(Fp* dst, const uint8_t* src, size_t count, size_t width, FpCodec codec,
-                cudaStream_t stream, const char* what) {
-        if (encoded_.get() == nullptr) {
-            constexpr size_t kSlotElems = PinnedStagingPool::kSlotBytes / 4;
-            encoded_bytes_ = std::min(kSlotElems, compact_->m_rows() * stride_) * 4;
-            encoded_ = DeviceBuf<uint8_t>(encoded_bytes_, "malloc compact Fp tile");
-        }
-        const size_t step = encoded_bytes_ / width;
-        for (size_t off = 0; off < count; off += step) {
-            const auto n = static_cast<uint32_t>(std::min(step, count - off));
-            auto* encoded = encoded_.get();
-            Fp* out = dst + off;
-            h2d_fast_stream(encoded, src + off * width, n * width, stream, what);
-            switch (codec) {
-                case FpCodec::U8: launch_unpack_compact_fp<FpCodec::U8>(encoded, n, out, stream); break;
-                case FpCodec::U16: launch_unpack_compact_fp<FpCodec::U16>(encoded, n, out, stream); break;
-                case FpCodec::U32: launch_unpack_compact_fp<FpCodec::U32>(encoded, n, out, stream); break;
-                case FpCodec::I32_MOD_P: launch_unpack_compact_fp<FpCodec::I32_MOD_P>(encoded, n, out, stream); break;
-                case FpCodec::PACKED_INT20_SIGNED:
-                    launch_unpack_compact_fp<FpCodec::PACKED_INT20_SIGNED>(encoded, n, out, stream); break;
-                case FpCodec::PACKED_INT20_BIAS_LO16:
-                    launch_unpack_compact_fp<FpCodec::PACKED_INT20_BIAS_LO16>(encoded, n, out, stream); break;
-                case FpCodec::PACKED_INT20_BIAS_HI4:
-                    launch_unpack_compact_fp<FpCodec::PACKED_INT20_BIAS_HI4>(encoded, n, out, stream); break;
-                case FpCodec::FP64:
-                case FpCodec::IMPLICIT_ZERO: throw std::logic_error("Invalid compact CUDA decode codec");
-            }
-            check_cuda(cudaGetLastError(), "unpack_compact_fp_kernel");
-        }
-    }
-
     std::span<const T> dense_;
     size_t stride_;
     const CompactFpRowSource* compact_;
-    DeviceBuf<uint8_t> encoded_;
-    size_t encoded_bytes_ = 0;
+    CompactFpUpload compact_upload_;
 };
 
 void d2h_fast(void* h_dst, const void* d_src, size_t bytes, const char* what) {
@@ -1483,6 +1534,63 @@ __device__ __forceinline__ ExtField dev_warp_reduce_ext(ExtField v) {
         v.c2 += Fp::from_raw_unchecked(__shfl_down_sync(0xFFFFFFFFU, v.c2.v, off));
     }
     return v;
+}
+
+// Called by exactly 256 threads. Only thread 0 uses the block sum.
+__device__ __forceinline__ ExtField setup_block_sum(ExtField value, uint64_t* warp_sums) {
+    const unsigned lane = threadIdx.x & 31U;
+    const unsigned warp = threadIdx.x >> 5;
+    value = dev_warp_reduce_ext(value);
+    if (lane == 0) {
+        warp_sums[3 * warp] = value.c0.v;
+        warp_sums[3 * warp + 1] = value.c1.v;
+        warp_sums[3 * warp + 2] = value.c2.v;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        value = lane < 8 ? ExtField(Fp::from_raw_unchecked(warp_sums[3 * lane]),
+                                    Fp::from_raw_unchecked(warp_sums[3 * lane + 1]),
+                                    Fp::from_raw_unchecked(warp_sums[3 * lane + 2])) : ExtField::zero();
+        value = dev_warp_reduce_ext(value);
+    }
+    return value;
+}
+
+__global__ void setup_weight_limbs_kernel(const uint8_t* packed, size_t start, uint32_t count,
+                                          const ExtField* eq_lo, uint32_t log_lo,
+                                          const ExtField* eq_mid, uint32_t log_mid,
+                                          const ExtField* eq_hi, ExtField* partials, unsigned* invalid) {
+    const uint32_t tile = blockIdx.x * 256U;
+    const uint32_t i = tile + threadIdx.x;
+    const size_t idx = start + i;
+    const int32_t w = i < count ? unpack_i24_3bytes(packed + 3U * i) : 0;
+    // The three codecs view the same immutable bytes.
+    const uint32_t biased = static_cast<uint32_t>(w + (1 << 19));
+    const uint32_t lo = biased & 0xffffU;
+    const uint32_t hi = biased >> 16U;
+    const bool bad = i < count && (biased == 0 || hi >= 16U || biased != lo + 65536U * hi);
+    if (__syncthreads_or(bad) && threadIdx.x == 0) atomicOr(invalid, 1U);
+
+    const ExtField eq = i < count ? eq_lo[idx & ((1U << log_lo) - 1U)] : ExtField::zero();
+    __shared__ uint64_t w_sums[24], lo_sums[24], hi_sums[24];
+    const ExtField w_sum = setup_block_sum(eq * Fp::from_raw_unchecked(compact_i32_to_fp(w)), w_sums);
+    const ExtField lo_sum = setup_block_sum(eq * Fp::from_raw_unchecked(lo), lo_sums);
+    const ExtField hi_sum = setup_block_sum(eq * Fp::from_raw_unchecked(hi), hi_sums);
+    if (threadIdx.x == 0) {
+        const size_t high = (start + tile) >> log_lo;
+        const ExtField factor = eq_mid[high & ((1U << log_mid) - 1U)] * eq_hi[high >> log_mid];
+        partials[3 * blockIdx.x] = factor * w_sum;
+        partials[3 * blockIdx.x + 1] = factor * lo_sum;
+        partials[3 * blockIdx.x + 2] = factor * hi_sum;
+    }
+}
+
+__global__ void setup_weight_limbs_reduce_kernel(const ExtField* partials, uint32_t count, ExtField* evals) {
+    ExtField sum = ExtField::zero();
+    for (uint32_t i = threadIdx.x; i < count; i += blockDim.x) sum += partials[3 * i + blockIdx.x];
+    __shared__ uint64_t warp_sums[24];
+    sum = setup_block_sum(sum, warp_sums);
+    if (threadIdx.x == 0) evals[blockIdx.x] += sum;
 }
 
 __global__ void sum_horner_partials_ext_kernel(const ExtField* __restrict__ partials,
@@ -4146,6 +4254,23 @@ struct ScopedCudaStream {
     cudaStream_t get() const noexcept { return stream; }
 };
 
+struct ScopedCudaDevice {
+    int previous = 0;
+    bool changed = false;
+    explicit ScopedCudaDevice(const void* device_ptr) {
+        cudaPointerAttributes attrs{};
+        check_cuda(cudaPointerGetAttributes(&attrs, device_ptr), "query CUDA backing device");
+        check_cuda(cudaGetDevice(&previous), "get CUDA device");
+        changed = attrs.device != previous;
+        if (changed) check_cuda(cudaSetDevice(attrs.device), "select CUDA backing device");
+    }
+    ScopedCudaDevice(const ScopedCudaDevice&) = delete;
+    ScopedCudaDevice& operator=(const ScopedCudaDevice&) = delete;
+    ~ScopedCudaDevice() {
+        if (changed) (void)cudaSetDevice(previous);
+    }
+};
+
 struct ScopedCudaEvent {
     cudaEvent_t ev = nullptr;
     explicit ScopedCudaEvent(unsigned int flags = cudaEventDisableTiming) {
@@ -4343,6 +4468,103 @@ size_t cuda_query_free_vram_bytes_with_reclaim(size_t reclaimable_bytes) noexcep
 
 size_t cuda_query_free_vram_bytes() noexcept {
     return cuda_query_free_vram_bytes_with_reclaim(0ULL);
+}
+
+bool cuda_decode_compact_fp_range(const CompactFpRowSource& src, size_t elem_offset, size_t elem_count,
+                                  Fp* d_out, void* cuda_stream) {
+    const size_t total = src.m_rows() * src.k_data();
+    if (elem_offset > total || elem_count > total - elem_offset ||
+        elem_count > SIZE_MAX / sizeof(Fp) || (elem_count != 0 && d_out == nullptr)) return false;
+    try {
+        CompactFpUpload upload;
+        upload.copy(src, d_out, elem_offset, elem_count, static_cast<cudaStream_t>(cuda_stream),
+                    "decode compact Fp range");
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+void cuda_read_compact_fp_range(const CompactFpRowSource& src, size_t offset, std::span<Fp> out) {
+    if (out.empty()) return;
+    const auto segments = src.segments_in_range(offset, out.size());
+    ARCHZKP_CHECK(segments.size() == 1 && segments.front().device_bytes && segments.front().bytes.empty());
+    const auto& segment = segments.front();
+    ScopedCudaDevice device(segment.device_bytes);
+    const size_t stripe = std::min(out.size(), size_t{1} << 20);
+    if (segment.codec == FpCodec::FP64) {
+        const auto* bytes = static_cast<const uint8_t*>(segment.device_bytes) + (offset - segment.offset) * sizeof(Fp);
+        for (size_t i = 0; i < out.size(); i += stripe) {
+            const auto dst = out.subspan(i, std::min(stripe, out.size() - i));
+            check_cuda(cudaMemcpy(dst.data(), bytes + i * sizeof(Fp), dst.size_bytes(), cudaMemcpyDeviceToHost),
+                       "read resident Fp range");
+        }
+        return;
+    }
+    DeviceBuf<Fp> decoded(stripe, "malloc compact range readback");
+    for (size_t i = 0; i < out.size(); i += stripe) {
+        const auto dst = out.subspan(i, std::min(stripe, out.size() - i));
+        if (!cuda_decode_compact_fp_range(src, offset + i, dst.size(), decoded.get())) {
+            throw std::runtime_error("CUDA compact Fp range read failed");
+        }
+        check_cuda(cudaMemcpy(dst.data(), decoded.get(), dst.size_bytes(), cudaMemcpyDeviceToHost),
+                   "read decoded compact Fp range");
+    }
+}
+
+bool cuda_eval_setup_weight_limbs(std::span<const uint8_t> packed, const void* resident,
+                                 std::span<const ExtField> eq_lo, std::span<const ExtField> eq_mid,
+                                 std::span<const ExtField> eq_hi, std::array<ExtField, 3>& evals) {
+    const size_t count = packed.size() / 3;
+    ARCHZKP_CHECK(packed.size() == count * 3 && count == eq_lo.size() * eq_mid.size() * eq_hi.size());
+    if (count == 0 || cuda_query_free_vram_bytes() < (128ULL << 20)) return false;
+    try {
+        constexpr size_t kStripeElems = 1ULL << 24;
+        const size_t stripe = std::min(count, kStripeElems);
+        std::array<ExtField, 3> result{};
+        unsigned invalid = 0;
+        DeviceBuf<uint8_t> staged(resident ? 0 : 3 * stripe, "malloc Setup weights");
+        DeviceBuf<ExtField> lo(eq_lo.size(), "malloc Setup weight eq_lo");
+        DeviceBuf<ExtField> mid(eq_mid.size(), "malloc Setup weight eq_mid");
+        DeviceBuf<ExtField> hi(eq_hi.size(), "malloc Setup weight eq_hi");
+        DeviceBuf<ExtField> partials(3 * ((stripe + 255) / 256), "malloc Setup weight MLE partials");
+        DeviceBuf<ExtField> d_evals(evals.size(), "malloc Setup weight MLE endpoints");
+        DeviceBuf<unsigned> d_invalid(1, "malloc Setup weight validation");
+        ScopedCudaStream stream;
+        h2d_fast_stream(lo.get(), eq_lo.data(), eq_lo.size_bytes(), stream.get(), "copy Setup weight eq_lo");
+        h2d_fast_stream(mid.get(), eq_mid.data(), eq_mid.size_bytes(), stream.get(), "copy Setup weight eq_mid");
+        h2d_fast_stream(hi.get(), eq_hi.data(), eq_hi.size_bytes(), stream.get(), "copy Setup weight eq_hi");
+        check_cuda(cudaMemsetAsync(d_evals.get(), 0, sizeof(evals), stream.get()), "zero Setup weight endpoints");
+        check_cuda(cudaMemsetAsync(d_invalid.get(), 0, sizeof(unsigned), stream.get()), "zero Setup weight validation");
+        const uint32_t log_lo = log2_exact_u64(eq_lo.size());
+        const uint32_t log_mid = log2_exact_u64(eq_mid.size());
+        for (size_t start = 0; start < count; start += stripe) {
+            const auto n = static_cast<uint32_t>(std::min(stripe, count - start));
+            const uint8_t* weights = staged.get();
+            if (resident) {
+                weights = static_cast<const uint8_t*>(resident) + 3 * start;
+            } else {
+                h2d_fast_stream(staged.get(), packed.data() + 3 * start, 3 * n, stream.get(),
+                                "copy Setup packed weight stripe", true);
+            }
+            const uint32_t blocks = (n + 255U) / 256U;
+            setup_weight_limbs_kernel<<<blocks, 256, 0, stream.get()>>>(
+                weights, start, n, lo.get(), log_lo, mid.get(), log_mid, hi.get(), partials.get(), d_invalid.get());
+            check_cuda(cudaGetLastError(), "Setup weight limb check and MLE");
+            setup_weight_limbs_reduce_kernel<<<3, 256, 0, stream.get()>>>(partials.get(), blocks, d_evals.get());
+            check_cuda(cudaGetLastError(), "reduce Setup weight MLE");
+        }
+        check_cuda(cudaMemcpyAsync(result.data(), d_evals.get(), sizeof(result), cudaMemcpyDeviceToHost, stream.get()),
+                   "read Setup weight MLE endpoints");
+        check_cuda(cudaMemcpyAsync(&invalid, d_invalid.get(), sizeof(invalid), cudaMemcpyDeviceToHost, stream.get()),
+                   "read Setup weight validation");
+        check_cuda(cudaStreamSynchronize(stream.get()), "complete Setup weight MLE");
+        if (invalid != 0) return false;
+        evals = result;
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
 }
 
 CudaMasterLeafHasher::CudaMasterLeafHasher(uint64_t max_col_stripe)
@@ -6965,6 +7187,47 @@ void cuda_copy_merkle_nodes(const void* d_tree_nodes, size_t offset, std::span<D
     d2h_fast(nodes.data(), src, nodes.size_bytes(), "D2H gpu_tree nodes");
 }
 
+bool cuda_export_merkle_cache(const void* d_tree_nodes, size_t leaves, size_t heap_count, bool tiled,
+                              const std::function<bool(std::span<const Digest256>)>& write_nodes) {
+    ScopedCudaDevice device(d_tree_nodes);
+    ScopedCudaStream stream(cudaStreamNonBlocking);
+    constexpr size_t kStripeNodes = (16ULL << 20) / sizeof(Digest256);
+    const size_t stripe = std::min(kStripeNodes, std::max(heap_count - 1, tiled ? leaves : 0));
+    Digest256* storage = nullptr;
+    check_cuda(cudaMallocHost(reinterpret_cast<void**>(&storage), 2 * stripe * sizeof(Digest256)),
+               "allocate Merkle cache pinned buffers");
+    const auto release = [](Digest256* p) { (void)cudaFreeHost(p); };
+    const std::unique_ptr<Digest256, decltype(release)> pinned(storage, release);
+    StreamPairSyncGuard sync{stream.get(), nullptr};
+    const auto* tree = static_cast<const Digest256*>(d_tree_nodes);
+
+    auto write_range = [&](size_t offset, size_t count) {
+        auto stage = [&](size_t pos, Digest256* dst) {
+            const size_t size = std::min(stripe, count - pos);
+            check_cuda(cudaMemcpyAsync(dst, tree + offset + pos, size * sizeof(Digest256),
+                                       cudaMemcpyDeviceToHost, stream.get()), "stage Merkle cache nodes");
+            return size;
+        };
+        if (count == 0) return true;
+        auto* ready = pinned.get();
+        auto* next = ready + stripe;
+        size_t size = stage(0, ready);
+        for (size_t pos = 0; pos < count;) {
+            check_cuda(cudaStreamSynchronize(stream.get()), "synchronize Merkle cache stripe");
+            pos += size;
+            const size_t next_size = (pos < count) ? stage(pos, next) : 0;
+            if (!write_nodes({ready, size})) return false;
+            std::swap(ready, next);
+            size = next_size;
+        }
+        return true;
+    };
+
+    if (tiled && !write_range(leaves, leaves)) return false;
+    const Digest256 zero{};
+    return write_nodes({&zero, 1}) && write_range(1, heap_count - 1);
+}
+
 std::vector<Digest256> cuda_extract_cap_layer_from_gpu_tree(const void* d_tree_nodes,
                                                             uint64_t n_code,
                                                             uint32_t requested_cap_depth) {
@@ -8390,6 +8653,12 @@ struct StreamedB0OpenSpec {
     CapMerkleOpening* opening_out = nullptr;
 };
 
+struct ResidentB0Codeword {
+    DeviceBuf<ExtField> cosets;
+    uint32_t log_n1;
+    uint32_t log_n2;
+};
+
 bool cuda_commit_aux_b0_b1_ext_internal(uint32_t tree_tag,
                                         uint64_t k_msg,
                                         uint64_t k_zk,
@@ -8430,8 +8699,13 @@ bool cuda_commit_aux_b0_b1_ext_internal(uint32_t tree_tag,
     const bool gpu_full_tree = (min_ws + full_tree_bytes <= usable);
     const uint64_t tree_stage_bytes = gpu_full_tree ? full_tree_bytes : leaves_only_bytes;
     const uint64_t avail_for_cw = usable - own_b0_bytes - b1_bytes - tree_stage_bytes;
+    const uint64_t full_cw_bytes = n_code * sizeof(ExtField);
+    const bool can_keep_full_batch = allow_drop_tree_nodes && open_spec_opt == nullptr &&
+        allow_gpu_resident_tree && gpu_full_tree && 2 * full_cw_bytes <= avail_for_cw &&
+        free_vram - full_tree_bytes >= full_cw_bytes + min_free_after_keep_gpu;
+    const uint64_t batch_budget = can_keep_full_batch ? avail_for_cw : std::min<uint64_t>(avail_for_cw, 8ULL << 30);
     uint32_t coset_batch = rate_inv;
-    while (coset_batch > 1U && 2ULL * static_cast<uint64_t>(coset_batch) * row_bytes > std::min<uint64_t>(avail_for_cw, 8ULL << 30)) {
+    while (coset_batch > 1U && 2ULL * static_cast<uint64_t>(coset_batch) * row_bytes > batch_budget) {
         coset_batch >>= 1U;
     }
 
@@ -8475,6 +8749,8 @@ bool cuda_commit_aux_b0_b1_ext_internal(uint32_t tree_tag,
     const uint64_t zk_mask = has_b1 ? (n_zk_code - 1ULL) : 0ULL;
 
     const bool skip_final_transpose = cw_out_optional.empty();
+    uint32_t cw_log_n1 = 0;
+    uint32_t cw_log_n2 = log_k_msg;
     for (uint32_t c0 = 0U; c0 < rate_inv; c0 += coset_batch) {
         const uint32_t gc_cnt = std::min<uint32_t>(coset_batch, rate_inv - c0);
         uint32_t out_log_n1 = 0U;
@@ -8483,6 +8759,8 @@ bool cuda_commit_aux_b0_b1_ext_internal(uint32_t tree_tag,
             d_b0, 1, static_cast<size_t>(k_msg), static_cast<size_t>(k_msg), rate_inv,
             c0, gc_cnt, d_coset_cw.get(), d_rs_scratch.get(), skip_final_transpose,
             out_log_n1, out_log_n2, nullptr);
+        cw_log_n1 = out_log_n1;
+        cw_log_n2 = out_log_n2;
 
         if (!cw_out_optional.empty()) {
             const size_t n_elems = static_cast<size_t>(gc_cnt) * static_cast<size_t>(k_msg);
@@ -8520,7 +8798,6 @@ bool cuda_commit_aux_b0_b1_ext_internal(uint32_t tree_tag,
     }
 
     check_cuda(cudaDeviceSynchronize(), "sync b0_b1 leaf hash");
-    d_coset_cw.reset();
     d_rs_scratch.reset();
     d_b1_cw.reset();
     d_b0_owner.reset();
@@ -8529,6 +8806,12 @@ bool cuda_commit_aux_b0_b1_ext_internal(uint32_t tree_tag,
     result_out.host_tree_nodes_aligned.reset();
     result_out.host_merkle_tiles.reset();
     result_out.gpu_tree_nodes.reset();
+    result_out.gpu_data.reset();
+
+    // A full coset batch already contains every evaluation. Keep its native NTT layout
+    // when both it and the Merkle heap fit alongside the pending fold workspaces.
+    const bool keep_codeword = can_keep_full_batch && cuda_query_free_vram_bytes() >= min_free_after_keep_gpu;
+    if (!keep_codeword) d_coset_cw.reset();
 
     bool b0_gpu_full_tree = gpu_full_tree;
     if (!b0_gpu_full_tree && static_cast<uint64_t>(cuda_query_free_vram_bytes()) >= full_tree_bytes + (1ULL << 30)) {
@@ -8551,9 +8834,14 @@ bool cuda_commit_aux_b0_b1_ext_internal(uint32_t tree_tag,
         }
         const uint64_t free_now = static_cast<uint64_t>(cuda_query_free_vram_bytes());
         const bool keep_gpu =
-            allow_gpu_resident_tree && (n_code >= (1ULL << 20)) && (free_now >= min_free_after_keep_gpu);
+            allow_gpu_resident_tree && (allow_drop_tree_nodes || n_code >= (1ULL << 20)) &&
+            free_now >= min_free_after_keep_gpu;
         if (keep_gpu) {
             result_out.gpu_tree_nodes = make_gpu_buf_shared(d_tree_buf.release());
+            if (keep_codeword) {
+                result_out.gpu_data = std::make_shared<ResidentB0Codeword>(
+                    ResidentB0Codeword{std::move(d_coset_cw), cw_log_n1, cw_log_n2});
+            }
         } else if (!allow_drop_tree_nodes) {
             if (full_tree_bytes >= (16ULL << 20)) {
                 result_out.host_tree_nodes_aligned = AlignedDigestBuffer(static_cast<size_t>(2ULL * n_code), false);
@@ -8598,6 +8886,36 @@ bool cuda_commit_aux_b0_b1_ext_internal(uint32_t tree_tag,
 }
 
 }  // namespace
+
+namespace {
+
+__global__ void gather_b0_codeword_kernel(const ExtField* cw, uint64_t k_msg, uint32_t log_rate,
+                                         uint32_t log_n1, uint32_t log_n2, const uint64_t* cols,
+                                         size_t count, ExtField* out) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const uint64_t q = cols[i] >> log_rate;
+    const uint64_t c = cols[i] & ((1ULL << log_rate) - 1ULL);
+    const uint64_t local_slot = ((q & ((1ULL << log_n1) - 1ULL)) << log_n2) | (q >> log_n1);
+    out[i] = cw[c * k_msg + local_slot];
+}
+
+}  // namespace
+
+void cuda_open_b0_cached_codeword(const void* codeword, uint64_t k_msg, uint32_t rate_inv,
+                                 std::span<const uint64_t> cols, std::span<ExtField> out) {
+    ARCHZKP_CHECK(codeword != nullptr && cols.size() == out.size());
+    if (cols.empty()) return;
+    const auto& resident = *static_cast<const ResidentB0Codeword*>(codeword);
+    DeviceBuf<uint64_t> d_cols(cols.size(), "malloc resident b0 columns");
+    DeviceBuf<ExtField> d_out(out.size(), "malloc resident b0 evaluations");
+    h2d_fast(d_cols.get(), cols.data(), cols.size_bytes(), "upload resident b0 columns");
+    gather_b0_codeword_kernel<<<static_cast<unsigned>((cols.size() + 127) / 128), 128>>>(
+        resident.cosets.get(), k_msg, log2_exact_u64(rate_inv), resident.log_n1, resident.log_n2,
+        d_cols.get(), cols.size(), d_out.get());
+    check_cuda(cudaGetLastError(), "gather_b0_codeword_kernel");
+    d2h_fast(out.data(), d_out.get(), out.size_bytes(), "download resident b0 evaluations");
+}
 
 bool cuda_commit_aux_b0_b1_ext(uint32_t tree_tag,
                                uint64_t k_msg,
@@ -9088,7 +9406,7 @@ bool CudaCodeSwitchWorkspace::init_tree_b0_and_q(
 
     // 2. Commit B_0 (+ optional B_1) tree directly from d_b0_ in-VRAM!
     // Count the deferred q buffer when deciding whether the heap can remain resident.
-    const uint64_t keep_floor = std::min(min_free_after_keep_gpu, free_vram) + vec_bytes;
+    const uint64_t keep_floor = min_free_after_keep_gpu + vec_bytes;
     if (!cuda_commit_aux_b0_b1_ext(b0_tree_tag, k_msg, layout.k_zk, layout.rate_inv,
                                    hedged_session_seed, {}, d_b0_, b1_cw, {},
                                    allow_gpu_resident_tree, b0_commit_out,
@@ -9554,3 +9872,93 @@ bool CudaCodeSwitchWorkspace::recompute_and_open_b0_merkle(uint32_t tree_tag,
 }
 
 }  // namespace archzkp::cuda
+
+namespace archzkp {
+
+bool CompactFpRowSource::try_promote_compact_to_device(size_t min_free_headroom_bytes) const {
+    struct PendingSegment {
+        Segment* segment;
+        uintptr_t begin;
+        uintptr_t end;
+        const void* device_bytes = nullptr;
+        std::shared_ptr<void> owner;
+        size_t upload_index = 0;
+    };
+    struct Upload {
+        uintptr_t begin;
+        uintptr_t end;
+        std::shared_ptr<void> owner;
+    };
+
+    try {
+        std::vector<PendingSegment> pending;
+        for (auto& segment : segments_) {
+            if (segment.codec == Codec::IMPLICIT_ZERO || segment.device_bytes) continue;
+            const auto begin = reinterpret_cast<uintptr_t>(segment.bytes.data());
+            pending.push_back({&segment, begin, begin + segment.bytes.size(), nullptr, {}, 0});
+        }
+        if (pending.empty()) return true;
+        std::sort(pending.begin(), pending.end(), [](const auto& a, const auto& b) {
+            return a.begin < b.begin;
+        });
+
+        std::vector<Upload> uploads;
+        for (auto& item : pending) {
+            // In particular, Setup's two packed limbs can share the signed weight allocation.
+            for (const auto& resident : segments_) {
+                if (!resident.device_bytes || resident.bytes.empty()) continue;
+                const auto begin = reinterpret_cast<uintptr_t>(resident.bytes.data());
+                if (item.begin >= begin && item.end - begin <= resident.bytes.size()) {
+                    item.device_bytes = static_cast<const uint8_t*>(resident.device_bytes) + (item.begin - begin);
+                    item.owner = resident.device_owner;
+                    break;
+                }
+            }
+            if (item.device_bytes) continue;
+
+            // Coalesce overlapping host intervals even when the codecs or logical offsets differ.
+            if (uploads.empty() || item.begin >= uploads.back().end) {
+                uploads.push_back({item.begin, item.end, {}});
+            } else {
+                uploads.back().end = std::max(uploads.back().end, item.end);
+            }
+            item.upload_index = uploads.size() - 1;
+        }
+
+        const size_t free = cuda::cuda_query_free_vram_bytes_with_reclaim(0);
+        if (free < min_free_headroom_bytes) return false;
+        size_t available = free - min_free_headroom_bytes;
+        for (const auto& upload : uploads) {
+            const size_t bytes = upload.end - upload.begin;
+            if (bytes > available) return false;
+            available -= bytes;
+        }
+        if (!uploads.empty()) {
+            cuda::ScopedCudaStream stream;
+            for (auto& upload : uploads) {
+                const size_t bytes = upload.end - upload.begin;
+                cuda::DeviceBuf<uint8_t> device(bytes, "malloc compact device cache");
+                cuda::h2d_fast_stream(device.get(), reinterpret_cast<const void*>(upload.begin), bytes,
+                                      stream.get(), "upload compact device cache");
+                upload.owner = cuda::make_gpu_buf_shared(device.release());
+            }
+            cuda::check_cuda(cudaStreamSynchronize(stream.get()), "complete compact device promotion");
+        }
+
+        // Every transfer has completed. Publish the immutable backing as one metadata update.
+        for (auto& item : pending) {
+            if (!item.device_bytes) {
+                const auto& upload = uploads[item.upload_index];
+                item.device_bytes = static_cast<const uint8_t*>(upload.owner.get()) + (item.begin - upload.begin);
+                item.owner = upload.owner;
+            }
+            item.segment->device_owner = std::move(item.owner);
+            item.segment->device_bytes = item.device_bytes;
+        }
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+}  // namespace archzkp
