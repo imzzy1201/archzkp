@@ -1052,7 +1052,9 @@ bool cuda_commit_aux_b0_b1_ext(uint32_t tree_tag,
                                std::span<const ExtField> h_b1_cw,
                                std::span<ExtField> cw_out_optional,
                                bool allow_gpu_resident_tree,
-                               GpuCommitResult& result_out);
+                               GpuCommitResult& result_out,
+                               uint64_t min_free_after_keep_gpu = (16ULL << 30),
+                               bool allow_drop_tree_nodes = false);
 
 // Evaluate device-resident ExtField rows [num_rows, k_len] at q base-field points eval_xs -> cols_out[k*num_rows + r].
 void cuda_eval_rows_ext_device(const ExtField* d_coeffs,
@@ -1109,7 +1111,8 @@ public:
                             std::span<const std::pair<ExtField, std::span<const ExtField>>> dense_terms,
                             bool allow_gpu_resident_tree,
                             GpuCommitResult& b0_commit_out,
-                            ExtField& b0_dot_q_out);
+                            ExtField& b0_dot_q_out,
+                            uint64_t min_free_after_keep_gpu = (16ULL << 30));
 
     ExtField form_u0_fp(const Seed256& tree_prf_seed,
                         uint32_t tree_id,
@@ -1167,6 +1170,18 @@ public:
     void extract_base(uint64_t k_base, std::vector<ExtField>& base_poly_out, std::vector<ExtField>& q_base_out);
 
     void open_b0_columns(std::span<const Fp> eval_xs, std::span<ExtField> out_evals) const;
+
+    // Recompute B_0 (+ optional B_1) Merkle tree on GPU from resident d_b0_ and extract cap-layer opening
+    // when Step 2 dropped the persistent B_0 Merkle heap to preserve VRAM for Step 3 Code-Switch.
+    CapMerkleOpening recompute_and_open_b0_merkle(uint32_t tree_tag,
+                                                  uint64_t k_zk,
+                                                  uint32_t rate_inv,
+                                                  const Seed256& hedged_session_seed,
+                                                  std::span<const ExtField> b1_cw,
+                                                  uint32_t cap_depth,
+                                                  std::span<const uint64_t> col_indices,
+                                                  std::span<const Salt128> col_salts,
+                                                  const Digest256& expected_root) const;
 
     void release_fold_buffers() noexcept;
     void release_all() noexcept;

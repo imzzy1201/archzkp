@@ -2940,12 +2940,20 @@ void JointMasterTree::finish_commit_fp() {
                                      periodic_mask_cw_, prefer_cuda);
     }
 
-    // Cache full coeffs_fp_ ONLY for small/medium trees (<= 16M elems)
-    const bool cache_coeffs = (static_cast<uint64_t>(m_rows) * static_cast<uint64_t>(k_msg) <= kMaxCachedCoeffsElems);
+    // Cache full coeffs_fp_ / codeword_fp_ on host ONLY for small unit-test trees (<= 2^18 coeffs)
+    // or when executing the CPU path; GPU-resident trees open directly from gpu_data_ without host copies!
+    bool will_try_gpu = false;
+#if defined(ARCHZKP_CUDA_ENABLED)
+    will_try_gpu = prefer_cuda && n_code >= 256 && k_msg >= 2 && is_cuda_available();
+#endif
+    const uint64_t total_msg_elems = static_cast<uint64_t>(m_rows) * static_cast<uint64_t>(k_msg);
+    const bool cache_coeffs =
+        (!will_try_gpu || total_msg_elems <= (1ULL << 18)) && (total_msg_elems <= kMaxCachedCoeffsElems);
     if (cache_coeffs) {
         coeffs_fp_.resize(m_rows * k_msg);
     }
-    const bool cache_cw = (static_cast<uint64_t>(m_rows) * static_cast<uint64_t>(n_code) <= kMaxCachedCodewordElems);
+    const bool cache_cw =
+        !will_try_gpu && (static_cast<uint64_t>(m_rows) * static_cast<uint64_t>(n_code) <= kMaxCachedCodewordElems);
     if (cache_cw) {
         codeword_fp_.resize(m_rows * n_code);
     }
@@ -3255,11 +3263,18 @@ void JointMasterTree::finish_commit_ext() {
                                      periodic_mask_cw_, prefer_cuda);
     }
 
-    const bool cache_coeffs = (static_cast<uint64_t>(m_rows) * static_cast<uint64_t>(k_msg) * 3ULL <= kMaxCachedCoeffsElems);
+    bool will_try_gpu = false;
+#if defined(ARCHZKP_CUDA_ENABLED)
+    will_try_gpu = prefer_cuda && n_code >= 256 && k_msg >= 2 && is_cuda_available();
+#endif
+    const uint64_t total_msg_elems = static_cast<uint64_t>(m_rows) * static_cast<uint64_t>(k_msg);
+    const bool cache_coeffs =
+        (!will_try_gpu || total_msg_elems <= (1ULL << 18)) && (total_msg_elems * 3ULL <= kMaxCachedCoeffsElems);
     if (cache_coeffs) {
         coeffs_ext_.resize(m_rows * k_msg);
     }
-    const bool cache_cw = (static_cast<uint64_t>(m_rows) * static_cast<uint64_t>(n_code) * 3ULL <= kMaxCachedCodewordElems);
+    const bool cache_cw =
+        !will_try_gpu && (static_cast<uint64_t>(m_rows) * static_cast<uint64_t>(n_code) * 3ULL <= kMaxCachedCodewordElems);
     if (cache_cw) {
         codeword_ext_.resize(m_rows * n_code);
     }
@@ -4589,9 +4604,12 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
             }
             cuda::GpuCommitResult b0_res;
             ExtField b0_dot_q = ExtField::zero();
+            const uint64_t min_free_for_step3 = std::max<uint64_t>(
+                16ULL << 30, 8ULL * lay.k_msg * sizeof(ExtField) + (4ULL << 30));
             if (cs_ws[t].init_tree_b0_and_q(
                     lay, hedged_session_seed, b0_stream, b0_tree_tag, b1_cw,
-                    ft_terms, fd_terms, /*allow_gpu_resident_tree=*/true, b0_res, b0_dot_q)) {
+                    ft_terms, fd_terms, /*allow_gpu_resident_tree=*/true, b0_res, b0_dot_q,
+                    min_free_for_step3)) {
                 auto& bt = b0_trees[t];
                 bt.tree_tag = b0_tree_tag;
                 bt.num_rows = lay.has_periodic_mask ? 2U : 1U;
@@ -5101,9 +5119,13 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
             if (bt.gpu_tree_nodes != nullptr) {
                 tp.b0_merkle = cuda::cuda_extract_cap_merkle_opening_from_gpu_tree(
                     bt.gpu_tree_nodes.get(), lay.n_code, regime_.cap_depth, col0, opened_salts);
-            } else {
+            } else if (!bt.tree_nodes.empty()) {
                 tp.b0_merkle = extract_cap_merkle_opening(
                     bt.tree_nodes, lay.n_code, regime_.cap_depth, col0, opened_salts);
+            } else {
+                tp.b0_merkle = cs_ws[t].recompute_and_open_b0_merkle(
+                    bt.tree_tag, lay.k_zk, lay.rate_inv, hedged_session_seed, bt.b1_cw,
+                    regime_.cap_depth, col0, opened_salts, bt.root);
             }
             tp.b0_opened.resize(regime_.q_pcs);
             cs_ws[t].open_b0_columns(xs, tp.b0_opened);

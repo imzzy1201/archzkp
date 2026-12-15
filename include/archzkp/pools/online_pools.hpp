@@ -14,6 +14,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -681,6 +682,121 @@ bool cuda_attn_peak_route_witness(uint32_t B_attn,
 void cuda_accumulate_histogram_fp(std::span<const Fp> values,
                                   uint32_t num_bins,
                                   std::span<uint64_t> counts_in_out);
+
+// Release reusable GPU scratch & pinned staging buffers held by pools_stream.cu.
+void cuda_pools_release_scratch() noexcept;
+
+// Optional GPU-resident cache for LinearPool Round-1 folded x_bar[S_cap, D] & w_bar[R_cap, D],
+// enabling sub-millisecond GPU T2_P_MM and Tree-3 T3_X_TILDE / T3_WB_TILDE without re-uploading W_packed.
+struct GpuLinBarCache {
+    void* impl = nullptr;
+    GpuLinBarCache() = default;
+    GpuLinBarCache(const GpuLinBarCache&) = delete;
+    GpuLinBarCache& operator=(const GpuLinBarCache&) = delete;
+    GpuLinBarCache(GpuLinBarCache&& o) noexcept : impl(o.impl) { o.impl = nullptr; }
+    GpuLinBarCache& operator=(GpuLinBarCache&& o) noexcept;
+    ~GpuLinBarCache();
+    void release() noexcept;
+    bool has_x_bar() const noexcept;
+    bool has_w_bar() const noexcept;
+};
+
+// Single-pass double-buffered pinned H2D dual 1-axis fold of W_packed[R_cap, D, D] over axis 2:
+//   out_emb_rd[r, k] = sum_c eq_emb_c[c] * W[r, k, c]
+//   out_mm_rd[r, k]  = sum_c eq_mm_c[c]  * W[r, k, c]
+void cuda_auth_fold_w_packed_dual_1axis(std::span<const uint8_t> w_packed,
+                                        uint32_t R_cap,
+                                        uint32_t D,
+                                        std::span<const ExtField> eq_emb_c,
+                                        std::span<const ExtField> eq_mm_c,
+                                        std::span<ExtField> out_emb_rd,
+                                        std::span<ExtField> out_mm_rd,
+                                        GpuLinBarCache* retain_mm_cache_opt = nullptr);
+
+// Zero-H2D dual 1-axis fold reading directly from HBM-resident Tree-0 ST_W (Fp[R_cap * D * D]).
+void cuda_auth_fold_w_dev_fp_dual_1axis(const Fp* d_st_w,
+                                        uint32_t R_cap,
+                                        uint32_t D,
+                                        std::span<const ExtField> eq_emb_c,
+                                        std::span<const ExtField> eq_mm_c,
+                                        std::span<ExtField> out_emb_rd,
+                                        std::span<ExtField> out_mm_rd,
+                                        GpuLinBarCache* retain_mm_cache_opt = nullptr);
+
+// Stream-fold 3D int32 tensor X[S_cap, T, D] over axis 1 with eq_t[T] -> out_sd[S_cap, D],
+// optionally retaining d_x_bar on GPU inside retain_x_cache_opt.
+void cuda_auth_fold_x_bar_b(std::span<const int32_t> x_src,
+                            uint32_t S_cap,
+                            uint32_t T,
+                            uint32_t D,
+                            std::span<const ExtField> eq_t,
+                            std::span<ExtField> out_sd,
+                            GpuLinBarCache* retain_x_cache_opt = nullptr);
+
+// Zero-H2D 1-axis fold reading directly from HBM-resident Tree-1 T1_X (Fp[S_cap * T * D]).
+void cuda_auth_fold_x_bar_dev_fp_b(const Fp* d_x_fp,
+                                   uint32_t S_cap,
+                                   uint32_t T,
+                                   uint32_t D,
+                                   std::span<const ExtField> eq_t,
+                                   std::span<ExtField> out_sd,
+                                   GpuLinBarCache* retain_x_cache_opt = nullptr);
+
+// Zero-H2D 2-axis fold reading directly from HBM-resident Tree-1 Fp tensor [A, B, C] over axes (1, 2).
+void cuda_auth_fold_dev_fp_bc(const Fp* d_src_abc,
+                              uint32_t A,
+                              uint32_t B,
+                              uint32_t C,
+                              std::span<const ExtField> eq_b,
+                              std::span<const ExtField> eq_c,
+                              std::span<ExtField> out_a);
+
+// Compute T2_P_MM[i] = sum_k x_bar[src_X[i], k] * w_bar[wid[i], k] directly from GPU-cached x_bar & w_bar.
+bool cuda_compute_lin_p_mm_from_cache(const GpuLinBarCache& cache,
+                                      uint32_t I_mm,
+                                      uint32_t D,
+                                      std::span<const uint32_t> src_X,
+                                      std::span<const uint32_t> wid,
+                                      std::span<ExtField> out_p_mm);
+
+// Fold GPU-cached x_bar[S_cap, D] over axis 1 with eq_k[D] -> out_x_tilde[S_cap].
+bool cuda_fold_x_tilde_from_cache(const GpuLinBarCache& cache,
+                                  uint32_t S_cap,
+                                  uint32_t D,
+                                  std::span<const ExtField> eq_k,
+                                  std::span<ExtField> out_x_tilde);
+
+// Fold GPU-cached w_bar[R_cap, D] over axis 1 with eq_k[D] -> out_wb_tilde[R_cap].
+bool cuda_fold_wb_tilde_from_cache(const GpuLinBarCache& cache,
+                                   uint32_t R_cap,
+                                   uint32_t D,
+                                   std::span<const ExtField> eq_k,
+                                   std::span<ExtField> out_wb_tilde);
+
+// GPU fold X_logit_t_fold[t] = sum_{v=0}^{V_tok-1} eq_bv[v/D] * eq_lc[v%D] * X_sub[v/D, t, v%D] for X_sub[B_V, T, D].
+void cuda_auth_fold_x_logit_t(std::span<const int32_t> x_sub_btd,
+                              uint32_t B_V,
+                              uint32_t T,
+                              uint32_t D,
+                              uint32_t V_tok,
+                              std::span<const ExtField> eq_bv,
+                              std::span<const ExtField> eq_lc,
+                              std::span<ExtField> out_t);
+
+// GPU Phase-1 (c-rounds r = 0 .. l_D - 1) for ZC[18] (s4/attn_qk_tri contracted prover).
+bool cuda_attn_qk_tri_phase1(uint32_t H,
+                             uint32_t T,
+                             uint32_t D,
+                             std::span<const int32_t> q_hat,
+                             std::span<const int32_t> k_attn,
+                             std::span<const ExtField> eq_h,
+                             std::span<const ExtField> eq_a,
+                             std::span<const ExtField> eq_b,
+                             const std::function<ExtField(uint32_t, const std::array<ExtField, 4>&)>& commit_round,
+                             std::vector<ExtField>& qlo_out,
+                             std::vector<ExtField>& qhi_out,
+                             std::vector<ExtField>& kcur_out,
+                             std::vector<ExtField>& krev_out);
 
 }  // namespace cuda
 #endif

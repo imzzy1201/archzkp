@@ -594,6 +594,9 @@ struct JaggedTreeClaimSink {
     // Prover-side zero-padded logical vector of length (1ULL << expected_log2) (1D or 2D strided).
     std::vector<Fp> materialize_padded_fp(uint32_t table_id, uint32_t expected_log2) const;
 
+    // THP-aligned, OpenMP-parallel zero-padded materialization (eliminates single-threaded 4K fault stalls).
+    AlignedFpBuffer materialize_padded_fp_aligned(uint32_t table_id, uint32_t expected_log2) const;
+
     // Prover-side exact MLE evaluation of logical table at `point` (1D or 2D strided).
     ExtField eval_logical_mle(uint32_t table_id, std::span<const ExtField> point) const;
 };
@@ -821,12 +824,47 @@ void cuda_logup_gkr_round_evals(std::span<const ExtField> p0,
                                 ExtField lambda_k,
                                 std::array<ExtField, 3>& evals_out);
 
+// Release reusable GPU scratch arena & pinned staging held by iop.cu (call before PCS finalize).
+void cuda_iop_release_scratch() noexcept;
+
+// Query currently available VRAM including reusable IOP arena headroom.
+uint64_t cuda_iop_effective_free_vram_bytes() noexcept;
+
+// Scoped zero-copy HBM3e cache for committed JointMasterTree data_fp_ / data_ext_ buffers.
+// Active ranges are automatically matched by host pointer in CudaZeroCheckSession,
+// CudaLogUpGkrTree, CudaJaggedReductionSession, and LogUp* pushforward (zero H2D, zero cudaMalloc!).
+class ScopedGpuTreeDataCache {
+public:
+    ScopedGpuTreeDataCache() = default;
+    ScopedGpuTreeDataCache(const ScopedGpuTreeDataCache&) = delete;
+    ScopedGpuTreeDataCache& operator=(const ScopedGpuTreeDataCache&) = delete;
+    ~ScopedGpuTreeDataCache();
+
+    // Upload and register a host Fp/ExtField buffer if free VRAM >= bytes + min_headroom_bytes.
+    bool try_cache_fp(std::span<const Fp> host_data, uint64_t min_headroom_bytes);
+    bool try_cache_ext(std::span<const ExtField> host_data, uint64_t min_headroom_bytes);
+
+    // Zero-copy register an already HBM3-resident JointMasterTree buffer (non-owning; 0 B PCIe, 0 B extra VRAM!).
+    void register_external_fp(std::span<const Fp> host_data, const Fp* dev_ptr);
+    void register_external_ext(std::span<const ExtField> host_data, const ExtField* dev_ptr);
+
+    // Explicitly release all cached HBM3e allocations (also called automatically by destructor).
+    void release() noexcept;
+
+private:
+    struct Impl;
+    Impl* impl_ = nullptr;
+};
+
 // Host-side descriptor of one ZeroCheck column (Fp or ExtField) for GPU-resident ZeroCheck sessions.
 struct GpuZeroCheckColInput {
     uint64_t bit_dep_mask = 0ULL;
     bool is_fp = false;
     std::span<const Fp> fp_data{};
     std::span<const ExtField> ext_data{};
+    // Optional GPU-generated PublicCol::EQ_POINT (zero CPU build_eq_table, < 1 KB H2D!).
+    bool is_gpu_eq_point = false;
+    std::span<const ExtField> eq_target_point{};
 };
 
 // GPU-resident Gruen ZeroCheck session: keeps all private/public columns in HBM3 across rounds 0..ell-1
@@ -837,7 +875,7 @@ public:
     static constexpr size_t kMaxPubCols = 16;
     static constexpr size_t kMaxProgLen = 256;
 
-    // Query exact VRAM bytes required to host this session on GPU (including 512 MiB headroom).
+    // Query exact VRAM bytes required to host this session on GPU (including 256 MiB headroom).
     static uint64_t estimate_vram_bytes(uint32_t ell,
                                         std::span<const GpuZeroCheckColInput> priv_cols,
                                         std::span<const GpuZeroCheckColInput> pub_cols) noexcept;
@@ -847,7 +885,8 @@ public:
                          bool is_eq_mode,
                          std::span<const GpuZeroCheckColInput> priv_cols,
                          std::span<const GpuZeroCheckColInput> pub_cols,
-                         std::span<const GpuPolyInst> prog);
+                         std::span<const GpuPolyInst> prog,
+                         std::span<const ExtField> tau = {});
     CudaZeroCheckSession(const CudaZeroCheckSession&) = delete;
     CudaZeroCheckSession& operator=(const CudaZeroCheckSession&) = delete;
     ~CudaZeroCheckSession();
@@ -859,8 +898,15 @@ public:
                     std::span<const ExtField> eq_hi,
                     std::array<ExtField, 4>& evals_out);
 
+    // Evaluate round r generating Gruen split eq_lo / eq_hi directly on GPU from constructor `tau`.
+    void eval_round_gpu_eq(uint32_t r, std::array<ExtField, 4>& evals_out);
+
     // Fold all active columns on GPU along round r's challenge gamma_r (lifting Fp -> ExtField on round 0).
     void fold_round(uint32_t r, ExtField gamma_r);
+
+    // Download remaining active columns into host ExtField vectors for fast CPU tail rounds (rem <= 10).
+    void download_state(std::vector<std::vector<ExtField>>& priv_ext_out,
+                        std::vector<std::vector<ExtField>>& pub_ext_out);
 
     // Download the final length-1 scalar endpoint values after all ell rounds complete.
     void fetch_endpoints(std::span<ExtField> priv_end_out,
@@ -906,36 +952,54 @@ struct GpuLogUpSegmentSource {
 std::pair<ExtField, ExtField> cuda_logup_gkr_reduce_root_from_source(const GpuLogUpSegmentSource& src,
                                                                      bool& pole_hit_out);
 
-// Persistent-HBM3 GPU LogUp-GKR engine for one tree (rebuilt = 1: stores layers 0..ell-1 in HBM3,
-// recomputes bottom layer ell on the fly from compact source columns, 0 host ExtField layers!).
+// Persistent-HBM3 GPU LogUp-GKR engine with dynamic FlashProve-style `rebuilt in [0 .. 4]`:
+//   rebuilt = 0: stores layers 0..ell-1 in HBM3 (48*N slab), recomputes layer ell on the fly.
+//   rebuilt = r: stores layers 0..ell-1-r in HBM3 ((48*N)>>r slab), recomputes bottom (r+1) layers on GPU
+//   with multi-round Phase-B strip streaming so peak VRAM scales down to (48*N)>>r with 0 host ExtField RAM!
 class CudaLogUpGkrTree {
 public:
-    // Estimate peak HBM3 VRAM bytes required for a tree of size 2^ell (including 1 GiB headroom).
-    static uint64_t estimate_vram_bytes(uint32_t ell) noexcept;
+    static constexpr uint32_t kMaxRebuilt = 4U;
 
-    // Build layers 0..ell-1 directly on GPU from raw source columns.
+    // Estimate peak HBM3 VRAM bytes required for a tree of size 2^ell at `rebuilt` (including 768 MiB headroom).
+    static uint64_t estimate_vram_bytes(uint32_t ell,
+                                        bool is_unit_p = false,
+                                        uint32_t rebuilt = 0U) noexcept;
+
+    // Auto-select smallest rebuilt in [0 .. kMaxRebuilt] fitting in avail_vram_bytes
+    // (returns UINT32_MAX if even kMaxRebuilt exceeds avail_vram_bytes).
+    static uint32_t select_rebuilt(uint32_t ell,
+                                   bool is_unit_p,
+                                   uint64_t avail_vram_bytes) noexcept;
+
+    // Build layers 0..(ell-1-rebuilt) directly on GPU from raw source columns.
     // Throws LogUpPoleAbortError if any denominator pole is detected.
     CudaLogUpGkrTree(const GpuLogUpSegmentSource& src,
                      std::string_view stmt_id,
-                     uint64_t min_reserve_vram = 0ULL);
+                     uint32_t rebuilt = 0U);
     CudaLogUpGkrTree(const CudaLogUpGkrTree&) = delete;
     CudaLogUpGkrTree& operator=(const CudaLogUpGkrTree&) = delete;
     ~CudaLogUpGkrTree();
 
     uint32_t ell() const noexcept;
+    uint32_t rebuilt() const noexcept;
+    uint32_t slab_max_layer() const noexcept;
+    uint32_t active_stream_rounds() const noexcept;
 
     // Fetch Layer 0 root fraction (A_root, B_root) directly from the constructed HBM3 slab (single-build Pass-1 reuse!).
     std::pair<ExtField, ExtField> root_values() const;
 
-    // Download a small layer `layer_idx` (e.g. <= 2^12) to host vectors for small-k CPU path.
+    // Download a small layer `layer_idx` (e.g. <= 2^12, <= slab_max_layer()) to host vectors for small-k CPU path.
     void copy_layer_to_host(uint32_t layer_idx,
                             std::vector<ExtField>& p_out,
                             std::vector<ExtField>& q_out) const;
 
     // Begin proving layer k (k in [1 .. ell - 1]):
-    //   - For k < ell - 1: binds layer k+1 already resident in GPU HBM3 (zero H2D!).
-    //   - For k == ell - 1: frees upper slab and streams bottom layer from `src` on round 0!
+    //   - For k + 1 <= slab_max_layer(): binds layer k+1 already resident in GPU HBM3 (zero H2D!).
+    //   - For k >= slab_max_layer(): reuses slab arena for streamed Phase-B recomputation from `src`!
     void begin_layer(uint32_t k);
+
+    // Begin proving layer k and upload `r_cur` (length k) for zero-H2D GPU split-eq generation.
+    void begin_layer_with_tau(uint32_t k, std::span<const ExtField> r_cur);
 
     // Evaluate round r (r in [0 .. k - 1]) of active layer k on GPU.
     void eval_layer_round(uint32_t r,
@@ -944,8 +1008,19 @@ public:
                           ExtField lambda_k,
                           std::array<ExtField, 3>& evals_out);
 
+    // Evaluate round r generating split eq_lo / eq_hi directly on GPU from `begin_layer_with_tau`.
+    void eval_layer_round_gpu_eq(uint32_t r,
+                                 ExtField lambda_k,
+                                 std::array<ExtField, 3>& evals_out);
+
     // Fold active layer k along round r's challenge gamma_r in HBM3 (zero D2H!).
     void fold_layer_round(uint32_t r, ExtField gamma_r);
+
+    // Download current active layer buffers (len = cur_len) to host for fast CPU tail rounds.
+    void download_active_layer(std::vector<ExtField>& p0_out,
+                               std::vector<ExtField>& q0_out,
+                               std::vector<ExtField>& p1_out,
+                               std::vector<ExtField>& q1_out);
 
     // Download the 4 final scalars {p0[0], q0[0], p1[0], q1[0]} after all k rounds complete.
     std::array<ExtField, 4> finish_layer();
@@ -1063,18 +1138,27 @@ struct GpuJaggedWeightPlan {
 };
 
 // 100% GPU-resident Factored-Kronecker Jagged Reduction Sum-Check session:
-// ZERO host ExtField d_cur/w_cur allocation, on-GPU Kronecker W_dense scatter,
-// overlapped pinned H2D upload of D_fp, and full HBM3 rounds 0..ell-1!
+// ZERO host ExtField d_cur/w_cur allocation at ANY T <= 1024 (supports 1..6 multi-round
+// GPU strip folds + zero-copy cached / 1-pass resident D_fp + full HBM3 rounds!).
 class CudaJaggedReductionSession {
 public:
-    static bool can_fit_vram(size_t n_pack, uint32_t ell, size_t eq_slab_elems) noexcept;
+    static constexpr uint32_t kMaxStreamRounds = 6U;
+
+    static bool can_fit_vram(size_t n_pack,
+                             uint32_t ell,
+                             size_t eq_slab_elems,
+                             const Fp* host_d_fp = nullptr) noexcept;
 
     CudaJaggedReductionSession(std::span<const Fp> d_dense_fp,
                                uint32_t ell,
-                               const GpuJaggedWeightPlan& plan);
+                               const GpuJaggedWeightPlan& plan,
+                               uint32_t forced_stream_rounds = 0U,
+                               bool force_stream_d_fp = false);
     CudaJaggedReductionSession(const CudaJaggedReductionSession&) = delete;
     CudaJaggedReductionSession& operator=(const CudaJaggedReductionSession&) = delete;
     ~CudaJaggedReductionSession();
+
+    uint32_t stream_rounds() const noexcept;
 
     void eval_round(uint32_t r, std::array<ExtField, 3>& evals_out);
     void fold_round(uint32_t r, ExtField gamma_r);

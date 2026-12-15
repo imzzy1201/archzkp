@@ -49,16 +49,6 @@ struct DeviceBuf {
     }
 };
 
-__device__ __forceinline__ Fp dev_mul_pow2_mod192(Fp x, uint32_t exp192) {
-    return x.mul_pow2_mod192(exp192);
-}
-
-__device__ __forceinline__ ExtField dev_mul_pow2_mod192(const ExtField& x, uint32_t exp192) {
-    return ExtField(x.c0.mul_pow2_mod192(exp192),
-                    x.c1.mul_pow2_mod192(exp192),
-                    x.c2.mul_pow2_mod192(exp192));
-}
-
 __device__ __forceinline__ Fp dev_mul_fp(Fp x, Fp s) { return x * s; }
 __device__ __forceinline__ ExtField dev_mul_fp(const ExtField& x, Fp s) { return x * s; }
 
@@ -66,159 +56,216 @@ __device__ __forceinline__ uint32_t dev_bitrev(uint32_t x, uint32_t log_n) {
     return (log_n == 0U) ? 0U : (__brev(x) >> (32U - log_n));
 }
 
-// Conflict-free involution on [0, 2^log_n) eliminating 16-way SMEM bank conflicts on bit-reversal & high stages
-// with 0 extra bytes of shared memory!
-__device__ __forceinline__ uint32_t dev_smem_swiz(uint32_t idx) {
-    return idx ^ ((idx >> 4U) & 15U) ^ ((idx >> 8U) & 15U) ^ ((idx >> 12U) & 15U);
+// Bank-conflict-free involutive XOR swizzle on 16-element (128B for Fp, 384B for ExtField) SMEM tiles.
+// Guarantees 0 bank conflicts for sequential loads, power-of-2 radix strides, and bit-reversed reads for all log_n <= 15.
+__device__ __forceinline__ uint32_t dev_swiz16(uint32_t idx) {
+    return idx ^ (((idx >> 4U) ^ (idx >> 8U) ^ (idx >> 12U)) & 15U);
 }
 
-__device__ __forceinline__ uint32_t dev_shift_exp192(uint32_t stage, uint32_t j, bool inverse) {
-    const uint32_t base = inverse ? 153U : 39U;
-    const uint32_t stride = 64U >> (stage + 1U);
-    return (base * stride * j) % 192U;
+// Compile-time constant shift-only Goldilocks primitive 4th & 8th root multiplications (zero 64-bit muls, zero % 192!).
+// Exact roots: omega_64 = 2^39 => W_4 = +2^48 (inv: -2^48), W_8^1 = -2^24 (inv: +2^72), W_8^3 = -2^72 (inv: +2^24).
+__device__ __forceinline__ Fp dev_mul_2pow24_fp(Fp x) {
+    return Fp::from_raw_unchecked(detail::reduce128_raw(x.v << 24U, x.v >> 40U));
 }
 
-// Single-block shared-memory fused NTT (1 block per NTT in batch, bit-shift twiddles for bottom 6 stages,
-// XOR-swizzled conflict-free SMEM). Dynamic shared memory size must be N * sizeof(T).
-template <typename T>
+__device__ __forceinline__ Fp dev_mul_2pow48_fp(Fp x) {
+    return Fp::from_raw_unchecked(detail::reduce128_raw(x.v << 48U, x.v >> 16U));
+}
+
+__device__ __forceinline__ Fp dev_mul_2pow72_fp(Fp x) {
+    return Fp::from_raw_unchecked(detail::reduce160_raw(0ULL, x.v << 8U, static_cast<uint32_t>(x.v >> 56U)));
+}
+
+template <bool Inverse>
+__device__ __forceinline__ Fp dev_mul_w4(Fp x) {
+    const Fp r = dev_mul_2pow48_fp(x);
+    return Inverse ? (-r) : r;
+}
+
+template <bool Inverse>
+__device__ __forceinline__ ExtField dev_mul_w4(const ExtField& x) {
+    return ExtField(dev_mul_w4<Inverse>(x.c0), dev_mul_w4<Inverse>(x.c1), dev_mul_w4<Inverse>(x.c2));
+}
+
+template <bool Inverse>
+__device__ __forceinline__ Fp dev_mul_w8_1(Fp x) {
+    if constexpr (Inverse) {
+        return dev_mul_2pow72_fp(x);
+    } else {
+        return -dev_mul_2pow24_fp(x);
+    }
+}
+
+template <bool Inverse>
+__device__ __forceinline__ Fp dev_mul_w8_3(Fp x) {
+    if constexpr (Inverse) {
+        return dev_mul_2pow24_fp(x);
+    } else {
+        return -dev_mul_2pow72_fp(x);
+    }
+}
+
+// Single-block shared-memory XOR-swizzled Radix-8 (Fp) / Radix-4 (ExtField) DIF NTT.
+// Zero bank conflicts, zero dynamic % 192 shifts, 3x fewer __syncthreads() & SMEM passes for Fp (2x for ExtField).
+// Dynamic shared memory size must be N * sizeof(T).
+template <typename T, bool Inverse>
 __global__ void smem_ntt_batch_kernel(T* __restrict__ data,
                                       const Fp* __restrict__ stage_twiddles,
+                                      const Fp* __restrict__ rad8_twiddles,
                                       size_t batch,
                                       uint32_t n,
                                       uint32_t log_n,
-                                      bool inverse,
                                       bool apply_scale,
                                       Fp inv_n) {
     extern __shared__ __align__(16) uint8_t smem_raw[];
     T* smem = reinterpret_cast<T*>(smem_raw);
 
-    const uint32_t half_n = n >> 1U;
     for (size_t b = blockIdx.x; b < batch; b += gridDim.x) {
         T* row = data + b * static_cast<size_t>(n);
 
-        // Coalesced global load into conflict-free swizzled bit-reversed shared memory positions
+        // Coalesced global load into bank-conflict-free XOR-swizzled SMEM
         for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
-            smem[dev_smem_swiz(dev_bitrev(i, log_n))] = row[i];
+            smem[dev_swiz16(i)] = row[i];
         }
         __syncthreads();
 
-        const uint32_t exp_w4 = inverse ? 144U : 48U;
-        const uint32_t quarter_n = n >> 2U;
-        uint32_t stage = 0U;
+        uint32_t rem = log_n;
+        while (rem > 0U) {
+            if constexpr (std::is_same_v<T, Fp>) {
+                if (rem >= 3U && rem != 4U) {
+                    const uint32_t m_bits = rem - 3U;
+                    const uint32_t m = 1U << m_bits;
+                    const uint32_t m_mask = m - 1U;
+                    const uint32_t num_bf = n >> 3U;
+                    for (uint32_t bf = threadIdx.x; bf < num_bf; bf += blockDim.x) {
+                        const uint32_t group = bf >> m_bits;
+                        const uint32_t j = bf & m_mask;
+                        const uint32_t base = (group << rem) + j;
 
-        // Radix-4 shift-only fused stages (0,1), (2,3), (4,5): zero 64-bit multiplies, 2x fewer syncs & SMEM traffic
-        for (; stage + 1U < log_n && stage < 6U; stage += 2U) {
-            const uint32_t q = 1U << stage;
-            const uint32_t mask = q - 1U;
-            for (uint32_t bf = threadIdx.x; bf < quarter_n; bf += blockDim.x) {
-                const uint32_t group = bf >> stage;
-                const uint32_t j = bf & mask;
-                const uint32_t idx0 = (group << (stage + 2U)) + j;
-                const uint32_t s0 = dev_smem_swiz(idx0);
-                const uint32_t s1 = dev_smem_swiz(idx0 + q);
-                const uint32_t s2 = dev_smem_swiz(idx0 + (q << 1U));
-                const uint32_t s3 = dev_smem_swiz(idx0 + 3U * q);
+                        const Fp a0 = smem[dev_swiz16(base)];
+                        const Fp a1 = smem[dev_swiz16(base + m)];
+                        const Fp a2 = smem[dev_swiz16(base + 2U * m)];
+                        const Fp a3 = smem[dev_swiz16(base + 3U * m)];
+                        const Fp a4 = smem[dev_swiz16(base + 4U * m)];
+                        const Fp a5 = smem[dev_swiz16(base + 5U * m)];
+                        const Fp a6 = smem[dev_swiz16(base + 6U * m)];
+                        const Fp a7 = smem[dev_swiz16(base + 7U * m)];
 
-                const T x0 = smem[s0];
-                T x1 = smem[s1];
-                const T x2 = smem[s2];
-                T x3 = smem[s3];
-                if (stage > 0U && j > 0U) {
-                    const uint32_t e_s = dev_shift_exp192(stage, j, inverse);
-                    x1 = dev_mul_pow2_mod192(x1, e_s);
-                    x3 = dev_mul_pow2_mod192(x3, e_s);
+                        const Fp t0 = a0 + a4;
+                        const Fp t4 = a0 - a4;
+                        const Fp t1 = a1 + a5;
+                        const Fp t5 = dev_mul_w8_1<Inverse>(a1 - a5);
+                        const Fp t2 = a2 + a6;
+                        const Fp t6 = dev_mul_w4<Inverse>(a2 - a6);
+                        const Fp t3 = a3 + a7;
+                        const Fp t7 = dev_mul_w8_3<Inverse>(a3 - a7);
+
+                        const Fp u0 = t0 + t2;
+                        const Fp u2 = t0 - t2;
+                        const Fp u1 = t1 + t3;
+                        const Fp u3 = dev_mul_w4<Inverse>(t1 - t3);
+                        const Fp u4 = t4 + t6;
+                        const Fp u6 = t4 - t6;
+                        const Fp u5 = t5 + t7;
+                        const Fp u7 = dev_mul_w4<Inverse>(t5 - t7);
+
+                        Fp y0 = u0 + u1;
+                        Fp y1 = u0 - u1;
+                        Fp y2 = u2 + u3;
+                        Fp y3 = u2 - u3;
+                        Fp y4 = u4 + u5;
+                        Fp y5 = u4 - u5;
+                        Fp y6 = u6 + u7;
+                        Fp y7 = u6 - u7;
+
+                        if (m_bits > 0U) {
+                            y1 = y1 * rad8_twiddles[(4U * m) + j];
+                            y2 = y2 * rad8_twiddles[(2U * m) + j];
+                            y3 = y3 * rad8_twiddles[(6U * m) + j];
+                            y4 = y4 * rad8_twiddles[m + j];
+                            y5 = y5 * rad8_twiddles[(5U * m) + j];
+                            y6 = y6 * rad8_twiddles[(3U * m) + j];
+                            y7 = y7 * rad8_twiddles[(7U * m) + j];
+                        }
+
+                        smem[dev_swiz16(base)] = y0;
+                        smem[dev_swiz16(base + m)] = y1;
+                        smem[dev_swiz16(base + 2U * m)] = y2;
+                        smem[dev_swiz16(base + 3U * m)] = y3;
+                        smem[dev_swiz16(base + 4U * m)] = y4;
+                        smem[dev_swiz16(base + 5U * m)] = y5;
+                        smem[dev_swiz16(base + 6U * m)] = y6;
+                        smem[dev_swiz16(base + 7U * m)] = y7;
+                    }
+                    __syncthreads();
+                    rem -= 3U;
+                    continue;
                 }
-                const T a0 = x0 + x1;
-                const T a1 = x0 - x1;
-                const T a2 = x2 + x3;
-                const T a3 = x2 - x3;
+            }
+            if (rem >= 2U) {
+                const uint32_t m_bits = rem - 2U;
+                const uint32_t m = 1U << m_bits;
+                const uint32_t m_mask = m - 1U;
+                const uint32_t num_bf = n >> 2U;
+                for (uint32_t bf = threadIdx.x; bf < num_bf; bf += blockDim.x) {
+                    const uint32_t group = bf >> m_bits;
+                    const uint32_t j = bf & m_mask;
+                    const uint32_t base = (group << rem) + j;
 
-                T t2 = a2;
-                T t3 = a3;
-                if (j > 0U) {
-                    const uint32_t e1 = dev_shift_exp192(stage + 1U, j, inverse);
-                    const uint32_t e2 = (e1 + exp_w4 >= 192U) ? (e1 + exp_w4 - 192U) : (e1 + exp_w4);
-                    t2 = dev_mul_pow2_mod192(a2, e1);
-                    t3 = dev_mul_pow2_mod192(a3, e2);
-                } else {
-                    t3 = dev_mul_pow2_mod192(a3, exp_w4);
+                    const T a0 = smem[dev_swiz16(base)];
+                    const T a1 = smem[dev_swiz16(base + m)];
+                    const T a2 = smem[dev_swiz16(base + 2U * m)];
+                    const T a3 = smem[dev_swiz16(base + 3U * m)];
+
+                    const T s0 = a0 + a2;
+                    const T s2 = a0 - a2;
+                    const T s1 = a1 + a3;
+                    const T s3 = dev_mul_w4<Inverse>(a1 - a3);
+
+                    T y0 = s0 + s1;
+                    T y1 = s0 - s1;
+                    T y2 = s2 + s3;
+                    T y3 = s2 - s3;
+
+                    if (m_bits > 0U) {
+                        const Fp w1 = stage_twiddles[(2U * m) + j];
+                        const Fp w2 = stage_twiddles[m + j];
+                        const Fp w3 = w1 * w2;
+                        y1 = dev_mul_fp(y1, w2);
+                        y2 = dev_mul_fp(y2, w1);
+                        y3 = dev_mul_fp(y3, w3);
+                    }
+
+                    smem[dev_swiz16(base)] = y0;
+                    smem[dev_swiz16(base + m)] = y1;
+                    smem[dev_swiz16(base + 2U * m)] = y2;
+                    smem[dev_swiz16(base + 3U * m)] = y3;
                 }
-                smem[s0] = a0 + t2;
-                smem[s2] = a0 - t2;
-                smem[s1] = a1 + t3;
-                smem[s3] = a1 - t3;
+                __syncthreads();
+                rem -= 2U;
+            } else {
+                // Final radix-2 pass (m == 1, zero twiddle multiplies!)
+                const uint32_t num_bf = n >> 1U;
+                for (uint32_t bf = threadIdx.x; bf < num_bf; bf += blockDim.x) {
+                    const uint32_t base = bf << 1U;
+                    const T a0 = smem[dev_swiz16(base)];
+                    const T a1 = smem[dev_swiz16(base + 1U)];
+                    smem[dev_swiz16(base)] = a0 + a1;
+                    smem[dev_swiz16(base + 1U)] = a0 - a1;
+                }
+                __syncthreads();
+                rem -= 1U;
             }
-            __syncthreads();
         }
 
-        // Radix-4 L1/L2-cached twiddle fused stages (6,7), (8,9), (10,11), (12,13)
-        for (; stage + 1U < log_n; stage += 2U) {
-            const uint32_t q = 1U << stage;
-            const uint32_t mask = q - 1U;
-            const Fp* tw_s = stage_twiddles + q;
-            const Fp* tw_1 = stage_twiddles + (q << 1U);
-            for (uint32_t bf = threadIdx.x; bf < quarter_n; bf += blockDim.x) {
-                const uint32_t group = bf >> stage;
-                const uint32_t j = bf & mask;
-                const uint32_t idx0 = (group << (stage + 2U)) + j;
-                const uint32_t s0 = dev_smem_swiz(idx0);
-                const uint32_t s1 = dev_smem_swiz(idx0 + q);
-                const uint32_t s2 = dev_smem_swiz(idx0 + (q << 1U));
-                const uint32_t s3 = dev_smem_swiz(idx0 + 3U * q);
-
-                const T x0 = smem[s0];
-                const T x1 = dev_mul_fp(smem[s1], tw_s[j]);
-                const T x2 = smem[s2];
-                const T x3 = dev_mul_fp(smem[s3], tw_s[j]);
-
-                const T a0 = x0 + x1;
-                const T a1 = x0 - x1;
-                const T a2 = x2 + x3;
-                const T a3 = x2 - x3;
-
-                const Fp w1 = tw_1[j];
-                const T t2 = dev_mul_fp(a2, w1);
-                const T t3 = dev_mul_pow2_mod192(dev_mul_fp(a3, w1), exp_w4);
-
-                smem[s0] = a0 + t2;
-                smem[s2] = a0 - t2;
-                smem[s1] = a1 + t3;
-                smem[s3] = a1 - t3;
-            }
-            __syncthreads();
-        }
-
-        // Trailing single Radix-2 stage when log_n is odd
-        if (stage < log_n) {
-            const uint32_t half = 1U << stage;
-            const uint32_t mask = half - 1U;
-            const Fp* tw = stage_twiddles + half;
-            for (uint32_t bf = threadIdx.x; bf < half_n; bf += blockDim.x) {
-                const uint32_t group = bf >> stage;
-                const uint32_t j = bf & mask;
-                const uint32_t idx0 = (group << (stage + 1U)) + j;
-                const uint32_t idx1 = idx0 + half;
-                const uint32_t s0 = dev_smem_swiz(idx0);
-                const uint32_t s1 = dev_smem_swiz(idx1);
-                const T u = smem[s0];
-                const T v = (stage == 0U)
-                                ? smem[s1]
-                                : ((stage < 6U) ? dev_mul_pow2_mod192(smem[s1], dev_shift_exp192(stage, j, inverse))
-                                                : dev_mul_fp(smem[s1], tw[j]));
-                smem[s0] = u + v;
-                smem[s1] = u - v;
-            }
-            __syncthreads();
-        }
-
-        // Coalesced global write back (+ optional 1/N inverse scaling)
+        // Coalesced global write back reading bank-conflict-free bit-reversed XOR-swizzled SMEM
         if (apply_scale) {
             for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
-                row[i] = dev_mul_fp(smem[dev_smem_swiz(i)], inv_n);
+                row[i] = dev_mul_fp(smem[dev_swiz16(dev_bitrev(i, log_n))], inv_n);
             }
         } else {
             for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
-                row[i] = smem[dev_smem_swiz(i)];
+                row[i] = smem[dev_swiz16(dev_bitrev(i, log_n))];
             }
         }
         __syncthreads();
@@ -536,6 +583,42 @@ std::vector<Fp> build_stage_twiddles_host(uint32_t n, bool inverse) {
     return tbl;
 }
 
+// Build flat Radix-8 DIF twiddle table of size N for Fp smem_ntt_batch_kernel:
+// For each Radix-8 stage with rem >= 5 (m = 1 << (rem - 3) >= 4):
+//   tbl[k * m + j] = omega_{8*m}^{k * j}  for k in [1..7], j in [0..m).
+// Since m shrinks by 8x each stage, intervals [m, 8*m) are pairwise disjoint inside [0, N).
+std::vector<Fp> build_rad8_twiddles_host(uint32_t n, bool inverse) {
+    std::vector<Fp> tbl(n, Fp::one());
+    uint32_t rem = log2_exact_u64(n);
+    while (rem >= 5U) {
+        const uint32_t m_bits = rem - 3U;
+        const uint32_t m = 1U << m_bits;
+        Fp w_step = primitive_root_of_unity(rem);
+        if (inverse) {
+            w_step = w_step.inv();
+        }
+        Fp w1 = Fp::one();
+        for (uint32_t j = 0U; j < m; ++j) {
+            const Fp w2 = w1 * w1;
+            const Fp w3 = w1 * w2;
+            const Fp w4 = w2 * w2;
+            const Fp w5 = w1 * w4;
+            const Fp w6 = w2 * w4;
+            const Fp w7 = w3 * w4;
+            tbl[m + j] = w1;
+            tbl[(2U * m) + j] = w2;
+            tbl[(3U * m) + j] = w3;
+            tbl[(4U * m) + j] = w4;
+            tbl[(5U * m) + j] = w5;
+            tbl[(6U * m) + j] = w6;
+            tbl[(7U * m) + j] = w7;
+            w1 *= w_step;
+        }
+        rem -= 3U;
+    }
+    return tbl;
+}
+
 // Persistent per-device twiddle table cache (< 4 MiB total across all log_n; eliminates
 // per-chunk cudaMalloc/H2D/cudaDeviceSynchronize/cudaFree overhead in Four-Step NTT & RS encode).
 struct TwoTableDeviceEntry {
@@ -547,6 +630,7 @@ struct TwoTableDeviceEntry {
 struct NttTwiddleCache {
     std::mutex mu;
     std::unordered_map<uint64_t, const Fp*> stage_tw;
+    std::unordered_map<uint64_t, const Fp*> rad8_tw;
     std::unordered_map<uint64_t, TwoTableDeviceEntry> two_tbl;
 };
 
@@ -590,6 +674,34 @@ const Fp* get_cached_stage_twiddles_device(uint32_t n, uint32_t log_n, bool inve
     return it->second;
 }
 
+const Fp* get_cached_rad8_twiddles_device(uint32_t n, uint32_t log_n, bool inverse, cudaStream_t stream) {
+    const int dev = current_cuda_device_id();
+    const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(dev)) << 16) |
+                         (static_cast<uint64_t>(log_n) << 1) |
+                         (inverse ? 1ULL : 0ULL);
+    auto& cache = ntt_twiddle_cache();
+    {
+        std::lock_guard<std::mutex> lk(cache.mu);
+        const auto it = cache.rad8_tw.find(key);
+        if (it != cache.rad8_tw.end()) {
+            return it->second;
+        }
+    }
+    const auto h_tw = build_rad8_twiddles_host(n, inverse);
+    DeviceBuf<Fp> d_owner(h_tw.size(), "cudaMalloc cached rad8_twiddles");
+    check_cuda(cudaMemcpyAsync(d_owner.ptr, h_tw.data(), h_tw.size() * sizeof(Fp),
+                               cudaMemcpyHostToDevice, stream),
+               "H2D cached rad8_twiddles");
+    check_cuda(cudaStreamSynchronize(stream), "sync cached rad8_twiddles");
+
+    std::lock_guard<std::mutex> lk(cache.mu);
+    const auto [it, inserted] = cache.rad8_tw.emplace(key, d_owner.ptr);
+    if (inserted) {
+        d_owner.ptr = nullptr;  // Transferred to immortal per-device cache
+    }
+    return it->second;
+}
+
 TwoTableDeviceEntry get_cached_two_table_pows_device(uint32_t log_n, bool inverse, cudaStream_t stream) {
     const int dev = current_cuda_device_id();
     const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(dev)) << 16) |
@@ -607,7 +719,7 @@ TwoTableDeviceEntry get_cached_two_table_pows_device(uint32_t log_n, bool invers
     if (inverse) {
         omega = omega.inv();
     }
-    const uint32_t lo_bits = std::min<uint32_t>((log_n + 1U) / 2U, 14U);
+    const uint32_t lo_bits = std::min<uint32_t>((log_n + 1U) / 2U, 16U);
     const size_t sz = 1ULL << lo_bits;
     std::vector<Fp> h_lo(sz);
     std::vector<Fp> h_hi(sz);
@@ -653,20 +765,36 @@ void launch_smem_ntt_batch(T* d_data, size_t batch, uint32_t n, bool inverse,
     const uint32_t log_n = log2_exact_u64(n);
     const size_t smem_bytes = static_cast<size_t>(n) * sizeof(T);
 
-    // Prepare cached stage twiddles if log_n > 6 (stages 0..5 use register shift-twiddles!)
-    const Fp* d_tw = (log_n > 6U) ? get_cached_stage_twiddles_device(n, log_n, inverse, stream) : nullptr;
+    // Prepare cached stage & Radix-8 twiddles (final radix-8/4/2 stage uses compile-time shift-twiddles!)
+    const Fp* d_tw = (log_n > 2U) ? get_cached_stage_twiddles_device(n, log_n, inverse, stream) : nullptr;
+    const Fp* d_rad8_tw = (std::is_same_v<T, Fp> && log_n >= 5U)
+                              ? get_cached_rad8_twiddles_device(n, log_n, inverse, stream)
+                              : nullptr;
 
-    if (smem_bytes > 49152) {
-        check_cuda(cudaFuncSetAttribute(smem_ntt_batch_kernel<T>,
-                                        cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                        static_cast<int>(smem_bytes)),
-                   "cudaFuncSetAttribute smem_ntt_batch_kernel");
-    }
-
-    const uint32_t threads = std::min(std::max(n / 2U, 32U), 512U);
+    // Radix-8 (Fp) uses n/8 butterflies; Radix-4 (ExtField) uses n/4 butterflies.
+    const uint32_t target_threads = std::is_same_v<T, Fp> ? std::max(n / 8U, 32U) : std::max(n / 4U, 32U);
+    const uint32_t threads = std::min(target_threads, 512U);
     const uint32_t grid = static_cast<uint32_t>(std::min<size_t>(batch, 1ULL << 20));
-    smem_ntt_batch_kernel<T><<<grid, threads, smem_bytes, stream>>>(
-        d_data, d_tw, batch, n, log_n, inverse, apply_scale, inv_n);
+
+    if (inverse) {
+        if (smem_bytes > 49152) {
+            check_cuda(cudaFuncSetAttribute(smem_ntt_batch_kernel<T, true>,
+                                            cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                            static_cast<int>(smem_bytes)),
+                       "cudaFuncSetAttribute smem_ntt_batch_kernel<true>");
+        }
+        smem_ntt_batch_kernel<T, true><<<grid, threads, smem_bytes, stream>>>(
+            d_data, d_tw, d_rad8_tw, batch, n, log_n, apply_scale, inv_n);
+    } else {
+        if (smem_bytes > 49152) {
+            check_cuda(cudaFuncSetAttribute(smem_ntt_batch_kernel<T, false>,
+                                            cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                            static_cast<int>(smem_bytes)),
+                       "cudaFuncSetAttribute smem_ntt_batch_kernel<false>");
+        }
+        smem_ntt_batch_kernel<T, false><<<grid, threads, smem_bytes, stream>>>(
+            d_data, d_tw, d_rad8_tw, batch, n, log_n, apply_scale, inv_n);
+    }
     check_cuda(cudaGetLastError(), "smem_ntt_batch_kernel launch");
 }
 

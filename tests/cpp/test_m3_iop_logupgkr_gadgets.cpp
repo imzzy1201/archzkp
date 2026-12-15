@@ -2257,6 +2257,454 @@ void test_logup_star_and_jagged_reduction_v2() {
               << std::flush;
 }
 
+void test_cuda_rebuilt_gkr_and_streaming_jagged_parity() {
+#if defined(ARCHZKP_CUDA_ENABLED)
+    if (!is_cuda_available()) {
+        std::cout << "  [SKIP] CUDA rebuilt-GKR & streaming-Jagged parity (no GPU)\n" << std::flush;
+        return;
+    }
+
+    // ------------------------------------------------------------------------
+    // Part 1: CudaLogUpGkrTree bit-exact CPU == CUDA parity for rebuilt = 0, 1, 2
+    //         across Unit-Fp (with jagged valid_len), MSB-paired Unit-Fp, and
+    //         General multi-column non-unit-p table!
+    // ------------------------------------------------------------------------
+    {
+        constexpr uint32_t kEll = 12U;
+        constexpr size_t kN = size_t(1) << kEll;  // 4096 rows
+        constexpr size_t kHalf = kN >> 1;         // 2048 rows
+        Transcript rng("TEST_REBUILT_GKR_PARITY");
+        const ExtField gamma = rng.squeeze_ext("gamma");
+        const ExtField alpha1 = rng.squeeze_ext("alpha1");
+
+        auto verify_gkr_case = [&](std::string_view tag,
+                                   const cuda::GpuLogUpSegmentSource& src,
+                                   const std::vector<ExtField>& leaf_p,
+                                   const std::vector<ExtField>& leaf_q) {
+            ARCHZKP_CHECK(leaf_p.size() == kN && leaf_q.size() == kN);
+            // Build exact CPU reference binary fraction tree layers[0 .. kEll]
+            std::vector<std::vector<ExtField>> lp(kEll + 1U), lq(kEll + 1U);
+            lp[kEll] = leaf_p;
+            lq[kEll] = leaf_q;
+            for (int lv = static_cast<int>(kEll) - 1; lv >= 0; --lv) {
+                const size_t len = size_t(1) << static_cast<uint32_t>(lv);
+                lp[static_cast<size_t>(lv)].resize(len);
+                lq[static_cast<size_t>(lv)].resize(len);
+                for (size_t i = 0; i < len; ++i) {
+                    const ExtField p0 = lp[static_cast<size_t>(lv + 1)][i];
+                    const ExtField q0 = lq[static_cast<size_t>(lv + 1)][i];
+                    const ExtField p1 = lp[static_cast<size_t>(lv + 1)][i + len];
+                    const ExtField q1 = lq[static_cast<size_t>(lv + 1)][i + len];
+                    lp[static_cast<size_t>(lv)][i] = p0 * q1 + p1 * q0;
+                    lq[static_cast<size_t>(lv)][i] = q0 * q1;
+                }
+            }
+            const std::pair<ExtField, ExtField> cpu_root = {lp[0][0], lq[0][0]};
+
+            // Pre-generate deterministic per-layer (r_cur, lam_k, gammas) and CPU reference evals/endpoints
+            std::vector<std::vector<ExtField>> layer_tau(kEll), layer_gammas(kEll);
+            std::vector<ExtField> layer_lam(kEll);
+            std::vector<std::vector<std::array<ExtField, 3>>> cpu_evals(kEll);
+            std::vector<std::array<ExtField, 4>> cpu_ends(kEll);
+            for (uint32_t k = 1U; k < kEll; ++k) {
+                const std::string pfx = std::string(tag) + "_k" + std::to_string(k);
+                layer_tau[k] = rng.squeeze_ext_vec(pfx + "/tau", k);
+                layer_lam[k] = rng.squeeze_ext(pfx + "/lam");
+                layer_gammas[k] = rng.squeeze_ext_vec(pfx + "/gam", k);
+
+                const size_t half = size_t(1) << k;
+                std::vector<ExtField> p0(lp[k + 1U].begin(), lp[k + 1U].begin() + static_cast<ptrdiff_t>(half));
+                std::vector<ExtField> q0(lq[k + 1U].begin(), lq[k + 1U].begin() + static_cast<ptrdiff_t>(half));
+                std::vector<ExtField> p1(lp[k + 1U].begin() + static_cast<ptrdiff_t>(half), lp[k + 1U].end());
+                std::vector<ExtField> q1(lq[k + 1U].begin() + static_cast<ptrdiff_t>(half), lq[k + 1U].end());
+                cpu_evals[k].resize(k);
+                for (uint32_t r = 0U; r < k; ++r) {
+                    const uint32_t rem = k - 1U - r;
+                    const size_t pairs = size_t(1) << rem;
+                    const auto eq_tbl = build_eq_table(std::span<const ExtField>(layer_tau[k]).subspan(r + 1U, rem));
+                    ExtField f0 = ExtField::zero(), f1 = ExtField::zero(), f2 = ExtField::zero();
+                    for (size_t i = 0; i < pairs; ++i) {
+                        const ExtField w = eq_tbl[i];
+                        const ExtField p0_0 = p0[2 * i], p0_1 = p0[2 * i + 1];
+                        const ExtField q0_0 = q0[2 * i], q0_1 = q0[2 * i + 1];
+                        const ExtField p1_0 = p1[2 * i], p1_1 = p1[2 * i + 1];
+                        const ExtField q1_0 = q1[2 * i], q1_1 = q1[2 * i + 1];
+                        const ExtField t0 = p0_0 + layer_lam[k] * q0_0;
+                        const ExtField t1 = p0_1 + layer_lam[k] * q0_1;
+                        const ExtField t2 = (t1 + t1) - t0;
+                        const ExtField q0_2 = (q0_1 + q0_1) - q0_0;
+                        const ExtField q1_2 = (q1_1 + q1_1) - q1_0;
+                        const ExtField p1_2 = (p1_1 + p1_1) - p1_0;
+                        f0 += w * (t0 * q1_0 + p1_0 * q0_0);
+                        f1 += w * (t1 * q1_1 + p1_1 * q0_1);
+                        f2 += w * (t2 * q1_2 + p1_2 * q0_2);
+                    }
+                    cpu_evals[k][r] = {f0, f1, f2};
+                    const ExtField gr = layer_gammas[k][r];
+                    for (size_t i = 0; i < pairs; ++i) {
+                        p0[i] = p0[2 * i] + gr * (p0[2 * i + 1] - p0[2 * i]);
+                        q0[i] = q0[2 * i] + gr * (q0[2 * i + 1] - q0[2 * i]);
+                        p1[i] = p1[2 * i] + gr * (p1[2 * i + 1] - p1[2 * i]);
+                        q1[i] = q1[2 * i] + gr * (q1[2 * i + 1] - q1[2 * i]);
+                    }
+                    p0.resize(pairs);
+                    q0.resize(pairs);
+                    p1.resize(pairs);
+                    q1.resize(pairs);
+                }
+                cpu_ends[k] = {p0[0], q0[0], p1[0], q1[0]};
+            }
+
+            // Test rebuilt = 0, 1, 2 against exact CPU reference!
+            for (uint32_t rb = 0U; rb <= 2U; ++rb) {
+                cuda::CudaLogUpGkrTree tree(src, tag, rb);
+                ARCHZKP_CHECK(tree.ell() == kEll);
+                ARCHZKP_CHECK(tree.rebuilt() == rb);
+                ARCHZKP_CHECK(tree.slab_max_layer() == kEll - 1U - rb);
+                ARCHZKP_CHECK(tree.root_values() == cpu_root);
+
+                for (uint32_t k = 1U; k < kEll; ++k) {
+                    tree.begin_layer_with_tau(k, layer_tau[k]);
+                    for (uint32_t r = 0U; r < k; ++r) {
+                        std::array<ExtField, 3> ev_gpu{};
+                        tree.eval_layer_round_gpu_eq(r, layer_lam[k], ev_gpu);
+                        ARCHZKP_CHECK(ev_gpu == cpu_evals[k][r]);
+                        tree.fold_layer_round(r, layer_gammas[k][r]);
+                    }
+                    const auto end_gpu = tree.finish_layer();
+                    ARCHZKP_CHECK(end_gpu == cpu_ends[k]);
+                }
+
+                // Also verify download_active_layer CPU-tail handoff on bottom layer k = kEll - 1!
+                const uint32_t kb = kEll - 1U;
+                tree.begin_layer_with_tau(kb, layer_tau[kb]);
+                const uint32_t r_ho = std::max(kb - 4U, tree.active_stream_rounds());
+                for (uint32_t r = 0U; r < r_ho; ++r) {
+                    std::array<ExtField, 3> ev_gpu{};
+                    tree.eval_layer_round_gpu_eq(r, layer_lam[kb], ev_gpu);
+                    ARCHZKP_CHECK(ev_gpu == cpu_evals[kb][r]);
+                    tree.fold_layer_round(r, layer_gammas[kb][r]);
+                }
+                std::vector<ExtField> tp0, tq0, tp1, tq1;
+                tree.download_active_layer(tp0, tq0, tp1, tq1);
+                for (uint32_t r = r_ho; r < kb; ++r) {
+                    const uint32_t rem = kb - 1U - r;
+                    const size_t pairs = size_t(1) << rem;
+                    const auto eq_tbl = build_eq_table(std::span<const ExtField>(layer_tau[kb]).subspan(r + 1U, rem));
+                    ExtField f0 = ExtField::zero(), f1 = ExtField::zero(), f2 = ExtField::zero();
+                    for (size_t i = 0; i < pairs; ++i) {
+                        const ExtField w = eq_tbl[i];
+                        const ExtField t0 = tp0[2 * i] + layer_lam[kb] * tq0[2 * i];
+                        const ExtField t1 = tp0[2 * i + 1] + layer_lam[kb] * tq0[2 * i + 1];
+                        const ExtField t2 = (t1 + t1) - t0;
+                        const ExtField q0_2 = (tq0[2 * i + 1] + tq0[2 * i + 1]) - tq0[2 * i];
+                        const ExtField q1_2 = (tq1[2 * i + 1] + tq1[2 * i + 1]) - tq1[2 * i];
+                        const ExtField p1_2 = (tp1[2 * i + 1] + tp1[2 * i + 1]) - tp1[2 * i];
+                        f0 += w * (t0 * tq1[2 * i] + tp1[2 * i] * tq0[2 * i]);
+                        f1 += w * (t1 * tq1[2 * i + 1] + tp1[2 * i + 1] * tq0[2 * i + 1]);
+                        f2 += w * (t2 * q1_2 + p1_2 * q0_2);
+                    }
+                    const std::array<ExtField, 3> ev_tail = {f0, f1, f2};
+                    ARCHZKP_CHECK(ev_tail == cpu_evals[kb][r]);
+                    const ExtField gr = layer_gammas[kb][r];
+                    for (size_t i = 0; i < pairs; ++i) {
+                        tp0[i] = tp0[2 * i] + gr * (tp0[2 * i + 1] - tp0[2 * i]);
+                        tq0[i] = tq0[2 * i] + gr * (tq0[2 * i + 1] - tq0[2 * i]);
+                        tp1[i] = tp1[2 * i] + gr * (tp1[2 * i + 1] - tp1[2 * i]);
+                        tq1[i] = tq1[2 * i] + gr * (tq1[2 * i + 1] - tq1[2 * i]);
+                    }
+                }
+                const std::array<ExtField, 4> end_tail = {tp0[0], tq0[0], tp1[0], tq1[0]};
+                ARCHZKP_CHECK(end_tail == cpu_ends[kb]);
+            }
+        };
+
+        // Case 1a: Unit-Fp query with jagged non-pow2 valid_len (3713 < 4096)
+        {
+            constexpr size_t kValid = 3713ULL;
+            std::vector<Fp> col_fp(kValid);
+            for (size_t i = 0; i < kValid; ++i) {
+                col_fp[i] = Fp::from_raw_unchecked((i * 7919ULL + 12345ULL) % 65536ULL);
+            }
+            const Fp scale = Fp::from_raw_unchecked(3ULL);
+            const Fp shift = Fp::from_raw_unchecked(17ULL);
+            std::vector<ExtField> lp(kN, ExtField::one()), lq(kN);
+            for (size_t i = 0; i < kN; ++i) {
+                const Fp raw = (i < kValid) ? col_fp[i] : Fp::zero();
+                lq[i] = gamma - ExtField(raw * scale + shift);
+            }
+            cuda::GpuLogUpColSource c0{};
+            c0.is_fp = true;
+            c0.bit_dep_mask = (1ULL << kEll) - 1ULL;
+            c0.scale = scale;
+            c0.shift = shift;
+            c0.fp_data = col_fp;
+            cuda::GpuLogUpSegmentSource src{};
+            src.num_rows = kN;
+            src.negate_p = false;
+            src.p_is_const_one = true;
+            src.val_cols = {c0};
+            src.gamma = gamma;
+            verify_gkr_case("unit_fp_jagged", src, lp, lq);
+        }
+
+        // Case 1b: MSB-paired Unit-Fp query (has_msb_pair = 1, valid_len = 1919 < 2048)
+        {
+            constexpr size_t kValidHalf = 1919ULL;
+            std::vector<Fp> half_fp(kValidHalf);
+            for (size_t i = 0; i < kValidHalf; ++i) {
+                half_fp[i] = Fp::from_raw_unchecked((i * 3571ULL + 91ULL) % 65536ULL);
+            }
+            const Fp sc0 = Fp::from_raw_unchecked(2ULL);
+            const Fp sh0 = Fp::from_raw_unchecked(11ULL);
+            const Fp sc1 = Fp::from_raw_unchecked(5ULL);
+            const Fp sh1 = Fp::from_raw_unchecked(97ULL);
+            std::vector<ExtField> lp(kN, ExtField::one()), lq(kN);
+            for (size_t i = 0; i < kN; ++i) {
+                const bool hi = (i >= kHalf);
+                const size_t idx = hi ? (i - kHalf) : i;
+                const Fp raw = (idx < kValidHalf) ? half_fp[idx] : Fp::zero();
+                const Fp v = hi ? (raw * sc1 + sh1) : (raw * sc0 + sh0);
+                lq[i] = gamma - ExtField(v);
+            }
+            cuda::GpuLogUpColSource c0{};
+            c0.is_fp = true;
+            c0.bit_dep_mask = (1ULL << (kEll - 1U)) - 1ULL;
+            c0.scale = sc0;
+            c0.shift = sh0;
+            c0.has_msb_pair = 1U;
+            c0.pair_scale = sc1;
+            c0.pair_shift = sh1;
+            c0.fp_data = half_fp;
+            cuda::GpuLogUpSegmentSource src{};
+            src.num_rows = kN;
+            src.negate_p = false;
+            src.p_is_const_one = true;
+            src.val_cols = {c0};
+            src.gamma = gamma;
+            verify_gkr_case("unit_fp_msb_pair", src, lp, lq);
+        }
+
+        // Case 1c: General multi-column non-unit-p table (negate_p = true, 1 Fp col + 1 Ext col)
+        {
+            std::vector<Fp> mult_fp(kN), v0_fp(kN);
+            std::vector<ExtField> v1_ext(kN);
+            for (size_t i = 0; i < kN; ++i) {
+                mult_fp[i] = Fp::from_raw_unchecked((i * 19ULL + 3ULL) % 1024ULL);
+                v0_fp[i] = Fp::from_raw_unchecked((i * 101ULL + 7ULL) % 65536ULL);
+                v1_ext[i] = ExtField(Fp::from_raw_unchecked(i * 13ULL + 1ULL),
+                                     Fp::from_raw_unchecked(i * 29ULL + 5ULL),
+                                     Fp::from_raw_unchecked(i * 43ULL + 9ULL));
+            }
+            const std::array<ExtField, 1> alphas = {alpha1};
+            std::vector<ExtField> lp(kN), lq(kN);
+            for (size_t i = 0; i < kN; ++i) {
+                lp[i] = -ExtField(mult_fp[i]);
+                lq[i] = gamma - (ExtField(v0_fp[i]) + alpha1 * v1_ext[i]);
+            }
+            cuda::GpuLogUpColSource pc{};
+            pc.is_fp = true;
+            pc.bit_dep_mask = (1ULL << kEll) - 1ULL;
+            pc.fp_data = mult_fp;
+            cuda::GpuLogUpColSource c0{};
+            c0.is_fp = true;
+            c0.bit_dep_mask = (1ULL << kEll) - 1ULL;
+            c0.fp_data = v0_fp;
+            cuda::GpuLogUpColSource c1{};
+            c1.is_fp = false;
+            c1.bit_dep_mask = (1ULL << kEll) - 1ULL;
+            c1.ext_data = v1_ext;
+            cuda::GpuLogUpSegmentSource src{};
+            src.num_rows = kN;
+            src.negate_p = true;
+            src.p_is_const_one = false;
+            src.p_col = pc;
+            src.val_cols = {c0, c1};
+            src.alphas = alphas;
+            src.gamma = gamma;
+            verify_gkr_case("general_multi_col", src, lp, lq);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Part 2: CudaJaggedReductionSession bit-exact CPU == CUDA parity for
+    //         forced_stream_rounds = 1, 2, 3 (both resident & streamed D_fp,
+    //         and zero-copy cached D_fp) with non-pow2 n_pack + 1D & 2D terms!
+    // ------------------------------------------------------------------------
+    {
+        constexpr uint32_t kEll = 13U;
+        constexpr size_t kNPack = 5137ULL;  // Non-pow2 spanning 6 x 1024-elem chunks + 17-elem tail!
+        Transcript rng("TEST_STREAM_JAGGED_PARITY");
+
+        std::vector<Fp> d_dense(kNPack);
+        for (size_t i = 0; i < kNPack; ++i) {
+            d_dense[i] = Fp::from_raw_unchecked((i * 2654435761ULL + 17ULL) % GOLDILOCKS_P);
+        }
+
+        cuda::GpuJaggedWeightPlan plan;
+        auto push_eq = [&](const std::vector<ExtField>& v) -> uint64_t {
+            const uint64_t off = static_cast<uint64_t>(plan.eq_slab.size());
+            plan.eq_slab.insert(plan.eq_slab.end(), v.begin(), v.end());
+            return off;
+        };
+
+        // Term 1D-A: [0 .. 1973) (crosses chunk 0 -> chunk 1 boundary!)
+        const auto pt_1a = rng.squeeze_ext_vec("t1a", 11U);
+        const ExtField sc_1a = rng.squeeze_ext("sc_1a");
+        {
+            auto eq_lo = build_eq_table(std::span<const ExtField>(pt_1a).subspan(0, 5U));
+            const auto eq_hi = build_eq_table(std::span<const ExtField>(pt_1a).subspan(5U, 6U));
+            for (auto& e : eq_lo) e *= sc_1a;
+            cuda::GpuJaggedTerm1D t{};
+            t.start_offset = 0ULL;
+            t.len = 1973ULL;
+            t.eq_lo_off = push_eq(eq_lo);
+            t.eq_hi_off = push_eq(eq_hi);
+            t.lo_mask = (1ULL << 5U) - 1ULL;
+            t.m_lo = 5U;
+            plan.terms_1d.push_back(t);
+        }
+
+        // Term 2D: 17 rows x 137 cols (padded col = 256) starting at offset 1973 -> [1973 .. 4302)
+        const auto pt_2d_r = rng.squeeze_ext_vec("t2d_r", 5U);
+        const auto pt_2d_c = rng.squeeze_ext_vec("t2d_c", 8U);
+        const ExtField sc_2d = rng.squeeze_ext("sc_2d");
+        {
+            auto eq_rows = build_eq_table(pt_2d_r);
+            for (auto& e : eq_rows) e *= sc_2d;
+            const auto eq_clo = build_eq_table(std::span<const ExtField>(pt_2d_c).subspan(0, 4U));
+            const auto eq_chi = build_eq_table(std::span<const ExtField>(pt_2d_c).subspan(4U, 4U));
+            cuda::GpuJaggedTerm2D t{};
+            t.start_offset = 1973ULL;
+            t.num_rows_2d = 17ULL;
+            t.row_len_2d = 137ULL;
+            t.eq_rows_off = push_eq(eq_rows);
+            t.eq_clo_off = push_eq(eq_clo);
+            t.eq_chi_off = push_eq(eq_chi);
+            t.clo_mask = (1ULL << 4U) - 1ULL;
+            t.m_lo = 4U;
+            plan.terms_2d.push_back(t);
+        }
+
+        // Term 1D-B: [4302 .. 5137) (len = 835, reaches partial 17-elem tail!)
+        const auto pt_1b = rng.squeeze_ext_vec("t1b", 10U);
+        const ExtField sc_1b = rng.squeeze_ext("sc_1b");
+        {
+            auto eq_lo = build_eq_table(std::span<const ExtField>(pt_1b).subspan(0, 5U));
+            const auto eq_hi = build_eq_table(std::span<const ExtField>(pt_1b).subspan(5U, 5U));
+            for (auto& e : eq_lo) e *= sc_1b;
+            cuda::GpuJaggedTerm1D t{};
+            t.start_offset = 4302ULL;
+            t.len = kNPack - 4302ULL;
+            t.eq_lo_off = push_eq(eq_lo);
+            t.eq_hi_off = push_eq(eq_hi);
+            t.lo_mask = (1ULL << 5U) - 1ULL;
+            t.m_lo = 5U;
+            plan.terms_1d.push_back(t);
+        }
+
+        // Exact CPU reference W_full[0 .. kNPack - 1]
+        std::vector<ExtField> w_ref(kNPack, ExtField::zero());
+        for (const auto& t : plan.terms_1d) {
+            for (uint64_t u = 0ULL; u < t.len; ++u) {
+                w_ref[static_cast<size_t>(t.start_offset + u)] +=
+                    plan.eq_slab[static_cast<size_t>(t.eq_lo_off + (u & t.lo_mask))] *
+                    plan.eq_slab[static_cast<size_t>(t.eq_hi_off + (u >> t.m_lo))];
+            }
+        }
+        for (const auto& t : plan.terms_2d) {
+            for (uint64_t r = 0ULL; r < t.num_rows_2d; ++r) {
+                const ExtField rs = plan.eq_slab[static_cast<size_t>(t.eq_rows_off + r)];
+                for (uint64_t c = 0ULL; c < t.row_len_2d; ++c) {
+                    const ExtField cw =
+                        plan.eq_slab[static_cast<size_t>(t.eq_clo_off + (c & t.clo_mask))] *
+                        plan.eq_slab[static_cast<size_t>(t.eq_chi_off + (c >> t.m_lo))];
+                    w_ref[static_cast<size_t>(t.start_offset + r * t.row_len_2d + c)] += rs * cw;
+                }
+            }
+        }
+
+        // Exact CPU reference SumCheck over kEll rounds
+        const auto gammas = rng.squeeze_ext_vec("jag_gammas", kEll);
+        std::vector<ExtField> d_cur(kNPack), w_cur = w_ref;
+        for (size_t i = 0; i < kNPack; ++i) d_cur[i] = ExtField(d_dense[i]);
+        std::vector<std::array<ExtField, 3>> cpu_evals(kEll);
+        for (uint32_t r = 0U; r < kEll; ++r) {
+            const size_t len = d_cur.size();
+            const size_t pairs = (len + 1ULL) >> 1;
+            ExtField f0 = ExtField::zero(), f1 = ExtField::zero(), f2 = ExtField::zero();
+            for (size_t i = 0; i < pairs; ++i) {
+                const size_t i0 = 2ULL * i;
+                const size_t i1 = i0 + 1ULL;
+                const ExtField d0 = d_cur[i0];
+                const ExtField d1 = (i1 < len) ? d_cur[i1] : ExtField::zero();
+                const ExtField d2 = (d1 + d1) - d0;
+                const ExtField w0 = w_cur[i0];
+                const ExtField w1 = (i1 < len) ? w_cur[i1] : ExtField::zero();
+                const ExtField w2 = (w1 + w1) - w0;
+                f0 += d0 * w0;
+                f1 += d1 * w1;
+                f2 += d2 * w2;
+            }
+            cpu_evals[r] = {f0, f1, f2};
+            std::vector<ExtField> nd(pairs), nw(pairs);
+            const ExtField gr = gammas[r];
+            for (size_t i = 0; i < pairs; ++i) {
+                const size_t i0 = 2ULL * i;
+                const size_t i1 = i0 + 1ULL;
+                const ExtField d0 = d_cur[i0];
+                const ExtField d1 = (i1 < len) ? d_cur[i1] : ExtField::zero();
+                const ExtField w0 = w_cur[i0];
+                const ExtField w1 = (i1 < len) ? w_cur[i1] : ExtField::zero();
+                nd[i] = d0 + gr * (d1 - d0);
+                nw[i] = w0 + gr * (w1 - w0);
+            }
+            d_cur = std::move(nd);
+            w_cur = std::move(nw);
+        }
+        ARCHZKP_CHECK(d_cur.size() == 1ULL && w_cur.size() == 1ULL);
+        const std::pair<ExtField, ExtField> cpu_end = {d_cur[0], w_cur[0]};
+
+        auto run_gpu_jagged = [&](uint32_t forced_rs, bool force_stream_d) {
+            ARCHZKP_CHECK(cuda::CudaJaggedReductionSession::can_fit_vram(
+                kNPack, kEll, plan.eq_slab.size(), d_dense.data()));
+            cuda::CudaJaggedReductionSession sess(d_dense, kEll, plan, forced_rs, force_stream_d);
+            if (forced_rs > 0U) {
+                ARCHZKP_CHECK(sess.stream_rounds() == forced_rs);
+            }
+            for (uint32_t r = 0U; r < kEll; ++r) {
+                std::array<ExtField, 3> ev_gpu{};
+                sess.eval_round(r, ev_gpu);
+                ARCHZKP_CHECK(ev_gpu == cpu_evals[r]);
+                sess.fold_round(r, gammas[r]);
+            }
+            ARCHZKP_CHECK(sess.fetch_endpoints() == cpu_end);
+        };
+
+        // Uncached D_fp: auto (single_chunk), plus forced_stream_rounds = 1, 2, 3 x {resident, streamed}
+        run_gpu_jagged(0U, false);
+        for (uint32_t rs = 1U; rs <= 3U; ++rs) {
+            run_gpu_jagged(rs, false);
+            run_gpu_jagged(rs, true);
+        }
+
+        // Zero-copy cached D_fp via ScopedGpuTreeDataCache across rs = 1, 2, 3
+        {
+            cuda::ScopedGpuTreeDataCache cache;
+            ARCHZKP_CHECK(cache.try_cache_fp(d_dense, 0ULL));
+            for (uint32_t rs = 1U; rs <= 3U; ++rs) {
+                run_gpu_jagged(rs, false);
+            }
+        }
+    }
+
+    cuda::cuda_iop_release_scratch();
+    std::cout << "  [OK] CUDA rebuilt-GKR (rebuilt=0,1,2 x unit_fp/msb_pair/general) & "
+                 "multi-round streaming JaggedReduction (rs=1,2,3 x resident/streamed/cached) CPU==CUDA bit-exact\n"
+              << std::flush;
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -2269,6 +2717,7 @@ int main() {
     test_audit_regressions_m3();
     test_round1_iop_audit_regressions();
     test_logup_star_and_jagged_reduction_v2();
+    test_cuda_rebuilt_gkr_and_streaming_jagged_parity();
 
     std::cout << "[PASS] test_m3_iop_logupgkr_gadgets\n";
     return 0;
