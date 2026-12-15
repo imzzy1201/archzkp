@@ -1299,7 +1299,8 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
                                         const OnlinePoolPlan& plan,
                                         const Seed256& online_prf_seed,
                                         bool prefer_cuda,
-                                        BatchWitnessBus* disposable_bus_opt = nullptr) {
+                                        BatchWitnessBus* disposable_bus_opt,
+                                        [[maybe_unused]] size_t static_cache_reclaimable_bytes) {
     ARCHZKP_CHECK(bus.has_aux_tables);
     auto trim_disposable_thp = [&]() noexcept {
 #if defined(__linux__)
@@ -1358,8 +1359,9 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
 #if defined(ARCHZKP_CUDA_ENABLED)
     if (prefer_cuda && is_cuda_available()) {
         std::shared_ptr<const CompactFpRowSource> compact;
-        if (cuda::cuda_pack_tree1_compact(model, tok, bus, plan, P_len, R_len,
-                                          out.z_logit_k_i32, compact, out.fn_planes)) {
+        if (cuda::cuda_pack_tree1_compact_with_reclaim(model, tok, bus, plan, P_len, R_len,
+                                                       out.z_logit_k_i32, compact, out.fn_planes,
+                                                       static_cache_reclaimable_bytes)) {
             if (disposable_bus_opt != nullptr) {
                 release_vec(disposable_bus_opt->Z_logit);
                 release_vec(disposable_bus_opt->delta_greedy);
@@ -3415,8 +3417,8 @@ Tree2And3BuildOutput build_and_commit_tree2_and_tree3(const StaticModelBundle& m
     AlignedExtBuffer x_bar_tmp(static_cast<size_t>(tier.S_cap) * D, /*zero_init_parallel=*/true);
 
 #if defined(ARCHZKP_CUDA_ENABLED)
-    const bool use_cuda = prefer_cuda && is_cuda_available() &&
-                          cuda::cuda_pools_free_vram_bytes() >= 64ULL * 1024ULL * 1024ULL;
+    bool use_cuda = prefer_cuda && is_cuda_available() &&
+                    cuda::cuda_pools_free_vram_bytes() >= (64ULL << 20U);
     cuda::GpuLinBarCache lin_bar_cache;
     using Codec = CompactFpRowSource::Codec;
     auto t1_device = [&](uint32_t tid, size_t count, Codec codec) -> const void* {
@@ -3515,9 +3517,8 @@ Tree2And3BuildOutput build_and_commit_tree2_and_tree3(const StaticModelBundle& m
                 *compact, w_off, D, eq_emb_c, eq_mm_c, t2_w_star_emb, t2_w_bar, first_op, lin_bar_cache);
         }
         if (!did_gpu_w && (d_w != nullptr || !w_packed.empty() || !w_fp.empty())) {
-            cuda::cuda_auth_fold_w_to_tree2(
+            did_gpu_w = cuda::cuda_try_auth_fold_w_to_tree2(
                 d_w, w_packed, w_fp, D, eq_emb_c, eq_mm_c, t2_w_star_emb, t2_w_bar, first_op, lin_bar_cache);
-            did_gpu_w = true;
         }
     }
 #else
@@ -3548,6 +3549,13 @@ Tree2And3BuildOutput build_and_commit_tree2_and_tree3(const StaticModelBundle& m
             }
         });
     }
+#if defined(ARCHZKP_CUDA_ENABLED)
+    if (prefer_cuda && is_cuda_available() &&
+        cuda::cuda_pools_free_vram_bytes() < cuda::kStaticTreePostFoldHeadroom) {
+        const_cast<JointMasterTree&>(static_tree).release_compact_device_cache();
+        use_cuda = cuda::cuda_pools_free_vram_bytes() >= (64ULL << 20U);
+    }
+#endif
     t2[T2_Y_STAR_EMB] = fold_i32_c(bus.Y_emb, tier.B_emb_max, T, D, eq_emb_c, prefer_cuda);
 
     t2[T2_Z_LOGIT_K_FOLD].assign(K_pad, ExtField::zero());
@@ -7082,18 +7090,33 @@ OnlinePoolsProof prove_online_pools_authenticated(const StaticModelBundle& model
     const uint32_t tid0 = pcs.register_tree(&static_tree, &tr);
     ARCHZKP_CHECK(tid0 == 0U);
 
+    size_t static_cache_reclaimable_bytes = 0;
 #if defined(ARCHZKP_CUDA_ENABLED)
-    // Shed the host-backed static cache if the large Tree 1 needs that HBM
-    // for packing and its IOP/PCS arenas. The tree and ST_W host owner stay live.
-    const uint64_t t1_dense_bytes = plan.tree1_layout.m_rows * plan.tree1_layout.k_data * sizeof(Fp);
-    if (prefer_cuda && is_cuda_available() && t1_dense_bytes >= (48ULL << 30U) &&
-        cuda::cuda_pools_free_vram_bytes() < (60ULL << 30U)) {
-        const_cast<JointMasterTree&>(static_tree).release_compact_device_cache();
+    if (prefer_cuda && is_cuda_available()) {
+        const size_t need = cuda::cuda_tree1_native_pack_vram_bytes(model.tier, sdims.T, plan);
+        if (cuda::cuda_pools_free_vram_bytes() < need) {
+            cuda::cuda_iop_release_device_scratch();
+            cuda::cuda_pools_release_device_scratch();
+        }
+        if (cuda::cuda_pools_free_vram_bytes() < need) {
+            const_cast<JointMasterTree&>(static_tree).release_compact_device_cache();
+        } else if (const auto* source = static_tree.compact_source(); source != nullptr) {
+            const auto& layout = static_tree.layout();
+            if (ST_W < layout.tables.size()) {
+                const auto& weight = layout.tables[ST_W];
+                const size_t off = weight.row_start * layout.k_data + weight.col_start;
+                const auto segments = source->segments_in_range(off, weight.num_elems);
+                if (segments.size() == 1 && segments.front().device_bytes != nullptr) {
+                    static_cache_reclaimable_bytes = segments.front().bytes.size();
+                }
+            }
+        }
     }
 #endif
     // Commit & register Tree 1 (Jagged-packed online witnesses + unified T_u16 multiplicities + periodic mask!)
     auto t1_out = build_and_commit_tree1(
-        model, tok, bus, prompt, response, plan, online_prf_seed, prefer_cuda, disposable_bus_opt);
+        model, tok, bus, prompt, response, plan, online_prf_seed, prefer_cuda, disposable_bus_opt,
+        static_cache_reclaimable_bytes);
     const uint32_t tid1 = pcs.register_tree(&t1_out.tree1, &tr);
     ARCHZKP_CHECK(tid1 == 1U);
 
@@ -7154,8 +7177,6 @@ OnlinePoolsProof prove_online_pools_authenticated(const StaticModelBundle& model
                 (void)gpu_tree_cache.try_cache_fp(
                     dense.first(plan.jagged_t1.total_packed_elems), cache_peak_vram);
             }
-        } else if (!t1_out.tree1.compact_source()->has_device_segments()) {
-            (void)t1_out.tree1.try_promote_compact_to_device(cache_peak_vram);
         }
     }
 #endif

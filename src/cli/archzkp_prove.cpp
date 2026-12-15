@@ -8,7 +8,6 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
-#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -182,36 +181,6 @@ void validate_cli_io_paths(const std::vector<std::pair<const char*, std::string>
             }
         }
     }
-}
-
-uint64_t query_free_vram_bytes_cli() noexcept {
-#if defined(ARCHZKP_CUDA_ENABLED)
-    return static_cast<uint64_t>(archzkp::cuda::cuda_query_free_vram_bytes());
-#else
-    return 0ULL;
-#endif
-}
-
-bool cuda_vm_fits_free_vram_cli(const archzkp::StaticModelBundle& model, uint32_t max_seq_len) noexcept {
-    constexpr uint64_t kScratchBytes = 1024ULL * 1024ULL * 1024ULL;
-    const uint64_t eff_len = std::max<uint64_t>(2ULL, std::min<uint64_t>(max_seq_len, model.tier.T_max));
-    const uint64_t w_bytes = static_cast<uint64_t>(model.w_packed_bytes());
-    const uint64_t s_rows = static_cast<uint64_t>(model.tier.S_cap) + 1ULL;
-    const uint64_t row_bytes = eff_len * static_cast<uint64_t>(model.tier.D) * 4ULL;
-    if (row_bytes > 0ULL && s_rows > (std::numeric_limits<uint64_t>::max() / row_bytes)) {
-        return false;
-    }
-    const uint64_t x_bytes = s_rows * row_bytes;
-    if (w_bytes > std::numeric_limits<uint64_t>::max() - x_bytes) {
-        return false;
-    }
-    const uint64_t base_bytes = w_bytes + x_bytes;
-    if (base_bytes > std::numeric_limits<uint64_t>::max() - kScratchBytes) {
-        return false;
-    }
-    const uint64_t req_vram = base_bytes + kScratchBytes;
-    const uint64_t free_vram = query_free_vram_bytes_cli();
-    return free_vram >= req_vram;
 }
 
 }  // namespace
@@ -417,7 +386,8 @@ int main(int argc, char** argv) {
 
             bool have_response = !response_csv.empty();
             bool have_bus = false;
-            if (prefer_cuda && archzkp::cuda_vm_available() && cuda_vm_fits_free_vram_cli(model, max_len)) {
+            if (prefer_cuda && archzkp::cuda_vm_available() &&
+                archzkp::detail::cuda_vm_fits_free_vram(model, max_len)) {
                 try {
                     archzkp::CudaVmEngine eng(model, tok, max_len);
                     const auto kmode = (model.tier.D == 128U)

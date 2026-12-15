@@ -2,16 +2,23 @@
 
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
-#if !defined(_WIN32)
+#if defined(_WIN32) && defined(ARCHZKP_CUDA_ENABLED)
+#include <process.h>
+#elif !defined(_WIN32)
 #include <unistd.h>
+#if defined(ARCHZKP_CUDA_ENABLED)
+#include <sys/wait.h>
+#endif
 #endif
 
 namespace {
@@ -331,6 +338,133 @@ StaticModelBundle build_heterogeneous_model(const std::string& tier_id,
 }
 
 #if defined(ARCHZKP_CUDA_ENABLED)
+void test_tree1_pack_vram_estimate() {
+    const auto regime = RegimeParams::make_production(SecurityRegime::JOHNSON_OOD);
+    auto need = [&](const char* id, uint32_t T) {
+        const auto tier = TierConfig::get(id);
+        const auto tok = TokenizerDims::from_v_tok(128256U, tier.D);
+        const auto dims = SessionDims::compute(T - 1U, 1U, tier.T_max);
+        const auto plan = OnlinePoolPlan::build(tier, tok, dims, 1ULL + tier.Q_rep_default, regime);
+        return cuda::cuda_tree1_native_pack_vram_bytes(tier, T, plan);
+    };
+    // The admission estimate includes the native slab and pack/fold scratch.
+    constexpr size_t gib = 1ULL << 30U;
+    const size_t eight_128 = need("8B", 128U), eight_256 = need("8B", 256U);
+    const size_t three_256 = need("3B", 256U);
+    ARCHZKP_CHECK(eight_128 > 18 * gib && eight_128 < 24 * gib);
+    ARCHZKP_CHECK(eight_256 > 38 * gib && eight_256 < 46 * gib);
+    ARCHZKP_CHECK(three_256 > 27 * gib && three_256 < 34 * gib);
+}
+
+void test_fixed_seed_pool_proofs(const fs::path& dir, const std::string& tier_id,
+                                 bool tight_vram) {
+    fs::create_directories(dir);
+    const auto tok = make_tokenizer(64U, 16U);
+    auto model = build_heterogeneous_model(tier_id, tok, 0, 9032ULL, true);
+    const auto regime = RegimeParams::make_fast_test(SecurityRegime::CA_D2);
+    // SMALL spans several producer tiles even when the linear tile is 256K cells.
+    const std::vector<uint32_t> prompt(tier_id == "SMALL" ? 64U : 5U, 4U);
+    const std::vector<uint32_t> response{3U};
+    const auto nonce = make_det_seed(219);
+    const std::string master = (dir / "master").string(), replica = (dir / "replica").string();
+    const auto su = prove_setup(model, tok, master, 1ULL, regime,
+                                make_det_seed(220), make_det_seed(221), false);
+    const auto lk = prove_replica_link(model, su.master_cm, master, replica, 1ULL, regime,
+                                       make_det_seed(222), make_det_seed(223), false);
+    const auto header = ModelVault(replica).load();
+    const auto bus = run_batch_witness_cpu(model, tok, prompt, response, 1U, true);
+    const auto tree = commit_static_master_tree(model, header.prf_seed, lk.replica_cm.max_openings,
+                                                regime, false);
+    auto prove = [&](const std::string& vault, bool prefer_cuda) {
+        const auto inf = prove_inference(model, tok, lk.replica_cm, vault, prompt, response, 1U,
+            nonce, regime, make_det_seed(224), make_det_seed(225), prefer_cuda, &tree, &bus);
+        ARCHZKP_CHECK(inf.query_index == 0);
+        return inf.proof;
+    };
+    const auto cpu_bytes = prove(replica, false).to_bytes();
+    auto check = [&](const std::string& vault) {
+        ModelVault(vault).create(header);
+        const auto proof = prove(vault, true);
+        ARCHZKP_CHECK(proof.to_bytes() == cpu_bytes);
+        const auto digest = verify_full_chain(su.master_cm, su.proof, lk.replica_cm, lk.proof, tok,
+            prompt, response, 1U, nonce, proof, regime, &su.master_digest);
+        ARCHZKP_CHECK(digest == lk.replica_digest);
+    };
+    if (!tight_vram) {
+        const auto sdims = SessionDims::compute(
+            static_cast<uint32_t>(prompt.size()), static_cast<uint32_t>(response.size()), model.tier.T_max);
+        const auto plan = OnlinePoolPlan::build(model.tier, TokenizerDims::from_v_tok(tok.V_tok, tok.D),
+                                                sdims, lk.replica_cm.max_openings, regime);
+        std::vector<int32_t> logits;
+        std::shared_ptr<const CompactFpRowSource> source;
+        cuda::GpuTree1FnPlanes planes;
+        ARCHZKP_CHECK(cuda::cuda_pack_tree1_compact(model, tok, bus, plan, sdims.prompt_len,
+            sdims.response_len, logits, source, planes));
+    }
+    check((dir / "cuda").string());
+    if (tight_vram) {
+        model.release_w_packed();
+        ARCHZKP_CHECK(model.w_packed_empty() && tree.has_compact_source());
+        check((dir / "released").string());
+    }
+    std::cout << "[PASS] " << tier_id << (tight_vram ? " capped Pool 2 fallback" : " batched Tree 1")
+              << " proof matches CPU bytes and passes full verification\n";
+}
+
+void test_pool2_tight_vram(const fs::path& dir) {
+    // The CUDA VRAM envelope is initialized once per process.
+#if defined(_WIN32)
+    ARCHZKP_CHECK(_putenv_s("ARCHZKP_VRAM_CAP_MIB", "76") == 0);
+#else
+    ARCHZKP_CHECK(setenv("ARCHZKP_VRAM_CAP_MIB", "76", 1) == 0);
+#endif
+    if (!is_cuda_available()) {
+        std::cout << "[SKIP] Pool 2 tight VRAM (no CUDA GPU)\n";
+        return;
+    }
+    const size_t free = cuda::cuda_pools_free_vram_bytes();
+    ARCHZKP_CHECK(free >= (64ULL << 20U) && free <= (76ULL << 20U));
+    constexpr uint32_t D = 128, R = 2048;
+    constexpr size_t cells = static_cast<size_t>(R) * D * D;
+    const std::vector<uint8_t> weights(cells * 3ULL);
+    const std::span<const uint8_t> packed(weights);
+    using Codec = CompactFpRowSource::Codec;
+    const CompactFpRowSource compact(R, D * D, {{0, cells, Codec::PACKED_INT20_SIGNED, packed}});
+    const CompactFpRowSource generic(R, D * D, {
+        {0, cells / 2, Codec::PACKED_INT20_SIGNED, packed.first(packed.size() / 2)},
+        {cells / 2, cells / 2, Codec::PACKED_INT20_SIGNED, packed.last(packed.size() / 2)},
+    });
+    std::vector<uint32_t> first_op(R);
+    for (uint32_t r = 0; r < R; ++r) first_op[r] = r;
+    const std::vector<ExtField> eq(D, ExtField::one());
+    const std::vector<ExtField> sentinel(R * D, ExtField::one());
+    auto emb = sentinel, mm = sentinel;
+    cuda::GpuLinBarCache cache;
+    ARCHZKP_CHECK(!cuda::cuda_auth_fold_w_to_tree2(compact, 0, D, eq, eq, emb, mm, first_op, cache));
+    ARCHZKP_CHECK(!cuda::cuda_auth_fold_w_to_tree2(generic, 0, D, eq, eq, emb, mm, first_op, cache));
+    ARCHZKP_CHECK(!cuda::cuda_try_auth_fold_w_to_tree2(nullptr, packed, {}, D, eq, eq,
+                                                     emb, mm, first_op, cache));
+    ARCHZKP_CHECK(emb == sentinel && mm == sentinel && !cache.has_w_bar());
+    test_fixed_seed_pool_proofs(dir, "TINY", true);
+}
+
+void run_pool2_tight_vram_test(const char* argv0) {
+    const auto executable = fs::absolute(argv0).string();
+#if defined(_WIN32)
+    ARCHZKP_CHECK(_spawnl(_P_WAIT, executable.c_str(), "test_m5_e2e_pools", "--pool2-tight-vram",
+                          static_cast<const char*>(nullptr)) == 0);
+#else
+    const pid_t child = ::fork();
+    ARCHZKP_CHECK(child >= 0);
+    if (child == 0) {
+        ::execl(executable.c_str(), executable.c_str(), "--pool2-tight-vram", static_cast<char*>(nullptr));
+        ::_exit(127);
+    }
+    int status = 0;
+    ARCHZKP_CHECK(::waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+#endif
+}
+
 void test_cuda_stream_kernel_parity() {
     if (!is_cuda_available()) {
         std::cout << "[SKIP] CUDA pool stream kernel parity (no CUDA GPU)\n";
@@ -968,7 +1102,7 @@ void test_small_tier_e2e(const fs::path& tmp_root) {
 
 }  // namespace
 
-int main() {
+int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
     try {
         const uint64_t pid =
 #if !defined(_WIN32)
@@ -983,7 +1117,18 @@ int main() {
         fs::create_directories(tmp_root);
 
 #if defined(ARCHZKP_CUDA_ENABLED)
+        test_tree1_pack_vram_estimate();
+        if (argc == 2 && std::string_view(argv[1]) == "--pool2-tight-vram") {
+            test_pool2_tight_vram(tmp_root);
+            fs::remove_all(tmp_root);
+            return 0;
+        }
+        run_pool2_tight_vram_test(argv[0]);
         test_cuda_stream_kernel_parity();
+        if (is_cuda_available()) {
+            test_fixed_seed_pool_proofs(tmp_root / "batch_tiny", "TINY", false);
+            test_fixed_seed_pool_proofs(tmp_root / "batch_small", "SMALL", false);
+        }
 #endif
         test_tiny_heterogeneous_hiding_and_regimes(tmp_root);
         test_t2_edge_case_and_eos_and_negative_tampers(tmp_root);

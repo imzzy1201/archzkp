@@ -489,6 +489,8 @@ void validate_authenticated_online_io(const AuthenticatedTokenizerRef& auth_tok,
                                       uint32_t max_new_tokens,
                                       const TierConfig& tier);
 
+bool cuda_vm_fits_free_vram(const StaticModelBundle& model, uint32_t max_seq_len) noexcept;
+
 OnlinePoolsProof prove_online_pools_authenticated(const StaticModelBundle& model,
                                                   const AuthenticatedTokenizerRef& auth_tok,
                                                   const JointMasterTree& static_tree,
@@ -746,6 +748,7 @@ void cuda_accumulate_histogram_fp(std::span<const Fp> values,
 
 // Release reusable GPU scratch & pinned staging buffers held by pools_stream.cu.
 void cuda_pools_release_scratch() noexcept;
+void cuda_pools_release_device_scratch() noexcept;
 
 // Optional GPU-resident cache for LinearPool Round-1 folded x_bar[S_cap, D] & w_bar[R_cap, D],
 // enabling sub-millisecond GPU T2_P_MM and Tree-3 T3_X_TILDE / T3_WB_TILDE without re-uploading W_packed.
@@ -808,6 +811,17 @@ void cuda_auth_fold_w_to_tree2(const Fp* d_st_w,
                               std::span<ExtField> out_mm,
                               std::span<const uint32_t> first_op,
                               GpuLinBarCache& cache);
+
+bool cuda_try_auth_fold_w_to_tree2(const Fp* d_st_w,
+                                  std::span<const uint8_t> w_packed,
+                                  std::span<const Fp> w_fp,
+                                  uint32_t D,
+                                  std::span<const ExtField> eq_emb_c,
+                                  std::span<const ExtField> eq_mm_c,
+                                  std::span<ExtField> out_emb,
+                                  std::span<ExtField> out_mm,
+                                  std::span<const uint32_t> first_op,
+                                  GpuLinBarCache& cache);
 
 // Worktree B (src/cuda/pools_stream.cu). Same fold and first_op convention,
 // reading first_op.size() * D * D weights from the source at elem_offset.
@@ -951,6 +965,22 @@ bool cuda_pack_tree1_compact(const StaticModelBundle& model,
                              std::vector<int32_t>& logits,
                              std::shared_ptr<const CompactFpRowSource>& source,
                              GpuTree1FnPlanes& fn_planes);
+
+inline constexpr size_t kStaticTreePostFoldHeadroom = 44ULL << 30U;
+// Native slab and peak workspace needed before the Pool 2 weight fold completes.
+size_t cuda_tree1_native_pack_vram_bytes(const TierConfig& tier, uint32_t T,
+                                        const OnlinePoolPlan& plan);
+
+bool cuda_pack_tree1_compact_with_reclaim(const StaticModelBundle& model,
+                                          const TokenizerSpec& tok,
+                                          const BatchWitnessBus& bus,
+                                          const OnlinePoolPlan& plan,
+                                          uint32_t prompt_len,
+                                          uint32_t response_len,
+                                          std::vector<int32_t>& logits_out,
+                                          std::shared_ptr<const CompactFpRowSource>& source,
+                                          GpuTree1FnPlanes& fn_planes,
+                                          size_t static_cache_reclaimable_bytes);
 
 struct AttnQkTriFoldedAb {
     bool complete = false;

@@ -112,36 +112,6 @@ Seed256 derive_hedged_online_seed(const Seed256& caller_seed,
     return blake3_256_keyed(caller_seed, w.data());
 }
 
-uint64_t query_free_vram_bytes_safe() noexcept {
-#if defined(ARCHZKP_CUDA_ENABLED)
-    return static_cast<uint64_t>(cuda::cuda_query_free_vram_bytes());
-#else
-    return 0ULL;
-#endif
-}
-
-bool cuda_vm_fits_free_vram(const StaticModelBundle& model, uint32_t max_seq_len) noexcept {
-    constexpr uint64_t kScratchBytes = 1024ULL * 1024ULL * 1024ULL;
-    const uint64_t eff_len = std::max<uint64_t>(2ULL, std::min<uint64_t>(max_seq_len, model.tier.T_max));
-    const uint64_t w_bytes = static_cast<uint64_t>(model.w_packed_bytes());
-    const uint64_t s_rows = static_cast<uint64_t>(model.tier.S_cap) + 1ULL;
-    const uint64_t row_bytes = eff_len * static_cast<uint64_t>(model.tier.D) * 4ULL;
-    if (row_bytes > 0ULL && s_rows > (std::numeric_limits<uint64_t>::max() / row_bytes)) {
-        return false;
-    }
-    const uint64_t x_bytes = s_rows * row_bytes;
-    if (w_bytes > std::numeric_limits<uint64_t>::max() - x_bytes) {
-        return false;
-    }
-    const uint64_t base_bytes = w_bytes + x_bytes;
-    if (base_bytes > std::numeric_limits<uint64_t>::max() - kScratchBytes) {
-        return false;
-    }
-    const uint64_t req_vram = base_bytes + kScratchBytes;
-    const uint64_t free_vram = query_free_vram_bytes_safe();
-    return free_vram >= req_vram;
-}
-
 size_t measure_zc_wire_bytes(const ZeroCheckProof& p) {
     ARCHZKP_CHECK(p.round_scalars.size() == static_cast<size_t>(p.num_vars) * static_cast<size_t>(p.degree));
     ARCHZKP_CHECK(p.y_coeffs.size() == static_cast<size_t>(p.priv_degree));
@@ -240,6 +210,36 @@ size_t measure_inference_proof_wire_bytes(const InferenceProof& proof) {
 }
 
 }  // namespace
+
+bool detail::cuda_vm_fits_free_vram(const StaticModelBundle& model, uint32_t max_seq_len) noexcept {
+#if defined(ARCHZKP_CUDA_ENABLED)
+    constexpr uint64_t kScratchBytes = 1024ULL * 1024ULL * 1024ULL;
+    const uint64_t eff_len = std::max<uint64_t>(2ULL, std::min<uint64_t>(max_seq_len, model.tier.T_max));
+    const uint64_t w_bytes = static_cast<uint64_t>(model.w_packed_bytes());
+    const uint64_t s_rows = static_cast<uint64_t>(model.tier.S_cap) + 1ULL;
+    const uint64_t row_bytes = eff_len * static_cast<uint64_t>(model.tier.D) * 4ULL;
+    if (row_bytes > 0ULL && s_rows > (std::numeric_limits<uint64_t>::max() / row_bytes)) {
+        return false;
+    }
+    const uint64_t x_bytes = s_rows * row_bytes;
+    if (w_bytes > std::numeric_limits<uint64_t>::max() - x_bytes) {
+        return false;
+    }
+    const uint64_t base_bytes = w_bytes + x_bytes;
+    if (base_bytes > std::numeric_limits<uint64_t>::max() - kScratchBytes) {
+        return false;
+    }
+    const uint64_t req_vram = base_bytes + kScratchBytes;
+    if (cuda::cuda_query_free_vram_bytes() >= req_vram) return true;
+    cuda::cuda_iop_release_device_scratch();
+    cuda::cuda_pools_release_device_scratch();
+    return cuda::cuda_query_free_vram_bytes() >= req_vram;
+#else
+    (void)model;
+    (void)max_seq_len;
+    return false;
+#endif
+}
 
 bool constant_time_digest_eq(const Digest256& a, const Digest256& b) noexcept {
     uint8_t diff = 0U;
@@ -483,28 +483,26 @@ ProveInferenceResult prove_inference(const StaticModelBundle& model,
     const auto sdims = SessionDims::compute(
         static_cast<uint32_t>(prompt.size()), static_cast<uint32_t>(response.size()), model.tier.T_max);
 
-    // 3. Reconstruct or validate cached replica Static Master Tree (Tree 0) BEFORE consuming quota
-    //    so a misconfigured --fast-test/q_pcs flag or wrong model file never burns a replica query!
+    // Validate a supplied Tree 0 before computing the witness. Build an owned tree after
+    // the VM releases its device weights, with both checks still before quota consumption.
     if (model.w_packed_empty() && (precomputed_bus == nullptr || cached_static_tree == nullptr)) {
         throw std::invalid_argument(
             "prove_inference: released weights require a precomputed witness bus and a committed static tree");
     }
     JointMasterTree owned_static_tree;
     const JointMasterTree* static_tree_ptr = cached_static_tree;
-    if (static_tree_ptr == nullptr) {
-        owned_static_tree = load_or_commit_static_master_tree(
-            model, replica_cm, vhdr, replica_vault_dir, regime, prefer_cuda);
-        static_tree_ptr = &owned_static_tree;
-    }
-    if (!constant_time_digest_eq(static_tree_ptr->root(), replica_cm.static_master_root)) {
-        throw std::runtime_error(
-            "prove_inference: reconstructed/cached static tree root mismatch "
-            "(check model file and --fast-test / q_pcs regime parameters)");
-    }
-    if (static_tree_ptr->static_ood_evals() != replica_cm.static_ood_evals) {
-        throw std::runtime_error(
-            "prove_inference: reconstructed/cached static tree static_ood_evals mismatch with replica_cm");
-    }
+    auto validate_static_tree = [&] {
+        if (!constant_time_digest_eq(static_tree_ptr->root(), replica_cm.static_master_root)) {
+            throw std::runtime_error(
+                "prove_inference: reconstructed/cached static tree root mismatch "
+                "(check model file and --fast-test / q_pcs regime parameters)");
+        }
+        if (static_tree_ptr->static_ood_evals() != replica_cm.static_ood_evals) {
+            throw std::runtime_error(
+                "prove_inference: reconstructed/cached static tree static_ood_evals mismatch with replica_cm");
+        }
+    };
+    if (static_tree_ptr != nullptr) validate_static_tree();
 
     if (model.w_packed_empty()) {
         const auto& lay = static_tree_ptr->layout();
@@ -528,13 +526,15 @@ ProveInferenceResult prove_inference(const StaticModelBundle& model,
     if (bus_ptr == nullptr) {
         const auto t0 = std::chrono::steady_clock::now();
         bool ran_cuda = false;
-        if (prefer_cuda && cuda_vm_available() && cuda_vm_fits_free_vram(model, sdims.T)) {
+        if (prefer_cuda && cuda_vm_available() && detail::cuda_vm_fits_free_vram(model, sdims.T)) {
             try {
                 CudaVmEngine engine(model, tok, sdims.T);
                 const auto kmode = (model.tier.D == 128U)
                                        ? CudaLinearKernelMode::PTX_IMMA_3X3
                                        : CudaLinearKernelMode::DENSE_SCALAR;
-                owned_bus = engine.run_batch_witness(prompt, response, max_new_tokens, kmode, true);
+                owned_bus = engine.run_batch_witness(prompt, response, max_new_tokens, kmode,
+                                                     /*materialize_aux_tables=*/true,
+                                                     /*minimal_online_bus=*/true);
                 ran_cuda = true;
             } catch (const std::exception& ex) {
                 if (std::strstr(ex.what(), "cuda") == nullptr && std::strstr(ex.what(), "CUDA") == nullptr) {
@@ -550,6 +550,13 @@ ProveInferenceResult prove_inference(const StaticModelBundle& model,
         bus_ptr = &owned_bus;
     }
     ARCHZKP_CHECK(bus_ptr->has_aux_tables && bus_ptr->T == sdims.T && bus_ptr->K_pad == sdims.K_pad);
+
+    if (static_tree_ptr == nullptr) {
+        owned_static_tree = load_or_commit_static_master_tree(
+            model, replica_cm, vhdr, replica_vault_dir, regime, prefer_cuda);
+        static_tree_ptr = &owned_static_tree;
+        validate_static_tree();
+    }
 
     // 5. Atomic fsync'd quota consumption IMMEDIATELY BEFORE any online commitment or PCS opening!
     const uint64_t query_idx = vault.consume_query_quota();
