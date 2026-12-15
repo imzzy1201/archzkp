@@ -9,6 +9,7 @@
 #include <cstring>
 #include <cuda_runtime.h>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -4885,14 +4886,16 @@ struct ResidentCompactFp {
     const void* ptr = nullptr;
     size_t count = 0;
     uint8_t mode = 0;
+    // The owner travels with a pointer that will be used after unlocking.
+    std::shared_ptr<void> owner;
 };
 
-ResidentCompactFp resident_compact_fp(const CompactFpRange& range) noexcept {
-    if (range.source == nullptr || range.row_elems != range.row_stride || range.elem_count == 0) return {};
-    const auto segments = range.source->segments_in_range(range.elem_offset, range.elem_count);
+ResidentCompactFp resident_compact_fp(const CompactFpRange& range,
+                                      const CompactFpRowSource::DeviceRead& read) noexcept {
+    if (range.row_elems != range.row_stride || range.elem_count == 0) return {};
     using Codec = CompactFpRowSource::Codec;
     ResidentCompactFp resident;
-    for (const auto& seg : segments) {
+    for (const auto& seg : read.segments()) {
         if (seg.codec == Codec::IMPLICIT_ZERO) continue;
         if (resident.ptr != nullptr || seg.device_bytes == nullptr || seg.offset > range.elem_offset) return {};
         switch (seg.codec) {
@@ -4902,9 +4905,12 @@ ResidentCompactFp resident_compact_fp(const CompactFpRange& range) noexcept {
         default: return {};
         }
         const size_t off = range.elem_offset - seg.offset;
+        const size_t width = CompactFpRowSource::bytes_per_element(seg.codec);
+        const auto* ptr = static_cast<const uint8_t*>(seg.device_bytes) + off * width;
+        if (reinterpret_cast<uintptr_t>(ptr) % width != 0) return {};
         resident.count = std::min(range.elem_count, seg.count - off);
-        resident.ptr = static_cast<const uint8_t*>(seg.device_bytes) +
-            off * CompactFpRowSource::bytes_per_element(seg.codec);
+        resident.ptr = ptr;
+        resident.owner = seg.device_owner;
     }
     return resident;
 }
@@ -4957,6 +4963,7 @@ struct DeviceLogUpColHolder {
               uint32_t tree_ell,
               bool allow_raw_resident,
               size_t max_strip_take,
+              std::vector<std::shared_ptr<void>>& compact_device_owners,
               IopGpuContext& ctx) {
         host_src = s;
         ell = tree_ell;
@@ -4983,8 +4990,12 @@ struct DeviceLogUpColHolder {
         const bool native = s.compact_fp.source != nullptr;
         if (native) {
             ARCHZKP_CHECK(s.is_fp && s.fp_data.empty() && valid_compact_range(s.compact_fp, logical_sub_sz));
-            const auto resident = resident_compact_fp(s.compact_fp);
+            const auto& range = s.compact_fp;
+            auto read = range.source->lock_device_segments_in_range(range.elem_offset, range.elem_count);
+            auto resident = resident_compact_fp(range, read);
             if (resident.ptr != nullptr) {
+                read.mark_cuda_work();
+                compact_device_owners.push_back(std::move(resident.owner));
                 is_cached = true;
                 valid_fp_elems = resident.count;
                 compact_mode = resident.mode;
@@ -5270,9 +5281,10 @@ LogUpSourceVram logup_source_vram(const GpuLogUpSegmentSource& src, const IopGpu
                 bytes.valid = false;
                 return;
             }
-            if (resident_compact_fp(range).ptr != nullptr) return;
+            const auto read = range.source->lock_device_segments_in_range(range.elem_offset, range.elem_count);
+            if (resident_compact_fp(range, read).ptr != nullptr) return;
             needs_row_padding |= range.row_elems != range.row_stride;
-            for (const auto& seg : range.source->segments_in_range(range.elem_offset, range.elem_count)) {
+            for (const auto& seg : read.segments()) {
                 needs_host_decode |= seg.device_bytes == nullptr && seg.codec != CompactFpRowSource::Codec::IMPLICIT_ZERO;
             }
         } else if (col.col_mode != 0U || (col.is_fp ? col.fp_data.size() : col.ext_data.size()) > len) {
@@ -5323,6 +5335,7 @@ struct DeviceLogUpSourceBundle {
     UnitFpGammaPowers gamma_pows{};
     uint8_t gamma_is_base = 0U;
 
+    std::vector<std::shared_ptr<void>> compact_device_owners;
     std::vector<DeviceLogUpColHolder> val_holders;
     DeviceLogUpColHolder p_holder;
     DeviceBuf<GpuLogUpColDev> d_val_devs[2];
@@ -5355,11 +5368,11 @@ struct DeviceLogUpSourceBundle {
         any_streamed = false;
         val_holders.resize(src.val_cols.size());
         for (size_t c = 0; c < src.val_cols.size(); ++c) {
-            val_holders[c].init(src.val_cols[c], ell, keep_res, max_strip_take, ctx);
+            val_holders[c].init(src.val_cols[c], ell, keep_res, max_strip_take, compact_device_owners, ctx);
             if (val_holders[c].stream_mode != 0U) any_streamed = true;
         }
         if (!p_is_const_one) {
-            p_holder.init(src.p_col, ell, keep_res, max_strip_take, ctx);
+            p_holder.init(src.p_col, ell, keep_res, max_strip_take, compact_device_owners, ctx);
             if (p_holder.stream_mode != 0U) any_streamed = true;
         }
         if (!is_unit_fp_fast) {
@@ -6318,23 +6331,23 @@ __global__ __launch_bounds__(256) void jagged_sc_fold1_eval_inline_kernel(
     const unsigned lane = tid & 31U;
     const unsigned warp = tid >> 5U;
     const size_t gid = static_cast<size_t>(blockIdx.x) * blockDim.x + tid;
-    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
 
     if constexpr (!DoNextEval) {
-        for (size_t q = gid; q < out_count; q += stride) {
-            const size_t i = 2ULL * q;
-            const uint64_t row = chunk_start + i;
-            const bool has_right = i + 1ULL < len;
-            {
-                const Fp a = dev_read_jagged_fp(input, i, row);
-                const Fp b = has_right ? dev_read_jagged_fp(input, i + 1ULL, row + 1ULL) : Fp::zero();
-                d_out[q] = ExtField(a) + gamma * (b - a);
-            }
-            w_out[q] = dev_fold_jagged_w_pair(row, has_right, gamma, segs, num_segs, seg_terms, terms, eq_slab);
+        // One thread per output lets the compact descriptors die before weight evaluation.
+        if (gid >= out_count) return;
+        const size_t i = 2ULL * gid;
+        const uint64_t row = chunk_start + i;
+        const bool has_right = i + 1ULL < len;
+        {
+            const Fp a = dev_read_jagged_fp(input, i, row);
+            const Fp b = has_right ? dev_read_jagged_fp(input, i + 1ULL, row + 1ULL) : Fp::zero();
+            d_out[gid] = ExtField(a) + gamma * (b - a);
         }
+        w_out[gid] = dev_fold_jagged_w_pair(row, has_right, gamma, segs, num_segs, seg_terms, terms, eq_slab);
         return;
     }
 
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
     const size_t nxt_pairs = (out_count + 1ULL) >> 1;
 
     ExtField acc0 = ExtField::zero();
@@ -7335,11 +7348,20 @@ void cuda_download_zerocheck_fp(std::span<const Fp> device_data, std::span<Fp> h
 }
 
 struct CudaZeroCheckSession::Impl {
-    static const Fp* device_fp(const GpuZeroCheckColInput& col, const IopGpuContext& ctx) noexcept {
+    static const Fp* device_fp(const GpuZeroCheckColInput& col, const IopGpuContext& ctx,
+                               std::vector<std::shared_ptr<void>>* compact_device_owners = nullptr) {
         if (col.compact_fp.source != nullptr) {
-            const auto resident = resident_compact_fp(col.compact_fp);
             const size_t expected = size_t(1) << host_popcount_u64(col.bit_dep_mask);
-            return resident.mode == 0 && resident.count == expected ? static_cast<const Fp*>(resident.ptr) : nullptr;
+            const auto& range = col.compact_fp;
+            if (!valid_compact_range(range, expected)) return nullptr;
+            auto read = range.source->lock_device_segments_in_range(range.elem_offset, range.elem_count);
+            auto resident = resident_compact_fp(range, read);
+            if (resident.mode != 0 || resident.count != expected) return nullptr;
+            if (compact_device_owners != nullptr) {
+                read.mark_cuda_work();
+                compact_device_owners->push_back(std::move(resident.owner));
+            }
+            return static_cast<const Fp*>(resident.ptr);
         }
         if (!col.device_fp_data.empty()) return col.device_fp_data.data();
         return ctx.lookup_cached_dev_ptr(col.fp_data.data(), col.fp_data.size());
@@ -7402,6 +7424,7 @@ struct CudaZeroCheckSession::Impl {
     ExtField factored_constant = ExtField::zero();
     std::array<ExtField, CudaZeroCheckSession::kMaxStreamRounds> saved_gammas{};
 
+    std::vector<std::shared_ptr<void>> compact_device_owners;
     std::vector<DevCol> priv_cols;
     std::vector<DevCol> pub_cols;
 
@@ -7425,7 +7448,11 @@ struct CudaZeroCheckSession::Impl {
     std::vector<GpuZcColMeta> h_pub_meta;
 
     ~Impl() {
-        iop_ctx().release_arena(borrowed_arena);
+        auto& ctx = iop_ctx();
+        if (!compact_device_owners.empty()) {
+            const DualStreamGuard sync{ctx};
+        }
+        ctx.release_arena(borrowed_arena);
     }
 
     static uint64_t strip_workspace_bytes(uint32_t S,
@@ -8106,7 +8133,7 @@ CudaZeroCheckSession::CudaZeroCheckSession(uint32_t ell,
                 } else {
                     ARCHZKP_CHECK(src[c].fp_data.empty() && src[c].device_fp_data.size() == cp.expected);
                 }
-                cp.cached_fp = Impl::device_fp(src[c], ctx);
+                cp.cached_fp = Impl::device_fp(src[c], ctx, &impl_->compact_device_owners);
                 if (cp.cached_fp != nullptr) {
                     cp.is_cached = true;
                 } else if (eff_s > 0U && cp.s_bits > 0U) {
@@ -8896,7 +8923,11 @@ struct CudaLogUpGkrTree::Impl {
     ExtField* d_strip_q1 = nullptr;
 
     ~Impl() {
-        iop_ctx().release_arena(borrowed_arena);
+        auto& ctx = iop_ctx();
+        if (!src_bundle.compact_device_owners.empty()) {
+            const DualStreamGuard sync{ctx};
+        }
+        ctx.release_arena(borrowed_arena);
     }
 
     static uint32_t clamp_rebuilt(uint32_t ell_in, uint32_t req_rebuilt) noexcept {
@@ -10570,6 +10601,8 @@ struct CudaJaggedReductionSession::Impl {
 
     std::span<const Fp> host_d_fp{};
     const CompactFpRowSource* compact_source = nullptr;
+    // Keep the selected device allocations alive even if the source evicts them.
+    std::vector<CompactFpRowSource::Segment> compact_segments;
     const Fp* dense_fp_ptr = nullptr;
     const uint8_t* compact_fp_ptr = nullptr;
     uint8_t compact_mode = 0U;
@@ -10612,6 +10645,12 @@ struct CudaJaggedReductionSession::Impl {
     DeviceBuf<ExtField> d_cur_w;
     DeviceBuf<ExtField> d_nxt_d;
     DeviceBuf<ExtField> d_nxt_w;
+
+    ~Impl() {
+        if (compact_source != nullptr) {
+            const DualStreamGuard sync{iop_ctx()};
+        }
+    }
 
     static std::array<size_t, 2> staging_elems(size_t n, size_t chunk, size_t resident) noexcept {
         const size_t first = std::min(n - resident, chunk);
@@ -10767,16 +10806,20 @@ struct CudaJaggedReductionSession::Impl {
     }
 
     GpuJaggedCompactInput compact_chunk(size_t off, size_t take, IopGpuContext& ctx) {
-        const auto segments = compact_source->segments_in_range(off, take);
-        if (segments.empty()) return {nullptr, 0U};
+        const auto first = std::partition_point(compact_segments.begin(), compact_segments.end(), [&](const auto& seg) {
+            return seg.offset + seg.count <= off;
+        });
+        const auto last = std::partition_point(first, compact_segments.end(), [&](const auto& seg) {
+            return seg.offset < off + take;
+        });
+        if (first == last) return {nullptr, 0U};
         if (d_compact_stage.capacity() == 0) {
-            const auto all = compact_source->segments_in_range(0, n_pack);
-            return {d_source_segs.get() + (segments.data() - all.data()), static_cast<uint32_t>(segments.size())};
+            return {d_source_segs.get() + (first - compact_segments.begin()), static_cast<uint32_t>(last - first)};
         }
 
         h_source_segs.clear();
         size_t stage_off = 0;
-        for (const auto& seg : segments) {
+        for (const auto& seg : std::span(first, last)) {
             const size_t begin = std::max(off, seg.offset);
             const size_t end = std::min(off + take, seg.offset + seg.count);
             const size_t width = CompactFpRowSource::bytes_per_element(seg.codec);
@@ -10823,6 +10866,13 @@ struct CudaJaggedReductionSession::Impl {
                                  IopGpuContext& ctx, LaunchFn&& launch_fn) {
         DualStreamGuard ds_guard{ctx};
         if (compact_source != nullptr) {
+            std::optional<CompactFpRowSource::DeviceRead> read;
+            if (std::any_of(compact_segments.begin(), compact_segments.end(), [](const auto& seg) {
+                    return seg.device_bytes != nullptr;
+                })) {
+                read.emplace(compact_source->lock_device_segments_in_range(0, n_pack));
+                read->mark_cuda_work();
+            }
             for (size_t off = 0; off < n_pack; off += chunk_elems) {
                 const size_t take = std::min(chunk_elems, n_pack - off);
                 launch_fn(off, take, compact_chunk(off, take, ctx));
@@ -10981,10 +11031,14 @@ std::unique_ptr<CudaJaggedReductionSession> CudaJaggedReductionSession::try_crea
     auto impl = std::make_unique<Impl>();
     impl->n_pack = n_pack;
     impl->ell = ell;
-    impl->compact_source = &source;
     const auto sweep = impl->build_sweep_table(plan);
-    const auto segments = source.segments_in_range(0, n_pack);
-    if (segments.size() > UINT32_MAX) return nullptr;
+    {
+        const auto read = source.lock_device_segments_in_range(0, n_pack);
+        const auto segments = read.segments();
+        if (segments.size() > UINT32_MAX) return nullptr;
+        impl->compact_segments.assign(segments.begin(), segments.end());
+    }
+    const auto& segments = impl->compact_segments;
     const uint64_t metadata_bytes = sweep.size_bytes() + plan.eq_slab.size() * sizeof(ExtField) +
         segments.size() * sizeof(GpuJaggedSourceSeg);
     Impl::CompactStaging staging;
@@ -11004,6 +11058,7 @@ std::unique_ptr<CudaJaggedReductionSession> CudaJaggedReductionSession::try_crea
     if (!exec.valid) return nullptr;
 
     ctx.ensure_init();
+    impl->compact_source = &source;
     impl->stream_rounds = exec.stream_rounds;
     impl->chunk_elems = exec.chunk_elems;
     impl->resident_elems = exec.resident_elems;
@@ -11234,7 +11289,7 @@ void CudaJaggedReductionSession::fold_round(uint32_t r, ExtField gamma_r) {
             const size_t out_off = off >> rs;
             ARCHZKP_CHECK((out_off & 1ULL) == 0ULL);
             const size_t out_count = (take + rs_mask) >> rs;
-            const size_t work = rs == 1U && !fuse_next_eval ? out_count : (out_count + 1ULL) >> 1;
+            const size_t work = (out_count + 1ULL) >> 1;
             const unsigned blocks = static_cast<unsigned>(
                 std::min<size_t>(fuse_next_eval ? IopGpuContext::kMaxReduceBlocks : 65535ULL,
                                  (work + 255ULL) / 256ULL));
@@ -11249,7 +11304,8 @@ void CudaJaggedReductionSession::fold_round(uint32_t r, ExtField gamma_r) {
                     jagged_sc_accum_block_sums_kernel<<<1, 256, 0, ctx.stream>>>(ctx.d_bout, blocks, ctx.d_acc3);
                     check_cuda(cudaGetLastError(), "jag_red stream fold1_eval inline");
                 } else {
-                    jagged_sc_fold1_eval_inline_kernel<false><<<blocks, 256, 0, ctx.stream>>>(
+                    const unsigned fold_blocks = static_cast<unsigned>((out_count + 255ULL) / 256ULL);
+                    jagged_sc_fold1_eval_inline_kernel<false><<<fold_blocks, 256, 0, ctx.stream>>>(
                         input, static_cast<uint64_t>(off), take, out_count, gamma_r,
                         impl_->d_segs.get(), impl_->num_segs, impl_->d_seg_terms.get(), impl_->d_terms.get(),
                         impl_->d_eq_slab.get(), impl_->d_cur_d.get() + out_off, impl_->d_cur_w.get() + out_off,
@@ -11300,6 +11356,8 @@ void CudaJaggedReductionSession::fold_round(uint32_t r, ExtField gamma_r) {
         impl_->d_chunk_d[1].reset();
         impl_->d_source_segs.reset();
         impl_->d_compact_stage.reset();
+        impl_->compact_segments.clear();
+        impl_->compact_source = nullptr;
         impl_->d_eq_slab.reset();
         impl_->d_segs.reset();
         impl_->d_seg_terms.reset();

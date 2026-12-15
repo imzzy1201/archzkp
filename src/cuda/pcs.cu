@@ -346,9 +346,7 @@ public:
         auto read = compact.lock_device_segments_in_range(first, count);
         const auto segments = read.segments();
         if (std::any_of(segments.begin(), segments.end(), [](const auto& seg) { return seg.device_bytes; })) {
-            int device = 0;
-            check_cuda(cudaGetDevice(&device), "get compact decode device");
-            read.mark_cuda_work(device);
+            read.mark_cuda_work();
         }
         const bool spans_segments = segments.size() > 1 ||
             (!segments.empty() && (segments.front().offset > first ||
@@ -10269,6 +10267,12 @@ bool CudaCodeSwitchWorkspace::recompute_and_open_b0_merkle(uint32_t tree_tag,
 }  // namespace archzkp::cuda
 
 namespace archzkp {
+
+void CompactFpRowSource::DeviceRead::mark_cuda_work() {
+    int device = 0;
+    cuda::check_cuda(cudaGetDevice(&device), "get compact read device");
+    mark_cuda_work(device);
+}
 
 bool CompactFpRowSource::try_promote_compact_to_device(size_t min_free_headroom_bytes) const {
     return try_promote_compact_range_to_device(0, m_rows_ * k_data_, min_free_headroom_bytes);

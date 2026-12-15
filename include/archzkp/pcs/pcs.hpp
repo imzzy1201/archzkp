@@ -366,11 +366,15 @@ private:
 
 public:
     // Pairs pointers with their owners under the residency lock. CUDA readers
-    // that enqueue asynchronous work mark its device before releasing the lock.
+    // register the device before unlocking and retain an owner through stream
+    // completion when they cache a pointer beyond the lock scope.
     class DeviceRead {
     public:
         std::span<const Segment> segments() const noexcept { return segments_; }
         void mark_cuda_work(int device);
+#if defined(ARCHZKP_CUDA_ENABLED)
+        void mark_cuda_work();
+#endif
 
     private:
         friend class CompactFpRowSource;

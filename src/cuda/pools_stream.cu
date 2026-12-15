@@ -3528,6 +3528,7 @@ static bool fold_w_dual(const WeightT* weights,
         if (scratch == nullptr) return false;
     }
     ExtField* d_retained = retained.get();
+    std::vector<CompactFpRowSource::Segment> resident_segments[2];
     PoolsStreamSyncGuard guard{ctx};
     if (pin_in) ctx.ensure_pin_in(chunk_in_bytes);
     if (pin_out) {
@@ -3555,6 +3556,7 @@ static bool fold_w_dual(const WeightT* weights,
     auto flush_slot = [&](int slot) {
         if (!pending[slot]) return;
         check_cuda(cudaEventSynchronize(ctx.done_ev[slot]), "w_dual/evSync");
+        resident_segments[slot].clear();
         if (pin_out) {
             const size_t off = static_cast<size_t>(pending_row[slot]) * D;
             const size_t bytes = static_cast<size_t>(pending_count[slot]) * out_per_row;
@@ -3599,12 +3601,19 @@ static bool fold_w_dual(const WeightT* weights,
                     check_cuda(cudaMemcpyAsync(d_weights[slot] + offset, values.data(), values.size_bytes(),
                                                cudaMemcpyHostToDevice, stream), "w_dual/H2D compact w");
                 };
+                auto& resident = resident_segments[slot];
+                {
+                    const auto read = compact->lock_device_segments_in_range(first, staging.size());
+                    for (const auto& seg : read.segments()) {
+                        if (seg.device_bytes != nullptr) resident.push_back(seg);
+                    }
+                }
                 size_t from = first;
-                for (const auto& seg : compact->segments_in_range(first, staging.size())) {
-                    if (seg.device_bytes == nullptr) continue;
+                for (const auto& seg : resident) {
                     const size_t begin = std::max(first, seg.offset);
                     const size_t end = std::min(first + staging.size(), seg.offset + seg.count);
                     upload_host(from, begin);
+                    // PCS takes its own lock and marks the device for the async decode.
                     ARCHZKP_CHECK(cuda_decode_compact_fp_range(
                         *compact, begin, end - begin, d_weights[slot] + (begin - first), stream));
                     from = end;
@@ -3748,23 +3757,28 @@ bool cuda_auth_fold_w_to_tree2(const CompactFpRowSource& source,
     const size_t count = static_cast<size_t>(R_cap) * D * D;
     const size_t total = source.m_rows() * source.k_data();
     if (elem_offset > total || count > total - elem_offset) return false;
-    const auto segments = source.segments_in_range(elem_offset, count);
     using Codec = CompactFpRowSource::Codec;
-    if (segments.size() == 1 && elem_offset >= segments[0].offset) {
-        const auto& seg = segments[0];
-        const size_t off = elem_offset - seg.offset;
-        if (off <= seg.count && count <= seg.count - off) {
-            if (seg.codec == Codec::PACKED_INT20_SIGNED) {
-                const auto* bytes = seg.device_bytes != nullptr ? static_cast<const uint8_t*>(seg.device_bytes)
-                                                               : seg.bytes.data();
-                return fold_w_dual(bytes + off * 3ULL, seg.device_bytes != nullptr, R_cap, D, eq_emb_c, eq_mm_c,
-                                   out_emb, out_mm, &cache, first_op);
-            }
-            if (seg.codec == Codec::FP64) {
-                const Fp* values = seg.device_bytes != nullptr ? static_cast<const Fp*>(seg.device_bytes)
-                    : reinterpret_cast<const Fp*>(seg.bytes.data());
-                return fold_w_dual(values + off, seg.device_bytes != nullptr, R_cap, D, eq_emb_c, eq_mm_c,
-                                   out_emb, out_mm, &cache, first_op);
+    {
+        auto read = source.lock_device_segments_in_range(elem_offset, count);
+        const auto segments = read.segments();
+        if (segments.size() == 1 && elem_offset >= segments.front().offset) {
+            const auto& seg = segments.front();
+            const size_t off = elem_offset - seg.offset;
+            if (off <= seg.count && count <= seg.count - off &&
+                (seg.codec == Codec::PACKED_INT20_SIGNED || seg.codec == Codec::FP64)) {
+                const auto device_owner = seg.device_owner;
+                const bool device = seg.device_bytes != nullptr;
+                const auto* bytes = device ? static_cast<const uint8_t*>(seg.device_bytes) : seg.bytes.data();
+                if (seg.codec == Codec::PACKED_INT20_SIGNED) {
+                    if (device) read.mark_cuda_work();
+                    return fold_w_dual(bytes + off * 3ULL, device, R_cap, D, eq_emb_c, eq_mm_c,
+                                       out_emb, out_mm, &cache, first_op);
+                }
+                if (reinterpret_cast<uintptr_t>(bytes) % alignof(Fp) == 0) {
+                    if (device) read.mark_cuda_work();
+                    return fold_w_dual(reinterpret_cast<const Fp*>(bytes) + off, device, R_cap, D, eq_emb_c, eq_mm_c,
+                                       out_emb, out_mm, &cache, first_op);
+                }
             }
         }
     }

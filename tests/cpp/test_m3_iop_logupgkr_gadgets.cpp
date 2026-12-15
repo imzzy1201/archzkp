@@ -3074,8 +3074,20 @@ void test_cuda_rebuilt_gkr_and_streaming_jagged_parity() {
             CompactFpRowSource host(1U, domain, segments);
             check_compact(host, 3U);
             ARCHZKP_CHECK(host.try_promote_compact_to_device(0U));
-            const auto promoted = host.segments_in_range(0U, kNPack);
-            std::vector device_segments(promoted.begin(), promoted.end());
+            {
+                auto session = cuda::CudaJaggedReductionSession::try_create(host, kNPack, kEll, plan, 1U);
+                ARCHZKP_CHECK(session != nullptr && session->stream_rounds() == 1U);
+                host.release_device_segments();
+                ARCHZKP_CHECK(!host.has_device_segments());
+                check_jagged_session(*session);
+            }
+            ARCHZKP_CHECK(host.try_promote_compact_to_device(0U));
+            std::vector<CompactFpRowSource::Segment> device_segments;
+            {
+                const auto read = host.lock_device_segments_in_range(0U, kNPack);
+                const auto promoted = read.segments();
+                device_segments.assign(promoted.begin(), promoted.end());
+            }
             for (auto& seg : device_segments) {
                 ARCHZKP_CHECK(seg.device_bytes != nullptr || seg.codec == Codec::IMPLICIT_ZERO);
                 seg.bytes = {};

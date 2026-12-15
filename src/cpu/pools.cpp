@@ -3421,32 +3421,38 @@ Tree2And3BuildOutput build_and_commit_tree2_and_tree3(const StaticModelBundle& m
                     cuda::cuda_pools_free_vram_bytes() >= (64ULL << 20U);
     cuda::GpuLinBarCache lin_bar_cache;
     using Codec = CompactFpRowSource::Codec;
-    auto t1_device = [&](uint32_t tid, size_t count, Codec codec) -> const void* {
-        if (!use_cuda || tid >= plan.jagged_t1.slices.size()) return nullptr;
+    auto t1_device = [&](uint32_t tid, size_t count, Codec codec) -> std::shared_ptr<const void> {
+        if (!use_cuda || tid >= plan.jagged_t1.slices.size()) return {};
         const auto& lay = tree1.layout();
         const size_t total = static_cast<size_t>(lay.m_rows) * lay.k_data;
         const auto& sl = plan.jagged_t1.slices[tid];
-        if (sl.exact_elems != count || sl.start_offset > total || count > total - sl.start_offset) return nullptr;
+        if (sl.exact_elems != count || sl.start_offset > total || count > total - sl.start_offset) return {};
         if (codec == Codec::FP64 && tree1.device_data_fp() != nullptr) {
-            return tree1.device_data_fp() + sl.start_offset;
+            // Dense device data is already kept alive by tree1.
+            return {std::shared_ptr<void>{}, tree1.device_data_fp() + sl.start_offset};
         }
         const auto* source = tree1.compact_source();
-        if (source == nullptr) return nullptr;
-        const auto segs = source->segments_in_range(sl.start_offset, count);
-        if (segs.size() != 1U) return nullptr;
+        if (source == nullptr) return {};
+        auto read = source->lock_device_segments_in_range(sl.start_offset, count);
+        const auto segs = read.segments();
+        if (segs.size() != 1U) return {};
         const auto& seg = segs.front();
         if (seg.codec != codec || seg.device_bytes == nullptr || seg.offset > sl.start_offset ||
             sl.start_offset - seg.offset > seg.count || count > seg.count - (sl.start_offset - seg.offset)) {
-            return nullptr;
+            return {};
         }
-        return static_cast<const uint8_t*>(seg.device_bytes) +
-            (sl.start_offset - seg.offset) * CompactFpRowSource::bytes_per_element(codec);
+        const size_t width = CompactFpRowSource::bytes_per_element(codec);
+        const auto* ptr = static_cast<const uint8_t*>(seg.device_bytes) +
+            (sl.start_offset - seg.offset) * width;
+        if (reinterpret_cast<uintptr_t>(ptr) % width != 0) return {};
+        read.mark_cuda_work();
+        return {seg.device_owner, ptr};
     };
     auto t1_dev_fp = [&](uint32_t tid, size_t count) {
-        return static_cast<const Fp*>(t1_device(tid, count, Codec::FP64));
+        return std::static_pointer_cast<const Fp>(t1_device(tid, count, Codec::FP64));
     };
     auto t1_dev_i32 = [&](uint32_t tid, size_t count) {
-        return static_cast<const int32_t*>(t1_device(tid, count, Codec::I32_MOD_P));
+        return std::static_pointer_cast<const int32_t>(t1_device(tid, count, Codec::I32_MOD_P));
     };
 #else
     (void)tree1;
@@ -3592,12 +3598,12 @@ Tree2And3BuildOutput build_and_commit_tree2_and_tree3(const StaticModelBundle& m
         const size_t x_sub_off = static_cast<size_t>(s_base) * T * D;
         const size_t x_sub_len = static_cast<size_t>(tok.B_V) * T * D;
         if (use_cuda && x_sub_len >= 16384ULL) {
-            if (const Fp* d_x_fp = t1_dev_fp(T1_X, bus.X.size()); d_x_fp != nullptr) {
+            if (const auto d_x_fp = t1_dev_fp(T1_X, bus.X.size())) {
                 did_gpu_x_logit = cuda::cuda_auth_fold_x_logit_t_dev_fp(
-                    d_x_fp + x_sub_off, tok.B_V, T, D, V_tok, eq_bv, eq_lc, t2[T2_X_LOGIT_T_FOLD]);
-            } else if (const int32_t* d_x_i32 = t1_dev_i32(T1_X, bus.X.size())) {
+                    d_x_fp.get() + x_sub_off, tok.B_V, T, D, V_tok, eq_bv, eq_lc, t2[T2_X_LOGIT_T_FOLD]);
+            } else if (const auto d_x_i32 = t1_dev_i32(T1_X, bus.X.size())) {
                 did_gpu_x_logit = cuda::cuda_auth_fold_x_logit_t_dev_i32(
-                    d_x_i32 + x_sub_off, tok.B_V, T, D, V_tok, eq_bv, eq_lc, t2[T2_X_LOGIT_T_FOLD]);
+                    d_x_i32.get() + x_sub_off, tok.B_V, T, D, V_tok, eq_bv, eq_lc, t2[T2_X_LOGIT_T_FOLD]);
             }
             if (!did_gpu_x_logit) {
                 did_gpu_x_logit = cuda::cuda_auth_fold_x_logit_t(
@@ -3637,14 +3643,14 @@ Tree2And3BuildOutput build_and_commit_tree2_and_tree3(const StaticModelBundle& m
 #if defined(ARCHZKP_CUDA_ENABLED)
         const size_t n_tot = static_cast<size_t>(A) * B * C;
         if (n_tot >= 16384ULL) {
-            if (const Fp* d_p = t1_dev_fp(tid, n_tot); d_p != nullptr) {
+            if (const auto d_p = t1_dev_fp(tid, n_tot)) {
                 std::vector<ExtField> out_v(A, ExtField::zero());
-                cuda::cuda_auth_fold_dev_fp_bc(d_p, A, B, C, eq_b, eq_c, out_v);
+                cuda::cuda_auth_fold_dev_fp_bc(d_p.get(), A, B, C, eq_b, eq_c, out_v);
                 return out_v;
             }
-            if (const int32_t* d_p = t1_dev_i32(tid, n_tot)) {
+            if (const auto d_p = t1_dev_i32(tid, n_tot)) {
                 std::vector<ExtField> out_v(A, ExtField::zero());
-                cuda::cuda_auth_fold_dev_i32_bc(d_p, A, B, C, eq_b, eq_c, out_v);
+                cuda::cuda_auth_fold_dev_i32_bc(d_p.get(), A, B, C, eq_b, eq_c, out_v);
                 return out_v;
             }
         }
@@ -3659,9 +3665,9 @@ Tree2And3BuildOutput build_and_commit_tree2_and_tree3(const StaticModelBundle& m
 #if defined(ARCHZKP_CUDA_ENABLED)
         const size_t n_tot = static_cast<size_t>(A) * B * C;
         if (n_tot >= 16384ULL) {
-            if (const Fp* d_p = t1_dev_fp(tid, n_tot); d_p != nullptr) {
+            if (const auto d_p = t1_dev_fp(tid, n_tot)) {
                 std::vector<ExtField> out_v(A, ExtField::zero());
-                cuda::cuda_auth_fold_dev_fp_bc(d_p, A, B, C, eq_b, eq_c, out_v);
+                cuda::cuda_auth_fold_dev_fp_bc(d_p.get(), A, B, C, eq_b, eq_c, out_v);
                 return out_v;
             }
         }
@@ -3678,10 +3684,10 @@ Tree2And3BuildOutput build_and_commit_tree2_and_tree3(const StaticModelBundle& m
     }
     if (use_cuda && bus.X.size() >= 16384ULL) {
 #if defined(ARCHZKP_CUDA_ENABLED)
-        if (const Fp* d_x = t1_dev_fp(T1_X, bus.X.size()); d_x != nullptr) {
-            cuda::cuda_auth_fold_x_bar_dev_fp_b(d_x, tier.S_cap, T, D, eq_mm_t, x_bar_tmp.span(), &lin_bar_cache);
-        } else if (const int32_t* d_x = t1_dev_i32(T1_X, bus.X.size())) {
-            cuda::cuda_auth_fold_x_bar_dev_i32_b(d_x, tier.S_cap, T, D, eq_mm_t, x_bar_tmp.span(), &lin_bar_cache);
+        if (const auto d_x = t1_dev_fp(T1_X, bus.X.size())) {
+            cuda::cuda_auth_fold_x_bar_dev_fp_b(d_x.get(), tier.S_cap, T, D, eq_mm_t, x_bar_tmp.span(), &lin_bar_cache);
+        } else if (const auto d_x = t1_dev_i32(T1_X, bus.X.size())) {
+            cuda::cuda_auth_fold_x_bar_dev_i32_b(d_x.get(), tier.S_cap, T, D, eq_mm_t, x_bar_tmp.span(), &lin_bar_cache);
         } else {
             cuda::cuda_auth_fold_x_bar_b(bus.X, tier.S_cap, T, D, eq_mm_t, x_bar_tmp.span(), &lin_bar_cache);
         }
@@ -7105,7 +7111,8 @@ OnlinePoolsProof prove_online_pools_authenticated(const StaticModelBundle& model
             if (ST_W < layout.tables.size()) {
                 const auto& weight = layout.tables[ST_W];
                 const size_t off = weight.row_start * layout.k_data + weight.col_start;
-                const auto segments = source->segments_in_range(off, weight.num_elems);
+                const auto read = source->lock_device_segments_in_range(off, weight.num_elems);
+                const auto segments = read.segments();
                 if (segments.size() == 1 && segments.front().device_bytes != nullptr) {
                     static_cache_reclaimable_bytes = segments.front().bytes.size();
                 }
