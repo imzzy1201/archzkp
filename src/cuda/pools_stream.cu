@@ -2758,6 +2758,69 @@ Tree1PackMemory::Tree1PackMemory(const TierConfig& tier, uint32_t T, const Onlin
                                    fold.scratch_bytes(false) + kFoldWSafetyReserve);
 }
 
+size_t tree1_iop_workspace(const TierConfig& tier, const OnlinePoolPlan& plan) {
+    uint32_t max_ell = 12U;
+    for (uint32_t ell : plan.logup_metas.back().query_log2_sizes) max_ell = std::max(max_ell, ell);
+    const uint32_t rebuilt = max_ell >= 33U ? 5U : (max_ell >= 30U ? max_ell - 29U : 0U);
+    const uint32_t emb_ell = log2_exact_u64(static_cast<uint64_t>(tier.R_cap) * tier.D);
+    return (2ULL << 30U) + std::max(CudaLogUpGkrTree::estimate_vram_bytes(max_ell, true, rebuilt),
+                                    CudaLogUpGkrTree::estimate_vram_bytes(emb_ell, false, 0));
+}
+
+size_t tree1_remaining(size_t free, size_t workspace) noexcept {
+    return free > workspace ? free - workspace : 0;
+}
+
+size_t partition_tree1_storage(Tree1PackMemory& memory, const OnlinePoolPlan& plan, size_t budget) {
+    auto& storage = memory.storage;
+    if (budget >= memory.native_bytes) {
+        for (auto& table : storage) table.on_device = table.count != 0;
+    } else if (budget != 0) {
+        // Range chunks are read by every level of their public LogUp query
+        // tree, and their slices are also referenced by ZeroCheck.
+        std::vector<uint32_t> reads(storage.size(), 1);
+        const auto& range_depths = plan.logup_metas.back().query_log2_sizes;
+        for (size_t i = 0; i < range_depths.size(); ++i) reads[plan.t1_u16_base + i] += range_depths[i];
+        const auto count_slices = [&](const FlatPackPlan& ranges, uint32_t base) {
+            for (const auto& slice : ranges.slices) ++reads[base + slice.chunk_idx];
+        };
+        count_slices(plan.u16_plan, plan.t1_u16_base);
+        count_slices(plan.u12_plan, plan.t1_u12_base);
+        count_slices(plan.u8_plan, plan.t1_u8_base);
+        ++reads[plan.t1_u16_base + plan.dg_l0_chunk];
+        ++reads[plan.t1_u8_base + plan.dg_l1_chunk];
+        // Direct tables shared by two or more ZeroCheck/LogUp arguments.
+        for (uint32_t id : {T1_WID_EMB, T1_Z_LOGIT_K, T1_ACC_LIN, T1_SIGMA_GRP, T1_R_SLOT, T1_NORM_R_INV,
+                            T1_ACC_ATTN, T1_ATTN_MWIN, T1_ATTN_SQK, T1_ATTN_E_TRI, T1_ATTN_E_DIAG,
+                            T1_ATTN_MMAX, T1_ATTN_BPK_TRI, T1_ATTN_APK, T1_ATTN_BPK, T1_M_NORM_GRP}) {
+            ++reads[id];
+        }
+        std::vector<size_t> order;
+        order.reserve(storage.size());
+        for (size_t id = 0; id < storage.size(); ++id) {
+            if (storage[id].count != 0) order.push_back(id);
+        }
+        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return reads[a] > reads[b]; });
+        for (size_t id : order) {
+            auto& table = storage[id];
+            const size_t bytes = align256(table.count * table.width);
+            if (bytes <= budget) {
+                table.on_device = true;
+                budget -= bytes;
+            }
+        }
+    }
+
+    size_t bytes = 0;
+    for (auto& table : storage) {
+        if (table.on_device) {
+            table.offset = align256(bytes);
+            bytes = table.offset + table.count * table.width;
+        }
+    }
+    return bytes;
+}
+
 }  // namespace
 
 size_t cuda_tree1_native_pack_vram_bytes(const TierConfig& tier, uint32_t T,
@@ -2765,6 +2828,49 @@ size_t cuda_tree1_native_pack_vram_bytes(const TierConfig& tier, uint32_t T,
     if (!tree1_pack_supported(tier, T)) return 0;
     const Tree1PackMemory memory(tier, T, plan);
     return memory.native_bytes + memory.pack_fold_workspace;
+}
+
+Tree1ResidencyPlan cuda_plan_tree1_residency(const TierConfig& tier, uint32_t T, const OnlinePoolPlan& plan,
+                                            const RegimeParams& regime, size_t reclaimable_st_w_bytes) {
+    Tree1ResidencyPlan result;
+    result.iop_workspace = tree1_iop_workspace(tier, plan);
+    const std::array layouts{&plan.tree0_layout, &plan.tree1_layout, &plan.tree2_layout, &plan.tree3_layout};
+    const size_t pcs_workspace = estimate_pcs_online_late_workspace_bytes(layouts, regime);
+    result.post_fold_workspace = std::max<size_t>(result.iop_workspace, pcs_workspace + (2ULL << 30U));
+    if (!tree1_pack_supported(tier, T)) return result;
+
+    const Tree1PackMemory memory(tier, T, plan);
+    result.native_bytes = memory.native_bytes;
+    const size_t after_reclaim = cuda_query_free_vram_bytes_with_reclaim(reclaimable_st_w_bytes);
+    const size_t free = cuda_pools_free_vram_bytes();
+    const size_t commit = memory.fn_bytes + estimate_pcs_commit_compact_workspace_bytes(plan.tree1_layout);
+    const size_t host_pack = memory.fn_bytes + kTree1HostPackScratch;
+    const FoldWWorkspace streamed_fold(tier.R_cap, tier.D, 3, /*resident=*/false);
+    const size_t streamed_workspace = streamed_fold.scratch_bytes(false) + kFoldWSafetyReserve;
+    const auto budget = [&](size_t available, size_t pack_fold) {
+        // ST_W can cover the late reserve only after it has served Pool 2.
+        const size_t early = std::max(commit, pack_fold);
+        const size_t late = tree1_remaining(after_reclaim, result.post_fold_workspace);
+        if (std::min(tree1_remaining(available, early), late) >= memory.native_bytes) return memory.native_bytes;
+        return std::min(tree1_remaining(available, std::max(early, host_pack)), late);
+    };
+
+    result.device_budget = budget(free, std::max(memory.pack_fold_workspace,
+        reclaimable_st_w_bytes == 0 ? streamed_workspace : size_t{0}));
+    if (result.device_budget == memory.native_bytes || reclaimable_st_w_bytes == 0) return result;
+
+    const size_t reclaimed_budget = budget(after_reclaim, std::max(memory.pack_fold_workspace, streamed_workspace));
+    const bool oversized = tier.tier_id == "8B" && T >= 256U;
+    const bool gains_full = reclaimed_budget == memory.native_bytes;
+    const bool gains_large = !oversized && reclaimed_budget >= result.device_budget + (8ULL << 30U);
+    const size_t min_resident_weight_workspace = std::max(host_pack, memory.pack_fold_workspace);
+    const size_t min_streamed_weight_workspace = std::max(min_resident_weight_workspace, streamed_workspace);
+    const bool needs_pack_space = free < min_resident_weight_workspace && after_reclaim >= min_streamed_weight_workspace;
+    if (gains_full || gains_large || needs_pack_space) {
+        result.device_budget = reclaimed_budget;
+        result.evict_weights_before_pack = true;
+    }
+    return result;
 }
 
 bool cuda_pack_tree1_compact(const StaticModelBundle& model,
@@ -2775,21 +2881,8 @@ bool cuda_pack_tree1_compact(const StaticModelBundle& model,
                              uint32_t response_len,
                              std::vector<int32_t>& logits_out,
                              std::shared_ptr<const CompactFpRowSource>& source,
-                             GpuTree1FnPlanes& fn_planes) {
-    return cuda_pack_tree1_compact_with_reclaim(model, tok, bus, plan, prompt_len, response_len,
-                                                logits_out, source, fn_planes, 0);
-}
-
-bool cuda_pack_tree1_compact_with_reclaim(const StaticModelBundle& model,
-                                          const TokenizerSpec& tok,
-                                          const BatchWitnessBus& bus,
-                                          const OnlinePoolPlan& plan,
-                                          uint32_t prompt_len,
-                                          uint32_t response_len,
-                                          std::vector<int32_t>& logits_out,
-                                          std::shared_ptr<const CompactFpRowSource>& source,
-                                          GpuTree1FnPlanes& fn_planes,
-                                          size_t static_cache_reclaimable_bytes) {
+                             GpuTree1FnPlanes& fn_planes,
+                             size_t device_budget) {
     const auto& tier = model.tier;
     const uint32_t T = bus.T, Th = T / 2U, D = tier.D;
     if (!tree1_pack_supported(tier, T)) return false;
@@ -2798,65 +2891,18 @@ bool cuda_pack_tree1_compact_with_reclaim(const StaticModelBundle& model,
     const size_t hth = memory.hth, atri = memory.atri, tri_aux = memory.tri_aux;
     const size_t swi_cells = memory.swi_cells, fn_bytes = memory.fn_bytes;
     auto& storage = memory.storage;
-    const size_t native_bytes = memory.native_bytes;
     const size_t free_bytes = cuda_pools_free_vram_bytes();
     if (free_bytes < fn_bytes + kTree1ResidentPackScratch) return false;
     const uint32_t log2_T = host_log2_pow2(T), log2_Th = log2_T - 1U;
     const uint32_t log2_D = host_log2_pow2(D), log2_TD = log2_T + log2_D;
     const auto& layout = plan.tree1_layout;
-    // The PCS committer can shrink to eight rows and one coset. Budget its leaf
-    // slice, hash state, periodic mask, and reserve before allocating resident spans.
-    const uint64_t chunk_rows = std::min<uint64_t>(layout.m_rows, 8ULL);
-    const uint64_t leaf_chunks = (88ULL + layout.m_rows * sizeof(Fp) + 1023ULL) / 1024ULL;
-    const uint64_t state_slots = layout.m_rows > chunk_rows ? 1ULL + std::bit_width(leaf_chunks - 1ULL) : 0ULL;
-    const uint64_t commit_workspace = layout.k_msg *
-        (3ULL * chunk_rows * sizeof(Fp) + 32ULL * (1ULL + state_slots)) +
-        layout.n_zk_code * sizeof(ExtField) + (2ULL << 30U);
-    // BAT/code-switch retains extension-field b0 and fold buffers across the active trees.
-    const uint64_t pcs_workspace = (2ULL << 30U) +
-        sizeof(ExtField) * (plan.tree0_layout.n_code + 2ULL * layout.n_code +
-                            plan.tree2_layout.n_code + plan.tree3_layout.n_code);
-    uint32_t max_ell = 12U;
-    for (uint64_t len : plan.u16_plan.chunk_lens) max_ell = std::max(max_ell, host_log2_pow2(len));
-    for (uint64_t len : plan.u12_plan.chunk_lens) max_ell = std::max(max_ell, 1U + host_log2_pow2(len));
-    for (uint64_t len : plan.u8_plan.chunk_lens) max_ell = std::max(max_ell, 1U + host_log2_pow2(len));
-    const uint32_t rebuilt = max_ell >= 33U ? 5U : (max_ell >= 30U ? max_ell - 29U : 0U);
-    const uint64_t iop_workspace = (2ULL << 30U) +
-        CudaLogUpGkrTree::estimate_vram_bytes(max_ell, true, rebuilt);
-    const size_t late_free = free_bytes < native_bytes + kStaticTreePostFoldHeadroom
-        ? cuda_query_free_vram_bytes_with_reclaim(static_cache_reclaimable_bytes)
-        : free_bytes;
-    const size_t late_workspace = std::max(iop_workspace, pcs_workspace);
-    const bool oversized = tier.tier_id == "8B" && T >= 256U &&
-                           late_free <= (80ULL << 30U);
     const bool can_stream = free_bytes >= fn_bytes + kTree1HostPackScratch;
-    auto remaining = [](size_t free, size_t need) -> size_t { return free > need ? free - need : 0; };
-    const size_t before_fold = std::max<size_t>(memory.pack_fold_workspace, fn_bytes + commit_workspace);
-    auto device_budget = [&](size_t early, size_t late) {
-        return std::min({native_bytes, remaining(free_bytes, early), remaining(late, late_workspace)});
-    };
-    size_t budget = oversized ? 0 : device_budget(before_fold, late_free);
-    if (budget < native_bytes) {
+    device_budget = std::min(device_budget, tree1_remaining(free_bytes, memory.pack_fold_workspace));
+    if (device_budget < memory.native_bytes) {
         if (!can_stream) return false;
-        if (!oversized) {
-            budget = device_budget(std::max(before_fold, fn_bytes + kTree1HostPackScratch), late_free);
-        }
+        device_budget = std::min(device_budget, tree1_remaining(free_bytes, fn_bytes + kTree1HostPackScratch));
     }
-    // Keep whole tables in the device slab. Spill the rest to the native host ring.
-    auto partition_storage = [&](size_t limit) {
-        size_t bytes = 0;
-        for (auto& table : storage) {
-            table.offset = align256(bytes);
-            const size_t end = table.offset + table.count * table.width;
-            table.on_device = table.count != 0 && end <= limit;
-            if (table.on_device) bytes = end;
-        }
-        return bytes;
-    };
-    size_t resident_bytes = partition_storage(budget);
-    if (!oversized && late_free > free_bytes && free_bytes >= resident_bytes + kStaticTreePostFoldHeadroom) {
-        resident_bytes = partition_storage(std::min(budget, remaining(free_bytes, late_workspace)));
-    }
+    const size_t resident_bytes = partition_tree1_storage(memory, plan, device_budget);
 
     auto alloc_bytes = [](size_t bytes) -> std::shared_ptr<uint8_t> {
         if (bytes == 0) return {};

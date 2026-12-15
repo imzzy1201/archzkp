@@ -1353,6 +1353,29 @@ CapMerkleOpening extract_tiled_merkle_opening(std::span<const Digest256> leaves,
                                              std::span<const Salt128> salts);
 #endif
 
+// Keep only one transformed coset and bounded hash tiles in RAM. The file
+// stores leaves in coset order and reads tiles in canonical column order.
+class SpooledB0Merkle {
+public:
+    SpooledB0Merkle(uint32_t tree_tag, std::span<const ExtField> b0, std::span<const ExtField> b1_cw,
+                    uint32_t rate_inv, const PrfDeriver& prf);
+
+    const Digest256& root() const noexcept { return upper_[1]; }
+    CapMerkleOpening open(uint32_t cap_depth, std::span<const uint64_t> columns,
+                          std::span<const Salt128> salts) const;
+
+private:
+    std::span<const Digest256> read_tile(size_t tile, std::span<Digest256> leaves) const;
+
+    std::unique_ptr<std::FILE, decltype(&std::fclose)> file_;
+    size_t k_msg_;
+    uint32_t rate_inv_;
+    size_t tile_leaves_;
+    std::vector<Digest256> upper_;
+    mutable std::mutex read_mutex_;
+    mutable std::vector<Digest256> coset_tile_;
+};
+
 // Internal auxiliary Merkle tree over (num_rows) ExtField rows of length k_msg (encoded to n_code = rate_inv * k_msg).
 // Wave-2 RSS-free design: never stores O(n_code) column salts, skips caching huge codewords, and optionally keeps
 // the binary Merkle heap and/or polynomial coefficients GPU-resident until Step 4 openings.
@@ -1371,6 +1394,7 @@ struct AuxExtTree {
     std::vector<ExtField> b1_cw;        // periodic B_1 codeword (length n_zk_code) when has_b1
     std::vector<Digest256> tree_nodes;  // 2 * n_code (empty when gpu_tree_nodes != nullptr or tree_nodes_aligned used)
     AlignedDigestBuffer tree_nodes_aligned;  // THP-aligned zero-fault storage for large host Merkle heaps
+    std::unique_ptr<SpooledB0Merkle> spooled_b0;
 #if defined(ARCHZKP_CUDA_ENABLED)
     std::shared_ptr<void> gpu_tree_nodes;
     std::shared_ptr<void> gpu_coeffs;
@@ -1383,6 +1407,7 @@ struct AuxExtTree {
 
     CapMerkleOpening open_merkle(uint32_t cap_depth, std::span<const uint64_t> columns,
                                   std::span<const Salt128> salts) const {
+        if (spooled_b0) return spooled_b0->open(cap_depth, columns, salts);
 #if defined(ARCHZKP_CUDA_ENABLED)
         if (gpu_tree_nodes) {
             return cuda::cuda_extract_cap_merkle_opening_from_gpu_tree(
@@ -1406,6 +1431,7 @@ struct AuxExtTree {
         tree_nodes.clear();
         tree_nodes.shrink_to_fit();
         tree_nodes_aligned.reset();
+        spooled_b0.reset();
 #if defined(ARCHZKP_CUDA_ENABLED)
         gpu_tree_nodes.reset();
         gpu_coeffs.reset();
@@ -1548,8 +1574,11 @@ struct AuxExtTree {
         }
 #endif
 
-        if (prefer_cuda && t.n_code >= (1ULL << 29) && is_cuda_available()) {
-            throw std::runtime_error("Insufficient GPU workspace for sliced b0 commitment");
+        if (t.n_code >= (1ULL << 26)) {
+            t.spooled_b0 = std::make_unique<SpooledB0Merkle>(tree_tag, b0_coeffs, t.b1_cw, rate_inv, prf);
+            t.root = t.spooled_b0->root();
+            t.coeffs.assign(b0_coeffs.begin(), b0_coeffs.end());
+            return t;
         }
         t.codeword.resize(static_cast<size_t>(t.num_rows) * static_cast<size_t>(t.n_code));
         rs_encode_rows_ext_vram_safe(b0_coeffs, 1, static_cast<size_t>(k_msg), rate_inv,
@@ -5358,6 +5387,111 @@ std::optional<CapMerkleOpening> read_tiled_merkle_opening(
     return op;
 }
 
+std::FILE* open_b0_spool() {
+#if defined(__linux__)
+    if (const char* dir = std::getenv("TMPDIR"); dir != nullptr && *dir != '\0') {
+        std::string path = std::string(dir) + "/archzkp-b0-XXXXXX";
+        const int fd = mkstemp(path.data());
+        if (fd < 0) return nullptr;
+        if (unlink(path.c_str()) != 0) {
+            close(fd);
+            return nullptr;
+        }
+        auto* file = fdopen(fd, "w+b");
+        if (!file) close(fd);
+        return file;
+    }
+#endif
+    return std::tmpfile();
+}
+
+SpooledB0Merkle::SpooledB0Merkle(uint32_t tree_tag, std::span<const ExtField> b0,
+                                 std::span<const ExtField> b1_cw, uint32_t rate_inv, const PrfDeriver& prf)
+    : file_(open_b0_spool(), std::fclose), k_msg_(b0.size()), rate_inv_(rate_inv),
+      tile_leaves_(std::min(k_msg_ * rate_inv_, std::max<size_t>(HostMerkleTiles::kTileLeaves, rate_inv_))),
+      coset_tile_(tile_leaves_ / rate_inv_) {
+    if (!file_) throw std::runtime_error("Cannot open temporary file for host b0 Merkle leaves");
+    const size_t n_code = k_msg_ * rate_inv_;
+    const uint32_t num_rows = b1_cw.empty() ? 1U : 2U;
+    {
+        std::vector<ExtField> row(k_msg_);
+        std::vector<Digest256> hashes(std::min<size_t>(k_msg_, 1ULL << 19));
+        for (uint32_t c = 0; c < rate_inv_; ++c) {
+            const Fp step = ntt_domain_point(n_code, c);
+            if (c == 0) {
+                std::copy(b0.begin(), b0.end(), row.begin());
+            } else {
+                const size_t blocks = (k_msg_ + hashes.size() - 1) / hashes.size();
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (blocks > 1)
+#endif
+                for (int64_t j = 0; j < static_cast<int64_t>(blocks); ++j) {
+                    const size_t start = static_cast<size_t>(j) * hashes.size();
+                    const size_t end = std::min(k_msg_, start + hashes.size());
+                    Fp power = step.pow(start);
+                    for (size_t i = start; i < end; ++i) {
+                        row[i] = b0[i] * power;
+                        power *= step;
+                    }
+                }
+            }
+            ntt_forward_ext(row, /*prefer_cuda=*/false);
+            for (size_t start = 0; start < k_msg_; start += hashes.size()) {
+                const size_t count = std::min(k_msg_ - start, hashes.size());
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (count >= 512)
+#endif
+                for (int64_t i = 0; i < static_cast<int64_t>(count); ++i) {
+                    const size_t q = start + static_cast<size_t>(i);
+                    const uint64_t col = q * rate_inv_ + c;
+                    std::array<ExtField, 2> values{row[q], ExtField::zero()};
+                    if (!b1_cw.empty()) values[1] = b1_cw[col & (b1_cw.size() - 1)];
+                    hashes[static_cast<size_t>(i)] = hash_aux_tree_leaf_ext(
+                        tree_tag, num_rows, n_code, col, prf.derive_column_salt(tree_tag, col),
+                        std::span(values).first(num_rows));
+                }
+                if (std::fwrite(hashes.data(), sizeof(Digest256), count, file_.get()) != count) {
+                    throw std::runtime_error("Cannot write host b0 Merkle leaves");
+                }
+            }
+        }
+    }
+
+    std::vector<Digest256> roots(n_code / tile_leaves_);
+    std::vector<Digest256> leaves(tile_leaves_), nodes(tile_leaves_);
+    for (size_t tile = 0; tile < roots.size(); ++tile) {
+        if (read_tile(tile, leaves).empty()) throw std::runtime_error("Cannot read host b0 Merkle leaves");
+        build_merkle_tile(leaves, 1, nodes);
+        roots[tile] = nodes[1];
+    }
+    build_merkle_tree_vram_safe(roots, upper_, /*prefer_cuda=*/false);
+}
+
+std::span<const Digest256> SpooledB0Merkle::read_tile(size_t tile, std::span<Digest256> leaves) const {
+    std::lock_guard lock(read_mutex_);
+    for (uint32_t c = 0; c < rate_inv_; ++c) {
+        const uint64_t offset = (c * k_msg_ + tile * coset_tile_.size()) * sizeof(Digest256);
+#if defined(_WIN32)
+        const int rc = _fseeki64(file_.get(), static_cast<int64_t>(offset), SEEK_SET);
+#else
+        const int rc = fseeko(file_.get(), static_cast<off_t>(offset), SEEK_SET);
+#endif
+        if (rc != 0 || std::fread(coset_tile_.data(), sizeof(Digest256), coset_tile_.size(), file_.get()) != coset_tile_.size()) {
+            return {};
+        }
+        for (size_t q = 0; q < coset_tile_.size(); ++q) leaves[q * rate_inv_ + c] = coset_tile_[q];
+    }
+    return leaves;
+}
+
+CapMerkleOpening SpooledB0Merkle::open(uint32_t cap_depth, std::span<const uint64_t> columns,
+                                       std::span<const Salt128> salts) const {
+    auto opening = read_tiled_merkle_opening(k_msg_ * rate_inv_, tile_leaves_, upper_, cap_depth, columns, salts,
+        {}, true, [this](size_t tile, std::span<Digest256> buffer) { return read_tile(tile, buffer); });
+    if (!opening) throw std::runtime_error("Cannot open host b0 Merkle leaves");
+    return std::move(*opening);
+}
+
 #if defined(ARCHZKP_CUDA_ENABLED)
 CapMerkleOpening extract_tiled_merkle_opening(std::span<const Digest256> leaves,
                                              std::span<const Digest256> upper,
@@ -6555,6 +6689,93 @@ std::vector<CodeSwitchStepShape> compute_code_switch_schedule(uint64_t k_msg,
     return sched;
 }
 
+detail::PcsU0Staging detail::plan_pcs_u0_staging(uint64_t rows, uint64_t row_bytes, bool dense_resident,
+                                               size_t compact_segments, unsigned weight_rows) noexcept {
+    PcsU0Staging staging;
+    staging.bytes = weight_rows * rows * sizeof(ExtField);
+    if (dense_resident || rows == 0 || row_bytes == 0) return staging;
+
+    constexpr uint64_t kTarget = 2ULL << 30;
+    if (rows <= kTarget / row_bytes || rows == 1) {
+        staging.rows = rows;
+        staging.slots = 1;
+    } else {
+        staging.rows = std::max<uint64_t>(1, kTarget / (2 * row_bytes));
+        staging.slots = 2;
+    }
+    staging.bytes += staging.slots * staging.rows * row_bytes;
+    if (compact_segments != 0) {
+        // Narrow input can use up to four bytes per Fp. A segment can also have a zero gap before it.
+        staging.bytes += std::min(kCompactDecodeBytes, rows * row_bytes / 2);
+        const uint64_t descriptors = 2 * compact_segments + 1;
+        if (descriptors > kInlineCompactSegments) staging.bytes += descriptors * kCompactDescriptorBytes;
+    }
+    return staging;
+}
+
+namespace {
+
+uint64_t pcs_b0_rows_bytes(const JointMatrixLayout& layout) noexcept {
+    return (3 * layout.k_msg + (layout.has_periodic_mask ? layout.n_zk_code : 0)) * sizeof(ExtField);
+}
+
+uint64_t pcs_fold_workspace_bytes(const CodeSwitchStepShape& step) noexcept {
+    const uint64_t mat = (step.fold_factor + 1ULL) * step.k_next * sizeof(ExtField);
+    // Alternate u/q, coefficient matrix, two coset buffers and leaf staging.
+    return 2 * step.k_cur * sizeof(ExtField) + 3 * mat + step.n_next * sizeof(Digest256) + (1ULL << 30);
+}
+
+}  // namespace
+
+uint64_t detail::pcs_b0_min_workspace_bytes(const JointMatrixLayout& layout) noexcept {
+    // The CUDA committer checks its free-memory floor after b0 is allocated.
+    const uint64_t b0 = layout.k_msg * sizeof(ExtField);
+    return kB0Headroom + std::max<uint64_t>(pcs_b0_rows_bytes(layout) + sizeof(Digest256),
+                                          b0 + kB0MinUsableBytes + 1);
+}
+
+uint64_t estimate_pcs_online_late_workspace_bytes(std::span<const JointMatrixLayout* const> layouts,
+                                                  const RegimeParams& regime) {
+    uint64_t live_state = 0;
+    uint64_t peak = 0;
+    const auto sliced_b0 = [](const JointMatrixLayout& layout) {
+        const uint64_t sliced = detail::kB0Headroom + pcs_b0_rows_bytes(layout) +
+            std::min(layout.n_code, detail::kB0SliceLeaves) * sizeof(Digest256);
+        return std::max(sliced, detail::pcs_b0_min_workspace_bytes(layout));
+    };
+    // Step 2 retains b0 and q for each completed tree. Reserve a full leaf slice
+    // for the current tree. Larger GPU heaps and codewords are opportunistic.
+    for (const auto* layout : layouts) {
+        if (layout->k_msg < 2048) continue;
+        peak = std::max(peak, live_state + sliced_b0(*layout));
+        live_state += 2 * layout->k_msg * sizeof(ExtField);
+    }
+
+    // Step 3 is sequential for the four online trees. Only b0 survives each fold.
+    for (const auto* layout : layouts) {
+        if (layout->k_msg < 2048) continue;
+        const uint64_t row_bytes = layout->k_data * (layout->is_ext ? sizeof(ExtField) : sizeof(Fp));
+        const auto staging = detail::plan_pcs_u0_staging(layout->m_rows, row_bytes, false,
+                                                         layout->is_ext ? 0 : layout->tables.size());
+        const uint64_t vec = layout->k_msg * sizeof(ExtField);
+        peak = std::max(peak, live_state + vec + staging.bytes);
+        const auto schedule = compute_code_switch_schedule(layout->k_msg, regime);
+        if (!schedule.empty()) {
+            peak = std::max(peak, live_state + vec + pcs_fold_workspace_bytes(schedule.front()));
+        }
+        live_state -= vec;
+    }
+
+    // Step 4 can rebuild a dropped b0 tree with the same sliced workspace.
+    for (const auto* layout : layouts) {
+        if (layout->k_msg < 2048) continue;
+        const uint64_t vec = layout->k_msg * sizeof(ExtField);
+        peak = std::max(peak, live_state - vec + sliced_b0(*layout));
+        live_state -= vec;
+    }
+    return peak;
+}
+
 void RowMergeSumCheckProof::serialize(BinaryWriter& w) const {
     if (has_row_sum_shown) {
         write_ext_le(w, row_sum_shown);
@@ -7125,11 +7346,7 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
     std::vector<cuda::CudaCodeSwitchWorkspace> cs_ws(num_trees);
     std::vector<std::shared_ptr<void>> b0_codewords(num_trees);
     const bool cuda_available = prefer_cuda_ && is_cuda_available();
-    const auto b0_min_workspace = [](const JointMatrixLayout& lay) -> uint64_t {
-        const uint64_t vec = lay.k_msg * sizeof(ExtField);
-        const uint64_t periodic = lay.has_periodic_mask ? lay.n_zk_code * sizeof(ExtField) : 0;
-        return 3 * vec + periodic + (1280ULL << 20);
-    };
+    if (cuda_available) cuda::cuda_release_compact_decode_scratch();
     const auto evict_compact_if_needed = [&](uint64_t need) {
         if (cuda::cuda_query_free_vram_bytes() >= need) return;
         for (const auto* tree : trees_) {
@@ -7142,6 +7359,10 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
     };
     uint64_t fold_headroom = 0;
     uint64_t form_u0_bytes = 0;
+    uint64_t active_u0_bytes = 0;
+    uint64_t active_u0_staging = 0;
+    uint64_t max_u0_staging = 0;
+    std::vector<uint64_t> u0_staging(num_trees, 0);
     std::vector<uint64_t> pending_b0(num_trees + 1, 0);
     std::vector<uint64_t> pending_b0_state(num_trees + 1, 0);
     if (cuda_available) {
@@ -7151,12 +7372,18 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
             pending_b0_state[t] = pending_b0_state[t + 1];
             if (lay.k_msg < 2048) continue;
             const uint64_t vec = lay.k_msg * sizeof(ExtField);
-            pending_b0[t] = std::max<uint64_t>(b0_min_workspace(lay), 2 * vec + pending_b0[t]);
+            pending_b0[t] = std::max(detail::pcs_b0_min_workspace_bytes(lay), 2 * vec + pending_b0[t]);
             pending_b0_state[t] += 2 * vec;  // Coefficients and q survive until Step 3.
             form_u0_bytes += vec;
+            const auto& tree = *trees_[t];
+            const auto* compact = tree.compact_source();
+            const size_t segments = compact ? compact->segments_in_range(0, lay.m_rows * lay.k_data).size() : 0;
+            const bool dense_resident = lay.is_ext ? tree.device_data_ext() != nullptr : tree.device_data_fp() != nullptr;
+            const size_t row_bytes = lay.k_data * (lay.is_ext ? sizeof(ExtField) : sizeof(Fp));
+            u0_staging[t] = detail::plan_pcs_u0_staging(lay.m_rows, row_bytes, dense_resident, segments).bytes;
+            max_u0_staging = std::max(max_u0_staging, u0_staging[t]);
             const auto sched = compute_code_switch_schedule(lay.k_msg, regime_);
-            const uint64_t round_leaves = sched.empty() ? 0 : sched.front().n_next * sizeof(Digest256);
-            fold_headroom = std::max<uint64_t>(fold_headroom, 7 * vec + round_leaves + (2ULL << 30));
+            if (!sched.empty()) fold_headroom = std::max(fold_headroom, pcs_fold_workspace_bytes(sched.front()));
         }
     }
 #endif
@@ -7195,7 +7422,11 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
 
 #if defined(ARCHZKP_CUDA_ENABLED)
         if (cuda_available && lay.k_msg >= 2048ULL) {
-            evict_compact_if_needed(b0_min_workspace(lay));
+            const uint64_t vec = lay.k_msg * sizeof(ExtField);
+            const uint64_t staging = std::max(active_u0_staging, u0_staging[t]);
+            // Keep enough for all admitted u0 outputs, including outputs precomputed in pairs.
+            const uint64_t min_free_after_state = active_u0_bytes + vec + staging + (8ULL << 20);
+            evict_compact_if_needed(std::max(detail::pcs_b0_min_workspace_bytes(lay), 2 * vec + min_free_after_state));
             std::vector<ExtField> b1_cw;
             if (lay.has_periodic_mask) {
                 b1_cw.resize(static_cast<size_t>(lay.n_zk_code));
@@ -7225,11 +7456,14 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
             cuda::GpuCommitResult b0_res;
             ExtField b0_dot_q = ExtField::zero();
             const uint64_t min_free_for_step3 = std::max(
-                pending_b0[t + 1], pending_b0_state[t + 1] + form_u0_bytes + fold_headroom);
+                pending_b0[t + 1], pending_b0_state[t + 1] + form_u0_bytes +
+                                      std::max(fold_headroom, max_u0_staging));
             if (cs_ws[t].init_tree_b0_and_q(
                     lay, hedged_session_seed, b0_stream, b0_tree_tag, b1_cw,
                     ft_terms, fd_terms, /*allow_gpu_resident_tree=*/true, b0_res, b0_dot_q,
-                    min_free_for_step3)) {
+                    min_free_for_step3, min_free_after_state)) {
+                active_u0_bytes += vec;
+                active_u0_staging = staging;
                 auto& bt = b0_trees[t];
                 bt.tree_tag = b0_tree_tag;
                 bt.num_rows = lay.has_periodic_mask ? 2U : 1U;
@@ -7340,15 +7574,17 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
                 if (l1.is_ext || l1.m_rows != l0.m_rows || l1.k_data != l0.k_data) continue;
                 if (tree_row_source_identity(*trees_[t1]) != row_source) continue;
                 if (trees_[t1]->device_data_fp() != trees_[t0]->device_data_fp()) continue;
-                const uint64_t staging = trees_[t0]->device_data_fp() ? 0 : l0.k_data * sizeof(Fp);
-                const uint64_t need_vram = (l0.k_msg + l1.k_msg + 2 * l0.m_rows) * sizeof(ExtField) +
-                                           staging + (256ULL << 20);
+                const auto* compact = trees_[t0]->compact_source();
+                const size_t segments = compact ? compact->segments_in_range(0, l0.m_rows * l0.k_data).size() : 0;
+                const auto staging = detail::plan_pcs_u0_staging(
+                    l0.m_rows, l0.k_data * sizeof(Fp), trees_[t0]->device_data_fp() != nullptr, segments, 2);
+                const uint64_t need_vram = (l0.k_msg + l1.k_msg) * sizeof(ExtField) + staging.bytes + (8ULL << 20);
                 if (static_cast<uint64_t>(cuda::cuda_query_free_vram_bytes()) < need_vram) continue;
                 const auto [v0_a, v0_b] = cuda::CudaCodeSwitchWorkspace::form_u0_fp_pair(
                     cs_ws[t0], trees_[t0]->prf_seed(), l0.tree_id, l0.b_tail, rm_outcomes[t0].w_row,
                     cs_ws[t1], trees_[t1]->prf_seed(), l1.tree_id, l1.b_tail, rm_outcomes[t1].w_row,
                     trees_[t0]->data_fp(), l0.m_rows, l0.k_data, lambda_init, trees_[t0]->device_data_fp(),
-                    trees_[t0]->compact_source());
+                    compact);
                 precomputed_v0[t0] = v0_a;
                 precomputed_v0[t1] = v0_b;
                 has_precomputed_v0[t0] = true;
@@ -7614,8 +7850,7 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
                 bool ok = begin_fold();
                 if (!ok) {
                     for (auto& cw : b0_codewords) cw.reset();
-                    evict_compact_if_needed(7 * k_next * F * sizeof(ExtField) +
-                                            sched[r].n_next * sizeof(Digest256) + (2ULL << 30));
+                    evict_compact_if_needed(pcs_fold_workspace_bytes(sched[r]));
                     ok = begin_fold();
                 }
                 if (!ok) {
@@ -7869,30 +8104,15 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
             if (bt.gpu_tree_nodes || bt.host_merkle_tiles || !bt.host_nodes_span().empty()) {
                 tp.b0_merkle = bt.open_merkle(regime_.cap_depth, col0, opened_salts);
             } else {
-                evict_compact_if_needed(b0_min_workspace(lay) - lay.k_msg * sizeof(ExtField));
+                evict_compact_if_needed(detail::pcs_b0_min_workspace_bytes(lay) - lay.k_msg * sizeof(ExtField));
                 if (!cs_ws[t].recompute_and_open_b0_merkle(
                         bt.tree_tag, lay.k_zk, lay.rate_inv, hedged_session_seed, bt.b1_cw,
                         regime_.cap_depth, col0, opened_salts, bt.root, tp.b0_merkle)) {
-                    if (lay.n_code >= (1ULL << 29)) {
-                        throw std::runtime_error("Insufficient GPU workspace for sliced b0 opening");
-                    }
                     std::vector<ExtField> b0_host;
                     cs_ws[t].download_b0(b0_host);
-                    std::vector<ExtField> b1_poly_fb;
-                    if (lay.has_periodic_mask) {
-                        const uint32_t b1_stream = 0x11000000U | static_cast<uint32_t>(t);
-                        b1_poly_fb.resize(static_cast<size_t>(lay.k_zk));
-                        for (uint64_t i = 0; i < lay.k_zk; ++i) {
-                            b1_poly_fb[static_cast<size_t>(i)] = sess_prf.derive_ext_blinder(b1_stream, i);
-                        }
-                    }
-                    AuxExtTree b0_fb = AuxExtTree::commit_b0_b1(
-                        bt.tree_tag, b0_host, b1_poly_fb, lay.k_msg, lay.k_zk, lay.rate_inv,
-                        sess_prf, /*prefer_cuda=*/false);
-                    ARCHZKP_CHECK(b0_fb.root == bt.root);
-                    tp.b0_merkle = extract_cap_merkle_opening(
-                        b0_fb.host_nodes_span(), lay.n_code, regime_.cap_depth, col0, opened_salts);
-                    b0_fb.release();
+                    const SpooledB0Merkle fallback(bt.tree_tag, b0_host, bt.b1_cw, lay.rate_inv, sess_prf);
+                    ARCHZKP_CHECK(fallback.root() == bt.root);
+                    tp.b0_merkle = fallback.open(regime_.cap_depth, col0, opened_salts);
                 }
             }
             tp.b0_opened.resize(regime_.q_pcs);

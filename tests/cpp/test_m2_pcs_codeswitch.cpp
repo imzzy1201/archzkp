@@ -212,7 +212,7 @@ void test_compact_fp_ranges_and_residency() {
         constexpr size_t segment_count = 80;
         constexpr size_t segment_elems = 1ULL << 14;
         constexpr size_t span_elems = segment_count * (segment_elems + 1);
-        const std::vector<uint32_t> packed_bulk(segment_count * segment_elems, 0x12345678U);
+        std::vector<uint32_t> packed_bulk(segment_count * segment_elems, 0x12345678U);
         const auto bytes_bulk = std::as_bytes(std::span(packed_bulk));
         std::vector<CompactFpRowSource::Segment> bulk_segments;
         for (size_t i = 0; i < segment_count; ++i) {
@@ -241,12 +241,28 @@ void test_compact_fp_ranges_and_residency() {
         eviction.join();
         ARCHZKP_CHECK(cudaStreamQuery(stream) == cudaSuccess && !bulk.has_device_segments() && owner.expired());
         ARCHZKP_CHECK(cuda::cuda_query_free_vram_bytes() > free_resident);
+        const auto check_bulk = [&] {
+            for (size_t i = 0; i < segment_count; ++i) {
+                std::array<Fp, 2> pair;
+                ARCHZKP_CHECK(cudaMemcpy(pair.data(), d_out + (i + 1) * (segment_elems + 1) - 2,
+                                          sizeof(pair), cudaMemcpyDeviceToHost) == cudaSuccess);
+                ARCHZKP_CHECK(pair[0] == Fp(packed_bulk[i * segment_elems]) && pair[1] == Fp::zero());
+            }
+        };
+        check_bulk();
+
+        // Queue host-backed decodes with distinct inputs on two streams before releasing scratch.
         for (size_t i = 0; i < segment_count; ++i) {
-            std::array<Fp, 2> pair;
-            ARCHZKP_CHECK(cudaMemcpy(pair.data(), d_out + (i + 1) * (segment_elems + 1) - 2,
-                                      sizeof(pair), cudaMemcpyDeviceToHost) == cudaSuccess);
-            ARCHZKP_CHECK(pair[0] == Fp(0x12345678U) && pair[1] == Fp::zero());
+            std::fill_n(packed_bulk.data() + i * segment_elems, segment_elems, static_cast<uint32_t>(i + 1));
         }
+        cudaStream_t alternate = nullptr;
+        ARCHZKP_CHECK(cudaStreamCreateWithFlags(&alternate, cudaStreamNonBlocking) == cudaSuccess);
+        constexpr size_t split = span_elems / 2;
+        ARCHZKP_CHECK(cuda::cuda_decode_compact_fp_range(bulk, 0, split, d_out, stream));
+        ARCHZKP_CHECK(cuda::cuda_decode_compact_fp_range(bulk, split, split, d_out + split, alternate));
+        cuda::cuda_release_compact_decode_scratch();
+        check_bulk();
+        ARCHZKP_CHECK(cudaStreamDestroy(alternate) == cudaSuccess);
         ARCHZKP_CHECK(cudaStreamDestroy(stream) == cudaSuccess && cudaFree(d_out) == cudaSuccess);
     }
 #endif
@@ -296,13 +312,27 @@ void test_b0_opening_parity(bool capped) {
         cuda::GpuCommitResult full_result, tiled_result;
         ExtField dot;
         ARCHZKP_CHECK(full.init_tree_b0_and_q(lay, seed, kB0Stream, kTreeTag, b1_cw, {}, {}, true, full_result, dot));
-        ARCHZKP_CHECK(full_result.gpu_tree_nodes && !full_result.host_merkle_tiles);
+        if (!capped) ARCHZKP_CHECK(full_result.gpu_tree_nodes && !full_result.host_merkle_tiles);
         ARCHZKP_CHECK(tiled.init_tree_b0_and_q(lay, seed, kB0Stream, kTreeTag, b1_cw, {}, {}, true, tiled_result, dot,
                                               UINT64_MAX));
         ARCHZKP_CHECK(tiled_result.host_merkle_tiles && !tiled_result.gpu_tree_nodes);
         ARCHZKP_CHECK(tiled_result.root == full_result.root);
-        const auto expected = cuda::cuda_extract_cap_merkle_opening_from_gpu_tree(
-            full_result.gpu_tree_nodes.get(), lay.n_code, reg.cap_depth, cols, salts);
+        const auto expected = [&] {
+            if (full_result.gpu_tree_nodes) {
+                return cuda::cuda_extract_cap_merkle_opening_from_gpu_tree(
+                    full_result.gpu_tree_nodes.get(), lay.n_code, reg.cap_depth, cols, salts);
+            }
+            ARCHZKP_CHECK(full_result.host_merkle_tiles);
+            std::vector<Digest256> leaves(lay.n_code), nodes;
+            for (size_t col = 0; col < leaves.size(); ++col) {
+                const std::array values{b0_cw[col], b1_cw[col & (b1_cw.size() - 1)]};
+                leaves[col] = hash_aux_tree_leaf_ext(kTreeTag, 2U, lay.n_code, col,
+                                                     prf.derive_column_salt(kTreeTag, col), values);
+            }
+            build_merkle_tree_from_leaves(leaves, nodes, /*prefer_cuda=*/false);
+            ARCHZKP_CHECK(nodes[1] == full_result.root);
+            return extract_cap_merkle_opening(nodes, lay.n_code, reg.cap_depth, cols, salts);
+        }();
         CapMerkleOpening sliced;
         ARCHZKP_CHECK(tiled.recompute_and_open_b0_merkle(kTreeTag, lay.k_zk, lay.rate_inv, seed, b1_cw,
                                                          reg.cap_depth, cols, salts, full_result.root, sliced));

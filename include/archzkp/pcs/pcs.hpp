@@ -370,6 +370,11 @@ public:
     // completion when they cache a pointer beyond the lock scope.
     class DeviceRead {
     public:
+        DeviceRead(DeviceRead&&) noexcept = default;
+        DeviceRead& operator=(DeviceRead&&) = delete;
+        DeviceRead(const DeviceRead&) = delete;
+        DeviceRead& operator=(const DeviceRead&) = delete;
+
         std::span<const Segment> segments() const noexcept { return segments_; }
         void mark_cuda_work(int device);
 #if defined(ARCHZKP_CUDA_ENABLED)
@@ -818,6 +823,32 @@ struct CodeSwitchStepShape {
 std::vector<CodeSwitchStepShape> compute_code_switch_schedule(uint64_t k_msg,
                                                               const RegimeParams& regime);
 
+// Device workspace across Steps 2–4, excluding master commitments and their data.
+uint64_t estimate_pcs_online_late_workspace_bytes(std::span<const JointMatrixLayout* const> layouts,
+                                                  const RegimeParams& regime);
+
+namespace detail {
+
+inline constexpr uint64_t kCompactDecodeBytes = 64ULL << 20;
+inline constexpr uint64_t kCompactDescriptorBytes = 32;
+inline constexpr size_t kInlineCompactSegments = 64;
+inline constexpr uint64_t kB0SlicedPreferredBytes = 10ULL << 30;
+inline constexpr uint64_t kB0SliceLeaves = 1ULL << 23;
+inline constexpr uint64_t kB0Headroom = 1ULL << 30;
+inline constexpr uint64_t kB0MinUsableBytes = 256ULL << 20;
+
+struct PcsU0Staging {
+    uint64_t rows = 0;
+    unsigned slots = 0;
+    uint64_t bytes = 0;  // Row slots, weights and compact decode scratch.
+};
+
+PcsU0Staging plan_pcs_u0_staging(uint64_t rows, uint64_t row_bytes, bool dense_resident,
+                                size_t compact_segments, unsigned weight_rows = 1) noexcept;
+uint64_t pcs_b0_min_workspace_bytes(const JointMatrixLayout& layout) noexcept;
+
+}  // namespace detail
+
 // ============================================================================
 // Prover & Verifier Joint PCS Sessions (BAT-sigma + Periodic Mask Bank)
 // ============================================================================
@@ -972,6 +1003,10 @@ size_t cuda_vram_envelope_reserved_bytes() noexcept;
 
 size_t cuda_query_free_vram_bytes_with_reclaim(size_t reclaimable_bytes) noexcept;
 size_t cuda_query_free_vram_bytes() noexcept;
+void cuda_release_compact_decode_scratch() noexcept;
+
+// Smallest supported row chunk and one sliced coset for a compact Fp master commit.
+uint64_t estimate_pcs_commit_compact_workspace_bytes(const JointMatrixLayout& layout);
 
 // Worktree A (src/cuda/pcs.cu). Decode the logical range into d_out on cuda_stream
 // (nullptr selects the default stream). Device segments use D2D reads, host segments
@@ -1474,7 +1509,8 @@ public:
                             bool allow_gpu_resident_tree,
                             GpuCommitResult& b0_commit_out,
                             ExtField& b0_dot_q_out,
-                            uint64_t min_free_after_keep_gpu = (16ULL << 30));
+                            uint64_t min_free_after_keep_gpu = (16ULL << 30),
+                            uint64_t min_free_after_state = 0);
 
     ExtField form_u0_fp(const Seed256& tree_prf_seed,
                         uint32_t tree_id,

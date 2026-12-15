@@ -964,23 +964,23 @@ bool cuda_pack_tree1_compact(const StaticModelBundle& model,
                              uint32_t response_len,
                              std::vector<int32_t>& logits,
                              std::shared_ptr<const CompactFpRowSource>& source,
-                             GpuTree1FnPlanes& fn_planes);
+                             GpuTree1FnPlanes& fn_planes,
+                             size_t device_budget = SIZE_MAX);
 
-inline constexpr size_t kStaticTreePostFoldHeadroom = 44ULL << 30U;
 // Native slab and peak workspace needed before the Pool 2 weight fold completes.
 size_t cuda_tree1_native_pack_vram_bytes(const TierConfig& tier, uint32_t T,
                                         const OnlinePoolPlan& plan);
 
-bool cuda_pack_tree1_compact_with_reclaim(const StaticModelBundle& model,
-                                          const TokenizerSpec& tok,
-                                          const BatchWitnessBus& bus,
-                                          const OnlinePoolPlan& plan,
-                                          uint32_t prompt_len,
-                                          uint32_t response_len,
-                                          std::vector<int32_t>& logits_out,
-                                          std::shared_ptr<const CompactFpRowSource>& source,
-                                          GpuTree1FnPlanes& fn_planes,
-                                          size_t static_cache_reclaimable_bytes);
+struct Tree1ResidencyPlan {
+    size_t native_bytes = 0;
+    size_t device_budget = 0;
+    size_t iop_workspace = 0;
+    size_t post_fold_workspace = 0;
+    bool evict_weights_before_pack = false;
+};
+
+Tree1ResidencyPlan cuda_plan_tree1_residency(const TierConfig& tier, uint32_t T, const OnlinePoolPlan& plan,
+                                            const RegimeParams& regime, size_t reclaimable_st_w_bytes);
 
 struct AttnQkTriFoldedAb {
     bool complete = false;

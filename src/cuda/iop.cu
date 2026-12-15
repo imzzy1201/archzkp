@@ -4892,25 +4892,37 @@ struct ResidentCompactFp {
 
 ResidentCompactFp resident_compact_fp(const CompactFpRange& range,
                                       const CompactFpRowSource::DeviceRead& read) noexcept {
-    if (range.row_elems != range.row_stride || range.elem_count == 0) return {};
+    if (range.elem_count == 0 || (range.row_elems != range.row_stride && range.elem_count > range.row_elems)) return {};
     using Codec = CompactFpRowSource::Codec;
     ResidentCompactFp resident;
+    Codec codec = Codec::IMPLICIT_ZERO;
+    size_t width = 0;
+    size_t next = range.elem_offset;
+    const size_t end = next + range.elem_count;
     for (const auto& seg : read.segments()) {
         if (seg.codec == Codec::IMPLICIT_ZERO) continue;
-        if (resident.ptr != nullptr || seg.device_bytes == nullptr || seg.offset > range.elem_offset) return {};
-        switch (seg.codec) {
-        case Codec::FP64: resident.mode = 0U; break;
-        case Codec::U8: resident.mode = 1U; break;
-        case Codec::U16: resident.mode = 3U; break;
-        default: return {};
+        if (seg.device_bytes == nullptr || seg.offset > next) return {};
+        if (!resident.ptr) {
+            codec = seg.codec;
+            switch (codec) {
+            case Codec::FP64: resident.mode = 0U; break;
+            case Codec::U8: resident.mode = 1U; break;
+            case Codec::U16: resident.mode = 3U; break;
+            default: return {};
+            }
+            width = CompactFpRowSource::bytes_per_element(codec);
+            const auto* ptr = static_cast<const uint8_t*>(seg.device_bytes) + (next - seg.offset) * width;
+            if (reinterpret_cast<uintptr_t>(ptr) % width != 0) return {};
+            resident.ptr = ptr;
+            resident.owner = seg.device_owner;
+        } else {
+            // Adjacent virtual addresses from distinct allocations do not form one view.
+            const auto* expected = static_cast<const uint8_t*>(resident.ptr) + resident.count * width;
+            if (seg.offset != next || seg.codec != codec || seg.device_bytes != expected ||
+                seg.device_owner.owner_before(resident.owner) || resident.owner.owner_before(seg.device_owner)) return {};
         }
-        const size_t off = range.elem_offset - seg.offset;
-        const size_t width = CompactFpRowSource::bytes_per_element(seg.codec);
-        const auto* ptr = static_cast<const uint8_t*>(seg.device_bytes) + off * width;
-        if (reinterpret_cast<uintptr_t>(ptr) % width != 0) return {};
-        resident.count = std::min(range.elem_count, seg.count - off);
-        resident.ptr = ptr;
-        resident.owner = seg.device_owner;
+        next = std::min(end, seg.offset + seg.count);
+        resident.count = next - range.elem_offset;
     }
     return resident;
 }
@@ -6732,10 +6744,12 @@ __global__ __launch_bounds__(256) void jagged_sc_fold_ext_ext_kernel(
 
 void cuda_iop_release_device_scratch() noexcept {
     iop_ctx().release_device_scratch();
+    cuda_release_compact_decode_scratch();
 }
 
 void cuda_iop_release_scratch() noexcept {
     iop_ctx().release_scratch();
+    cuda_release_compact_decode_scratch();
 }
 
 uint64_t cuda_iop_effective_free_vram_bytes_with_reclaim(size_t reclaimable_bytes) noexcept {

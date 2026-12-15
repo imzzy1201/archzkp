@@ -1300,7 +1300,7 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
                                         const Seed256& online_prf_seed,
                                         bool prefer_cuda,
                                         BatchWitnessBus* disposable_bus_opt,
-                                        [[maybe_unused]] size_t static_cache_reclaimable_bytes) {
+                                        [[maybe_unused]] size_t tree1_device_budget) {
     ARCHZKP_CHECK(bus.has_aux_tables);
     auto trim_disposable_thp = [&]() noexcept {
 #if defined(__linux__)
@@ -1359,9 +1359,8 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
 #if defined(ARCHZKP_CUDA_ENABLED)
     if (prefer_cuda && is_cuda_available()) {
         std::shared_ptr<const CompactFpRowSource> compact;
-        if (cuda::cuda_pack_tree1_compact_with_reclaim(model, tok, bus, plan, P_len, R_len,
-                                                       out.z_logit_k_i32, compact, out.fn_planes,
-                                                       static_cache_reclaimable_bytes)) {
+        if (cuda::cuda_pack_tree1_compact(model, tok, bus, plan, P_len, R_len,
+                                         out.z_logit_k_i32, compact, out.fn_planes, tree1_device_budget)) {
             if (disposable_bus_opt != nullptr) {
                 release_vec(disposable_bus_opt->Z_logit);
                 release_vec(disposable_bus_opt->delta_greedy);
@@ -3349,7 +3348,8 @@ Tree2And3BuildOutput build_and_commit_tree2_and_tree3(const StaticModelBundle& m
                                                       Transcript& tr,
                                                       bool prefer_cuda,
                                                       BatchWitnessBus* disposable_bus_opt,
-                                                      uint64_t cache_peak_vram) {
+                                                      uint64_t cache_peak_vram,
+                                                      [[maybe_unused]] size_t post_fold_workspace) {
     const auto& tier = model.tier;
     const uint32_t D = tier.D;
     const uint32_t T = bus.T;
@@ -3556,9 +3556,12 @@ Tree2And3BuildOutput build_and_commit_tree2_and_tree3(const StaticModelBundle& m
         });
     }
 #if defined(ARCHZKP_CUDA_ENABLED)
-    if (prefer_cuda && is_cuda_available() &&
-        cuda::cuda_pools_free_vram_bytes() < cuda::kStaticTreePostFoldHeadroom) {
-        const_cast<JointMasterTree&>(static_tree).release_compact_device_cache();
+    if (post_fold_workspace != 0 && cuda::cuda_pools_free_vram_bytes() < post_fold_workspace) {
+        cuda::cuda_pools_release_device_scratch();
+        cuda::cuda_iop_release_device_scratch();
+        if (cuda::cuda_pools_free_vram_bytes() < post_fold_workspace) {
+            const_cast<JointMasterTree&>(static_tree).release_compact_device_cache();
+        }
         use_cuda = cuda::cuda_pools_free_vram_bytes() >= (64ULL << 20U);
     }
 #endif
@@ -7096,17 +7099,13 @@ OnlinePoolsProof prove_online_pools_authenticated(const StaticModelBundle& model
     const uint32_t tid0 = pcs.register_tree(&static_tree, &tr);
     ARCHZKP_CHECK(tid0 == 0U);
 
-    size_t static_cache_reclaimable_bytes = 0;
+    size_t tree1_device_budget = 0;
+    size_t post_fold_workspace = 0;
+    uint64_t cache_peak_vram = 0;
 #if defined(ARCHZKP_CUDA_ENABLED)
     if (prefer_cuda && is_cuda_available()) {
-        const size_t need = cuda::cuda_tree1_native_pack_vram_bytes(model.tier, sdims.T, plan);
-        if (cuda::cuda_pools_free_vram_bytes() < need) {
-            cuda::cuda_iop_release_device_scratch();
-            cuda::cuda_pools_release_device_scratch();
-        }
-        if (cuda::cuda_pools_free_vram_bytes() < need) {
-            const_cast<JointMasterTree&>(static_tree).release_compact_device_cache();
-        } else if (const auto* source = static_tree.compact_source(); source != nullptr) {
+        size_t reclaimable_st_w_bytes = 0;
+        if (const auto* source = static_tree.compact_source()) {
             const auto& layout = static_tree.layout();
             if (ST_W < layout.tables.size()) {
                 const auto& weight = layout.tables[ST_W];
@@ -7114,16 +7113,29 @@ OnlinePoolsProof prove_online_pools_authenticated(const StaticModelBundle& model
                 const auto read = source->lock_device_segments_in_range(off, weight.num_elems);
                 const auto segments = read.segments();
                 if (segments.size() == 1 && segments.front().device_bytes != nullptr) {
-                    static_cache_reclaimable_bytes = segments.front().bytes.size();
+                    reclaimable_st_w_bytes = segments.front().bytes.size();
                 }
             }
         }
+        auto residency = cuda::cuda_plan_tree1_residency(model.tier, sdims.T, plan, regime, reclaimable_st_w_bytes);
+        if (residency.device_budget < residency.native_bytes || residency.evict_weights_before_pack) {
+            cuda::cuda_iop_release_device_scratch();
+            cuda::cuda_pools_release_device_scratch();
+            residency = cuda::cuda_plan_tree1_residency(model.tier, sdims.T, plan, regime, reclaimable_st_w_bytes);
+        }
+        if (residency.evict_weights_before_pack) {
+            const_cast<JointMasterTree&>(static_tree).release_compact_device_cache();
+        } else if (reclaimable_st_w_bytes != 0) {
+            post_fold_workspace = residency.post_fold_workspace;
+        }
+        tree1_device_budget = residency.device_budget;
+        cache_peak_vram = residency.iop_workspace;
     }
 #endif
     // Commit & register Tree 1 (Jagged-packed online witnesses + unified T_u16 multiplicities + periodic mask!)
     auto t1_out = build_and_commit_tree1(
         model, tok, bus, prompt, response, plan, online_prf_seed, prefer_cuda, disposable_bus_opt,
-        static_cache_reclaimable_bytes);
+        tree1_device_budget);
     const uint32_t tid1 = pcs.register_tree(&t1_out.tree1, &tr);
     ARCHZKP_CHECK(tid1 == 1U);
 
@@ -7135,7 +7147,6 @@ OnlinePoolsProof prove_online_pools_authenticated(const StaticModelBundle& model
     JaggedTreeClaimSink t1_sink = JaggedTreeClaimSink::create(1U, plan.jagged_t1, &t1_out.tree1);
     const Tree1JaggedAliases t1_aliases = configure_tree1_jagged_sink(t1_sink, tok_dims, sdims, plan);
 
-    uint64_t cache_peak_vram = 0ULL;
 #if defined(ARCHZKP_CUDA_ENABLED)
     struct GpuScratchGuard {
         bool active = false;
@@ -7157,19 +7168,6 @@ OnlinePoolsProof prove_online_pools_authenticated(const StaticModelBundle& model
     };
     if (prefer_cuda && is_cuda_available()) {
         gpu_scratch_guard.active = true;
-        uint32_t max_u_ell = 12U;
-        for (uint64_t len : plan.u16_plan.chunk_lens) max_u_ell = std::max(max_u_ell, log2_exact_u64(len));
-        // MSB-paired u12 (x, 16*x) and u8 (x, 256*x) query trees have ell = log2(len) + 1!
-        for (uint64_t len : plan.u12_plan.chunk_lens) max_u_ell = std::max(max_u_ell, log2_exact_u64(len) + 1U);
-        for (uint64_t len : plan.u8_plan.chunk_lens) max_u_ell = std::max(max_u_ell, log2_exact_u64(len) + 1U);
-        const uint32_t tbl_emb_ell = log2_exact_u64(static_cast<uint64_t>(model.tier.R_cap) * model.tier.D);
-        const uint32_t max_u_rebuilt =
-            (max_u_ell >= 33U) ? 5U : ((max_u_ell >= 30U) ? (max_u_ell - 29U) : 0U);
-        cache_peak_vram =
-            std::max(cuda::CudaLogUpGkrTree::estimate_vram_bytes(max_u_ell, true, max_u_rebuilt),
-                     cuda::CudaLogUpGkrTree::estimate_vram_bytes(tbl_emb_ell, false, 0U)) +
-            (2ULL << 30);
-
         if (static_tree.device_data_fp() != nullptr) {
             const auto& lay = static_tree.layout();
             const auto dense = static_tree.try_dense_fp_range(0, lay.m_rows * lay.k_data);
@@ -7221,7 +7219,7 @@ OnlinePoolsProof prove_online_pools_authenticated(const StaticModelBundle& model
     // Commit & register Tree 2 (including T2_M_FN_PUSH) -> squeeze Round-2 -> commit & register Tree 3
     auto t23_out = build_and_commit_tree2_and_tree3(
         model, tok, static_tree, t1_out.tree1, bus, t1_out.z_logit_k_i32, plan, t1_sink, t1_aliases, fn_targets,
-        ch, online_prf_seed, pcs, tr, prefer_cuda, disposable_bus_opt, cache_peak_vram);
+        ch, online_prf_seed, pcs, tr, prefer_cuda, disposable_bus_opt, cache_peak_vram, post_fold_workspace);
     t1_out.z_logit_k_i32.clear();
     t1_out.z_logit_k_i32.shrink_to_fit();
 
