@@ -1,6 +1,7 @@
 #include "archzkp/pools/setup_link.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -11,6 +12,7 @@
 #include <iostream>
 #include <mutex>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -18,6 +20,14 @@
 
 #if !defined(_WIN32)
 #include <unistd.h>
+#endif
+
+#if defined(ARCHZKP_CUDA_ENABLED)
+namespace archzkp::cuda {
+bool cuda_eval_setup_weight_limbs(std::span<const uint8_t> packed, const void* resident,
+                                 std::span<const ExtField> eq_lo, std::span<const ExtField> eq_mid,
+                                 std::span<const ExtField> eq_hi, std::array<ExtField, 3>& evals);
+}
 #endif
 
 namespace {
@@ -465,11 +475,13 @@ void test_fused_weight_validation_and_owner(const StaticModelBundle& good_model,
     static_assert(straddling_word < shard_bytes && straddling_word + 2 == shard_bytes);
     boundary_model.tier.R_cap = 4096;
     boundary_model.W_packed.resize(size_t(boundary_model.tier.R_cap) * tok.D * tok.D * 3);
-    pack_int20(-524287, boundary_model.W_packed.data() + straddling_word);
+    pack_int20(-524288, boundary_model.W_packed.data() + straddling_word);
     pack_int20(524287, boundary_model.W_packed.data() + straddling_word + 3);
 
     boundary_model.validate(tok);
     const auto weights = boundary_model.w_packed_span();
+    const std::array<uint8_t, 3> min_encoding{0x00, 0x00, 0xf8};
+    ARCHZKP_CHECK(std::equal(min_encoding.begin(), min_encoding.end(), weights.begin() + straddling_word));
     std::vector<Digest256> legacy_shards;
     for (size_t pos = 0; pos < weights.size(); pos += shard_bytes) {
         legacy_shards.push_back(blake3_256(weights.subspan(pos, std::min(shard_bytes, weights.size() - pos))));
@@ -480,12 +492,30 @@ void test_fused_weight_validation_and_owner(const StaticModelBundle& good_model,
 
     const auto owner = boundary_model.w_packed_lifetime_owner();
     const auto* retained = static_cast<const uint8_t*>(owner.get());
-    pack_int20(-524288, boundary_model.W_packed.data() + straddling_word);
-    ARCHZKP_CHECK(expect_throws([&] { (void)boundary_model.validate_and_compute_static_digest(tok); }));
-    ARCHZKP_CHECK(!boundary_model.has_canonical_static_digest);
+#if defined(ARCHZKP_CUDA_ENABLED)
+    const bool check_gpu = is_cuda_available() && cuda::cuda_query_free_vram_bytes() >= (256ULL << 20);
+    const std::array eq{ExtField::one()};
+    if (check_gpu) {
+        std::array<ExtField, 3> evals;
+        ARCHZKP_CHECK(cuda::cuda_eval_setup_weight_limbs(min_encoding, nullptr, eq, eq, eq, evals));
+        ARCHZKP_CHECK((evals == std::array{ExtField(Fp::from_signed(-524288)), ExtField::zero(), ExtField::zero()}));
+    }
+#endif
+    for (const auto& bad_word : {std::array<uint8_t, 3>{0xff, 0xff, 0xf7},
+                                 std::array<uint8_t, 3>{0x00, 0x00, 0x08}}) {
+        std::copy(bad_word.begin(), bad_word.end(), boundary_model.W_packed.begin() + straddling_word);
+        ARCHZKP_CHECK(expect_throws([&] { (void)boundary_model.validate_and_compute_static_digest(tok); }));
+        ARCHZKP_CHECK(!boundary_model.has_canonical_static_digest);
+#if defined(ARCHZKP_CUDA_ENABLED)
+        if (check_gpu) {
+            std::array<ExtField, 3> evals;
+            ARCHZKP_CHECK(!cuda::cuda_eval_setup_weight_limbs(bad_word, nullptr, eq, eq, eq, evals));
+        }
+#endif
+    }
     boundary_model.release_w_packed();
     ARCHZKP_CHECK(boundary_model.w_packed_empty() && !boundary_model.w_packed_lifetime_owner());
-    ARCHZKP_CHECK(unpack_i24_3bytes(retained + straddling_word) == -524287);
+    ARCHZKP_CHECK(unpack_i24_3bytes(retained + straddling_word) == -524288);
     ARCHZKP_CHECK(unpack_i24_3bytes(retained + straddling_word + 3) == 524287);
 
     auto model = good_model;
@@ -1589,11 +1619,12 @@ void test_audit_m4_regressions(const StaticModelBundle& good_model,
                  "pre-quota layout check, concurrent .vault_init.lock, 8B k=32 UBSan)\n";
 }
 
-void test_consuming_setup_link_and_gpu_parity(const StaticModelBundle& good_model,
+void test_consuming_setup_link_and_gpu_parity(StaticModelBundle good_model,
                                               const TokenizerSpec& tok,
                                               bool prefer_cuda) {
     TempDirGuard tmp("consuming_apis");
     const auto tier = TierConfig::get(good_model.tier.tier_id);
+    pack_int20(-524288, good_model.W_packed.data() + static_cast<size_t>(tier.D) * tier.D * 3);
 
     // 1. Positive prove_setup_consuming -> verify_setup -> prove_replica_link_consuming -> verify_replica_link
     //    across all 3 regimes (JOHNSON_OOD, CA_D2, STRICT_D3), asserting early W_packed release!

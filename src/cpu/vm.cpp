@@ -57,9 +57,7 @@ std::mutex& static_digest_mutex() {
 
 bool valid_packed_int20(const uint8_t* last) noexcept {
     const uint8_t high = *last;
-    const bool sign_extended = (high <= 0x07) | (high >= 0xf8);
-    const bool excluded_minimum = (high == 0xf8) & ((last[-2] | last[-1]) == 0);
-    return sign_extended & !excluded_minimum;
+    return (high <= 0x07) | (high >= 0xf8);
 }
 
 // Self-contained RFC 7693 BLAKE2b-256 with 16-byte personalization (matches hashlib.blake2b(digest_size=32, person=...))

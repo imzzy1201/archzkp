@@ -9,14 +9,17 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -69,7 +72,7 @@ void test_compact_fp_ranges_and_residency() {
     const std::array<uint8_t, 2> u8{37, 255};
     const std::array<uint32_t, 2> u32{60000, UINT32_MAX};
     const std::array<int32_t, 2> i32{INT32_MIN, 70};
-    const std::array<uint8_t, 9> packed{1, 0, 0xf8, 0xff, 0xff, 7, 0xff, 0xff, 0xff};
+    const std::array<uint8_t, 9> packed{0, 0, 0xf8, 0xff, 0xff, 7, 0xff, 0xff, 0xff};
     const auto bytes = [](const auto& values) {
         return std::span(reinterpret_cast<const uint8_t*>(values.data()), sizeof(values));
     };
@@ -99,10 +102,9 @@ void test_compact_fp_ranges_and_residency() {
         expect[11 + i] = Fp(u32[i]);
         expect[13 + i] = Fp::from_signed(i32[i]);
     }
-    expect[15] = Fp::from_signed(-524287);
+    expect[15] = Fp::from_signed(-524288);
     expect[16] = Fp(524287);
     expect[17] = Fp::from_signed(-1);
-    expect[18] = Fp(1);
     expect[19] = expect[20] = Fp(65535);
     expect[128] = Fp(15);
     expect[129] = Fp(7);
@@ -146,11 +148,21 @@ void test_compact_fp_ranges_and_residency() {
             ARCHZKP_CHECK(!cuda::cuda_decode_compact_fp_range(src, 1, SIZE_MAX, d_out, stream));
         };
         check_device_decode(*source);
+        ARCHZKP_CHECK(source->try_promote_compact_range_to_device(15, 3, 0));
+        const auto packed_residency = [&] {
+            const auto snapshot = source->lock_device_segments_in_range(15, 3);
+            ARCHZKP_CHECK(snapshot.segments().size() == 1 && snapshot.segments().front().device_bytes);
+            return snapshot.segments().front();
+        }();
         ARCHZKP_CHECK(compact.try_promote_compact_to_device(0) && source->has_device_segments());
-        const auto promoted = source->segments_in_range(0, total);
+        const auto promoted = [&] {
+            const auto snapshot = source->lock_device_segments_in_range(0, total);
+            return std::vector(snapshot.segments().begin(), snapshot.segments().end());
+        }();
         const auto* d_packed = static_cast<const uint8_t*>(promoted[7].device_bytes);
-        ARCHZKP_CHECK(d_packed && promoted[4].device_bytes == d_packed + 1 &&
+        ARCHZKP_CHECK(d_packed == packed_residency.device_bytes && promoted[4].device_bytes == d_packed + 1 &&
                       promoted[8].device_bytes == d_packed && promoted[9].device_bytes == d_packed);
+        for (size_t i : {4, 7, 8, 9}) ARCHZKP_CHECK(promoted[i].device_owner == packed_residency.device_owner);
         check_device_decode(*source);
 
         auto mixed_segments = std::vector(promoted.begin(), promoted.end());
@@ -194,10 +206,136 @@ void test_compact_fp_ranges_and_residency() {
         gpu.open_columns(cols, reg.cap_depth, gpu_path, gpu_cols, ext_cols, mask_cols, 1);
         ARCHZKP_CHECK(want_cols == gpu_cols && want_path.sibling_hashes == gpu_path.sibling_hashes);
         ARCHZKP_CHECK(cudaStreamDestroy(stream) == cudaSuccess && cudaFree(d_out) == cudaSuccess);
+
+        // Eviction must fence a nonblocking decoder stream and drop the last owner.
+        // More than 64 descriptors exercise the device descriptor buffer as well.
+        constexpr size_t segment_count = 80;
+        constexpr size_t segment_elems = 1ULL << 14;
+        constexpr size_t span_elems = segment_count * (segment_elems + 1);
+        const std::vector<uint32_t> packed_bulk(segment_count * segment_elems, 0x12345678U);
+        const auto bytes_bulk = std::as_bytes(std::span(packed_bulk));
+        std::vector<CompactFpRowSource::Segment> bulk_segments;
+        for (size_t i = 0; i < segment_count; ++i) {
+            const size_t off = i * segment_elems * sizeof(uint32_t);
+            bulk_segments.push_back({i * (segment_elems + 1), segment_elems, Codec::U32,
+                                     {reinterpret_cast<const uint8_t*>(bytes_bulk.data() + off),
+                                      segment_elems * sizeof(uint32_t)}});
+        }
+        CompactFpRowSource bulk(1, span_elems, std::move(bulk_segments));
+        ARCHZKP_CHECK(cudaMalloc(&d_out, span_elems * sizeof(Fp)) == cudaSuccess);
+        ARCHZKP_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) == cudaSuccess);
+        ARCHZKP_CHECK(bulk.try_promote_compact_to_device(0));
+        std::weak_ptr<void> owner;
+        {
+            const auto snapshot = bulk.lock_device_segments_in_range(0, span_elems);
+            owner = snapshot.segments().front().device_owner;
+            ARCHZKP_CHECK(!owner.expired());
+        }
+        ARCHZKP_CHECK(cuda::cuda_decode_compact_fp_range(bulk, 0, span_elems, d_out, stream));
+        // Queue an inline-descriptor decode too, which leaves no temporary cudaFree to fence it.
+        constexpr size_t tail_offset = (segment_count - 2) * (segment_elems + 1);
+        ARCHZKP_CHECK(cuda::cuda_decode_compact_fp_range(bulk, tail_offset, span_elems - tail_offset,
+                                                        d_out + tail_offset, stream));
+        const size_t free_resident = cuda::cuda_query_free_vram_bytes();
+        std::thread eviction([&] { bulk.release_device_segments(); });
+        eviction.join();
+        ARCHZKP_CHECK(cudaStreamQuery(stream) == cudaSuccess && !bulk.has_device_segments() && owner.expired());
+        ARCHZKP_CHECK(cuda::cuda_query_free_vram_bytes() > free_resident);
+        for (size_t i = 0; i < segment_count; ++i) {
+            std::array<Fp, 2> pair;
+            ARCHZKP_CHECK(cudaMemcpy(pair.data(), d_out + (i + 1) * (segment_elems + 1) - 2,
+                                      sizeof(pair), cudaMemcpyDeviceToHost) == cudaSuccess);
+            ARCHZKP_CHECK(pair[0] == Fp(0x12345678U) && pair[1] == Fp::zero());
+        }
+        ARCHZKP_CHECK(cudaStreamDestroy(stream) == cudaSuccess && cudaFree(d_out) == cudaSuccess);
     }
 #endif
     std::cout << "  [OK] Compact PCS ranges, codecs, gaps and residency\n";
 }
+
+#if defined(ARCHZKP_CUDA_ENABLED)
+void set_test_env(const char* name, const char* value) {
+#if defined(_WIN32)
+    ARCHZKP_CHECK(_putenv_s(name, value ? value : "") == 0);
+#else
+    ARCHZKP_CHECK((value ? setenv(name, value, 1) : unsetenv(name)) == 0);
+#endif
+}
+
+void test_b0_opening_parity(bool capped) {
+    const auto reg = RegimeParams::make_fast_test(SecurityRegime::JOHNSON_OOD);
+    constexpr size_t kData = 8192;
+    const std::array regs{TableRegistration::make("b0_opening", {2U, kData})};
+    const auto lay = JointMatrixLayout::build(0, false, regs, kData, 128, reg, true, 128);
+    constexpr size_t kTile = detail::HostMerkleTiles::kTileLeaves;
+    ARCHZKP_CHECK(lay.n_code >= 2 * kTile);
+
+    const Seed256 seed = make_seed(163);
+    constexpr uint32_t kTreeTag = 0x20000000U;
+    constexpr uint32_t kB0Stream = 0x10000000U;
+    const PrfDeriver prf(seed);
+    std::vector<ExtField> b1(lay.k_zk), b1_cw(lay.n_zk_code);
+    for (size_t i = 0; i < b1.size(); ++i) b1[i] = prf.derive_ext_blinder(0x11000000U, i);
+    rs_encode_rows_ext(b1, 1, lay.k_zk, lay.rate_inv, b1_cw, false);
+    std::vector<ExtField> b0(lay.k_msg), b0_cw(lay.n_code);
+    for (size_t i = 0; i < b0.size(); ++i) b0[i] = prf.derive_ext_blinder(kB0Stream, i);
+    rs_encode_rows_ext(b0, 1, lay.k_msg, lay.rate_inv, b0_cw, false);
+
+    const char* host_env = std::getenv("ARCHZKP_PCS_B0_HOST_MIB");
+    const std::optional<std::string> saved_limit = host_env ? std::optional<std::string>(host_env) : std::nullopt;
+    set_test_env("ARCHZKP_PCS_B0_HOST_MIB", "128");
+    {
+        const std::array<uint64_t, 7> cols{0, lay.rate_inv - 1, lay.rate_inv, kTile - 1, kTile, lay.n_code - 1, kTile};
+        std::array<Salt128, cols.size()> salts;
+        std::array<Fp, cols.size()> xs;
+        for (size_t i = 0; i < cols.size(); ++i) {
+            salts[i] = prf.derive_column_salt(kTreeTag, cols[i]);
+            xs[i] = ntt_domain_point(lay.n_code, cols[i]);
+        }
+        cuda::CudaCodeSwitchWorkspace full, tiled;
+        cuda::GpuCommitResult full_result, tiled_result;
+        ExtField dot;
+        ARCHZKP_CHECK(full.init_tree_b0_and_q(lay, seed, kB0Stream, kTreeTag, b1_cw, {}, {}, true, full_result, dot));
+        ARCHZKP_CHECK(full_result.gpu_tree_nodes && !full_result.host_merkle_tiles);
+        ARCHZKP_CHECK(tiled.init_tree_b0_and_q(lay, seed, kB0Stream, kTreeTag, b1_cw, {}, {}, true, tiled_result, dot,
+                                              UINT64_MAX));
+        ARCHZKP_CHECK(tiled_result.host_merkle_tiles && !tiled_result.gpu_tree_nodes);
+        ARCHZKP_CHECK(tiled_result.root == full_result.root);
+        const auto expected = cuda::cuda_extract_cap_merkle_opening_from_gpu_tree(
+            full_result.gpu_tree_nodes.get(), lay.n_code, reg.cap_depth, cols, salts);
+        CapMerkleOpening sliced;
+        ARCHZKP_CHECK(tiled.recompute_and_open_b0_merkle(kTreeTag, lay.k_zk, lay.rate_inv, seed, b1_cw,
+                                                         reg.cap_depth, cols, salts, full_result.root, sliced));
+        ARCHZKP_CHECK(sliced.cap_nodes == expected.cap_nodes && sliced.col_salts == expected.col_salts &&
+                      sliced.sibling_hashes == expected.sibling_hashes);
+        std::array<ExtField, cols.size()> opened;
+        tiled.open_b0_columns(xs, opened);
+        for (size_t i = 0; i < cols.size(); ++i) ARCHZKP_CHECK(opened[i] == b0_cw[cols[i]]);
+    }
+
+    const auto data = make_random_fp(566, 2 * kData);
+    const std::array<std::span<const Fp>, 1> inputs{data};
+    const auto tree = JointMasterTree::commit_fp(lay, seed, inputs, false);
+    const auto prove = [&](bool gpu) {
+        Transcript tr("M2_B0_OPENING_PARITY");
+        ProverPcsSession pcs(reg, seed, gpu);
+        const auto id = pcs.register_tree(&tree, &tr);
+        const auto point = tr.squeeze_ext_vec("point", lay.tables[0].log2_elems);
+        pcs.add_open_public_claim(id, 0, point, tree.eval_table_mle(0, point));
+        BinaryWriter wire;
+        pcs.finalize_and_prove(tr).serialize(wire);
+        return std::make_pair(wire.data(), tr.state());
+    };
+    const auto reference = prove(false);
+    ARCHZKP_CHECK(prove(true) == reference);
+    if (capped) {
+        set_test_env("ARCHZKP_PCS_B0_HOST_MIB", "0");
+        ARCHZKP_CHECK(prove(true) == reference);
+    }
+    set_test_env("ARCHZKP_PCS_B0_HOST_MIB", saved_limit ? saved_limit->c_str() : nullptr);
+    std::cout << "  [OK] b0 full heap, tiled retention and sliced opening parity\n";
+}
+#endif
 
 // Compute matrix rank over F_P via Gaussian elimination (for Vandermonde blinding audit).
 size_t matrix_rank_fp(std::vector<std::vector<Fp>> mat) {
@@ -2018,6 +2156,29 @@ void test_wave2_gpu_engines_parity() {
                 }
             }
         }
+
+        // The shared opening must preserve each column order, including duplicates.
+        constexpr size_t kQueries = 75;
+        std::array<Fp, kQueries> xs0, xs1;
+        for (size_t k = 0; k < kQueries; ++k) {
+            xs0[k] = ntt_domain_point(65536, (k % 57) * 251);
+            xs1[k] = ntt_domain_point(65536, ((k + 20) % 67) * 251);
+        }
+        const auto seed1 = make_seed(178);
+        std::vector<Fp> ref0(kQueries * m_rows), ref1(ref0.size()), dual0(ref0.size()), dual1(ref0.size());
+        cuda::cuda_open_columns_fp(seed, 42, data, m_rows, k_data, 384, xs0, ref0);
+        cuda::cuda_open_columns_fp(seed1, 43, data, m_rows, k_data, 257, xs1, ref1);
+        const auto* bytes = reinterpret_cast<const uint8_t*>(data.data());
+        const size_t split = data.size() / 2 + 1;
+        using Codec = CompactFpRowSource::Codec;
+        const CompactFpRowSource compact(m_rows, k_data, {
+            {0, split, Codec::FP64, {bytes, split * sizeof(Fp)}},
+            {split, data.size() - split, Codec::FP64, {bytes + split * sizeof(Fp), (data.size() - split) * sizeof(Fp)}},
+        });
+        ARCHZKP_CHECK(compact.try_promote_compact_to_device(0));
+        cuda::cuda_open_columns_fp_dual(seed, 42, 384, xs0, dual0, seed1, 43, 257, xs1, dual1,
+                                        {}, m_rows, k_data, nullptr, &compact);
+        ARCHZKP_CHECK(dual0 == ref0 && dual1 == ref1);
         std::cout << "  [OK] Hopper IMMA.16832 open_columns_fp (m=33, b_tail=384/257, q=17/75/128/214) == CPU bit-exact!\n";
     }
 
@@ -2362,10 +2523,26 @@ void test_wave4_hbm_pcs_parity() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+#if defined(ARCHZKP_CUDA_ENABLED)
+    const bool capped = argc == 2 && std::string_view(argv[1]) == "--wave4-vram-cap";
+    if (capped) {
+        set_test_env("ARCHZKP_VRAM_CAP_MIB", "1536");
+        ARCHZKP_CHECK(is_cuda_available());
+        test_compact_fp_ranges_and_residency();
+        test_b0_opening_parity(true);
+        return 0;
+    }
+#else
+    (void)argc;
+    (void)argv;
+#endif
     std::cout << "[RUN] test_m2_pcs_codeswitch (CUDA available=" << (is_cuda_available() ? "yes" : "no") << ")\n";
 
     test_compact_fp_ranges_and_residency();
+#if defined(ARCHZKP_CUDA_ENABLED)
+    if (is_cuda_available()) test_b0_opening_parity(false);
+#endif
     test_joint_packing_and_tensor_weights();
     test_johnson_ood_zero_round_base_case();
     test_static_ood_anchor_and_split_brain_equivocation();

@@ -636,7 +636,7 @@ __global__ void coset_scale_slice_kernel(const T* __restrict__ coeffs,
 
 // Transpose the scaled coset inputs, or pack just the active coefficient rows
 // once when the first shared-memory NTT applies scaling during its load.
-template <typename T, bool TransposeOnly = false>
+template <typename T, bool TransposeOnly = false, bool SplitInput = false>
 __global__ __launch_bounds__(kTileDim * kBlockRows)
 void coset_scale_transpose_kernel(const T* __restrict__ coeffs,
                                              T* __restrict__ out,
@@ -649,7 +649,9 @@ void coset_scale_transpose_kernel(const T* __restrict__ coeffs,
                                              size_t n2,
                                              uint32_t log_k_msg,
                                              uint32_t coset_start,
-                                             uint32_t coset_count) {
+                                             uint32_t coset_count,
+                                             const T* __restrict__ tail,
+                                             size_t data_len) {
     __shared__ SmemTransposeTile<T> tile;
 
     const size_t tiles_x = (n2 + kTileDim - 1) / kTileDim;
@@ -687,7 +689,7 @@ void coset_scale_transpose_kernel(const T* __restrict__ coeffs,
             continue;
         }
 
-        const T* src_row = coeffs + (row << log_k_msg);
+        const T* src_row = coeffs + (SplitInput ? row * data_len : (row << log_k_msg));
         const size_t x_in = tx * kTileDim + threadIdx.x;
         const size_t y_in_base = ty * kTileDim + threadIdx.y;
 
@@ -697,7 +699,11 @@ void coset_scale_transpose_kernel(const T* __restrict__ coeffs,
                 const size_t i = r * n2 + x_in;
                 T val = T::zero();
                 if (i < active_len) {
-                    val = src_row[i];
+                    if constexpr (SplitInput) {
+                        val = i < data_len ? src_row[i] : tail[row * (active_len - data_len) + i - data_len];
+                    } else {
+                        val = src_row[i];
+                    }
                     if constexpr (!TransposeOnly) {
                         if (c != 0U && i != 0U) {
                             const uint32_t e = c * static_cast<uint32_t>(i);
@@ -1379,7 +1385,8 @@ void cuda_rs_encode_cosets_device_fused_impl(const T* d_coeffs,
                                              bool skip_final_transpose,
                                              uint32_t& out_log_n1,
                                              uint32_t& out_log_n2,
-                                             cudaStream_t stream) {
+                                             cudaStream_t stream,
+                                             bool coeffs_pretransposed = false) {
     if (k_msg == 0 || rate_inv == 0 ||
         !is_pow2_u64(static_cast<uint64_t>(k_msg)) ||
         !is_pow2_u64(static_cast<uint64_t>(rate_inv))) {
@@ -1420,7 +1427,7 @@ void cuda_rs_encode_cosets_device_fused_impl(const T* d_coeffs,
         // For multiple cosets or a substantial zero tail, pack active Fp
         // coefficients once and reuse them across cosets.
         const bool pack_active = std::is_same_v<T, Fp> &&
-                                 (coset_count > 1U || eff_active <= 3 * k_msg / 4);
+                                 (coeffs_pretransposed || coset_count > 1U || eff_active <= 3 * k_msg / 4);
         std::optional<cudaLaunchConfig_t> interstage;
         if constexpr (std::is_same_v<T, Fp>) {
             interstage = pack_active
@@ -1438,13 +1445,14 @@ void cuda_rs_encode_cosets_device_fused_impl(const T* d_coeffs,
             if (pack_active) {
                 // The fused stage reads and writes distinct buffers. The
                 // separate stage writes N1 rows before the transpose.
-                Fp* packed = interstage ? d_step1_out : d_step3_out;
-                if (grid != 0U) {
+                Fp* packed_scratch = interstage ? d_step1_out : d_step3_out;
+                if (!coeffs_pretransposed && grid != 0U) {
                     coset_scale_transpose_kernel<Fp, true><<<grid, block, 0, stream>>>(
-                        d_coeffs, packed, nullptr, nullptr, 0U,
-                        num_rows, eff_active, transpose_rows, n2, log_k, 0U, 1U);
+                        d_coeffs, packed_scratch, nullptr, nullptr, 0U,
+                        num_rows, eff_active, transpose_rows, n2, log_k, 0U, 1U, nullptr, 0U);
                     check_cuda(cudaGetLastError(), "active coefficient transpose launch");
                 }
+                const Fp* packed = coeffs_pretransposed ? d_coeffs : packed_scratch;
                 const FpCosetNttInput input{packed, tw_n.d_lo, tw_n.d_hi, static_cast<uint32_t>(eff_active),
                                             static_cast<uint32_t>(transpose_rows), log_n2, tw_n.lo_bits,
                                             coset_start, coset_count};
@@ -1459,7 +1467,7 @@ void cuda_rs_encode_cosets_device_fused_impl(const T* d_coeffs,
         if (!pack_active) {
             coset_scale_transpose_kernel<T><<<grid, block, 0, stream>>>(
                 d_coeffs, d_step1_out, tw_n.d_lo, tw_n.d_hi, tw_n.lo_bits,
-                num_rows, eff_active, n1, n2, log_k, coset_start, coset_count);
+                num_rows, eff_active, n1, n2, log_k, coset_start, coset_count, nullptr, 0U);
             check_cuda(cudaGetLastError(), "coset_scale_transpose_kernel launch");
             if constexpr (std::is_same_v<T, Fp>) {
                 if (interstage) {
@@ -1502,6 +1510,7 @@ void cuda_rs_encode_cosets_device_fused_impl(const T* d_coeffs,
         return;
     }
 
+    ARCHZKP_CHECK(!coeffs_pretransposed);
     cuda_rs_encode_cosets_device_impl<T>(
         d_coeffs, num_rows, k_msg, rate_inv, coset_start, coset_count, d_coset_cw, d_scratch, stream, active_len);
 }
@@ -1764,6 +1773,38 @@ void cuda_rs_encode_cosets_device_fused_ext(const ExtField* d_coeffs,
         d_coeffs, num_rows, active_len, k_msg, rate_inv, coset_start, coset_count,
         d_coset_cw, d_scratch, skip_final_transpose, out_log_n1, out_log_n2,
         static_cast<cudaStream_t>(cuda_stream));
+}
+
+size_t cuda_fp_rs_packed_stride(size_t active_len, size_t k_msg) {
+    const uint32_t log_k = log2_exact_u64(k_msg);
+    const uint32_t smem_log = max_smem_log_n<Fp>();
+    if (log_k <= smem_log || log_k > 2U * smem_log) return 0;
+    const size_t n2 = size_t(1) << (log_k - log_k / 2U);
+    return ((active_len + n2 - 1) / n2) * n2;
+}
+
+void cuda_pack_fp_rs_coefficients(const Fp* d_data, const Fp* d_tail, Fp* d_packed,
+                                 size_t rows, size_t data_len, size_t active_len, size_t k_msg,
+                                 cudaStream_t stream) {
+    const uint32_t log_k = log2_exact_u64(k_msg);
+    const size_t n2 = size_t(1) << (log_k - log_k / 2U);
+    const size_t active_rows = (active_len + n2 - 1) / n2;
+    const size_t tiles = rows * ((n2 + kTileDim - 1) / kTileDim) * ((active_rows + kTileDim - 1) / kTileDim);
+    const unsigned grid = static_cast<unsigned>(std::min<size_t>(tiles, 1ULL << 20));
+    if (grid == 0U) return;
+    coset_scale_transpose_kernel<Fp, true, true><<<grid, dim3(kTileDim, kBlockRows), 0, stream>>>(
+        d_data, d_packed, nullptr, nullptr, 0U, rows, active_len, active_rows, n2, log_k, 0U, 1U, d_tail, data_len);
+    check_cuda(cudaGetLastError(), "pack active Fp data and blinders");
+}
+
+void cuda_rs_encode_cosets_pretransposed_fp(const Fp* d_coeffs, size_t rows, size_t active_len,
+                                           size_t k_msg, uint32_t rate_inv, uint32_t coset_start,
+                                           uint32_t coset_count, Fp* d_cw, Fp* d_scratch,
+                                           bool skip_final_transpose, uint32_t& log_n1, uint32_t& log_n2,
+                                           cudaStream_t stream) {
+    cuda_rs_encode_cosets_device_fused_impl<Fp>(d_coeffs, rows, active_len, k_msg, rate_inv, coset_start, coset_count,
+                                                 d_cw, d_scratch, skip_final_transpose, log_n1, log_n2,
+                                                 stream, /*coeffs_pretransposed=*/true);
 }
 
 }  // namespace archzkp::cuda

@@ -50,6 +50,7 @@ namespace archzkp {
 #if defined(ARCHZKP_CUDA_ENABLED)
 namespace cuda {
 void cuda_read_compact_fp_range(const CompactFpRowSource&, size_t, std::span<Fp>);
+void cuda_synchronize_compact_reads(std::span<const int>) noexcept;
 bool cuda_export_merkle_cache(const void*, size_t, size_t, bool,
                               const std::function<bool(std::span<const Digest256>)>&);
 void cuda_open_b0_cached_codeword(const void*, uint64_t, uint32_t,
@@ -144,13 +145,13 @@ size_t CompactFpRowSource::bytes_per_element(Codec codec) {
 CompactFpRowSource::CompactFpRowSource(size_t m_rows, size_t k_data, std::vector<Segment> segments,
                                        std::vector<std::shared_ptr<const void>> owners,
                                        std::span<const Fp> legacy_fp_view)
-    : m_rows_(m_rows), k_data_(k_data), segments_(std::move(segments)), owners_(std::move(owners)),
-      legacy_fp_view_(legacy_fp_view) {
+    : m_rows_(m_rows), k_data_(k_data), segments_(segments), owners_(std::move(owners)),
+      legacy_fp_view_(legacy_fp_view), residency_(std::make_shared<DeviceResidency>()) {
     ARCHZKP_CHECK(m_rows_ > 0 && k_data_ <= SIZE_MAX / m_rows_);
     const size_t size = m_rows_ * k_data_;
     ARCHZKP_CHECK(legacy_fp_view_.empty() || legacy_fp_view_.size() == size);
     size_t end = 0;
-    for (const auto& segment : segments_) {
+    for (auto& segment : segments_) {
         ARCHZKP_CHECK(end <= segment.offset && segment.offset <= size &&
                       segment.count > 0 && segment.count <= size - segment.offset);
         const size_t width = bytes_per_element(segment.codec);
@@ -161,8 +162,13 @@ CompactFpRowSource::CompactFpRowSource(size_t m_rows, size_t k_data, std::vector
         if (segment.codec == Codec::FP64 && !segment.bytes.empty()) {
             ARCHZKP_CHECK(reinterpret_cast<uintptr_t>(segment.bytes.data()) % alignof(Fp) == 0);
         }
+        if (!segment.bytes.empty()) {
+            segment.device_bytes = nullptr;
+            segment.device_owner.reset();
+        }
         end = segment.offset + segment.count;
     }
+    residency_->segments = std::move(segments);
 }
 
 std::span<const CompactFpRowSource::Segment> CompactFpRowSource::segments_in_range(
@@ -196,14 +202,46 @@ std::span<const Fp> CompactFpRowSource::try_dense_fp_range(size_t offset, size_t
     return {};
 }
 
+CompactFpRowSource::DeviceResidency::~DeviceResidency() {
+#if defined(ARCHZKP_CUDA_ENABLED)
+    cuda::cuda_synchronize_compact_reads(active_devices);
+#endif
+}
+
+CompactFpRowSource::DeviceRead::DeviceRead(std::shared_ptr<DeviceResidency> residency, size_t first, size_t count)
+    : residency_(std::move(residency)), lock_(residency_->mutex),
+      segments_(std::span<const Segment>(residency_->segments).subspan(first, count)) {}
+
+void CompactFpRowSource::DeviceRead::mark_cuda_work(int device) {
+    auto& active = residency_->active_devices;
+    if (std::find(active.begin(), active.end(), device) == active.end()) active.push_back(device);
+}
+
+CompactFpRowSource::DeviceRead CompactFpRowSource::lock_device_segments_in_range(size_t offset, size_t count) const {
+    const auto range = segments_in_range(offset, count);
+    const size_t first = range.empty() ? 0 : static_cast<size_t>(range.data() - segments_.data());
+    return DeviceRead(residency_, first, range.size());
+}
+
 bool CompactFpRowSource::has_device_segments() const noexcept {
-    return std::any_of(segments_.begin(), segments_.end(), [](const Segment& segment) {
+    std::lock_guard lock(residency_->mutex);
+    const auto& segments = residency_->segments;
+    return std::any_of(segments.begin(), segments.end(), [](const Segment& segment) {
         return segment.device_bytes != nullptr;
     });
 }
 
 void CompactFpRowSource::evict_host_backed_device_segments() const noexcept {
-    for (auto& segment : segments_) {
+    std::lock_guard lock(residency_->mutex);
+    auto& segments = residency_->segments;
+    if (std::none_of(segments.begin(), segments.end(), [](const Segment& segment) {
+            return !segment.bytes.empty() && segment.device_bytes;
+        })) return;
+#if defined(ARCHZKP_CUDA_ENABLED)
+    cuda::cuda_synchronize_compact_reads(residency_->active_devices);
+#endif
+    residency_->active_devices.clear();
+    for (auto& segment : segments) {
         if (!segment.bytes.empty()) {
             segment.device_bytes = nullptr;
             segment.device_owner.reset();
@@ -217,6 +255,10 @@ void CompactFpRowSource::release_device_segments() noexcept {
 
 #if !defined(ARCHZKP_CUDA_ENABLED)
 bool CompactFpRowSource::try_promote_compact_to_device(size_t) const {
+    return false;
+}
+
+bool CompactFpRowSource::try_promote_compact_range_to_device(size_t, size_t, size_t) const {
     return false;
 }
 #endif
@@ -1303,6 +1345,14 @@ struct DenseMatrixTerm {
     ExtField scale = ExtField::one();
 };
 
+#if defined(ARCHZKP_CUDA_ENABLED)
+CapMerkleOpening extract_tiled_merkle_opening(std::span<const Digest256> leaves,
+                                             std::span<const Digest256> upper,
+                                             uint32_t requested_cap_depth,
+                                             std::span<const uint64_t> col_indices,
+                                             std::span<const Salt128> salts);
+#endif
+
 // Internal auxiliary Merkle tree over (num_rows) ExtField rows of length k_msg (encoded to n_code = rate_inv * k_msg).
 // Wave-2 RSS-free design: never stores O(n_code) column salts, skips caching huge codewords, and optionally keeps
 // the binary Merkle heap and/or polynomial coefficients GPU-resident until Step 4 openings.
@@ -1324,10 +1374,26 @@ struct AuxExtTree {
 #if defined(ARCHZKP_CUDA_ENABLED)
     std::shared_ptr<void> gpu_tree_nodes;
     std::shared_ptr<void> gpu_coeffs;
+    std::shared_ptr<detail::HostMerkleTiles> host_merkle_tiles;
 #endif
 
     std::span<const Digest256> host_nodes_span() const noexcept {
         return !tree_nodes_aligned.empty() ? tree_nodes_aligned.span() : std::span<const Digest256>(tree_nodes);
+    }
+
+    CapMerkleOpening open_merkle(uint32_t cap_depth, std::span<const uint64_t> columns,
+                                  std::span<const Salt128> salts) const {
+#if defined(ARCHZKP_CUDA_ENABLED)
+        if (gpu_tree_nodes) {
+            return cuda::cuda_extract_cap_merkle_opening_from_gpu_tree(
+                gpu_tree_nodes.get(), n_code, cap_depth, columns, salts);
+        }
+        if (host_merkle_tiles) {
+            return extract_tiled_merkle_opening(
+                host_merkle_tiles->leaves.span(), host_merkle_tiles->upper_nodes, cap_depth, columns, salts);
+        }
+#endif
+        return extract_cap_merkle_opening(host_nodes_span(), n_code, cap_depth, columns, salts);
     }
 
     void release() noexcept {
@@ -1343,6 +1409,7 @@ struct AuxExtTree {
 #if defined(ARCHZKP_CUDA_ENABLED)
         gpu_tree_nodes.reset();
         gpu_coeffs.reset();
+        host_merkle_tiles.reset();
 #endif
     }
 
@@ -1377,6 +1444,7 @@ struct AuxExtTree {
                 t.tree_nodes = std::move(gpu_res.host_tree_nodes);
                 t.tree_nodes_aligned = std::move(gpu_res.host_tree_nodes_aligned);
                 t.gpu_tree_nodes = std::move(gpu_res.gpu_tree_nodes);
+                t.host_merkle_tiles = std::move(gpu_res.host_merkle_tiles);
                 if (!cache_cw) {
                     t.coeffs.assign(coeffs_row_major.begin(), coeffs_row_major.end());
                 }
@@ -1469,6 +1537,7 @@ struct AuxExtTree {
                 t.tree_nodes = std::move(gpu_res.host_tree_nodes);
                 t.tree_nodes_aligned = std::move(gpu_res.host_tree_nodes_aligned);
                 t.gpu_tree_nodes = std::move(gpu_res.gpu_tree_nodes);
+                t.host_merkle_tiles = std::move(gpu_res.host_merkle_tiles);
                 if (!cache_cw) {
                     t.coeffs.assign(b0_coeffs.begin(), b0_coeffs.end());
                 }
@@ -1479,6 +1548,9 @@ struct AuxExtTree {
         }
 #endif
 
+        if (prefer_cuda && t.n_code >= (1ULL << 29) && is_cuda_available()) {
+            throw std::runtime_error("Insufficient GPU workspace for sliced b0 commitment");
+        }
         t.codeword.resize(static_cast<size_t>(t.num_rows) * static_cast<size_t>(t.n_code));
         rs_encode_rows_ext_vram_safe(b0_coeffs, 1, static_cast<size_t>(k_msg), rate_inv,
                                      std::span<ExtField>(t.codeword.data(), static_cast<size_t>(t.n_code)),
@@ -1549,15 +1621,7 @@ struct AuxExtTree {
             opened_salts[k] = prf.derive_column_salt(tree_tag, pos);
         }
 
-#if defined(ARCHZKP_CUDA_ENABLED)
-        if (gpu_tree_nodes != nullptr) {
-            merkle_out = cuda::cuda_extract_cap_merkle_opening_from_gpu_tree(
-                gpu_tree_nodes.get(), n_code, cap_depth, col_indices, opened_salts);
-        } else
-#endif
-        {
-            merkle_out = extract_cap_merkle_opening(host_nodes_span(), n_code, cap_depth, col_indices, opened_salts);
-        }
+        merkle_out = open_merkle(cap_depth, col_indices, opened_salts);
 
         cols_out.resize(q * static_cast<size_t>(num_rows));
         if (!codeword.empty()) {
@@ -7063,9 +7127,8 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
     const bool cuda_available = prefer_cuda_ && is_cuda_available();
     const auto b0_min_workspace = [](const JointMatrixLayout& lay) {
         const uint64_t vec = lay.k_msg * sizeof(ExtField);
-        const uint64_t leaves = lay.n_code * sizeof(Digest256);
         const uint64_t periodic = lay.has_periodic_mask ? lay.n_zk_code * sizeof(ExtField) : 0;
-        return std::max<uint64_t>(8 * vec + (2ULL << 30), leaves + periodic + 4 * vec + (1ULL << 30));
+        return 3 * vec + periodic + (1280ULL << 20);
     };
     const auto evict_compact_if_needed = [&](uint64_t need) {
         if (cuda::cuda_query_free_vram_bytes() >= need) return;
@@ -7181,6 +7244,7 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
                 bt.tree_nodes = std::move(b0_res.host_tree_nodes);
                 bt.tree_nodes_aligned = std::move(b0_res.host_tree_nodes_aligned);
                 bt.gpu_tree_nodes = std::move(b0_res.gpu_tree_nodes);
+                bt.host_merkle_tiles = std::move(b0_res.host_merkle_tiles);
                 b0_codewords[t] = std::move(b0_res.gpu_data);
                 proof.tree_proofs[t].b0_root = bt.root;
                 tr.absorb_digest("pcs/t" + std::to_string(t) + "/b0_root", bt.root);
@@ -7276,9 +7340,9 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
                 if (l1.is_ext || l1.m_rows != l0.m_rows || l1.k_data != l0.k_data) continue;
                 if (tree_row_source_identity(*trees_[t1]) != row_source) continue;
                 if (trees_[t1]->device_data_fp() != trees_[t0]->device_data_fp()) continue;
-                const uint64_t need_vram =
-                    (l0.k_msg + l1.k_msg) * sizeof(ExtField) + (4ULL << 30);
-                evict_compact_if_needed(need_vram);
+                const uint64_t staging = trees_[t0]->device_data_fp() ? 0 : l0.k_data * sizeof(Fp);
+                const uint64_t need_vram = (l0.k_msg + l1.k_msg + 2 * l0.m_rows) * sizeof(ExtField) +
+                                           staging + (256ULL << 20);
                 if (static_cast<uint64_t>(cuda::cuda_query_free_vram_bytes()) < need_vram) continue;
                 const auto [v0_a, v0_b] = cuda::CudaCodeSwitchWorkspace::form_u0_fp_pair(
                     cs_ws[t0], trees_[t0]->prf_seed(), l0.tree_id, l0.b_tail, rm_outcomes[t0].w_row,
@@ -7766,19 +7830,18 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
 #endif
 
     for (size_t t = 0; t < num_trees; ++t) {
-        const auto& lay = trees_[t]->layout();
         auto& tp = proof.tree_proofs[t];
-        const auto& sched = all_sched[t];
-        const auto& col0 = all_col0[t];
-
         if (!master_opened[t]) {
-            trees_[t]->open_columns(col0, regime_.cap_depth, tp.master_merkle,
+            trees_[t]->open_columns(all_col0[t], regime_.cap_depth, tp.master_merkle,
                                     tp.master_opened_fp, tp.master_opened_ext, tp.master_opened_periodic,
                                     prefer_cuda_ ? 1 : 0);
         }
+    }
 
-        // Open and release Step-3 fold_trees BEFORE B_0 Merkle opening so any GPU-resident
-        // fold trees are freed before recompute_and_open_b0_merkle needs VRAM headroom.
+    for (size_t t = 0; t < num_trees; ++t) {
+        auto& tp = proof.tree_proofs[t];
+        const auto& sched = all_sched[t];
+        const auto& col0 = all_col0[t];
         for (size_t r = 0; r < sched.size(); ++r) {
             const uint64_t n_next = sched[r].n_next;
             std::vector<uint64_t> col_r(regime_.q_pcs);
@@ -7789,6 +7852,12 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
                 col_r, regime_.cap_depth, tp.rounds[r].merkle, tp.rounds[r].opened_cols, prefer_cuda_);
             fold_trees[t][r].release();
         }
+    }
+
+    for (size_t t = 0; t < num_trees; ++t) {
+        const auto& lay = trees_[t]->layout();
+        auto& tp = proof.tree_proofs[t];
+        const auto& col0 = all_col0[t];
 
 #if defined(ARCHZKP_CUDA_ENABLED)
         if (cs_ws[t].active()) {
@@ -7797,19 +7866,16 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
             for (uint32_t k = 0; k < regime_.q_pcs; ++k) {
                 opened_salts[k] = sess_prf.derive_column_salt(bt.tree_tag, col0[k]);
             }
-            if (bt.gpu_tree_nodes != nullptr) {
-                tp.b0_merkle = cuda::cuda_extract_cap_merkle_opening_from_gpu_tree(
-                    bt.gpu_tree_nodes.get(), lay.n_code, regime_.cap_depth, col0, opened_salts);
-            } else if (!bt.host_nodes_span().empty()) {
-                tp.b0_merkle = extract_cap_merkle_opening(
-                    bt.host_nodes_span(), lay.n_code, regime_.cap_depth, col0, opened_salts);
+            if (bt.gpu_tree_nodes || bt.host_merkle_tiles || !bt.host_nodes_span().empty()) {
+                tp.b0_merkle = bt.open_merkle(regime_.cap_depth, col0, opened_salts);
             } else {
-                cs_ws[t].release_fold_buffers();
-                evict_compact_if_needed(b0_min_workspace(lay));
+                evict_compact_if_needed(b0_min_workspace(lay) - lay.k_msg * sizeof(ExtField));
                 if (!cs_ws[t].recompute_and_open_b0_merkle(
                         bt.tree_tag, lay.k_zk, lay.rate_inv, hedged_session_seed, bt.b1_cw,
                         regime_.cap_depth, col0, opened_salts, bt.root, tp.b0_merkle)) {
-                    // Tight VRAM fallback: D2H copy d_b0_ and rebuild B_0 (+ optional B_1) Merkle on CPU.
+                    if (lay.n_code >= (1ULL << 29)) {
+                        throw std::runtime_error("Insufficient GPU workspace for sliced b0 opening");
+                    }
                     std::vector<ExtField> b0_host;
                     cs_ws[t].download_b0(b0_host);
                     std::vector<ExtField> b1_poly_fb;
@@ -7845,7 +7911,6 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
                     tp.b1_opened[k] = bt.b1_cw[static_cast<size_t>(col0[k] & zk_mask)];
                 }
             }
-            b0_trees[t].release();
             cs_ws[t].release_all();
         } else
 #endif

@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <optional>
 #include <span>
@@ -331,6 +332,8 @@ public:
     std::span<const Fp> legacy_fp_view() const noexcept { return legacy_fp_view_; }
     static size_t bytes_per_element(Codec codec);
 
+    // Stable metadata view. Device-only backing is immutable and stays owned
+    // by the source. Evictable host-backed device pointers use DeviceRead.
     std::span<const Segment> segments_in_range(size_t offset, size_t count) const;
     std::span<const Fp> dense_span(size_t offset, size_t count) const;
     // A bounded read may download the requested slice of a device-only segment.
@@ -351,6 +354,33 @@ public:
     // free headroom. Returns true once all nonzero segments are resident.
     // A failed promotion leaves existing residency intact.
     bool try_promote_compact_to_device(size_t min_free_headroom_bytes) const;
+    bool try_promote_compact_range_to_device(size_t offset, size_t count, size_t min_free_headroom_bytes) const;
+
+private:
+    struct DeviceResidency {
+        std::mutex mutex;
+        std::vector<Segment> segments;
+        std::vector<int> active_devices;
+        ~DeviceResidency();
+    };
+
+public:
+    // Pairs pointers with their owners under the residency lock. CUDA readers
+    // that enqueue asynchronous work mark its device before releasing the lock.
+    class DeviceRead {
+    public:
+        std::span<const Segment> segments() const noexcept { return segments_; }
+        void mark_cuda_work(int device);
+
+    private:
+        friend class CompactFpRowSource;
+        DeviceRead(std::shared_ptr<DeviceResidency> residency, size_t first, size_t count);
+        std::shared_ptr<DeviceResidency> residency_;
+        std::unique_lock<std::mutex> lock_;
+        std::span<const Segment> segments_;
+    };
+
+    DeviceRead lock_device_segments_in_range(size_t offset, size_t count) const;
 
 private:
     friend class JointMasterTree;
@@ -359,9 +389,10 @@ private:
 
     size_t m_rows_;
     size_t k_data_;
-    mutable std::vector<Segment> segments_;  // Const promotion mutates device backing only.
+    std::vector<Segment> segments_;
     std::vector<std::shared_ptr<const void>> owners_;
     std::span<const Fp> legacy_fp_view_;
+    std::shared_ptr<DeviceResidency> residency_;
 };
 
 struct ModelVaultHeader;

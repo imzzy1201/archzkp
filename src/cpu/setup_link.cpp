@@ -1788,8 +1788,13 @@ std::shared_ptr<const CompactFpRowSource> make_static_row_source(const StaticMod
                                                      std::move(owners), std::span<const Fp>(dense->data(), count));
 }
 
-size_t static_pcs_commit_headroom(const JointMatrixLayout& layout) {
+size_t static_pcs_commit_headroom(const JointMatrixLayout& layout, bool sliced = false) {
     const uint64_t row_scratch = 3ULL * std::min<uint64_t>(layout.m_rows, 8) * layout.k_msg * sizeof(Fp);
+    if (sliced) {
+        const uint64_t leaf_chunks = (64 + layout.m_rows * sizeof(Fp) + 1023) / 1024;
+        const uint64_t cv_slots = layout.m_rows > 8 ? 1 + log2_exact_u64(next_pow2_u64(leaf_chunks)) : 0;
+        return static_cast<size_t>(row_scratch + layout.k_msg * sizeof(Digest256) * (1 + cv_slots));
+    }
     const uint64_t heap = 2ULL * layout.n_code * sizeof(Digest256);
     return static_cast<size_t>(row_scratch + heap);
 }
@@ -1884,7 +1889,7 @@ std::shared_ptr<const CompactFpRowSource> make_setup_aux_source(
         for (int64_t i = 0; i < static_cast<int64_t>(n_w); ++i) {
             const int32_t w = unpack_i24_3bytes(packed_w.bytes.data() + static_cast<size_t>(i) * 3);
             const uint32_t biased = static_cast<uint32_t>(w + (1 << 19));
-            const bool valid = biased > 0 && biased < (1U << 20);
+            const bool valid = biased < (1U << 20);
             w_range_ok &= valid;
             if (valid) {
                 ++lo_counts[biased & 0xffffU];
@@ -3096,7 +3101,12 @@ bool try_prove_setup_pw_W_fast(const TierConfig& tier,
     }
 
 #if defined(ARCHZKP_CUDA_ENABLED)
-    std::array<const CompactFpRowSource::Segment*, 3> packed_segments{};
+    struct PackedSource {
+        const CompactFpRowSource* source;
+        size_t offset;
+        std::span<const uint8_t> bytes;
+    };
+    std::array<PackedSource, 3> packed_segments{};
     constexpr std::array codecs{
         CompactFpRowSource::Codec::PACKED_INT20_SIGNED,
         CompactFpRowSource::Codec::PACKED_INT20_BIAS_LO16,
@@ -3133,7 +3143,7 @@ bool try_prove_setup_pw_W_fast(const TierConfig& tier,
             const auto segments = source->segments_in_range(off, static_cast<size_t>(n));
             if (segments.size() == 1 && segments[0].offset == off && segments[0].count == n &&
                 segments[0].codec == codecs[c]) {
-                packed_segments[c] = &segments[0];
+                packed_segments[c] = {source, off, segments[0].bytes};
             }
         }
 #endif
@@ -3234,24 +3244,21 @@ bool try_prove_setup_pw_W_fast(const TierConfig& tier,
     std::array<ExtField, 3> end_priv_vals{};
     bool evaluated = false;
 #if defined(ARCHZKP_CUDA_ENABLED)
-    if (pcs.prefer_cuda() && packed_segments[0] && packed_segments[1] && packed_segments[2] &&
-        is_cuda_available()) {
-        const auto packed = packed_segments[0]->bytes;
-        const auto aliases_packed = [&](const auto* segment) {
-            return !packed.empty() && segment->bytes.data() == packed.data() && segment->bytes.size() == packed.size();
-        };
-        if (aliases_packed(packed_segments[1]) && aliases_packed(packed_segments[2])) {
-            const void* resident = nullptr;
-            for (const auto* segment : packed_segments) {
-                if (segment->device_bytes) {
-                    resident = segment->device_bytes;
-                    break;
+    const auto packed = packed_segments.front().bytes;
+    if (pcs.prefer_cuda() && !packed.empty() && is_cuda_available() &&
+        std::all_of(packed_segments.begin(), packed_segments.end(), [&](const auto& segment) {
+            return segment.bytes.data() == packed.data() && segment.bytes.size() == packed.size();
+        })) {
+        evaluated = [&] {
+            for (const auto& segment : packed_segments) {
+                const auto read = segment.source->lock_device_segments_in_range(segment.offset, static_cast<size_t>(n));
+                if (const auto* resident = read.segments().front().device_bytes) {
+                    return cuda::cuda_eval_setup_weight_limbs(packed, resident, eq_lo, eq_mid, eq_hi, end_priv_vals);
                 }
             }
-            if (resident || n >= (1ULL << 15)) {
-                evaluated = cuda::cuda_eval_setup_weight_limbs(packed, resident, eq_lo, eq_mid, eq_hi, end_priv_vals);
-            }
-        }
+            return n >= (1ULL << 15) &&
+                cuda::cuda_eval_setup_weight_limbs(packed, nullptr, eq_lo, eq_mid, eq_hi, end_priv_vals);
+        }();
     }
 #endif
     if (!evaluated) {
@@ -3278,7 +3285,7 @@ bool try_prove_setup_pw_W_fast(const TierConfig& tier,
                     const uint64_t biased = (vals[0][i] + Fp::from_raw_unchecked(kBias)).v;
                     const uint64_t lo = vals[1][i].v;
                     const uint64_t hi = vals[2][i].v;
-                    all_valid &= biased > 0 && lo < kLimbBase && hi < 16 && biased == lo + kLimbBase * hi;
+                    all_valid &= lo < kLimbBase && hi < 16 && biased == lo + kLimbBase * hi;
                     const ExtField& eq = eq_lo[i];
                     for (size_t c = 0; c < vals.size(); ++c) {
                         const uint64_t v = vals[c][i].v;
@@ -3409,10 +3416,23 @@ SetupResult prove_setup_impl(const StaticModelBundle& model,
 
     const auto master_layout = build_static_master_layout(tier, master_max_openings, regime);
     const auto aux_layout = build_setup_aux_layout(tier, regime);
+    const auto& w_layout = master_layout.tables[ST_W];
+    const size_t w_offset = static_cast<size_t>(w_layout.row_start * master_layout.k_data + w_layout.col_start);
     const auto packed_owner = model.w_packed_lifetime_owner();
     auto master_source = make_static_row_source(model, master_layout, packed_owner);
-    promote_static_source(*master_source, prefer_cuda,
-                          static_pcs_commit_headroom(master_layout) + static_pcs_commit_headroom(aux_layout));
+    if (prefer_cuda) {
+        const size_t master_headroom = static_pcs_commit_headroom(master_layout);
+        const size_t aux_headroom = static_pcs_commit_headroom(aux_layout);
+        const size_t headroom = std::max<size_t>(16ULL << 30, master_headroom + aux_headroom + (2ULL << 30));
+        if (!master_source->try_promote_compact_to_device(headroom)) {
+            // Even when the complete source cannot stay in VRAM, prefer the
+            // shared weight slab. The two commitment sweeps run in sequence.
+            const size_t sliced_headroom = std::max(static_pcs_commit_headroom(master_layout, true),
+                                                     static_pcs_commit_headroom(aux_layout, true));
+            const size_t weight_headroom = std::max<size_t>(16ULL << 30, sliced_headroom + (2ULL << 30));
+            (void)master_source->try_promote_compact_range_to_device(w_offset, w_layout.num_elems, weight_headroom);
+        }
+    }
     const JointMasterTree master_tree = JointMasterTree::commit_fp_compact(
         master_layout, eff_master_seed, std::move(master_source), prefer_cuda);
     const auto vhdr = static_vault_header(master_tree, tier, max_replica_links, regime);
@@ -3447,14 +3467,18 @@ SetupResult prove_setup_impl(const StaticModelBundle& model,
     }
     const Seed256 aux_prf_seed = derive_sub_seed(eff_setup_session_seed, "AZKP_SETUP_AUX_TREE");
 
-    const auto& w_layout = master_layout.tables[ST_W];
-    const size_t w_offset = static_cast<size_t>(w_layout.row_start * master_layout.k_data + w_layout.col_start);
-    const auto w_segments = master_tree.compact_source()->segments_in_range(w_offset, w_layout.num_elems);
-    ARCHZKP_CHECK(w_segments.size() == 1 && w_segments.front().offset == w_offset &&
-                  w_segments.front().count == w_layout.num_elems);
+    const auto aux_source = [&] {
+        const auto packed_w = [&] {
+            const auto read = master_tree.compact_source()->lock_device_segments_in_range(w_offset, w_layout.num_elems);
+            const auto w_segments = read.segments();
+            ARCHZKP_CHECK(w_segments.size() == 1 && w_segments.front().offset == w_offset &&
+                          w_segments.front().count == w_layout.num_elems);
+            return w_segments.front();
+        }();
+        return make_setup_aux_source(model, tok, aux_layout, packed_w, packed_owner);
+    }();
     const JointMasterTree aux_tree = JointMasterTree::commit_fp_compact(
-        aux_layout, aux_prf_seed, make_setup_aux_source(model, tok, aux_layout, w_segments.front(), packed_owner),
-        prefer_cuda);
+        aux_layout, aux_prf_seed, aux_source, prefer_cuda);
 
     // Transcript & Joint BAT-sigma PCS Session across [master_tree (0), aux_tree (1)]
     Transcript tr(DOMAIN_SETUP_TRANSCRIPT);
