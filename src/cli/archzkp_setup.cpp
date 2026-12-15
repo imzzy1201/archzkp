@@ -249,7 +249,7 @@ int main(int argc, char** argv) {
             {{"--vault-dir", vault_dir}});
 
         const auto tok = archzkp::TokenizerSpec::load_from_file(tok_path);
-        auto model = archzkp::StaticModelBundle::load_from_file(model_path);
+        auto model = archzkp::StaticModelBundle::load_from_file(model_path, /*use_mmap=*/true);
 
         if (!has_max_links) {
             max_links = static_cast<uint64_t>(model.tier.Q_rep_default);

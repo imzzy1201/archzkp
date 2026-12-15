@@ -278,6 +278,39 @@ __global__ void smem_ntt_batch_kernel(T* __restrict__ data,
 constexpr uint32_t kTileDim = 32;
 constexpr uint32_t kBlockRows = 8;
 
+// Bank-conflict-free shared-memory transpose tile:
+// - Fp: 8-byte elements with +1 padding (stride 33 * 8 B -> 0 conflicts per half-warp).
+// - ExtField: SoA uint64_t t0/t1/t2[32][33] (0 bank conflicts and contiguous 64-bit SMEM accesses).
+template <typename T>
+struct SmemTransposeTile {
+    T data[kTileDim][kTileDim + 1];
+
+    __device__ __forceinline__ void store(uint32_t y, uint32_t x, const T& val) {
+        data[y][x] = val;
+    }
+    __device__ __forceinline__ T load(uint32_t y, uint32_t x) const {
+        return data[y][x];
+    }
+};
+
+template <>
+struct SmemTransposeTile<ExtField> {
+    uint64_t t0[kTileDim][kTileDim + 1];
+    uint64_t t1[kTileDim][kTileDim + 1];
+    uint64_t t2[kTileDim][kTileDim + 1];
+
+    __device__ __forceinline__ void store(uint32_t y, uint32_t x, const ExtField& val) {
+        t0[y][x] = val.c0.v;
+        t1[y][x] = val.c1.v;
+        t2[y][x] = val.c2.v;
+    }
+    __device__ __forceinline__ ExtField load(uint32_t y, uint32_t x) const {
+        return ExtField(Fp::from_raw_unchecked(t0[y][x]),
+                        Fp::from_raw_unchecked(t1[y][x]),
+                        Fp::from_raw_unchecked(t2[y][x]));
+    }
+};
+
 template <typename T>
 __global__ void batched_transpose_kernel(const T* __restrict__ in,
                                          T* __restrict__ out,
@@ -291,7 +324,7 @@ __global__ void batched_transpose_kernel(const T* __restrict__ in,
                                          Fp omega_fallback,
                                          bool apply_scale,
                                          Fp scale_val) {
-    __shared__ T tile[kTileDim][kTileDim + 1];
+    __shared__ SmemTransposeTile<T> tile;
 
     const size_t tiles_x = (cols + kTileDim - 1) / kTileDim;
     const size_t tiles_y = (rows + kTileDim - 1) / kTileDim;
@@ -331,7 +364,7 @@ __global__ void batched_transpose_kernel(const T* __restrict__ in,
                 if (apply_scale) {
                     val = dev_mul_fp(val, scale_val);
                 }
-                tile[threadIdx.y + off][threadIdx.x] = val;
+                tile.store(threadIdx.y + off, threadIdx.x, val);
             }
         }
         __syncthreads();
@@ -341,30 +374,32 @@ __global__ void batched_transpose_kernel(const T* __restrict__ in,
         for (uint32_t off = 0; off < kTileDim; off += kBlockRows) {
             const size_t c = y_out_base + off;
             if (c < cols && x_out < rows) {
-                dst_mat[c * rows + x_out] = tile[threadIdx.x][threadIdx.y + off];
+                dst_mat[c * rows + x_out] = tile.load(threadIdx.x, threadIdx.y + off);
             }
         }
         __syncthreads();
     }
 }
 
-// Trivial k_msg == 1 replicator: out[row * coset_count + gc] = coeffs[row].
+// Trivial k_msg == 1 replicator: out[row * coset_count + gc] = (active_len > 0 ? coeffs[row] : 0).
 template <typename T>
 __global__ void replicate_k1_kernel(const T* __restrict__ coeffs,
                                     T* __restrict__ out,
                                     size_t num_rows,
+                                    size_t active_len,
                                     uint32_t coset_count) {
     const size_t total = num_rows * static_cast<size_t>(coset_count);
     for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          idx < total;
          idx += static_cast<size_t>(gridDim.x) * blockDim.x) {
         const size_t row = idx / static_cast<size_t>(coset_count);
-        out[idx] = coeffs[row];
+        out[idx] = (active_len > 0) ? coeffs[row] : T::zero();
     }
 }
 
 // Coset scaling kernel for a slice of cosets [coset_start .. coset_start + coset_count):
-//   out[(row * coset_count + gc) * k_msg + i] = coeffs[row * k_msg + i] * omega_{n_code}^((coset_start + gc) * i)
+//   out[(row * coset_count + gc) * k_msg + i] = (i < active_len)
+//       ? coeffs[row * k_msg + i] * omega_{n_code}^((coset_start + gc) * i) : 0
 template <typename T>
 __global__ void coset_scale_slice_kernel(const T* __restrict__ coeffs,
                                          T* __restrict__ out,
@@ -373,6 +408,7 @@ __global__ void coset_scale_slice_kernel(const T* __restrict__ coeffs,
                                          uint32_t tw_lo_bits,
                                          Fp omega_n,
                                          size_t num_rows,
+                                         size_t active_len,
                                          uint32_t log_k_msg,
                                          uint32_t coset_start,
                                          uint32_t coset_count) {
@@ -386,18 +422,21 @@ __global__ void coset_scale_slice_kernel(const T* __restrict__ coeffs,
          idx < total;
          idx += static_cast<size_t>(gridDim.x) * blockDim.x) {
         const size_t i = idx & k_mask;
-        const size_t job = idx >> log_k_msg;
-        const size_t row = job / static_cast<size_t>(coset_count);
-        const uint32_t gc = static_cast<uint32_t>(job - row * static_cast<size_t>(coset_count));
-        const uint32_t c = coset_start + gc;
+        T val = T::zero();
+        if (i < active_len) {
+            const size_t job = idx >> log_k_msg;
+            const size_t row = job / static_cast<size_t>(coset_count);
+            const uint32_t gc = static_cast<uint32_t>(job - row * static_cast<size_t>(coset_count));
+            const uint32_t c = coset_start + gc;
 
-        T val = coeffs[(row << log_k_msg) + i];
-        if (c != 0U && i != 0U) {
-            const uint64_t e = static_cast<uint64_t>(c) * static_cast<uint64_t>(i);
-            const Fp w = (e < max_table_exp)
-                             ? (tw_lo[e & lo_mask] * tw_hi[e >> tw_lo_bits])
-                             : omega_n.pow(e);
-            val = dev_mul_fp(val, w);
+            val = coeffs[(row << log_k_msg) + i];
+            if (c != 0U && i != 0U) {
+                const uint64_t e = static_cast<uint64_t>(c) * static_cast<uint64_t>(i);
+                const Fp w = (e < max_table_exp)
+                                 ? (tw_lo[e & lo_mask] * tw_hi[e >> tw_lo_bits])
+                                 : omega_n.pow(e);
+                val = dev_mul_fp(val, w);
+            }
         }
         out[idx] = val;
     }
@@ -420,7 +459,7 @@ __global__ void coset_scale_transpose_kernel(const T* __restrict__ coeffs,
                                              uint32_t log_k_msg,
                                              uint32_t coset_start,
                                              uint32_t coset_count) {
-    __shared__ T tile[kTileDim][kTileDim + 1];
+    __shared__ SmemTransposeTile<T> tile;
 
     const size_t tiles_x = (n2 + kTileDim - 1) / kTileDim;
     const size_t tiles_y = (n1 + kTileDim - 1) / kTileDim;
@@ -477,7 +516,7 @@ __global__ void coset_scale_transpose_kernel(const T* __restrict__ coeffs,
                         val = dev_mul_fp(val, w);
                     }
                 }
-                tile[threadIdx.y + off][threadIdx.x] = val;
+                tile.store(threadIdx.y + off, threadIdx.x, val);
             }
         }
         __syncthreads();
@@ -485,7 +524,7 @@ __global__ void coset_scale_transpose_kernel(const T* __restrict__ coeffs,
         for (uint32_t off = 0; off < kTileDim; off += kBlockRows) {
             const size_t col_o = y_out_base + off;
             if (col_o < n2 && x_out < n1) {
-                dst_mat[col_o * n1 + x_out] = tile[threadIdx.x][threadIdx.y + off];
+                dst_mat[col_o * n1 + x_out] = tile.load(threadIdx.x, threadIdx.y + off);
             }
         }
         __syncthreads();
@@ -533,19 +572,23 @@ __global__ void interleave_cosets_kernel(const T* __restrict__ in,
     }
 }
 
-// Helper: query device max opt-in shared memory once (C++11 thread-safe static init)
+// Helper: query device max opt-in shared memory for a given CUDA device
+size_t get_max_optin_smem_bytes_for_device(int dev) {
+    int optin = 0;
+    if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess &&
+        optin > 0) {
+        return static_cast<size_t>(optin);
+    }
+    int def_smem = 49152;
+    (void)cudaDeviceGetAttribute(&def_smem, cudaDevAttrMaxSharedMemoryPerBlock, dev);
+    return static_cast<size_t>(def_smem);
+}
+
 size_t get_max_optin_smem_bytes() {
     static const size_t cached = []() -> size_t {
         int dev = 0;
         if (cudaGetDevice(&dev) == cudaSuccess) {
-            int optin = 0;
-            if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess &&
-                optin > 0) {
-                return static_cast<size_t>(optin);
-            }
-            int def_smem = 49152;
-            cudaDeviceGetAttribute(&def_smem, cudaDevAttrMaxSharedMemoryPerBlock, dev);
-            return static_cast<size_t>(def_smem);
+            return get_max_optin_smem_bytes_for_device(dev);
         }
         return size_t(49152);
     }();
@@ -553,10 +596,28 @@ size_t get_max_optin_smem_bytes() {
 }
 
 template <typename T>
+size_t smem_ntt_budget_for_max_smem(size_t max_smem) noexcept {
+    // On Hopper (sm_90a, max_smem >= 200 KiB), unlock 192 KiB (196,608 B) SMEM for ExtField
+    // -> smem_log = 13 (N = 8192), unlocking 2-level fused NTT up to k_msg = 2^26!
+    // Fp keeps 128 KiB -> smem_log = 14 (N = 16384), 2-level fused NTT up to k_msg = 2^28.
+    size_t budget = 49152;
+    if constexpr (std::is_same_v<T, ExtField>) {
+        if (max_smem >= 204800) {
+            budget = 196608;
+        } else if (max_smem >= 131072) {
+            budget = 131072;
+        }
+    } else {
+        if (max_smem >= 131072) {
+            budget = 131072;
+        }
+    }
+    return budget;
+}
+
+template <typename T>
 uint32_t max_smem_log_n() {
-    const size_t max_smem = get_max_optin_smem_bytes();
-    // Keep headroom so occupancy remains high (up to 128 KiB on H100 -> N=16384 for Fp, N=4096 for ExtField)
-    const size_t budget = (max_smem >= 131072) ? 131072 : 49152;
+    const size_t budget = smem_ntt_budget_for_max_smem<T>(get_max_optin_smem_bytes());
     uint32_t log_n = 0;
     while ((1ULL << (log_n + 1U)) * sizeof(T) <= budget) {
         ++log_n;
@@ -632,6 +693,8 @@ struct NttTwiddleCache {
     std::unordered_map<uint64_t, const Fp*> stage_tw;
     std::unordered_map<uint64_t, const Fp*> rad8_tw;
     std::unordered_map<uint64_t, TwoTableDeviceEntry> two_tbl;
+    // Monotonic high-water mark per (dev, T, inverse) for cudaFuncAttributeMaxDynamicSharedMemorySize.
+    std::unordered_map<uint64_t, size_t> max_smem_configured;
 };
 
 NttTwiddleCache& ntt_twiddle_cache() {
@@ -756,6 +819,31 @@ TwoTableDeviceEntry get_cached_two_table_pows_device(uint32_t log_n, bool invers
     return it->second;
 }
 
+template <typename T, bool Inverse>
+void ensure_smem_ntt_attr_configured(size_t smem_bytes) {
+    if (smem_bytes <= 49152) {
+        return;
+    }
+    const int dev = current_cuda_device_id();
+    const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(dev)) << 2) |
+                         (std::is_same_v<T, ExtField> ? 2ULL : 0ULL) |
+                         (Inverse ? 1ULL : 0ULL);
+    auto& cache = ntt_twiddle_cache();
+    std::lock_guard<std::mutex> lk(cache.mu);
+    auto& configured = cache.max_smem_configured[key];
+    if (configured >= smem_bytes) {
+        return;
+    }
+    const size_t budget = smem_ntt_budget_for_max_smem<T>(get_max_optin_smem_bytes_for_device(dev));
+    const size_t target = std::max(smem_bytes, budget);
+    check_cuda(cudaFuncSetAttribute(smem_ntt_batch_kernel<T, Inverse>,
+                                    cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    static_cast<int>(target)),
+               Inverse ? "cudaFuncSetAttribute smem_ntt_batch_kernel<true>"
+                       : "cudaFuncSetAttribute smem_ntt_batch_kernel<false>");
+    configured = target;
+}
+
 template <typename T>
 void launch_smem_ntt_batch(T* d_data, size_t batch, uint32_t n, bool inverse,
                            bool apply_scale, Fp inv_n, cudaStream_t stream) {
@@ -777,21 +865,11 @@ void launch_smem_ntt_batch(T* d_data, size_t batch, uint32_t n, bool inverse,
     const uint32_t grid = static_cast<uint32_t>(std::min<size_t>(batch, 1ULL << 20));
 
     if (inverse) {
-        if (smem_bytes > 49152) {
-            check_cuda(cudaFuncSetAttribute(smem_ntt_batch_kernel<T, true>,
-                                            cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                            static_cast<int>(smem_bytes)),
-                       "cudaFuncSetAttribute smem_ntt_batch_kernel<true>");
-        }
+        ensure_smem_ntt_attr_configured<T, true>(smem_bytes);
         smem_ntt_batch_kernel<T, true><<<grid, threads, smem_bytes, stream>>>(
             d_data, d_tw, d_rad8_tw, batch, n, log_n, apply_scale, inv_n);
     } else {
-        if (smem_bytes > 49152) {
-            check_cuda(cudaFuncSetAttribute(smem_ntt_batch_kernel<T, false>,
-                                            cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                            static_cast<int>(smem_bytes)),
-                       "cudaFuncSetAttribute smem_ntt_batch_kernel<false>");
-        }
+        ensure_smem_ntt_attr_configured<T, false>(smem_bytes);
         smem_ntt_batch_kernel<T, false><<<grid, threads, smem_bytes, stream>>>(
             d_data, d_tw, d_rad8_tw, batch, n, log_n, apply_scale, inv_n);
     }
@@ -938,7 +1016,8 @@ void cuda_rs_encode_cosets_device_impl(const T* d_coeffs,
                                        uint32_t coset_count,
                                        T* d_coset_cw,
                                        T* d_scratch,
-                                       cudaStream_t stream) {
+                                       cudaStream_t stream,
+                                       size_t active_len = SIZE_MAX) {
     if (k_msg == 0 || rate_inv == 0 ||
         !is_pow2_u64(static_cast<uint64_t>(k_msg)) ||
         !is_pow2_u64(static_cast<uint64_t>(rate_inv))) {
@@ -958,11 +1037,12 @@ void cuda_rs_encode_cosets_device_impl(const T* d_coeffs,
     }
     ARCHZKP_CHECK(d_coeffs != nullptr && d_coset_cw != nullptr);
 
+    const size_t eff_active = std::min(active_len, k_msg);
     const size_t total_elems = num_rows * static_cast<size_t>(coset_count) * k_msg;
     if (k_msg == 1) {
         constexpr int kBlock = 256;
         const int grid = static_cast<int>(std::min<size_t>((total_elems + kBlock - 1) / kBlock, 1ULL << 20));
-        replicate_k1_kernel<T><<<grid, kBlock, 0, stream>>>(d_coeffs, d_coset_cw, num_rows, coset_count);
+        replicate_k1_kernel<T><<<grid, kBlock, 0, stream>>>(d_coeffs, d_coset_cw, num_rows, eff_active, coset_count);
         check_cuda(cudaGetLastError(), "replicate_k1_kernel launch");
         return;
     }
@@ -990,7 +1070,7 @@ void cuda_rs_encode_cosets_device_impl(const T* d_coeffs,
     constexpr int kBlock = 256;
     const int grid = static_cast<int>(std::min<size_t>((total_elems + kBlock - 1) / kBlock, 1ULL << 20));
     coset_scale_slice_kernel<T><<<grid, kBlock, 0, stream>>>(
-        d_coeffs, d_buf, tw.d_lo, tw.d_hi, tw.lo_bits, omega_n, num_rows, log_k, coset_start, coset_count);
+        d_coeffs, d_buf, tw.d_lo, tw.d_hi, tw.lo_bits, omega_n, num_rows, eff_active, log_k, coset_start, coset_count);
     check_cuda(cudaGetLastError(), "coset_scale_slice_kernel launch");
 
     four_step_ntt_device<T>(d_buf, d_tmp, num_rows * static_cast<size_t>(coset_count), k_msg,
@@ -1095,7 +1175,7 @@ void cuda_rs_encode_cosets_device_fused_impl(const T* d_coeffs,
     }
 
     cuda_rs_encode_cosets_device_impl<T>(
-        d_coeffs, num_rows, k_msg, rate_inv, coset_start, coset_count, d_coset_cw, d_scratch, stream);
+        d_coeffs, num_rows, k_msg, rate_inv, coset_start, coset_count, d_coset_cw, d_scratch, stream, active_len);
 }
 
 template <typename T>
@@ -1128,7 +1208,7 @@ void cuda_rs_encode_rows_device_impl(const T* d_coeffs,
     if (k_msg == 1) {
         constexpr int kBlock = 256;
         const int grid = static_cast<int>(std::min<size_t>((total_elems + kBlock - 1) / kBlock, 1ULL << 20));
-        replicate_k1_kernel<T><<<grid, kBlock, 0, stream>>>(d_coeffs, d_cw, num_rows, rate_inv);
+        replicate_k1_kernel<T><<<grid, kBlock, 0, stream>>>(d_coeffs, d_cw, num_rows, k_msg, rate_inv);
         check_cuda(cudaGetLastError(), "replicate_k1_kernel launch");
         return;
     }
@@ -1159,7 +1239,7 @@ void cuda_rs_encode_rows_device_impl(const T* d_coeffs,
     constexpr int kBlock = 256;
     const int grid = static_cast<int>(std::min<size_t>((total_elems + kBlock - 1) / kBlock, 1ULL << 20));
     coset_scale_slice_kernel<T><<<grid, kBlock, 0, stream>>>(
-        d_coeffs, d_buf, tw.d_lo, tw.d_hi, tw.lo_bits, omega_n, num_rows, log_k, 0U, rate_inv);
+        d_coeffs, d_buf, tw.d_lo, tw.d_hi, tw.lo_bits, omega_n, num_rows, k_msg, log_k, 0U, rate_inv);
     check_cuda(cudaGetLastError(), "coset_scale_slice_kernel launch");
 
     four_step_ntt_device<T>(d_buf, d_tmp, num_rows * static_cast<size_t>(rate_inv), k_msg,

@@ -123,7 +123,7 @@ uint64_t query_free_vram_bytes_safe() noexcept {
 bool cuda_vm_fits_free_vram(const StaticModelBundle& model, uint32_t max_seq_len) noexcept {
     constexpr uint64_t kScratchBytes = 1024ULL * 1024ULL * 1024ULL;
     const uint64_t eff_len = std::max<uint64_t>(2ULL, std::min<uint64_t>(max_seq_len, model.tier.T_max));
-    const uint64_t w_bytes = static_cast<uint64_t>(model.W_packed.size());
+    const uint64_t w_bytes = static_cast<uint64_t>(model.w_packed_bytes());
     const uint64_t s_rows = static_cast<uint64_t>(model.tier.S_cap) + 1ULL;
     const uint64_t row_bytes = eff_len * static_cast<uint64_t>(model.tier.D) * 4ULL;
     if (row_bytes > 0ULL && s_rows > (std::numeric_limits<uint64_t>::max() / row_bytes)) {
@@ -140,6 +140,103 @@ bool cuda_vm_fits_free_vram(const StaticModelBundle& model, uint32_t max_seq_len
     const uint64_t req_vram = base_bytes + kScratchBytes;
     const uint64_t free_vram = query_free_vram_bytes_safe();
     return free_vram >= req_vram;
+}
+
+size_t measure_zc_wire_bytes(const ZeroCheckProof& p) {
+    ARCHZKP_CHECK(p.round_scalars.size() == static_cast<size_t>(p.num_vars) * static_cast<size_t>(p.degree));
+    ARCHZKP_CHECK(p.y_coeffs.size() == static_cast<size_t>(p.priv_degree));
+    ARCHZKP_CHECK(p.end_values.size() == static_cast<size_t>(p.num_end_values));
+    return 24ULL * (1ULL + p.round_scalars.size() + p.y_coeffs.size() + p.end_values.size());
+}
+
+size_t measure_gkr_tree_wire_bytes(const GkrTreeProof& t) {
+    ARCHZKP_CHECK(t.layer_proofs.size() == t.log2_size);
+    size_t total = 0ULL;
+    for (const auto& lp : t.layer_proofs) {
+        total += measure_zc_wire_bytes(lp);
+    }
+    return total;
+}
+
+size_t measure_logup_gkr_wire_bytes(const LogUpGkrProof& lp) {
+    size_t total = 24ULL;  // z_nz
+    for (const auto& mg : lp.root_merge_gates) total += measure_zc_wire_bytes(mg);
+    total += measure_zc_wire_bytes(lp.root_zero_gate);
+    total += measure_zc_wire_bytes(lp.root_nonzero_gate);
+    for (const auto& qt : lp.query_trees) total += measure_gkr_tree_wire_bytes(qt);
+    total += measure_gkr_tree_wire_bytes(lp.table_tree);
+    return total;
+}
+
+size_t measure_cap_merkle_wire_bytes(const CapMerkleOpening& m) {
+    const uint32_t h = CapMerkleOpening::effective_cap_depth(m.tree_depth, m.cap_depth);
+    ARCHZKP_CHECK(m.cap_nodes.size() == (size_t(1) << h));
+    const size_t q = m.col_salts.size();
+    const size_t steps = static_cast<size_t>(m.tree_depth - h);
+    ARCHZKP_CHECK(m.sibling_hashes.size() == q * steps);
+    return m.cap_nodes.size() * 32ULL + q * 16ULL + m.sibling_hashes.size() * 32ULL;
+}
+
+size_t measure_row_merge_wire_bytes(const RowMergeSumCheckProof& rm) noexcept {
+    size_t total = rm.has_row_sum_shown ? 24ULL : 0ULL;
+    if (!rm.round_evals.empty()) {
+        if (rm.is_masked) total += 24ULL;
+        total += rm.round_evals.size() * 48ULL;
+    }
+    return total;
+}
+
+size_t measure_cs_round_wire_bytes(const CodeSwitchRoundProof& rd) {
+    ARCHZKP_CHECK(rd.fold_sc_evals.size() == rd.log2_fold);
+    return 32ULL + rd.fold_sc_evals.size() * 48ULL + 24ULL +
+           measure_cap_merkle_wire_bytes(rd.merkle) +
+           rd.opened_cols.size() * 24ULL;
+}
+
+size_t measure_tree_opening_wire_bytes(const TreeOpeningProof& tp) {
+    size_t total = measure_row_merge_wire_bytes(tp.row_merge_sc);
+    total += 32ULL;  // b0_root
+    total += tp.b0_static_ood.size() * 24ULL;
+    if (tp.has_explicit_v0) total += 24ULL;
+    total += tp.ood_evals.size() * 24ULL;
+    for (const auto& rd : tp.rounds) total += measure_cs_round_wire_bytes(rd);
+    total += tp.base_poly.size() * 24ULL;
+    total += measure_cap_merkle_wire_bytes(tp.master_merkle);
+    total += tp.master_opened_fp.size() * 8ULL;
+    total += tp.master_opened_ext.size() * 24ULL;
+    total += tp.master_opened_periodic.size() * 24ULL;
+    total += measure_cap_merkle_wire_bytes(tp.b0_merkle);
+    total += tp.b0_opened.size() * 24ULL;
+    total += tp.b1_opened.size() * 24ULL;
+    return total;
+}
+
+size_t measure_inference_proof_wire_bytes(const InferenceProof& proof) {
+    const auto& pp = proof.pools_proof;
+    ARCHZKP_CHECK(pp.zc_proofs.size() == NUM_ONLINE_ZEROCHECKS);
+    ARCHZKP_CHECK(pp.logup_proofs.size() == NUM_ONLINE_LOGUPS);
+
+    size_t total = 8ULL                                  // AZKP_INFER_MAGIC
+                   + 4ULL + proof.protocol_version.size()
+                   + 4ULL + proof.tier_id.size()
+                   + 1ULL                                // regime
+                   + 4ULL                                // pow_bits
+                   + 8ULL                                // replica_max_openings
+                   + 4ULL                                // B_V
+                   + 4ULL                                // prompt_len
+                   + 4ULL;                               // response_len
+
+    total += 3ULL * 32ULL + 2ULL * 24ULL;                // tree1/2/3 roots + 2 masked bridge scalars
+    for (const auto& zp : pp.zc_proofs) total += measure_zc_wire_bytes(zp);
+    for (const auto& lp : pp.logup_proofs) total += measure_logup_gkr_wire_bytes(lp);
+    total += measure_logup_gkr_wire_bytes(pp.lu_fn_proof.pushforward_gkr);
+    total += measure_zc_wire_bytes(pp.lu_fn_proof.eval_sc_proof);
+    total += measure_zc_wire_bytes(pp.tree1_jagged_proof.dense_sc_proof);
+
+    const auto& pcs = pp.pcs_proof;
+    total += 24ULL + pcs.m_blind.size() * 24ULL + 8ULL;
+    for (const auto& tp : pcs.tree_proofs) total += measure_tree_opening_wire_bytes(tp);
+    return total;
 }
 
 }  // namespace
@@ -221,6 +318,7 @@ void InferenceProof::serialize(BinaryWriter& w) const {
 
 std::vector<uint8_t> InferenceProof::to_bytes() const {
     BinaryWriter w;
+    w.reserve(measure_inference_proof_wire_bytes(*this));
     serialize(w);
     return w.data();
 }
@@ -293,6 +391,7 @@ InferenceProof InferenceProof::from_bytes(std::span<const uint8_t> bytes,
 
 void InferenceProof::save_to_file(const std::string& path) const {
     BinaryWriter w;
+    w.reserve(measure_inference_proof_wire_bytes(*this));
     serialize(w);
     w.save_to_file(path);
 }
@@ -351,12 +450,12 @@ ProveInferenceResult prove_inference(const StaticModelBundle& model,
         throw std::invalid_argument("prove_inference: replica_cm regime/pow_bits mismatch");
     }
 
-    authenticate_tokenizer_spec(tok, model.tier);
+    const auto auth_tok = detail::authenticate_tokenizer_for_tier(tok, model.tier);
     if (!constant_time_digest_eq(tok.tokenizer_digest, replica_cm.tokenizer_digest) ||
         !constant_time_digest_eq(tok.tokenizer_digest, model.tokenizer_digest)) {
         throw std::invalid_argument("prove_inference: tokenizer_digest mismatch across tok/model/replica_cm");
     }
-    tok.validate_online_io(prompt, response, max_new_tokens, model.tier);
+    detail::validate_authenticated_online_io(auth_tok, prompt, response, max_new_tokens, model.tier);
 
     // 2. Load replica vault & verify root / metadata integrity and pre-flight quota headroom.
     const ModelVault vault(replica_vault_dir);
@@ -461,27 +560,27 @@ ProveInferenceResult prove_inference(const StaticModelBundle& model,
     proof.prompt_len = sdims.prompt_len;
     proof.response_len = sdims.response_len;
     BatchWitnessBus* eff_disposable_bus = (precomputed_bus == nullptr) ? &owned_bus : disposable_bus_opt;
-    proof.pools_proof = prove_online_pools(
-        model, tok, *static_tree_ptr, replica_cm, *bus_ptr, prompt, response,
+    proof.pools_proof = detail::prove_online_pools_authenticated(
+        model, auth_tok, *static_tree_ptr, replica_cm, *bus_ptr, prompt, response,
         regime, eff_online_prf_seed, eff_session_seed, tr, prefer_cuda, eff_disposable_bus);
 
     const auto p1 = std::chrono::steady_clock::now();
     const double prove_ms = std::chrono::duration<double, std::milli>(p1 - p0).count();
 
-    // 6. Self-check exact symbolic byte manifest match!
+    // 6. Self-check exact symbolic byte manifest match (zero-allocation byte count, avoids double serialize)!
     const size_t expected_bytes = compute_symbolic_inference_bytes(
         model.tier, tok_dims, sdims, replica_cm.max_openings, regime);
-    const auto wire = proof.to_bytes();
-    if (wire.size() != expected_bytes) {
+    const size_t actual_bytes = measure_inference_proof_wire_bytes(proof);
+    if (actual_bytes != expected_bytes) {
         throw std::runtime_error("Internal error: serialized InferenceProof size " +
-                                 std::to_string(wire.size()) + " != symbolic manifest " +
+                                 std::to_string(actual_bytes) + " != symbolic manifest " +
                                  std::to_string(expected_bytes));
     }
 
     ProveInferenceResult res;
     res.proof = std::move(proof);
     res.query_index = query_idx;
-    res.proof_bytes = wire.size();
+    res.proof_bytes = actual_bytes;
     res.vm_witness_ms = vm_ms;
     res.prove_ms = prove_ms;
     return res;
@@ -516,12 +615,12 @@ void verify_inference(const Digest256& expected_replica_digest,
 
     const TierConfig tier = TierConfig::get(replica_cm.tier_id);
 
-    // 2. Recompute and authenticate TokenizerSpec digest & validate prompt/response/EOS/max_new_tokens
-    authenticate_tokenizer_spec(tok, tier);
+    // 2. Recompute and authenticate TokenizerSpec digest ONCE & validate prompt/response/EOS/max_new_tokens
+    const auto auth_tok = detail::authenticate_tokenizer_for_tier(tok, tier);
     if (!constant_time_digest_eq(tok.tokenizer_digest, replica_cm.tokenizer_digest)) {
         throw std::runtime_error("Verifier: authenticated tokenizer_digest does not match replica_cm.tokenizer_digest");
     }
-    tok.validate_online_io(prompt, response, max_new_tokens, tier);
+    detail::validate_authenticated_online_io(auth_tok, prompt, response, max_new_tokens, tier);
 
     const auto tok_dims = TokenizerDims::from_v_tok(tok.V_tok, tok.D);
     const auto sdims = SessionDims::compute(
@@ -546,7 +645,8 @@ void verify_inference(const Digest256& expected_replica_digest,
         max_new_tokens, sdims, client_nonce, regime);
 
     // 5. Verify all 4 pools + BusWiring + batched lookups + unified 4-tree BAT-sigma PCS
-    verify_online_pools(replica_cm, tok, prompt, response, proof.pools_proof, regime, tr, max_new_tokens);
+    detail::verify_online_pools_authenticated(
+        replica_cm, auth_tok, prompt, response, proof.pools_proof, regime, tr, max_new_tokens);
 }
 
 Digest256 verify_inference_with_link(const Digest256& verified_master_digest,

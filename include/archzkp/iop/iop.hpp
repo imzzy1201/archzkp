@@ -795,6 +795,11 @@ namespace cuda {
 // Multi-threaded OpenMP host memcpy (compiled with -fopenmp in src/cpu/iop.cpp for .cu callers!).
 void parallel_host_memcpy_omp(void* dst, const void* src, size_t bytes) noexcept;
 
+// Multi-threaded OpenMP compact Fp downcast helpers (return false if any element exceeds target domain).
+bool parallel_pack_fp_to_u8_omp(uint8_t* dst, const Fp* src, size_t count) noexcept;
+bool parallel_pack_fp_to_u8_4k_omp(uint8_t* dst, const Fp* src, size_t count) noexcept;
+bool parallel_pack_fp_to_u16_omp(uint16_t* dst, const Fp* src, size_t count) noexcept;
+
 // Fold a flat ExtField array of length 2*half along LSB: out[i] = in[2*i] + r * (in[2*i+1] - in[2*i]).
 void cuda_fold_mle_ext(std::span<const ExtField> in_vals,
                        ExtField challenge,
@@ -825,6 +830,9 @@ void cuda_logup_gkr_round_evals(std::span<const ExtField> p0,
                                 ExtField lambda_k,
                                 std::array<ExtField, 3>& evals_out);
 
+// Release idle GPU VRAM scratch (d_arena / d_eq_lo / d_eq_hi) WITHOUT freeing pinned h_stage[2].
+void cuda_iop_release_device_scratch() noexcept;
+
 // Release reusable GPU scratch arena & pinned staging held by iop.cu (call before PCS finalize).
 void cuda_iop_release_scratch() noexcept;
 
@@ -834,6 +842,8 @@ uint64_t cuda_iop_effective_free_vram_bytes() noexcept;
 // Scoped zero-copy HBM3e cache for committed JointMasterTree data_fp_ / data_ext_ buffers.
 // Active ranges are automatically matched by host pointer in CudaZeroCheckSession,
 // CudaLogUpGkrTree, CudaJaggedReductionSession, and LogUp* pushforward (zero H2D, zero cudaMalloc!).
+// STRICT LIFETIME / IMMUTABILITY INVARIANT: every registered host span MUST remain immutable and alive
+// (neither mutated, freed, nor reallocated at the same virtual address) until release() or destruction.
 class ScopedGpuTreeDataCache {
 public:
     ScopedGpuTreeDataCache() = default;
@@ -850,6 +860,42 @@ public:
     void register_external_ext(std::span<const ExtField> host_data, const ExtField* dev_ptr);
 
     // Explicitly release all cached HBM3e allocations (also called automatically by destructor).
+    void release() noexcept;
+
+private:
+    struct Impl;
+    Impl* impl_ = nullptr;
+};
+
+// Scoped compact u16 / u8 / u8_4k HBM3 cache for large read-only host Fp spans (e.g. 8B Setup su/lu_u16
+// W_lo / W_hi and Online LU[9] range chunks). Automatically downcasts in 1 streaming pass with exact
+// overflow checks and seamless fallback on any out-of-range value.
+// STRICT LIFETIME / IMMUTABILITY INVARIANT: every cached host span MUST remain immutable and alive
+// (neither mutated, freed, nor reallocated at the same virtual address) for the entire lifetime of the
+// cache entry (until release_span(), release(), or destruction).
+class ScopedGpuCompactFpCache {
+public:
+    ScopedGpuCompactFpCache() = default;
+    ScopedGpuCompactFpCache(const ScopedGpuCompactFpCache&) = delete;
+    ScopedGpuCompactFpCache& operator=(const ScopedGpuCompactFpCache&) = delete;
+    ~ScopedGpuCompactFpCache();
+
+    // O(1) 2048-sample probe estimating compact HBM3 bytes (n for u8/u8_4k, 2*n for u16, 0 if not compactable).
+    static uint64_t estimate_compact_bytes(std::span<const Fp> host_data) noexcept;
+
+    // Return true if `host_data` is already covered by either full-Fp or compact GPU cache ranges.
+    bool is_cached_fp(std::span<const Fp> host_data) const noexcept;
+
+    // Return exact HBM3 bytes owned by this cache for `host_data` (0 if not owned by this cache).
+    uint64_t owned_vram_bytes_for(std::span<const Fp> host_data) const noexcept;
+
+    // Try to compact-cache a host Fp span (u8, u8_4k, or u16) if free VRAM >= compact_bytes + min_headroom_bytes.
+    bool try_cache_compact_fp(std::span<const Fp> host_data, uint64_t min_headroom_bytes);
+
+    // Release and cudaFree a specific host span owned by this cache (returns true if freed).
+    bool release_span(std::span<const Fp> host_data) noexcept;
+
+    // Explicitly release all compact cached HBM3 allocations (also called automatically by destructor).
     void release() noexcept;
 
 private:

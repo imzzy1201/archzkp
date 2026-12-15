@@ -91,6 +91,7 @@ Digest512 blake3_xof_512_keyed(std::span<const uint8_t> key, std::span<const uin
 // Prevents second-preimage / tree-height confusion attacks.
 Digest256 blake3_merkle_leaf(std::span<const uint8_t> payload);
 Digest256 blake3_merkle_node(const Digest256& left, const Digest256& right);
+void blake3_merkle_nodes_batch(const Digest256* left, const Digest256* right, Digest256* out, size_t count) noexcept;
 
 // Unified Protocol V2 Merkle hash aliases (routed to BLAKE3-256).
 inline Digest256 merkle_leaf_hash(std::span<const uint8_t> payload) {

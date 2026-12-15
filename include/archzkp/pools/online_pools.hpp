@@ -454,6 +454,65 @@ void verify_online_pools(const PublicStaticCommitment& replica_cm,
                          Transcript& tr,
                          std::optional<uint32_t> max_new_tokens_opt = std::nullopt);
 
+namespace detail {
+
+// Unforgeable capability token certifying `tok` passed `authenticate_tokenizer_spec(tok, tier)`
+// (tier dimension validation + full BLAKE2b-256 tokenizer_digest verification + vocab/EOS bounds).
+// Constructible ONLY via `authenticate_tokenizer_for_tier(tok, tier)`.
+class AuthenticatedTokenizerRef {
+public:
+    const TokenizerSpec& tok() const noexcept { return *tok_; }
+    const std::string& tier_id() const noexcept { return tier_id_; }
+
+private:
+    const TokenizerSpec* tok_;
+    std::string tier_id_;
+
+    AuthenticatedTokenizerRef(const TokenizerSpec& tok, std::string tier_id)
+        : tok_(&tok), tier_id_(std::move(tier_id)) {}
+
+    friend AuthenticatedTokenizerRef authenticate_tokenizer_for_tier(const TokenizerSpec& tok,
+                                                                     const TierConfig& tier);
+};
+
+AuthenticatedTokenizerRef authenticate_tokenizer_for_tier(const TokenizerSpec& tok,
+                                                          const TierConfig& tier);
+AuthenticatedTokenizerRef authenticate_tokenizer_for_tier(TokenizerSpec&& tok,
+                                                          const TierConfig& tier) = delete;
+AuthenticatedTokenizerRef authenticate_tokenizer_for_tier(const TokenizerSpec&& tok,
+                                                          const TierConfig& tier) = delete;
+
+void validate_authenticated_online_io(const AuthenticatedTokenizerRef& auth_tok,
+                                      const std::vector<uint32_t>& prompt,
+                                      const std::vector<uint32_t>& response,
+                                      uint32_t max_new_tokens,
+                                      const TierConfig& tier);
+
+OnlinePoolsProof prove_online_pools_authenticated(const StaticModelBundle& model,
+                                                  const AuthenticatedTokenizerRef& auth_tok,
+                                                  const JointMasterTree& static_tree,
+                                                  const PublicStaticCommitment& replica_cm,
+                                                  const BatchWitnessBus& bus,
+                                                  const std::vector<uint32_t>& prompt,
+                                                  const std::vector<uint32_t>& response,
+                                                  const RegimeParams& regime,
+                                                  const Seed256& online_prf_seed,
+                                                  const Seed256& session_seed,
+                                                  Transcript& tr,
+                                                  bool prefer_cuda = true,
+                                                  BatchWitnessBus* disposable_bus_opt = nullptr);
+
+void verify_online_pools_authenticated(const PublicStaticCommitment& replica_cm,
+                                       const AuthenticatedTokenizerRef& auth_tok,
+                                       const std::vector<uint32_t>& prompt,
+                                       const std::vector<uint32_t>& response,
+                                       const OnlinePoolsProof& proof,
+                                       const RegimeParams& regime,
+                                       Transcript& tr,
+                                       std::optional<uint32_t> max_new_tokens_opt = std::nullopt);
+
+}  // namespace detail
+
 // ============================================================================
 // CUDA Streaming Acceleration Kernels (implemented in src/cuda/pools_stream.cu)
 // ============================================================================

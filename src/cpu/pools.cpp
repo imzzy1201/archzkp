@@ -235,6 +235,9 @@ inline bool ct_digest_eq_local(const Digest256& a, const Digest256& b) noexcept 
     return diff == 0U;
 }
 
+// Authenticated tokenizer helpers live in archzkp::detail below so protocol.cpp & pools.cpp share
+// a single unforgeable authentication + online I/O validation path without duplicate BLAKE2b hashing.
+
 inline Seed256 derive_online_tree_seed(const Seed256& base, std::string_view tag) {
     std::string msg("AZKP_ONLINE_TREE_KDF_V2:");
     msg.append(tag);
@@ -667,157 +670,6 @@ inline void clamp_int24_elem(int64_t z,
     s_out = Fp::from_raw_unchecked(s);
     d0 = Fp::from_raw_unchecked(d & 0xFFFFULL);
     d1 = Fp::from_raw_unchecked((d >> 16) & 0xFFFFULL);
-}
-
-void accumulate_hist_fp(std::span<const Fp> values,
-                        uint32_t num_bins,
-                        std::span<uint64_t> counts,
-                        bool prefer_cuda) {
-    ARCHZKP_CHECK(counts.size() == num_bins);
-#if defined(ARCHZKP_CUDA_ENABLED)
-    if (prefer_cuda && values.size() >= 65536ULL && is_cuda_available() &&
-        cuda::cuda_pools_free_vram_bytes() >= 64ULL * 1024ULL * 1024ULL) {
-        cuda::cuda_accumulate_histogram_fp(values, num_bins, counts);
-        return;
-    }
-#else
-    (void)prefer_cuda;
-#endif
-    const size_t n = values.size();
-#if defined(_OPENMP)
-    if (n >= 65536ULL) {
-        std::atomic<int> oob{0};
-        const int max_t = omp_get_max_threads();
-        const int n_threads = (num_bins > 65536U) ? std::min(max_t, 16) : max_t;
-        if (n <= 0xFFFFFFFFULL) {
-#pragma omp parallel num_threads(n_threads)
-            {
-                std::vector<uint32_t> local(num_bins, 0U);
-                uint32_t* loc = local.data();
-                const Fp* vals = values.data();
-                int local_oob = 0;
-                const bool is_pow2 = (num_bins != 0U) && ((num_bins & (num_bins - 1U)) == 0U);
-                if (is_pow2) {
-                    const uint64_t hi_mask = ~(static_cast<uint64_t>(num_bins) - 1ULL);
-                    const int64_t n4 = static_cast<int64_t>(n & ~size_t(3));
-#pragma omp for schedule(static) nowait
-                    for (int64_t i = 0; i < n4; i += 4) {
-                        const uint64_t v0 = vals[i].v;
-                        const uint64_t v1 = vals[i + 1].v;
-                        const uint64_t v2 = vals[i + 2].v;
-                        const uint64_t v3 = vals[i + 3].v;
-                        if (((v0 | v1 | v2 | v3) & hi_mask) != 0ULL) {
-                            local_oob = 1;
-                        } else {
-                            loc[v0] += 1U;
-                            loc[v1] += 1U;
-                            loc[v2] += 1U;
-                            loc[v3] += 1U;
-                        }
-                    }
-#pragma omp single nowait
-                    {
-                        for (size_t i = static_cast<size_t>(n4); i < n; ++i) {
-                            const uint64_t v = vals[i].v;
-                            if (v >= num_bins) {
-                                local_oob = 1;
-                            } else {
-                                loc[v] += 1U;
-                            }
-                        }
-                    }
-                } else {
-#pragma omp for schedule(static) nowait
-                    for (int64_t i = 0; i < static_cast<int64_t>(n); ++i) {
-                        const uint64_t v = vals[static_cast<size_t>(i)].v;
-                        if (v >= num_bins) {
-                            local_oob = 1;
-                        } else {
-                            loc[static_cast<size_t>(v)] += 1U;
-                        }
-                    }
-                }
-                if (local_oob != 0) {
-                    oob.store(1, std::memory_order_relaxed);
-                }
-#pragma omp critical
-                {
-                    for (uint32_t b = 0U; b < num_bins; ++b) {
-                        counts[b] += static_cast<uint64_t>(loc[b]);
-                    }
-                }
-            }
-        } else {
-#pragma omp parallel num_threads(n_threads)
-            {
-                std::vector<uint64_t> local(num_bins, 0ULL);
-                uint64_t* loc = local.data();
-                const Fp* vals = values.data();
-                int local_oob = 0;
-                const bool is_pow2 = (num_bins != 0U) && ((num_bins & (num_bins - 1U)) == 0U);
-                if (is_pow2) {
-                    const uint64_t hi_mask = ~(static_cast<uint64_t>(num_bins) - 1ULL);
-                    const int64_t n4 = static_cast<int64_t>(n & ~size_t(3));
-#pragma omp for schedule(static) nowait
-                    for (int64_t i = 0; i < n4; i += 4) {
-                        const uint64_t v0 = vals[i].v;
-                        const uint64_t v1 = vals[i + 1].v;
-                        const uint64_t v2 = vals[i + 2].v;
-                        const uint64_t v3 = vals[i + 3].v;
-                        if (((v0 | v1 | v2 | v3) & hi_mask) != 0ULL) {
-                            local_oob = 1;
-                        } else {
-                            loc[v0] += 1ULL;
-                            loc[v1] += 1ULL;
-                            loc[v2] += 1ULL;
-                            loc[v3] += 1ULL;
-                        }
-                    }
-#pragma omp single nowait
-                    {
-                        for (size_t i = static_cast<size_t>(n4); i < n; ++i) {
-                            const uint64_t v = vals[i].v;
-                            if (v >= num_bins) {
-                                local_oob = 1;
-                            } else {
-                                loc[v] += 1ULL;
-                            }
-                        }
-                    }
-                } else {
-#pragma omp for schedule(static) nowait
-                    for (int64_t i = 0; i < static_cast<int64_t>(n); ++i) {
-                        const uint64_t v = vals[static_cast<size_t>(i)].v;
-                        if (v >= num_bins) {
-                            local_oob = 1;
-                        } else {
-                            loc[static_cast<size_t>(v)] += 1ULL;
-                        }
-                    }
-                }
-                if (local_oob != 0) {
-                    oob.store(1, std::memory_order_relaxed);
-                }
-#pragma omp critical
-                {
-                    for (uint32_t b = 0U; b < num_bins; ++b) {
-                        counts[b] += loc[b];
-                    }
-                }
-            }
-        }
-        if (oob.load(std::memory_order_relaxed) != 0) {
-            throw std::runtime_error("Range/LUT witness value exceeds table domain in accumulate_hist_fp");
-        }
-        return;
-    }
-#endif
-    for (const Fp& x : values) {
-        if (x.v >= num_bins) {
-            throw std::runtime_error("Range/LUT witness value exceeds table domain in accumulate_hist_fp");
-        }
-        counts[static_cast<size_t>(x.v)] += 1ULL;
-    }
 }
 
 // ============================================================================
@@ -1478,7 +1330,7 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
         return tbl_span(plan.t1_u8_base + pl.chunk_idx).data() + pl.offset;
     };
 
-    auto copy_i32_to_fp = [&](const std::vector<int32_t>& src, std::span<Fp> dst) {
+    auto copy_i32_to_fp = [&](std::span<const int32_t> src, std::span<Fp> dst) {
         ARCHZKP_CHECK(src.size() == dst.size());
 #if defined(ARCHZKP_CUDA_ENABLED)
         if (use_cuda && src.size() >= (1ULL << 20) && cuda::cuda_convert_i32_to_fp(src, dst)) {
@@ -1492,7 +1344,7 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
             dst[static_cast<size_t>(i)] = Fp::from_signed(src[static_cast<size_t>(i)]);
         }
     };
-    auto copy_i64_to_fp = [&](const std::vector<int64_t>& src, std::span<Fp> dst) {
+    auto copy_i64_to_fp = [&](std::span<const int64_t> src, std::span<Fp> dst) {
         ARCHZKP_CHECK(src.size() == dst.size());
 #if defined(ARCHZKP_CUDA_ENABLED)
         if (use_cuda && src.size() >= (1ULL << 20) && cuda::cuda_convert_i64_to_fp(src, dst)) {
@@ -1506,7 +1358,7 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
             dst[static_cast<size_t>(i)] = Fp::from_signed(src[static_cast<size_t>(i)]);
         }
     };
-    auto copy_u32_to_fp = [&](const std::vector<uint32_t>& src, std::span<Fp> dst) {
+    auto copy_u32_to_fp = [&](std::span<const uint32_t> src, std::span<Fp> dst) {
         ARCHZKP_CHECK(src.size() == dst.size());
 #if defined(ARCHZKP_CUDA_ENABLED)
         if (use_cuda && src.size() >= (1ULL << 20) && cuda::cuda_convert_u32_to_fp(src, dst)) {
@@ -1520,7 +1372,7 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
             dst[static_cast<size_t>(i)] = Fp::from_raw_unchecked(src[static_cast<size_t>(i)]);
         }
     };
-    auto copy_u64_to_fp = [&](const std::vector<uint64_t>& src, std::span<Fp> dst) {
+    auto copy_u64_to_fp = [&](std::span<const uint64_t> src, std::span<Fp> dst) {
         ARCHZKP_CHECK(src.size() == dst.size());
 #if defined(ARCHZKP_CUDA_ENABLED)
         if (use_cuda && src.size() >= (1ULL << 20) && cuda::cuda_convert_u64_to_fp(src, dst)) {
@@ -1534,6 +1386,47 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
             dst[static_cast<size_t>(i)] = Fp(src[static_cast<size_t>(i)]);
         }
     };
+
+    // Fused L2-resident thread-local u16/u12/u8 histograms (eliminates 15-45 GiB post-pack DDR5 sweep!)
+    std::vector<uint64_t> counts_u16(T_U16_SIZE, 0ULL);
+    std::vector<uint64_t> counts_u12(T_U12_SIZE, 0ULL);
+    std::vector<uint64_t> counts_u8(256ULL, 0ULL);
+    struct ThreadHist {
+        std::vector<uint32_t> u16;
+        std::vector<uint32_t> u12;
+        std::array<uint32_t, 256> u8{};
+        uint32_t pending = 0U;
+        bool has8 = false;
+
+        ThreadHist(bool need16, bool need12, bool need8) : has8(need8) {
+            if (need16) u16.assign(T_U16_SIZE, 0U);
+            if (need12) u12.assign(T_U12_SIZE, 0U);
+        }
+        inline void add16(uint64_t v) noexcept { ++u16[static_cast<size_t>(v)]; }
+        inline void add12(uint64_t v) noexcept { ++u12[static_cast<size_t>(v)]; }
+        inline void add8(uint64_t v) noexcept { ++u8[static_cast<size_t>(v)]; }
+        void flush(std::vector<uint64_t>& g16, std::vector<uint64_t>& g12, std::vector<uint64_t>& g8) noexcept {
+#if defined(_OPENMP)
+#pragma omp critical(t1_fused_hist_merge)
+#endif
+            {
+                if (!u16.empty()) {
+                    for (size_t b = 0; b < T_U16_SIZE; ++b) g16[b] += static_cast<uint64_t>(u16[b]);
+                }
+                if (!u12.empty()) {
+                    for (size_t b = 0; b < T_U12_SIZE; ++b) g12[b] += static_cast<uint64_t>(u12[b]);
+                }
+                if (has8) {
+                    for (size_t b = 0; b < 256ULL; ++b) g8[b] += static_cast<uint64_t>(u8[b]);
+                }
+            }
+            if (!u16.empty()) std::fill(u16.begin(), u16.end(), 0U);
+            if (!u12.empty()) std::fill(u12.begin(), u12.end(), 0U);
+            if (has8) u8.fill(0U);
+            pending = 0U;
+        }
+    };
+    constexpr uint32_t kHistFlushStep = 1U << 26;
 
     // --- Step 1: Global Bus, EmbedPool & Output-Only K_pad * V_tok Jagged Greedy ---
     copy_i32_to_fp(bus.X, tbl_span(T1_X));
@@ -1562,27 +1455,41 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
             zero_fp_span(z_logit_sp.subspan(rv_tot));
             zero_fp_span(dg_l0_sp.subspan(rv_tot));
             zero_fp_span(dg_l1_sp.subspan(rv_tot));
+            counts_u16[0] += (kv_exact_sz - rv_tot);
+            counts_u8[0] += (kv_exact_sz - rv_tot);
         }
         std::atomic<int> greedy_err{0};
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (rv_tot >= 16384ULL)
+#pragma omp parallel if (rv_tot >= 16384ULL)
 #endif
-        for (int64_t idx = 0; idx < static_cast<int64_t>(rv_tot); ++idx) {
-            const size_t uidx = static_cast<size_t>(idx);
-            const uint32_t k = static_cast<uint32_t>(uidx / V_tok);
-            const uint32_t v = static_cast<uint32_t>(uidx - static_cast<size_t>(k) * V_tok);
-            const size_t src_pos = static_cast<size_t>(P_len - 1U + k) * V_pad + v;
-            const int32_t zv = bus.Z_logit[src_pos];
-            out.z_logit_k_i32[uidx] = zv;
-            z_logit_sp[uidx] = Fp::from_signed(zv);
-            const int64_t dg = bus.delta_greedy[src_pos];
-            if (dg < 0LL || dg >= (1LL << 24)) {
-                greedy_err.store(1, std::memory_order_relaxed);
-            } else {
-                const uint64_t udg = static_cast<uint64_t>(dg);
-                dg_l0_sp[uidx] = Fp::from_raw_unchecked(udg & 0xFFFFULL);
-                dg_l1_sp[uidx] = Fp::from_raw_unchecked((udg >> 16) & 0xFFULL);
+        {
+            ThreadHist th(/*need16=*/true, /*need12=*/false, /*need8=*/true);
+#if defined(_OPENMP)
+#pragma omp for schedule(static) nowait
+#endif
+            for (int64_t idx = 0; idx < static_cast<int64_t>(rv_tot); ++idx) {
+                const size_t uidx = static_cast<size_t>(idx);
+                const uint32_t k = static_cast<uint32_t>(uidx / V_tok);
+                const uint32_t v = static_cast<uint32_t>(uidx - static_cast<size_t>(k) * V_tok);
+                const size_t src_pos = static_cast<size_t>(P_len - 1U + k) * V_pad + v;
+                const int32_t zv = bus.Z_logit[src_pos];
+                out.z_logit_k_i32[uidx] = zv;
+                z_logit_sp[uidx] = Fp::from_signed(zv);
+                const int64_t dg = bus.delta_greedy[src_pos];
+                if (dg < 0LL || dg >= (1LL << 24)) {
+                    greedy_err.store(1, std::memory_order_relaxed);
+                } else {
+                    const uint64_t udg = static_cast<uint64_t>(dg);
+                    const uint64_t l0 = udg & 0xFFFFULL;
+                    const uint64_t l1 = (udg >> 16) & 0xFFULL;
+                    dg_l0_sp[uidx] = Fp::from_raw_unchecked(l0);
+                    dg_l1_sp[uidx] = Fp::from_raw_unchecked(l1);
+                    th.add16(l0);
+                    th.add8(l1);
+                }
+                if (++th.pending >= kHistFlushStep) th.flush(counts_u16, counts_u12, counts_u8);
             }
+            th.flush(counts_u16, counts_u12, counts_u8);
         }
         ARCHZKP_CHECK(greedy_err.load(std::memory_order_relaxed) == 0);
     }
@@ -1605,20 +1512,19 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
         Fp* q_d0 = u16_ptr(U16_LIN_Q_D0);
         Fp* q_d1 = u16_ptr(U16_LIN_Q_D1);
         Fp* q_d2 = u16_ptr(U16_LIN_Q_D2);
-        bool did_gpu_srs = false;
-#if defined(ARCHZKP_CUDA_ENABLED)
-        if (use_cuda && n >= 65536ULL) {
-            did_gpu_srs = cuda::cuda_lin_srs12_and_fp_witness(
-                bus.Acc_lin, acc_lin_sp,
-                std::span<Fp>(q_ylo, n), std::span<Fp>(q_yhi, n), std::span<Fp>(q_r, n),
-                std::span<Fp>(q_s, n), std::span<Fp>(q_d0, n), std::span<Fp>(q_d1, n),
-                std::span<Fp>(q_d2, n));
-        }
-#endif
-        if (!did_gpu_srs) {
-            Fp* acc_fp = acc_lin_sp.data();
+        Fp* y_lo = u16_ptr(U16_LIN_Y_LO);
+        Fp* y_hi = u8_ptr(U8_LIN_Y_HI);
+        Fp* y_s = tbl_span(T1_LIN_Y_S).data();
+        Fp* y_d0 = u16_ptr(U16_LIN_Y_D0);
+        Fp* y_d1 = u16_ptr(U16_LIN_Y_D1);
+        Fp* acc_fp = acc_lin_sp.data();
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (n >= 16384)
+#pragma omp parallel if (n >= 16384)
+#endif
+        {
+            ThreadHist th(/*need16=*/true, /*need12=*/true, /*need8=*/true);
+#if defined(_OPENMP)
+#pragma omp for schedule(static) nowait
 #endif
             for (int64_t i = 0; i < static_cast<int64_t>(n); ++i) {
                 const size_t ui = static_cast<size_t>(i);
@@ -1626,31 +1532,21 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
                 acc_fp[ui] = Fp::from_signed(acc);
                 sat_round_shift12_elem(acc, q_ylo[ui], q_yhi[ui], q_r[ui],
                                        q_s[ui], q_d0[ui], q_d1[ui], q_d2[ui]);
-            }
-        }
+                th.add16(q_ylo[ui].v);
+                th.add8(q_yhi[ui].v);
+                th.add12(q_r[ui].v);
+                th.add16(q_d0[ui].v);
+                th.add16(q_d1[ui].v);
+                th.add16(q_d2[ui].v);
 
-        Fp* y_lo = u16_ptr(U16_LIN_Y_LO);
-        Fp* y_hi = u8_ptr(U8_LIN_Y_HI);
-        Fp* y_s = tbl_span(T1_LIN_Y_S).data();
-        Fp* y_d0 = u16_ptr(U16_LIN_Y_D0);
-        Fp* y_d1 = u16_ptr(U16_LIN_Y_D1);
-        bool did_gpu_clp = false;
-#if defined(ARCHZKP_CUDA_ENABLED)
-        if (use_cuda && n >= 65536ULL) {
-            did_gpu_clp = cuda::cuda_clamp_int24_witness(
-                bus.Z_lin,
-                std::span<Fp>(y_lo, n), std::span<Fp>(y_hi, n), std::span<Fp>(y_s, n),
-                std::span<Fp>(y_d0, n), std::span<Fp>(y_d1, n));
-        }
-#endif
-        if (!did_gpu_clp) {
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (n >= 16384)
-#endif
-            for (int64_t i = 0; i < static_cast<int64_t>(n); ++i) {
-                const size_t ui = static_cast<size_t>(i);
                 clamp_int24_elem(bus.Z_lin[ui], y_lo[ui], y_hi[ui], y_s[ui], y_d0[ui], y_d1[ui]);
+                th.add16(y_lo[ui].v);
+                th.add8(y_hi[ui].v);
+                th.add16(y_d0[ui].v);
+                th.add16(y_d1[ui].v);
+                if (++th.pending >= kHistFlushStep) th.flush(counts_u16, counts_u12, counts_u8);
             }
+            th.flush(counts_u16, counts_u12, counts_u8);
         }
     }
     if (disposable_bus_opt != nullptr) {
@@ -1687,44 +1583,62 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
 
         std::atomic<int> norm2_err{0};
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (g2 >= 4096ULL)
+#pragma omp parallel if (g2 >= 4096ULL)
 #endif
-        for (int64_t ii = 0; ii < static_cast<int64_t>(g2); ++ii) {
-            const size_t i = static_cast<size_t>(ii);
-            const uint64_t Sig = bus.Sigma_grp[i];
-            const uint64_t sg = bus.sigma_grp[i];
-            const uint64_t hh = bus.h_half[i];
-            const uint64_t ri = bus.r_inv[i];
-            const uint64_t rm = bus.rem_inv[i];
-            if (sg < 1ULL || sg >= kShift32) {
-                norm2_err.store(1, std::memory_order_relaxed);
-                continue;
-            }
-            const uint64_t sgm = sg - 1ULL;
-            const uint64_t rs = Sig - sg * sg;
-            const uint64_t gs = 2ULL * sg - rs;
-            if (rm >= sg || ri >= kShift32 || rs >= kShift32 || gs >= kShift32) {
-                norm2_err.store(1, std::memory_order_relaxed);
-                continue;
-            }
-            const uint64_t gi = sg - 1ULL - rm;
+        {
+            ThreadHist th(/*need16=*/true, /*need12=*/false, /*need8=*/false);
+#if defined(_OPENMP)
+#pragma omp for schedule(static) nowait
+#endif
+            for (int64_t ii = 0; ii < static_cast<int64_t>(g2); ++ii) {
+                const size_t i = static_cast<size_t>(ii);
+                const uint64_t Sig = bus.Sigma_grp[i];
+                const uint64_t sg = bus.sigma_grp[i];
+                const uint64_t hh = bus.h_half[i];
+                const uint64_t ri = bus.r_inv[i];
+                const uint64_t rm = bus.rem_inv[i];
+                if (sg < 1ULL || sg >= kShift32) {
+                    norm2_err.store(1, std::memory_order_relaxed);
+                    continue;
+                }
+                const uint64_t sgm = sg - 1ULL;
+                const uint64_t rs = Sig - sg * sg;
+                const uint64_t gs = 2ULL * sg - rs;
+                if (rm >= sg || ri >= kShift32 || rs >= kShift32 || gs >= kShift32) {
+                    norm2_err.store(1, std::memory_order_relaxed);
+                    continue;
+                }
+                const uint64_t gi = sg - 1ULL - rm;
 
-            sg0[i] = Fp::from_raw_unchecked(sg & 0xFFFFULL);
-            sg1[i] = Fp::from_raw_unchecked((sg >> 16) & 0xFFFFULL);
-            sgm0[i] = Fp::from_raw_unchecked(sgm & 0xFFFFULL);
-            sgm1[i] = Fp::from_raw_unchecked((sgm >> 16) & 0xFFFFULL);
-            rs0[i] = Fp::from_raw_unchecked(rs & 0xFFFFULL);
-            rs1[i] = Fp::from_raw_unchecked((rs >> 16) & 0xFFFFULL);
-            gs0[i] = Fp::from_raw_unchecked(gs & 0xFFFFULL);
-            gs1[i] = Fp::from_raw_unchecked((gs >> 16) & 0xFFFFULL);
-            hh0[i] = Fp::from_raw_unchecked(hh & 0xFFFFULL);
-            hh1[i] = Fp::from_raw_unchecked((hh >> 16) & 0xFFFFULL);
-            ri0[i] = Fp::from_raw_unchecked(ri & 0xFFFFULL);
-            ri1[i] = Fp::from_raw_unchecked((ri >> 16) & 0xFFFFULL);
-            rm0[i] = Fp::from_raw_unchecked(rm & 0xFFFFULL);
-            rm1[i] = Fp::from_raw_unchecked((rm >> 16) & 0xFFFFULL);
-            gi0[i] = Fp::from_raw_unchecked(gi & 0xFFFFULL);
-            gi1[i] = Fp::from_raw_unchecked((gi >> 16) & 0xFFFFULL);
+                const uint64_t v_sg0 = sg & 0xFFFFULL, v_sg1 = (sg >> 16) & 0xFFFFULL;
+                const uint64_t v_sgm0 = sgm & 0xFFFFULL, v_sgm1 = (sgm >> 16) & 0xFFFFULL;
+                const uint64_t v_rs0 = rs & 0xFFFFULL, v_rs1 = (rs >> 16) & 0xFFFFULL;
+                const uint64_t v_gs0 = gs & 0xFFFFULL, v_gs1 = (gs >> 16) & 0xFFFFULL;
+                const uint64_t v_hh0 = hh & 0xFFFFULL, v_hh1 = (hh >> 16) & 0xFFFFULL;
+                const uint64_t v_ri0 = ri & 0xFFFFULL, v_ri1 = (ri >> 16) & 0xFFFFULL;
+                const uint64_t v_rm0 = rm & 0xFFFFULL, v_rm1 = (rm >> 16) & 0xFFFFULL;
+                const uint64_t v_gi0 = gi & 0xFFFFULL, v_gi1 = (gi >> 16) & 0xFFFFULL;
+
+                sg0[i] = Fp::from_raw_unchecked(v_sg0);   sg1[i] = Fp::from_raw_unchecked(v_sg1);
+                sgm0[i] = Fp::from_raw_unchecked(v_sgm0); sgm1[i] = Fp::from_raw_unchecked(v_sgm1);
+                rs0[i] = Fp::from_raw_unchecked(v_rs0);   rs1[i] = Fp::from_raw_unchecked(v_rs1);
+                gs0[i] = Fp::from_raw_unchecked(v_gs0);   gs1[i] = Fp::from_raw_unchecked(v_gs1);
+                hh0[i] = Fp::from_raw_unchecked(v_hh0);   hh1[i] = Fp::from_raw_unchecked(v_hh1);
+                ri0[i] = Fp::from_raw_unchecked(v_ri0);   ri1[i] = Fp::from_raw_unchecked(v_ri1);
+                rm0[i] = Fp::from_raw_unchecked(v_rm0);   rm1[i] = Fp::from_raw_unchecked(v_rm1);
+                gi0[i] = Fp::from_raw_unchecked(v_gi0);   gi1[i] = Fp::from_raw_unchecked(v_gi1);
+
+                th.add16(v_sg0);  th.add16(v_sg1);
+                th.add16(v_sgm0); th.add16(v_sgm1);
+                th.add16(v_rs0);  th.add16(v_rs1);
+                th.add16(v_gs0);  th.add16(v_gs1);
+                th.add16(v_hh0);  th.add16(v_hh1);
+                th.add16(v_ri0);  th.add16(v_ri1);
+                th.add16(v_rm0);  th.add16(v_rm1);
+                th.add16(v_gi0);  th.add16(v_gi1);
+                if (++th.pending >= kHistFlushStep) th.flush(counts_u16, counts_u12, counts_u8);
+            }
+            th.flush(counts_u16, counts_u12, counts_u8);
         }
         ARCHZKP_CHECK(norm2_err.load(std::memory_order_relaxed) == 0);
 
@@ -1743,22 +1657,14 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
         Fp* yn_d0 = u16_ptr(U16_NORM_YN_D0);
         Fp* yn_d1 = u16_ptr(U16_NORM_YN_D1);
 
-        const size_t n3 = static_cast<size_t>(tier.B_norm) * T * D;
-        bool did_gpu_norm3 = false;
-#if defined(ARCHZKP_CUDA_ENABLED)
-        if (use_cuda && n3 >= 65536ULL) {
-            const cuda::NormSlot3OutSpans nout{
-                {nm_ylo, n3}, {nm_yhi, n3}, {nm_r, n3}, {nm_s, n3}, {nm_d0, n3}, {nm_d1, n3}, {nm_d2, n3},
-                {yn_ylo, n3}, {yn_yhi, n3}, {yn_r, n3}, {yn_s, n3}, {yn_d0, n3}, {yn_d1, n3},
-            };
-            did_gpu_norm3 = cuda::cuda_norm_slot3_witness(
-                tier.B_norm, T, D, bus.U_eff, bus.r_slot, bus.N_mid, model.gamma, nout);
-        }
-#endif
-        if (!did_gpu_norm3) {
-            std::atomic<int> norm3_err{0};
+        std::atomic<int> norm3_err{0};
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (tier.B_norm >= 32U)
+#pragma omp parallel if (tier.B_norm >= 32U)
+#endif
+        {
+            ThreadHist th(/*need16=*/true, /*need12=*/true, /*need8=*/true);
+#if defined(_OPENMP)
+#pragma omp for schedule(static) nowait
 #endif
             for (int64_t u_i = 0; u_i < static_cast<int64_t>(tier.B_norm); ++u_i) {
                 const uint32_t u = static_cast<uint32_t>(u_i);
@@ -1771,6 +1677,12 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
                         const int64_t acc_nm = static_cast<int64_t>(bus.U_eff[idx]) * rsl;
                         sat_round_shift12_elem(acc_nm, nm_ylo[idx], nm_yhi[idx], nm_r[idx],
                                                nm_s[idx], nm_d0[idx], nm_d1[idx], nm_d2[idx]);
+                        th.add16(nm_ylo[idx].v);
+                        th.add8(nm_yhi[idx].v);
+                        th.add12(nm_r[idx].v);
+                        th.add16(nm_d0[idx].v);
+                        th.add16(nm_d1[idx].v);
+                        th.add16(nm_d2[idx].v);
 
                         const int64_t acc_yn = static_cast<int64_t>(bus.N_mid[idx]) * static_cast<int64_t>(gam[c]);
                         Fp yn_d2_dummy;
@@ -1779,11 +1691,18 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
                         if (!yn_d2_dummy.is_zero()) {
                             norm3_err.store(1, std::memory_order_relaxed);
                         }
+                        th.add16(yn_ylo[idx].v);
+                        th.add8(yn_yhi[idx].v);
+                        th.add12(yn_r[idx].v);
+                        th.add16(yn_d0[idx].v);
+                        th.add16(yn_d1[idx].v);
+                        if (++th.pending >= kHistFlushStep) th.flush(counts_u16, counts_u12, counts_u8);
                     }
                 }
             }
-            ARCHZKP_CHECK(norm3_err.load(std::memory_order_relaxed) == 0);
+            th.flush(counts_u16, counts_u12, counts_u8);
         }
+        ARCHZKP_CHECK(norm3_err.load(std::memory_order_relaxed) == 0);
     }
     if (disposable_bus_opt != nullptr) {
         release_vec(disposable_bus_opt->U_eff);
@@ -1804,22 +1723,26 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
         Fp* yr_lo = u16_ptr(U16_ROPE_Y_LO);
         Fp* yr_hi = u8_ptr(U8_ROPE_Y_HI);
         const size_t r3 = static_cast<size_t>(tier.B_rope) * T * D;
-        bool did_gpu_ry = false;
-#if defined(ARCHZKP_CUDA_ENABLED)
-        if (use_cuda && r3 >= 65536ULL) {
-            did_gpu_ry = cuda::cuda_rope_y_split_witness(bus.Y_rope, {yr_lo, r3}, {yr_hi, r3});
-        }
-#endif
-        if (!did_gpu_ry) {
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (r3 >= 16384)
+#pragma omp parallel if (r3 >= 16384)
+#endif
+        {
+            ThreadHist th(/*need16=*/true, /*need12=*/false, /*need8=*/true);
+#if defined(_OPENMP)
+#pragma omp for schedule(static) nowait
 #endif
             for (int64_t i = 0; i < static_cast<int64_t>(r3); ++i) {
                 const uint64_t y_u24 =
                     static_cast<uint64_t>(static_cast<int64_t>(bus.Y_rope[static_cast<size_t>(i)]) + INT24_MAX + 1LL);
-                yr_lo[i] = Fp::from_raw_unchecked(y_u24 & 0xFFFFULL);
-                yr_hi[i] = Fp::from_raw_unchecked((y_u24 >> 16) & 0xFFULL);
+                const uint64_t lo = y_u24 & 0xFFFFULL;
+                const uint64_t hi = (y_u24 >> 16) & 0xFFULL;
+                yr_lo[i] = Fp::from_raw_unchecked(lo);
+                yr_hi[i] = Fp::from_raw_unchecked(hi);
+                th.add16(lo);
+                th.add8(hi);
+                if (++th.pending >= kHistFlushStep) th.flush(counts_u16, counts_u12, counts_u8);
             }
+            th.flush(counts_u16, counts_u12, counts_u8);
         }
 
         Fp* qrot_lo = u16_ptr(U16_ROPE_QROT_LO);
@@ -1841,27 +1764,14 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
         Fp* yo_d1 = u16_ptr(U16_ROPE_YO_D1);
         Fp* r_yo = u12_ptr(U12_ROPE_R_YO);
 
-        const size_t rh = static_cast<size_t>(tier.B_rope) * T * Dh;
-        bool did_gpu_rh = false;
-#if defined(ARCHZKP_CUDA_ENABLED)
-        if (use_cuda && rh >= 32768ULL) {
-            const cuda::RopeHalfOutSpans rout{
-                {qrot_lo, rh}, {qrot_hi, rh}, {phi_p, rh}, {lo_p, rh},
-                {cr_lo, rh}, {cr_hi, rh}, {sr_lo, rh}, {sr_hi, rh},
-                {r_crot, rh}, {r_srot, rh},
-                {ye_s, rh}, {ye_d0, rh}, {ye_d1, rh}, {r_ye, rh},
-                {yo_s, rh}, {yo_d0, rh}, {yo_d1, rh}, {r_yo, rh},
-                {}, {}, {}, {},
-            };
-            did_gpu_rh = cuda::cuda_rope_half_witness(
-                tier.B_rope, T, D, bus.U_rope, model.rope_amp, bus.q_rot, bus.phi_rot, bus.lo_rot,
-                bus.c_raw, bus.s_raw, bus.c_rot, bus.s_rot, rout);
-        }
-#endif
-        if (!did_gpu_rh) {
-            std::atomic<int> rope_err{0};
+        std::atomic<int> rope_err{0};
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (tier.B_rope >= 16U)
+#pragma omp parallel if (tier.B_rope >= 16U)
+#endif
+        {
+            ThreadHist th(/*need16=*/true, /*need12=*/true, /*need8=*/true);
+#if defined(_OPENMP)
+#pragma omp for schedule(static) nowait
 #endif
             for (int64_t u_i = 0; u_i < static_cast<int64_t>(tier.B_rope); ++u_i) {
                 const uint32_t u = static_cast<uint32_t>(u_i);
@@ -1874,33 +1784,50 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
                         const uint32_t qr = bus.q_rot[ih];
                         const uint32_t pr = bus.phi_rot[ih];
                         const uint32_t lr = bus.lo_rot[ih];
-                        if (qr >= (1U << 24)) rope_err.store(1, std::memory_order_relaxed);
-                        qrot_lo[ih] = Fp::from_raw_unchecked(qr & 0xFFFFULL);
-                        qrot_hi[ih] = Fp::from_raw_unchecked((qr >> 16) & 0xFFULL);
+                        if (qr >= (1U << 24) || pr >= T_U16_SIZE || lr >= T_U16_SIZE) {
+                            rope_err.store(1, std::memory_order_relaxed);
+                            continue;
+                        }
+                        const uint64_t ql = qr & 0xFFFFULL;
+                        const uint64_t qh = (qr >> 16) & 0xFFULL;
+                        qrot_lo[ih] = Fp::from_raw_unchecked(ql);
+                        qrot_hi[ih] = Fp::from_raw_unchecked(qh);
                         phi_p[ih] = Fp::from_raw_unchecked(pr);
                         lo_p[ih] = Fp::from_raw_unchecked(lr);
+                        th.add16(ql);
+                        th.add8(qh);
+                        th.add16(pr);
+                        th.add16(lr);
 
                         const int64_t acc_c = static_cast<int64_t>(bus.c_raw[ih]) * amp + Q12_HALF;
                         const int64_t cr = acc_c >> Q12_SHIFT;
                         const uint64_t rc = static_cast<uint64_t>(acc_c - (cr << Q12_SHIFT));
-                        if (cr != bus.c_rot[ih] || cr < -65536LL || cr > 65535LL) {
+                        if (cr != bus.c_rot[ih] || cr < -65536LL || cr > 65535LL || rc >= T_U12_SIZE) {
                             rope_err.store(2, std::memory_order_relaxed);
+                            continue;
                         }
                         const uint64_t cr_sh = static_cast<uint64_t>(cr + 65536LL);
-                        cr_lo[ih] = Fp::from_raw_unchecked(cr_sh & 0xFFFFULL);
+                        const uint64_t crl = cr_sh & 0xFFFFULL;
+                        cr_lo[ih] = Fp::from_raw_unchecked(crl);
                         cr_hi[ih] = Fp::from_raw_unchecked((cr_sh >> 16) & 1ULL);
                         r_crot[ih] = Fp::from_raw_unchecked(rc);
+                        th.add16(crl);
+                        th.add12(rc);
 
                         const int64_t acc_s = static_cast<int64_t>(bus.s_raw[ih]) * amp + Q12_HALF;
                         const int64_t sr = acc_s >> Q12_SHIFT;
                         const uint64_t rs = static_cast<uint64_t>(acc_s - (sr << Q12_SHIFT));
-                        if (sr != bus.s_rot[ih] || sr < -65536LL || sr > 65535LL) {
+                        if (sr != bus.s_rot[ih] || sr < -65536LL || sr > 65535LL || rs >= T_U12_SIZE) {
                             rope_err.store(3, std::memory_order_relaxed);
+                            continue;
                         }
                         const uint64_t sr_sh = static_cast<uint64_t>(sr + 65536LL);
-                        sr_lo[ih] = Fp::from_raw_unchecked(sr_sh & 0xFFFFULL);
+                        const uint64_t srl = sr_sh & 0xFFFFULL;
+                        sr_lo[ih] = Fp::from_raw_unchecked(srl);
                         sr_hi[ih] = Fp::from_raw_unchecked((sr_sh >> 16) & 1ULL);
                         r_srot[ih] = Fp::from_raw_unchecked(rs);
+                        th.add16(srl);
+                        th.add12(rs);
 
                         const int64_t ue = static_cast<int64_t>(bus.U_rope[base_d + 2U * m]);
                         const int64_t uo = static_cast<int64_t>(bus.U_rope[base_d + 2U * m + 1U]);
@@ -1908,14 +1835,23 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
                         sat_round_shift12_elem(ue * cr - uo * sr, dum_lo, dum_hi, r_ye[ih],
                                                ye_s[ih], ye_d0[ih], ye_d1[ih], dum_d2);
                         if (!dum_d2.is_zero()) rope_err.store(4, std::memory_order_relaxed);
+                        th.add12(r_ye[ih].v);
+                        th.add16(ye_d0[ih].v);
+                        th.add16(ye_d1[ih].v);
+
                         sat_round_shift12_elem(ue * sr + uo * cr, dum_lo, dum_hi, r_yo[ih],
                                                yo_s[ih], yo_d0[ih], yo_d1[ih], dum_d2);
                         if (!dum_d2.is_zero()) rope_err.store(5, std::memory_order_relaxed);
+                        th.add12(r_yo[ih].v);
+                        th.add16(yo_d0[ih].v);
+                        th.add16(yo_d1[ih].v);
+                        if (++th.pending >= kHistFlushStep) th.flush(counts_u16, counts_u12, counts_u8);
                     }
                 }
             }
-            ARCHZKP_CHECK(rope_err.load(std::memory_order_relaxed) == 0);
+            th.flush(counts_u16, counts_u12, counts_u8);
         }
+        ARCHZKP_CHECK(rope_err.load(std::memory_order_relaxed) == 0);
     }
     if (disposable_bus_opt != nullptr) {
         release_vec(disposable_bus_opt->q_rot);
@@ -1944,28 +1880,17 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
         Fp* d0 = u16_ptr(U16_SWI_D0);
         Fp* d1 = u16_ptr(U16_SWI_D1);
         Fp* d2 = u8_ptr(U8_SWI_D2);
+        Fp* ug_fp = ug_sp.data();
+        Fp* vu_fp = vu_sp.data();
 
-        bool did_gpu_swi = false;
-#if defined(ARCHZKP_CUDA_ENABLED)
-        if (use_cuda && n >= 65536ULL) {
-            const cuda::SwigluOutSpans sout{
-                ug_sp, vu_sp,
-                {x_lo, n}, {x_hi, n}, {s_neg, n}, {s_pos, n}, {sd0, n}, {sd1, n},
-                {}, {},
-                {y_lo, n}, {y_hi, n}, {r_p, n}, {y_s, n}, {d0, n}, {d1, n}, {d2, n},
-            };
-            did_gpu_swi = cuda::cuda_swiglu_witness(
-                bus.U_gate, bus.V_up, bus.S_silu,
-                std::span<const int32_t>(luts.t_fn_out.data() + T_FN_SILU_OFFSET, T_FN_SILU_SIZE),
-                sout);
-        }
-#endif
-        if (!did_gpu_swi) {
-            Fp* ug_fp = ug_sp.data();
-            Fp* vu_fp = vu_sp.data();
-            std::atomic<int> swi_err{0};
+        std::atomic<int> swi_err{0};
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (n >= 16384)
+#pragma omp parallel if (n >= 16384)
+#endif
+        {
+            ThreadHist th(/*need16=*/true, /*need12=*/true, /*need8=*/true);
+#if defined(_OPENMP)
+#pragma omp for schedule(static) nowait
 #endif
             for (int64_t i = 0; i < static_cast<int64_t>(n); ++i) {
                 const size_t ui = static_cast<size_t>(i);
@@ -1988,21 +1913,38 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
                 } else {
                     xi = static_cast<uint32_t>(g + 65536);
                 }
-                x_lo[ui] = Fp::from_raw_unchecked(xi & 0xFFFFU);
+                const uint64_t xlo_v = xi & 0xFFFFULL;
+                const uint64_t sd0_v = ds & 0xFFFFULL;
+                const uint64_t sd1_v = (ds >> 16) & 0xFFFFULL;
+                x_lo[ui] = Fp::from_raw_unchecked(xlo_v);
                 x_hi[ui] = Fp::from_raw_unchecked((xi >> 16) & 1U);
                 s_neg[ui] = Fp::from_raw_unchecked(sn);
                 s_pos[ui] = Fp::from_raw_unchecked(sp);
-                sd0[ui] = Fp::from_raw_unchecked(ds & 0xFFFFULL);
-                sd1[ui] = Fp::from_raw_unchecked((ds >> 16) & 0xFFFFULL);
+                sd0[ui] = Fp::from_raw_unchecked(sd0_v);
+                sd1[ui] = Fp::from_raw_unchecked(sd1_v);
+                th.add16(xlo_v);
+                th.add16(sd0_v);
+                th.add16(sd1_v);
 
                 const int64_t prod = static_cast<int64_t>(bus.S_silu[ui]) * static_cast<int64_t>(vu);
                 Fp d2_fp;
                 sat_round_shift12_elem(prod, y_lo[ui], y_hi[ui], r_p[ui], y_s[ui], d0[ui], d1[ui], d2_fp);
-                if (d2_fp.v >= 256ULL) swi_err.store(1, std::memory_order_relaxed);
+                if (d2_fp.v >= 256ULL) {
+                    swi_err.store(1, std::memory_order_relaxed);
+                    continue;
+                }
                 d2[ui] = d2_fp;
+                th.add16(y_lo[ui].v);
+                th.add8(y_hi[ui].v);
+                th.add12(r_p[ui].v);
+                th.add16(d0[ui].v);
+                th.add16(d1[ui].v);
+                th.add8(d2_fp.v);
+                if (++th.pending >= kHistFlushStep) th.flush(counts_u16, counts_u12, counts_u8);
             }
-            ARCHZKP_CHECK(swi_err.load(std::memory_order_relaxed) == 0);
+            th.flush(counts_u16, counts_u12, counts_u8);
         }
+        ARCHZKP_CHECK(swi_err.load(std::memory_order_relaxed) == 0);
     }
     if (disposable_bus_opt != nullptr) {
         release_vec(disposable_bus_opt->S_silu);
@@ -2071,218 +2013,232 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
         Fp* dpk0 = u16_ptr(U16_ATTN_DPK_L0);
         Fp* dpk1 = u8_ptr(U8_ATTN_DPK_L1);
 
-        const size_t a3 = static_cast<size_t>(tier.B_attn) * T * D;
-        const size_t atri = static_cast<size_t>(tier.B_attn) * Th * T;
-        const size_t adiag = static_cast<size_t>(tier.B_attn) * Th;
-        const size_t arow = static_cast<size_t>(tier.B_attn) * T;
-
-        bool did_gpu_af3 = false;
-        bool did_gpu_atri = false;
-        bool did_gpu_adiag = false;
-        bool did_gpu_apk = false;
-#if defined(ARCHZKP_CUDA_ENABLED)
-        if (use_cuda && a3 >= 65536ULL) {
-            const cuda::AttnFeat3OutSpans af3{
-                {qh_ylo, a3}, {qh_yhi, a3}, {qh_r, a3}, {qh_s, a3}, {qh_d0, a3}, {qh_d1, a3},
-                {oa_ylo, a3}, {oa_yhi, a3},
-                {ra0, a3}, {ra1, a3}, {ra2, a3}, {rg0, a3}, {rg1, a3}, {rg2, a3},
-            };
-            did_gpu_af3 = cuda::cuda_attn_feat3_witness(
-                tier.B_attn, T, D, bus.Q_attn, model.q_scale, bus.O_attn, bus.rem_attn, bus.Z_attn, af3);
-        }
-        if (use_cuda && atri >= 65536ULL) {
-            const cuda::AttnTriInSpans tin{
-                bus.M_win, bus.d_in, bus.d_out, bus.b_big, bus.u_idx, bus.raw_exp, bus.E_attn,
-                bus.S_qk, bus.u_diff, bus.r_qk, bus.d_big,
-            };
-            const cuda::AttnTriOutSpans tout{
-                mwin_sp, sqk_sp, udiff_sp, bbig_sp, etri_sp,
-                {din0, atri}, {din1, atri}, {dout0, atri}, {dout1, atri},
-                {sqk0, atri}, {sqk1, atri}, {sqk2, atri}, {rqk_p, atri},
-                {uidx_p, atri}, {}, {},
-                {db0, atri}, {db1, atri}, {db2, atri},
-            };
-            did_gpu_atri = cuda::cuda_attn_tri_fold_witness(tier.B_attn, T, tin, tout);
-        }
-        if (use_cuda && adiag >= 32768ULL) {
-            const cuda::AttnDiagOutSpans dout{
-                sqkd_sp, bbigd_sp, ediag_sp,
-                {sqkd0, adiag}, {sqkd1, adiag}, {sqkd2, adiag}, {rqkd_p, adiag},
-                {uidxd_p, adiag}, {}, {},
-                {dbd0, adiag}, {dbd1, adiag}, {dbd2, adiag},
-            };
-            did_gpu_adiag = cuda::cuda_attn_diag_witness(
-                tier.B_attn, T, bus.S_qk, bus.b_big, bus.E_attn, bus.r_qk, bus.u_idx, bus.raw_exp, bus.d_big, dout);
-        }
-        if (use_cuda && arow >= 32768ULL) {
-            did_gpu_apk = cuda::cuda_attn_peak_route_witness(
-                tier.B_attn, T, bus.j_peak,
-                bpktri_sp, apk_sp, bpk_sp,
-                {dpk0, arow}, {dpk1, arow}, mpeak_sp);
-        }
-#endif
-        (void)a3;
-        (void)atri;
-        (void)adiag;
-        (void)arow;
-
-        if (!did_gpu_af3 || !did_gpu_atri || !did_gpu_adiag || !did_gpu_apk) {
-            std::atomic<int> attn_err{0};
+        std::atomic<int> attn_err{0};
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (tier.B_attn >= 8U)
+#pragma omp parallel if (tier.B_attn >= 8U)
+#endif
+        {
+            ThreadHist th(/*need16=*/true, /*need12=*/true, /*need8=*/true);
+#if defined(_OPENMP)
+#pragma omp for schedule(static) nowait
 #endif
             for (int64_t h_i = 0; h_i < static_cast<int64_t>(tier.B_attn); ++h_i) {
                 const uint32_t h = static_cast<uint32_t>(h_i);
                 const int64_t qsc = static_cast<int64_t>(model.q_scale[h]);
 
                 // 3D (B_attn, T, D)
-                if (!did_gpu_af3) {
-                    for (uint32_t t = 0; t < T; ++t) {
-                        const uint64_t two_z = static_cast<uint64_t>(2LL * bus.Z_attn[static_cast<size_t>(h) * T + t]);
-                        if (two_z < 1ULL) attn_err.store(1, std::memory_order_relaxed);
-                        const size_t base = (static_cast<size_t>(h) * T + t) * D;
-                        for (uint32_t c = 0; c < D; ++c) {
-                            const size_t idx = base + c;
-                            Fp d2_dum;
-                            sat_round_shift12_elem(static_cast<int64_t>(bus.Q_attn[idx]) * qsc,
-                                                   qh_ylo[idx], qh_yhi[idx], qh_r[idx], qh_s[idx],
-                                                   qh_d0[idx], qh_d1[idx], d2_dum);
-                            if (!d2_dum.is_zero()) attn_err.store(2, std::memory_order_relaxed);
+                for (uint32_t t = 0; t < T; ++t) {
+                    const uint64_t two_z = static_cast<uint64_t>(2LL * bus.Z_attn[static_cast<size_t>(h) * T + t]);
+                    if (two_z < 1ULL) attn_err.store(1, std::memory_order_relaxed);
+                    const size_t base = (static_cast<size_t>(h) * T + t) * D;
+                    for (uint32_t c = 0; c < D; ++c) {
+                        const size_t idx = base + c;
+                        Fp d2_dum;
+                        sat_round_shift12_elem(static_cast<int64_t>(bus.Q_attn[idx]) * qsc,
+                                               qh_ylo[idx], qh_yhi[idx], qh_r[idx], qh_s[idx],
+                                               qh_d0[idx], qh_d1[idx], d2_dum);
+                        if (!d2_dum.is_zero()) attn_err.store(2, std::memory_order_relaxed);
+                        th.add16(qh_ylo[idx].v);
+                        th.add8(qh_yhi[idx].v);
+                        th.add12(qh_r[idx].v);
+                        th.add16(qh_d0[idx].v);
+                        th.add16(qh_d1[idx].v);
 
-                            const uint64_t o_u24 =
-                                static_cast<uint64_t>(static_cast<int64_t>(bus.O_attn[idx]) + INT24_MAX + 1LL);
-                            oa_ylo[idx] = Fp::from_raw_unchecked(o_u24 & 0xFFFFULL);
-                            oa_yhi[idx] = Fp::from_raw_unchecked((o_u24 >> 16) & 0xFFULL);
+                        const uint64_t o_u24 =
+                            static_cast<uint64_t>(static_cast<int64_t>(bus.O_attn[idx]) + INT24_MAX + 1LL);
+                        const uint64_t olo = o_u24 & 0xFFFFULL;
+                        const uint64_t ohi = (o_u24 >> 16) & 0xFFULL;
+                        oa_ylo[idx] = Fp::from_raw_unchecked(olo);
+                        oa_yhi[idx] = Fp::from_raw_unchecked(ohi);
+                        th.add16(olo);
+                        th.add8(ohi);
 
-                            const uint64_t rem = bus.rem_attn[idx];
-                            if (rem >= two_z || (two_z >> 32) >= 256ULL) {
-                                attn_err.store(3, std::memory_order_relaxed);
-                                continue;
-                            }
-                            const uint64_t rg = two_z - 1ULL - rem;
-                            ra0[idx] = Fp::from_raw_unchecked(rem & 0xFFFFULL);
-                            ra1[idx] = Fp::from_raw_unchecked((rem >> 16) & 0xFFFFULL);
-                            ra2[idx] = Fp::from_raw_unchecked((rem >> 32) & 0xFFULL);
-                            rg0[idx] = Fp::from_raw_unchecked(rg & 0xFFFFULL);
-                            rg1[idx] = Fp::from_raw_unchecked((rg >> 16) & 0xFFFFULL);
-                            rg2[idx] = Fp::from_raw_unchecked((rg >> 32) & 0xFFULL);
+                        const uint64_t rem = bus.rem_attn[idx];
+                        if (rem >= two_z || (two_z >> 32) >= 256ULL) {
+                            attn_err.store(3, std::memory_order_relaxed);
+                            continue;
                         }
+                        const uint64_t rg = two_z - 1ULL - rem;
+                        const uint64_t v_ra0 = rem & 0xFFFFULL;
+                        const uint64_t v_ra1 = (rem >> 16) & 0xFFFFULL;
+                        const uint64_t v_ra2 = (rem >> 32) & 0xFFULL;
+                        const uint64_t v_rg0 = rg & 0xFFFFULL;
+                        const uint64_t v_rg1 = (rg >> 16) & 0xFFFFULL;
+                        const uint64_t v_rg2 = (rg >> 32) & 0xFFULL;
+                        ra0[idx] = Fp::from_raw_unchecked(v_ra0);
+                        ra1[idx] = Fp::from_raw_unchecked(v_ra1);
+                        ra2[idx] = Fp::from_raw_unchecked(v_ra2);
+                        rg0[idx] = Fp::from_raw_unchecked(v_rg0);
+                        rg1[idx] = Fp::from_raw_unchecked(v_rg1);
+                        rg2[idx] = Fp::from_raw_unchecked(v_rg2);
+                        th.add16(v_ra0);
+                        th.add16(v_ra1);
+                        th.add8(v_ra2);
+                        th.add16(v_rg0);
+                        th.add16(v_rg1);
+                        th.add8(v_rg2);
+                        if (++th.pending >= kHistFlushStep) th.flush(counts_u16, counts_u12, counts_u8);
                     }
                 }
 
                 // Triangle (B_attn, T/2, T)
-                if (!did_gpu_atri) {
-                    for (uint32_t a = 0; a < Th; ++a) {
-                        for (uint32_t b = 0; b < T; ++b) {
-                            const bool is_le = (b <= a);
-                            const uint32_t t_orig = is_le ? a : (T - 1U - a);
-                            const uint32_t j_orig = is_le ? b : (T - 1U - b);
-                            const size_t src_ij = (static_cast<size_t>(h) * T + t_orig) * T + j_orig;
-                            const size_t dst_ab = (static_cast<size_t>(h) * Th + a) * T + b;
+                for (uint32_t a = 0; a < Th; ++a) {
+                    for (uint32_t b = 0; b < T; ++b) {
+                        const bool is_le = (b <= a);
+                        const uint32_t t_orig = is_le ? a : (T - 1U - a);
+                        const uint32_t j_orig = is_le ? b : (T - 1U - b);
+                        const size_t src_ij = (static_cast<size_t>(h) * T + t_orig) * T + j_orig;
+                        const size_t dst_ab = (static_cast<size_t>(h) * Th + a) * T + b;
 
-                            mwin_sp[dst_ab] = Fp::from_raw_unchecked(bus.M_win[src_ij]);
-                            sqk_sp[dst_ab] = Fp::from_signed(bus.S_qk[src_ij]);
-                            udiff_sp[dst_ab] = Fp::from_signed(bus.u_diff[src_ij]);
-                            bbig_sp[dst_ab] = Fp::from_raw_unchecked(bus.b_big[src_ij]);
-                            etri_sp[dst_ab] = Fp::from_raw_unchecked(bus.E_attn[src_ij]);
+                        mwin_sp[dst_ab] = Fp::from_raw_unchecked(bus.M_win[src_ij]);
+                        sqk_sp[dst_ab] = Fp::from_signed(bus.S_qk[src_ij]);
+                        udiff_sp[dst_ab] = Fp::from_signed(bus.u_diff[src_ij]);
+                        bbig_sp[dst_ab] = Fp::from_raw_unchecked(bus.b_big[src_ij]);
+                        etri_sp[dst_ab] = Fp::from_raw_unchecked(bus.E_attn[src_ij]);
 
-                            const uint32_t di = bus.d_in[src_ij];
-                            const uint32_t do_ = bus.d_out[src_ij];
-                            if (di >= (1U << 24) || do_ >= (1U << 24)) attn_err.store(4, std::memory_order_relaxed);
-                            din0[dst_ab] = Fp::from_raw_unchecked(di & 0xFFFFU);
-                            din1[dst_ab] = Fp::from_raw_unchecked((di >> 16) & 0xFFU);
-                            dout0[dst_ab] = Fp::from_raw_unchecked(do_ & 0xFFFFU);
-                            dout1[dst_ab] = Fp::from_raw_unchecked((do_ >> 16) & 0xFFU);
+                        const uint32_t di = bus.d_in[src_ij];
+                        const uint32_t do_ = bus.d_out[src_ij];
+                        if (di >= (1U << 24) || do_ >= (1U << 24)) attn_err.store(4, std::memory_order_relaxed);
+                        const uint64_t v_din0 = di & 0xFFFFULL, v_din1 = (di >> 16) & 0xFFULL;
+                        const uint64_t v_dout0 = do_ & 0xFFFFULL, v_dout1 = (do_ >> 16) & 0xFFULL;
+                        din0[dst_ab] = Fp::from_raw_unchecked(v_din0);
+                        din1[dst_ab] = Fp::from_raw_unchecked(v_din1);
+                        dout0[dst_ab] = Fp::from_raw_unchecked(v_dout0);
+                        dout1[dst_ab] = Fp::from_raw_unchecked(v_dout1);
+                        th.add16(v_din0);
+                        th.add8(v_din1);
+                        th.add16(v_dout0);
+                        th.add8(v_dout1);
 
-                            const int64_t sqk_sh_i = bus.S_qk[src_ij] + static_cast<int64_t>(kShift47);
-                            if (sqk_sh_i < 0LL || static_cast<uint64_t>(sqk_sh_i) >= (1ULL << 48)) {
-                                attn_err.store(5, std::memory_order_relaxed);
-                            }
-                            const uint64_t sqk_sh = static_cast<uint64_t>(sqk_sh_i);
-                            sqk0[dst_ab] = Fp::from_raw_unchecked(sqk_sh & 0xFFFFULL);
-                            sqk1[dst_ab] = Fp::from_raw_unchecked((sqk_sh >> 16) & 0xFFFFULL);
-                            sqk2[dst_ab] = Fp::from_raw_unchecked((sqk_sh >> 32) & 0xFFFFULL);
-
-                            if (bus.r_qk[src_ij] < 0LL || bus.r_qk[src_ij] >= 4096LL) {
-                                attn_err.store(6, std::memory_order_relaxed);
-                            }
-                            rqk_p[dst_ab] = Fp::from_raw_unchecked(static_cast<uint64_t>(bus.r_qk[src_ij]));
-                            uidx_p[dst_ab] = Fp::from_raw_unchecked(bus.u_idx[src_ij]);
-
-                            if (bus.d_big[src_ij] < 0LL || static_cast<uint64_t>(bus.d_big[src_ij]) >= (1ULL << 48)) {
-                                attn_err.store(7, std::memory_order_relaxed);
-                            }
-                            const uint64_t dbg = static_cast<uint64_t>(bus.d_big[src_ij]);
-                            db0[dst_ab] = Fp::from_raw_unchecked(dbg & 0xFFFFULL);
-                            db1[dst_ab] = Fp::from_raw_unchecked((dbg >> 16) & 0xFFFFULL);
-                            db2[dst_ab] = Fp::from_raw_unchecked((dbg >> 32) & 0xFFFFULL);
+                        const int64_t sqk_sh_i = bus.S_qk[src_ij] + static_cast<int64_t>(kShift47);
+                        if (sqk_sh_i < 0LL || static_cast<uint64_t>(sqk_sh_i) >= (1ULL << 48)) {
+                            attn_err.store(5, std::memory_order_relaxed);
                         }
+                        const uint64_t sqk_sh = static_cast<uint64_t>(sqk_sh_i);
+                        const uint64_t v_sqk0 = sqk_sh & 0xFFFFULL;
+                        const uint64_t v_sqk1 = (sqk_sh >> 16) & 0xFFFFULL;
+                        const uint64_t v_sqk2 = (sqk_sh >> 32) & 0xFFFFULL;
+                        sqk0[dst_ab] = Fp::from_raw_unchecked(v_sqk0);
+                        sqk1[dst_ab] = Fp::from_raw_unchecked(v_sqk1);
+                        sqk2[dst_ab] = Fp::from_raw_unchecked(v_sqk2);
+                        th.add16(v_sqk0);
+                        th.add16(v_sqk1);
+                        th.add16(v_sqk2);
+
+                        const int64_t rqk_v = bus.r_qk[src_ij];
+                        const uint32_t ui_v = bus.u_idx[src_ij];
+                        if (rqk_v < 0LL || rqk_v >= 4096LL || ui_v >= T_U16_SIZE) {
+                            attn_err.store(6, std::memory_order_relaxed);
+                            continue;
+                        }
+                        rqk_p[dst_ab] = Fp::from_raw_unchecked(static_cast<uint64_t>(rqk_v));
+                        uidx_p[dst_ab] = Fp::from_raw_unchecked(ui_v);
+                        th.add12(static_cast<uint64_t>(rqk_v));
+                        th.add16(ui_v);
+
+                        if (bus.d_big[src_ij] < 0LL || static_cast<uint64_t>(bus.d_big[src_ij]) >= (1ULL << 48)) {
+                            attn_err.store(7, std::memory_order_relaxed);
+                        }
+                        const uint64_t dbg = static_cast<uint64_t>(bus.d_big[src_ij]);
+                        const uint64_t v_db0 = dbg & 0xFFFFULL;
+                        const uint64_t v_db1 = (dbg >> 16) & 0xFFFFULL;
+                        const uint64_t v_db2 = (dbg >> 32) & 0xFFFFULL;
+                        db0[dst_ab] = Fp::from_raw_unchecked(v_db0);
+                        db1[dst_ab] = Fp::from_raw_unchecked(v_db1);
+                        db2[dst_ab] = Fp::from_raw_unchecked(v_db2);
+                        th.add16(v_db0);
+                        th.add16(v_db1);
+                        th.add16(v_db2);
+                        if (++th.pending >= kHistFlushStep) th.flush(counts_u16, counts_u12, counts_u8);
                     }
                 }
 
                 // Upper-half Diagonal (B_attn, T/2): t = T/2 + a, j = T/2 + a
-                if (!did_gpu_adiag) {
-                    for (uint32_t a = 0; a < Th; ++a) {
-                        const uint32_t t_orig = Th + a;
-                        const size_t src_ij = (static_cast<size_t>(h) * T + t_orig) * T + t_orig;
-                        const size_t dst_d = static_cast<size_t>(h) * Th + a;
+                for (uint32_t a = 0; a < Th; ++a) {
+                    const uint32_t t_orig = Th + a;
+                    const size_t src_ij = (static_cast<size_t>(h) * T + t_orig) * T + t_orig;
+                    const size_t dst_d = static_cast<size_t>(h) * Th + a;
 
-                        sqkd_sp[dst_d] = Fp::from_signed(bus.S_qk[src_ij]);
-                        bbigd_sp[dst_d] = Fp::from_raw_unchecked(bus.b_big[src_ij]);
-                        ediag_sp[dst_d] = Fp::from_raw_unchecked(bus.E_attn[src_ij]);
+                    sqkd_sp[dst_d] = Fp::from_signed(bus.S_qk[src_ij]);
+                    bbigd_sp[dst_d] = Fp::from_raw_unchecked(bus.b_big[src_ij]);
+                    ediag_sp[dst_d] = Fp::from_raw_unchecked(bus.E_attn[src_ij]);
 
-                        const int64_t sqk_sh_i = bus.S_qk[src_ij] + static_cast<int64_t>(kShift47);
-                        if (sqk_sh_i < 0LL || static_cast<uint64_t>(sqk_sh_i) >= (1ULL << 48)) {
-                            attn_err.store(8, std::memory_order_relaxed);
-                        }
-                        const uint64_t sqk_sh = static_cast<uint64_t>(sqk_sh_i);
-                        sqkd0[dst_d] = Fp::from_raw_unchecked(sqk_sh & 0xFFFFULL);
-                        sqkd1[dst_d] = Fp::from_raw_unchecked((sqk_sh >> 16) & 0xFFFFULL);
-                        sqkd2[dst_d] = Fp::from_raw_unchecked((sqk_sh >> 32) & 0xFFFFULL);
-
-                        rqkd_p[dst_d] = Fp::from_raw_unchecked(static_cast<uint64_t>(bus.r_qk[src_ij]));
-                        uidxd_p[dst_d] = Fp::from_raw_unchecked(bus.u_idx[src_ij]);
-
-                        const uint64_t dbg = static_cast<uint64_t>(bus.d_big[src_ij]);
-                        dbd0[dst_d] = Fp::from_raw_unchecked(dbg & 0xFFFFULL);
-                        dbd1[dst_d] = Fp::from_raw_unchecked((dbg >> 16) & 0xFFFFULL);
-                        dbd2[dst_d] = Fp::from_raw_unchecked((dbg >> 32) & 0xFFFFULL);
+                    const int64_t sqk_sh_i = bus.S_qk[src_ij] + static_cast<int64_t>(kShift47);
+                    if (sqk_sh_i < 0LL || static_cast<uint64_t>(sqk_sh_i) >= (1ULL << 48)) {
+                        attn_err.store(8, std::memory_order_relaxed);
                     }
+                    const uint64_t sqk_sh = static_cast<uint64_t>(sqk_sh_i);
+                    const uint64_t v_sqkd0 = sqk_sh & 0xFFFFULL;
+                    const uint64_t v_sqkd1 = (sqk_sh >> 16) & 0xFFFFULL;
+                    const uint64_t v_sqkd2 = (sqk_sh >> 32) & 0xFFFFULL;
+                    sqkd0[dst_d] = Fp::from_raw_unchecked(v_sqkd0);
+                    sqkd1[dst_d] = Fp::from_raw_unchecked(v_sqkd1);
+                    sqkd2[dst_d] = Fp::from_raw_unchecked(v_sqkd2);
+                    th.add16(v_sqkd0);
+                    th.add16(v_sqkd1);
+                    th.add16(v_sqkd2);
+
+                    const int64_t rqkd_v = bus.r_qk[src_ij];
+                    const uint32_t uid_v = bus.u_idx[src_ij];
+                    if (rqkd_v < 0LL || rqkd_v >= 4096LL || uid_v >= T_U16_SIZE) {
+                        attn_err.store(8, std::memory_order_relaxed);
+                        continue;
+                    }
+                    rqkd_p[dst_d] = Fp::from_raw_unchecked(static_cast<uint64_t>(rqkd_v));
+                    uidxd_p[dst_d] = Fp::from_raw_unchecked(uid_v);
+                    th.add12(static_cast<uint64_t>(rqkd_v));
+                    th.add16(uid_v);
+
+                    const uint64_t dbg = static_cast<uint64_t>(bus.d_big[src_ij]);
+                    const uint64_t v_dbd0 = dbg & 0xFFFFULL;
+                    const uint64_t v_dbd1 = (dbg >> 16) & 0xFFFFULL;
+                    const uint64_t v_dbd2 = (dbg >> 32) & 0xFFFFULL;
+                    dbd0[dst_d] = Fp::from_raw_unchecked(v_dbd0);
+                    dbd1[dst_d] = Fp::from_raw_unchecked(v_dbd1);
+                    dbd2[dst_d] = Fp::from_raw_unchecked(v_dbd2);
+                    th.add16(v_dbd0);
+                    th.add16(v_dbd1);
+                    th.add16(v_dbd2);
                 }
 
                 // Per-row peak routing (B_attn, T)
-                if (!did_gpu_apk) {
-                    for (uint32_t t = 0; t < T; ++t) {
-                        const size_t ht = static_cast<size_t>(h) * T + t;
-                        const uint32_t jp = bus.j_peak[ht];
-                        const uint32_t b_t_hi = (t >= Th) ? 1U : 0U;
-                        const uint32_t b_tri = (b_t_hi == 1U && jp == t) ? 0U : 1U;
-                        bpktri_sp[ht] = Fp::from_raw_unchecked(b_tri);
-                        if (b_tri == 1U) {
-                            const uint32_t apk = (b_t_hi == 0U) ? t : (T - 1U - t);
-                            const uint32_t bpk = (b_t_hi == 0U) ? jp : (T - 1U - jp);
-                            if (t < jp + b_t_hi) {
-                                attn_err.store(9, std::memory_order_relaxed);
-                                continue;
-                            }
-                            const uint32_t dpk = t - jp - b_t_hi;
-                            apk_sp[ht] = Fp::from_raw_unchecked(apk);
-                            bpk_sp[ht] = Fp::from_raw_unchecked(bpk);
-                            dpk0[ht] = Fp::from_raw_unchecked(dpk & 0xFFFFU);
-                            dpk1[ht] = Fp::from_raw_unchecked((dpk >> 16) & 0xFFU);
-                            const size_t dst_ab = (static_cast<size_t>(h) * Th + apk) * T + bpk;
-                            mpeak_sp[dst_ab] += Fp::one();
-                        } else {
-                            apk_sp[ht] = Fp::zero();
-                            bpk_sp[ht] = Fp::zero();
-                            dpk0[ht] = Fp::zero();
-                            dpk1[ht] = Fp::zero();
+                for (uint32_t t = 0; t < T; ++t) {
+                    const size_t ht = static_cast<size_t>(h) * T + t;
+                    const uint32_t jp = bus.j_peak[ht];
+                    const uint32_t b_t_hi = (t >= Th) ? 1U : 0U;
+                    const uint32_t b_tri = (b_t_hi == 1U && jp == t) ? 0U : 1U;
+                    bpktri_sp[ht] = Fp::from_raw_unchecked(b_tri);
+                    if (b_tri == 1U) {
+                        const uint32_t apk = (b_t_hi == 0U) ? t : (T - 1U - t);
+                        const uint32_t bpk = (b_t_hi == 0U) ? jp : (T - 1U - jp);
+                        if (t < jp + b_t_hi) {
+                            attn_err.store(9, std::memory_order_relaxed);
+                            continue;
                         }
+                        const uint32_t dpk = t - jp - b_t_hi;
+                        apk_sp[ht] = Fp::from_raw_unchecked(apk);
+                        bpk_sp[ht] = Fp::from_raw_unchecked(bpk);
+                        const uint64_t v_dpk0 = dpk & 0xFFFFULL;
+                        const uint64_t v_dpk1 = (dpk >> 16) & 0xFFULL;
+                        dpk0[ht] = Fp::from_raw_unchecked(v_dpk0);
+                        dpk1[ht] = Fp::from_raw_unchecked(v_dpk1);
+                        th.add16(v_dpk0);
+                        th.add8(v_dpk1);
+                        const size_t dst_ab = (static_cast<size_t>(h) * Th + apk) * T + bpk;
+                        mpeak_sp[dst_ab] += Fp::one();
+                    } else {
+                        apk_sp[ht] = Fp::zero();
+                        bpk_sp[ht] = Fp::zero();
+                        dpk0[ht] = Fp::zero();
+                        dpk1[ht] = Fp::zero();
+                        th.add16(0ULL);
+                        th.add8(0ULL);
                     }
                 }
             }
-            ARCHZKP_CHECK(attn_err.load(std::memory_order_relaxed) == 0);
+            th.flush(counts_u16, counts_u12, counts_u8);
         }
+        ARCHZKP_CHECK(attn_err.load(std::memory_order_relaxed) == 0);
     }
 
     // --- Pre-Challenge Multiplicity Columns ---
@@ -2322,34 +2278,39 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
         }
     }
 
-    // Unified T_u16 histogram (II.4): u16 (incl. dg_l0) + (u12, 16*u12) + (u8, 256*u8 incl. dg_l1)
+    // Finalize unified T_u16 histogram (II.4) from fused thread-local counts (ZERO post-pack DDR5 sweep!)
     // including exact implicit zero-padding counts (pow2_domain - exact_elems) per query segment!
     {
-        std::vector<uint64_t> counts_u16(T_U16_SIZE, 0ULL);
-        std::vector<uint64_t> counts_u12(T_U12_SIZE, 0ULL);
-        std::vector<uint64_t> counts_u8(256ULL, 0ULL);
-
+        uint64_t expected_u16_tot = 0ULL;
         for (size_t c = 0; c < plan.u16_plan.num_chunks(); ++c) {
-            accumulate_hist_fp(tbl_span(plan.t1_u16_base + static_cast<uint32_t>(c)),
-                               T_U16_SIZE, counts_u16, /*prefer_cuda=*/false);
             counts_u16[0] += (plan.u16_plan.chunk_lens[c] - plan.u16_plan.chunk_used[c]);
+            expected_u16_tot += plan.u16_plan.chunk_lens[c];
+        }
+        uint64_t expected_u12_tot = 0ULL;
+        for (size_t c = 0; c < plan.u12_plan.num_chunks(); ++c) {
+            counts_u12[0] += (plan.u12_plan.chunk_lens[c] - plan.u12_plan.chunk_used[c]);
+            expected_u12_tot += plan.u12_plan.chunk_lens[c];
+        }
+        uint64_t expected_u8_tot = 0ULL;
+        for (size_t c = 0; c < plan.u8_plan.num_chunks(); ++c) {
+            counts_u8[0] += (plan.u8_plan.chunk_lens[c] - plan.u8_plan.chunk_used[c]);
+            expected_u8_tot += plan.u8_plan.chunk_lens[c];
         }
 
-        for (size_t c = 0; c < plan.u12_plan.num_chunks(); ++c) {
-            accumulate_hist_fp(tbl_span(plan.t1_u12_base + static_cast<uint32_t>(c)),
-                               T_U12_SIZE, counts_u12, /*prefer_cuda=*/false);
-            counts_u12[0] += (plan.u12_plan.chunk_lens[c] - plan.u12_plan.chunk_used[c]);
-        }
+        uint64_t got_u16 = 0ULL;
+        for (uint64_t v : counts_u16) got_u16 += v;
+        uint64_t got_u12 = 0ULL;
+        for (uint64_t v : counts_u12) got_u12 += v;
+        uint64_t got_u8 = 0ULL;
+        for (uint64_t v : counts_u8) got_u8 += v;
+        ARCHZKP_CHECK(got_u16 == expected_u16_tot);
+        ARCHZKP_CHECK(got_u12 == expected_u12_tot);
+        ARCHZKP_CHECK(got_u8 == expected_u8_tot);
+
         for (uint32_t v = 0U; v < T_U12_SIZE; ++v) {
             const uint64_t cnt = counts_u12[v];
             counts_u16[v] += cnt;
             counts_u16[16U * v] += cnt;
-        }
-
-        for (size_t c = 0; c < plan.u8_plan.num_chunks(); ++c) {
-            accumulate_hist_fp(tbl_span(plan.t1_u8_base + static_cast<uint32_t>(c)),
-                               256U, counts_u8, /*prefer_cuda=*/false);
-            counts_u8[0] += (plan.u8_plan.chunk_lens[c] - plan.u8_plan.chunk_used[c]);
         }
         for (uint32_t v = 0U; v < 256U; ++v) {
             const uint64_t cnt = counts_u8[v];
@@ -3193,7 +3154,8 @@ Tree2And3BuildOutput build_and_commit_tree2_and_tree3(const StaticModelBundle& m
                                                       const Seed256& online_prf_seed,
                                                       ProverPcsSession& pcs,
                                                       Transcript& tr,
-                                                      bool prefer_cuda) {
+                                                      bool prefer_cuda,
+                                                      BatchWitnessBus* disposable_bus_opt = nullptr) {
     const auto& tier = model.tier;
     const uint32_t D = tier.D;
     const uint32_t T = bus.T;
@@ -3294,9 +3256,10 @@ Tree2And3BuildOutput build_and_commit_tree2_and_tree3(const StaticModelBundle& m
                 did_gpu_w = true;
             }
         }
-        if (!did_gpu_w && !model.W_packed.empty()) {
+        const auto w_packed_sp = model.w_packed_span();
+        if (!did_gpu_w && !w_packed_sp.empty()) {
             cuda::cuda_auth_fold_w_packed_dual_1axis(
-                model.W_packed, tier.R_cap, D, eq_emb_c, eq_mm_c,
+                w_packed_sp, tier.R_cap, D, eq_emb_c, eq_mm_c,
                 t2_w_star_emb, w_bar_tmp.span(), &lin_bar_cache);
             did_gpu_w = true;
         }
@@ -3312,12 +3275,13 @@ Tree2And3BuildOutput build_and_commit_tree2_and_tree3(const StaticModelBundle& m
     }
 #endif
     if (!did_gpu_w) {
-        if (!model.W_packed.empty()) {
+        const auto w_packed_sp = model.w_packed_span();
+        if (!w_packed_sp.empty()) {
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) if (tier.R_cap >= 64U)
 #endif
             for (int64_t r = 0; r < static_cast<int64_t>(tier.R_cap); ++r) {
-                const uint8_t* w_r = model.W_packed.data() + static_cast<size_t>(r) * D * D * 3ULL;
+                const uint8_t* w_r = w_packed_sp.data() + static_cast<size_t>(r) * D * D * 3ULL;
                 ExtField* out_emb = t2_w_star_emb.data() + static_cast<size_t>(r) * D;
                 ExtField* out_mm = w_bar_tmp.data() + static_cast<size_t>(r) * D;
                 for (uint32_t k = 0; k < D; ++k) {
@@ -3394,10 +3358,10 @@ Tree2And3BuildOutput build_and_commit_tree2_and_tree3(const StaticModelBundle& m
     t2[T2_X_LOGIT_T_FOLD].assign(T, ExtField::zero());
     {
         const uint32_t s_base = tier.S_cap - tok.B_V;
-        const size_t x_sub_off = static_cast<size_t>(s_base) * T * D;
-        const size_t x_sub_len = static_cast<size_t>(tok.B_V) * T * D;
         bool did_gpu_x_logit = false;
 #if defined(ARCHZKP_CUDA_ENABLED)
+        const size_t x_sub_off = static_cast<size_t>(s_base) * T * D;
+        const size_t x_sub_len = static_cast<size_t>(tok.B_V) * T * D;
         if (use_cuda && x_sub_len >= 16384ULL) {
             if (const Fp* d_x_fp = t1_dev_ptr(T1_X, bus.X.size()); d_x_fp != nullptr) {
                 did_gpu_x_logit = cuda::cuda_auth_fold_x_logit_t_dev_fp(
@@ -3472,6 +3436,9 @@ Tree2And3BuildOutput build_and_commit_tree2_and_tree3(const StaticModelBundle& m
 
     // Step 2 LinearPool Round-1 tables
     t2[T2_A_ACC] = fold_t1_bc_i64(T1_ACC_LIN, bus.Acc_lin, tier.N_lin, T, D, eq_mm_t, eq_mm_c);
+    if (disposable_bus_opt != nullptr) {
+        release_vec(disposable_bus_opt->Acc_lin);
+    }
     if (use_cuda && bus.X.size() >= 16384ULL) {
 #if defined(ARCHZKP_CUDA_ENABLED)
         if (const Fp* d_x = t1_dev_ptr(T1_X, bus.X.size()); d_x != nullptr) {
@@ -3549,6 +3516,10 @@ Tree2And3BuildOutput build_and_commit_tree2_and_tree3(const StaticModelBundle& m
     // Step 3 RMSNorm Round-1 tables
     t2[T2_SP_BAR] = fold_u64_b(bus.sigma_part, tier.B_norm, T, eq_norm_t);
     t2[T2_SIG_BAR] = fold_u64_b(bus.Sigma_grp, tier.G_norm, T, eq_norm_t);
+    if (disposable_bus_opt != nullptr) {
+        release_vec(disposable_bus_opt->sigma_part);
+        release_vec(disposable_bus_opt->Sigma_grp);
+    }
     t2[T2_G_GRP].resize(tier.B_norm);
     for (uint32_t u = 0; u < tier.B_norm; ++u) {
         t2[T2_G_GRP][u] = eq_rho_g[model.grp_id[u]];
@@ -3556,6 +3527,9 @@ Tree2And3BuildOutput build_and_commit_tree2_and_tree3(const StaticModelBundle& m
 
     // Step 4 Attention Round-1 tables
     t2[T2_A_STAR_ATTN] = fold_i64_c(bus.Acc_attn, tier.B_attn, T, D, eq_av_c, prefer_cuda);
+    if (disposable_bus_opt != nullptr) {
+        release_vec(disposable_bus_opt->Acc_attn);
+    }
     t2[T2_V_STAR_ATTN] = fold_i32_c(bus.V_attn, tier.B_attn, T, D, eq_av_c, prefer_cuda);
 
     // Step 5 BusWiring 1D fingerprints (zero-H2D from HBM-resident Tree 1 where available!)
@@ -3575,6 +3549,27 @@ Tree2And3BuildOutput build_and_commit_tree2_and_tree3(const StaticModelBundle& m
     t2[T2_WR_Y_ROPE] = fold_i32_bc(bus.Y_rope, tier.B_rope, T, D, eq_zeta_t, eq_zeta_c, prefer_cuda);
     t2[T2_WR_Y_SWIGLU] = fold_i32_bc(bus.Y_swiglu, tier.B_swiglu, T, D, eq_zeta_t, eq_zeta_c, prefer_cuda);
     t2[T2_WR_O_ATTN] = fold_i32_bc(bus.O_attn, tier.B_attn, T, D, eq_zeta_t, eq_zeta_c, prefer_cuda);
+
+    // Release all consumed bus buffers BEFORE LogUp* pushforward & Tree 2 PCS commit (-10..35 GiB Host RAM!)
+    if (disposable_bus_opt != nullptr) {
+        release_vec(disposable_bus_opt->Res_lin);
+        release_vec(disposable_bus_opt->U_norm);
+        release_vec(disposable_bus_opt->U_rope);
+        release_vec(disposable_bus_opt->U_gate);
+        release_vec(disposable_bus_opt->V_up);
+        release_vec(disposable_bus_opt->Q_attn);
+        release_vec(disposable_bus_opt->V_attn);
+        release_vec(disposable_bus_opt->Y_emb);
+        release_vec(disposable_bus_opt->Y_lin);
+        release_vec(disposable_bus_opt->Y_norm);
+        release_vec(disposable_bus_opt->Y_rope);
+        release_vec(disposable_bus_opt->Y_swiglu);
+        release_vec(disposable_bus_opt->O_attn);
+#if defined(__linux__)
+        detail::HugepageExtentPool::instance().trim_free_extents();
+#endif
+        trim_host_heap();
+    }
 
     // II.4 LogUp* pushforward multiplicity column T2_M_FN_PUSH (2^19 ExtField elems over T_fn)
     {
@@ -3652,14 +3647,15 @@ Tree2And3BuildOutput build_and_commit_tree2_and_tree3(const StaticModelBundle& m
     x_bar_tmp.reset();
 
     if (!did_gpu_wb_tilde) {
+        const auto w_packed_sp = model.w_packed_span();
         if (!w_bar_tmp.empty()) {
             t3[T3_WB_TILDE] = fold_ext_b(w_bar_tmp.span(), tier.R_cap, D, eq_mm_k, prefer_cuda);
-        } else if (!model.W_packed.empty()) {
+        } else if (!w_packed_sp.empty()) {
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) if (tier.R_cap >= 64U)
 #endif
             for (int64_t r = 0; r < static_cast<int64_t>(tier.R_cap); ++r) {
-                const uint8_t* w_r = model.W_packed.data() + static_cast<size_t>(r) * D * D * 3ULL;
+                const uint8_t* w_r = w_packed_sp.data() + static_cast<size_t>(r) * D * D * 3ULL;
                 ExtField acc_r = ExtField::zero();
                 for (uint32_t k = 0; k < D; ++k) {
                     const uint8_t* w_rk = w_r + static_cast<size_t>(k) * D * 3ULL;
@@ -6646,19 +6642,70 @@ void run_online_constraints(const TierConfig& tier,
 // 10. Public Prover & Standalone CPU Verifier Entrypoints
 // ============================================================================
 
-OnlinePoolsProof prove_online_pools(const StaticModelBundle& model,
-                                    const TokenizerSpec& tok,
-                                    const JointMasterTree& static_tree,
-                                    const PublicStaticCommitment& replica_cm,
-                                    const BatchWitnessBus& bus,
-                                    const std::vector<uint32_t>& prompt,
-                                    const std::vector<uint32_t>& response,
-                                    const RegimeParams& regime,
-                                    const Seed256& online_prf_seed,
-                                    const Seed256& session_seed,
-                                    Transcript& tr,
-                                    bool prefer_cuda,
-                                    BatchWitnessBus* disposable_bus_opt) {
+namespace detail {
+
+AuthenticatedTokenizerRef authenticate_tokenizer_for_tier(const TokenizerSpec& tok,
+                                                          const TierConfig& tier) {
+    authenticate_tokenizer_spec(tok, tier);
+    ARCHZKP_CHECK(tok.V_tok <= tok.valid_vocab.size() && tok.V_tok <= tok.is_eos.size());
+    return AuthenticatedTokenizerRef(tok, tier.tier_id);
+}
+
+void validate_authenticated_online_io(const AuthenticatedTokenizerRef& auth_tok,
+                                      const std::vector<uint32_t>& prompt,
+                                      const std::vector<uint32_t>& response,
+                                      uint32_t max_new_tokens,
+                                      const TierConfig& tier) {
+    const TokenizerSpec& tok = auth_tok.tok();
+    ARCHZKP_CHECK(auth_tok.tier_id() == tier.tier_id);
+    ARCHZKP_CHECK(tok.V_tok <= tok.valid_vocab.size() && tok.V_tok <= tok.is_eos.size());
+    if (prompt.empty()) {
+        throw std::invalid_argument("Prompt must be non-empty");
+    }
+    if (max_new_tokens < 1U) {
+        throw std::invalid_argument("max_new_tokens must be >= 1");
+    }
+    const size_t p_len = prompt.size();
+    const size_t r_len = response.size();
+    if (r_len < 1U || r_len > max_new_tokens) {
+        throw std::invalid_argument("Response length outside [1, max_new_tokens]");
+    }
+    if (p_len + r_len > tier.T_max) {
+        throw std::invalid_argument("prompt_len + response_len exceeds tier T_max");
+    }
+    for (uint32_t tid : prompt) {
+        if (tid >= tok.V_tok || tok.valid_vocab[tid] != 1U) {
+            throw std::invalid_argument("Invalid prompt token ID");
+        }
+    }
+    for (size_t i = 0; i < r_len; ++i) {
+        const uint32_t tid = response[i];
+        if (tid >= tok.V_tok || tok.valid_vocab[tid] != 1U) {
+            throw std::invalid_argument("Invalid response token ID");
+        }
+        if (i + 1 < r_len && tok.is_eos[tid] != 0U) {
+            throw std::invalid_argument("Premature EOS token in response");
+        }
+    }
+    const size_t eff_cap = std::min<size_t>(max_new_tokens, static_cast<size_t>(tier.T_max) - p_len);
+    if (r_len < eff_cap && tok.is_eos[response.back()] != 1U) {
+        throw std::invalid_argument("Early stop response must terminate with EOS token");
+    }
+}
+
+OnlinePoolsProof prove_online_pools_authenticated(const StaticModelBundle& model,
+                                                  const AuthenticatedTokenizerRef& auth_tok,
+                                                  const JointMasterTree& static_tree,
+                                                  const PublicStaticCommitment& replica_cm,
+                                                  const BatchWitnessBus& bus,
+                                                  const std::vector<uint32_t>& prompt,
+                                                  const std::vector<uint32_t>& response,
+                                                  const RegimeParams& regime,
+                                                  const Seed256& online_prf_seed,
+                                                  const Seed256& session_seed,
+                                                  Transcript& tr,
+                                                  bool prefer_cuda,
+                                                  BatchWitnessBus* disposable_bus_opt) {
     ARCHZKP_CHECK(disposable_bus_opt == nullptr || disposable_bus_opt == &bus);
     replica_cm.validate();
     if (!replica_cm.is_replica) {
@@ -6674,7 +6721,9 @@ OnlinePoolsProof prove_online_pools(const StaticModelBundle& model,
     if (replica_cm.regime != regime.regime || replica_cm.pow_bits != regime.pow_bits) {
         throw std::invalid_argument("prove_online_pools: replica_cm regime/pow_bits mismatch");
     }
-    authenticate_tokenizer_spec(tok, model.tier);
+    const TokenizerSpec& tok = auth_tok.tok();
+    ARCHZKP_CHECK(auth_tok.tier_id() == model.tier.tier_id);
+    ARCHZKP_CHECK(tok.V_tok <= tok.valid_vocab.size() && tok.V_tok <= tok.is_eos.size());
     if (!ct_digest_eq_local(tok.tokenizer_digest, replica_cm.tokenizer_digest) ||
         !ct_digest_eq_local(tok.tokenizer_digest, model.tokenizer_digest)) {
         throw std::invalid_argument("prove_online_pools: tokenizer_digest authentication/binding mismatch");
@@ -6682,7 +6731,7 @@ OnlinePoolsProof prove_online_pools(const StaticModelBundle& model,
     if (response.empty() || response.size() > model.tier.T_max) {
         throw std::invalid_argument("prove_online_pools: invalid response length");
     }
-    tok.validate_online_io(prompt, response, static_cast<uint32_t>(response.size()), model.tier);
+    validate_authenticated_online_io(auth_tok, prompt, response, static_cast<uint32_t>(response.size()), model.tier);
     if (!ct_digest_eq_local(static_tree.root(), replica_cm.static_master_root)) {
         throw std::invalid_argument("prove_online_pools: static_tree root does not match replica_cm");
     }
@@ -6737,10 +6786,14 @@ OnlinePoolsProof prove_online_pools(const StaticModelBundle& model,
         gpu_scratch_guard.active = true;
         uint32_t max_u_ell = 12U;
         for (uint64_t len : plan.u16_plan.chunk_lens) max_u_ell = std::max(max_u_ell, log2_exact_u64(len));
-        for (uint64_t len : plan.u12_plan.chunk_lens) max_u_ell = std::max(max_u_ell, log2_exact_u64(len));
-        for (uint64_t len : plan.u8_plan.chunk_lens) max_u_ell = std::max(max_u_ell, log2_exact_u64(len));
+        // MSB-paired u12 (x, 16*x) and u8 (x, 256*x) query trees have ell = log2(len) + 1!
+        for (uint64_t len : plan.u12_plan.chunk_lens) max_u_ell = std::max(max_u_ell, log2_exact_u64(len) + 1U);
+        for (uint64_t len : plan.u8_plan.chunk_lens) max_u_ell = std::max(max_u_ell, log2_exact_u64(len) + 1U);
         const uint32_t tbl_emb_ell = log2_exact_u64(static_cast<uint64_t>(model.tier.R_cap) * model.tier.D);
-        const uint32_t max_u_rebuilt = (max_u_ell >= 33U) ? 5U : ((max_u_ell >= 31U) ? 2U : 0U);
+        // Reserve ~26.75 GiB (24 GiB arena + 768 MiB + 2 GiB) for ell in [30..32] via rb = ell - 29 (and rb=5 for >=33),
+        // so Tree 1 (24-27 GiB) stays HBM3-resident whenever free_post_t1 >= tree1_bytes + 27 GiB!
+        const uint32_t max_u_rebuilt =
+            (max_u_ell >= 33U) ? 5U : ((max_u_ell >= 30U) ? (max_u_ell - 29U) : 0U);
         cache_peak_vram =
             std::max(cuda::CudaLogUpGkrTree::estimate_vram_bytes(max_u_ell, true, max_u_rebuilt),
                      cuda::CudaLogUpGkrTree::estimate_vram_bytes(tbl_emb_ell, false, 0U)) +
@@ -6762,6 +6815,24 @@ OnlinePoolsProof prove_online_pools(const StaticModelBundle& model,
     // Run pre-Tree-2 ZeroChecks (ZC[12], ZC[13], ZC[15], ZC[16]) to fix LogUp* evaluation endpoints BEFORE Tree 2!
     const auto fn_targets = run_pre_tree2_fn_zcs<true>(
         model.tier, sdims, plan, pcs, t1_sink, tr, prf, &bus);
+#if defined(ARCHZKP_CUDA_ENABLED)
+    // Release dangling IOP device scratch (e.g. ~13 GiB d_arena from ZC[13]) BEFORE Tree 2/3 build & LogUp*
+    // pushforward ONLY when free VRAM headroom is tight (< 36 GiB), while retaining 64 MiB pinned h_stage[2]
+    // to avoid cudaFreeHost/cudaMallocHost driver overhead!
+    if (prefer_cuda && is_cuda_available() &&
+        static_cast<uint64_t>(cuda::cuda_query_free_vram_bytes()) < (36ULL << 30)) {
+        cuda::cuda_iop_release_device_scratch();
+    }
+#endif
+    if (disposable_bus_opt != nullptr) {
+        release_vec(disposable_bus_opt->c_raw);
+        release_vec(disposable_bus_opt->s_raw);
+        release_vec(disposable_bus_opt->m_max);
+        release_vec(disposable_bus_opt->raw_exp);
+#if defined(__linux__)
+        detail::HugepageExtentPool::instance().trim_free_extents();
+#endif
+    }
 
     // Squeeze Round-1 challenges (including LogUp* beta_fn) AFTER Tree 1 & pre-Tree-2 endpoints are absorbed!
     auto ch = OnlineRoundChallenges::squeeze_round1(model.tier, tok_dims, sdims, tr);
@@ -6769,12 +6840,12 @@ OnlinePoolsProof prove_online_pools(const StaticModelBundle& model,
     // Commit & register Tree 2 (including T2_M_FN_PUSH) -> squeeze Round-2 -> commit & register Tree 3
     auto t23_out = build_and_commit_tree2_and_tree3(
         model, tok, static_tree, t1_out.tree1, bus, t1_out.z_logit_k_i32, plan, t1_sink, t1_aliases, fn_targets,
-        ch, online_prf_seed, pcs, tr, prefer_cuda);
+        ch, online_prf_seed, pcs, tr, prefer_cuda, disposable_bus_opt);
     t1_out.z_logit_k_i32.clear();
     t1_out.z_logit_k_i32.shrink_to_fit();
 
     // Immediately release disposable BatchWitnessBus (-11..42 GiB Host RAM!) before IOP/PCS phases,
-    // retaining only the tiny Q_hat & K_attn slices (copied/moved into std::vector so HugepageExtentPool
+    // retaining only the tiny Q_hat & K_attn slices (copied into std::vector so HugepageExtentPool
     // drops to live_allocs_.empty() and MADV_DONTNEED-trims secondary slabs immediately!).
     std::vector<int32_t> q_hat_retained;
     std::vector<int32_t> k_attn_retained;
@@ -6782,7 +6853,7 @@ OnlinePoolsProof prove_online_pools(const StaticModelBundle& model,
     std::span<const int32_t> k_attn_sp = bus.K_attn;
     if (disposable_bus_opt != nullptr) {
         q_hat_retained.assign(disposable_bus_opt->Q_hat.begin(), disposable_bus_opt->Q_hat.end());
-        k_attn_retained = std::move(disposable_bus_opt->K_attn);
+        k_attn_retained.assign(disposable_bus_opt->K_attn.begin(), disposable_bus_opt->K_attn.end());
         *disposable_bus_opt = BatchWitnessBus{};
 #if defined(__linux__)
         detail::HugepageExtentPool::instance().trim_free_extents();
@@ -6828,14 +6899,14 @@ OnlinePoolsProof prove_online_pools(const StaticModelBundle& model,
     return prf;
 }
 
-void verify_online_pools(const PublicStaticCommitment& replica_cm,
-                         const TokenizerSpec& tok,
-                         const std::vector<uint32_t>& prompt,
-                         const std::vector<uint32_t>& response,
-                         const OnlinePoolsProof& proof,
-                         const RegimeParams& regime,
-                         Transcript& tr,
-                         std::optional<uint32_t> max_new_tokens_opt) {
+void verify_online_pools_authenticated(const PublicStaticCommitment& replica_cm,
+                                       const AuthenticatedTokenizerRef& auth_tok,
+                                       const std::vector<uint32_t>& prompt,
+                                       const std::vector<uint32_t>& response,
+                                       const OnlinePoolsProof& proof,
+                                       const RegimeParams& regime,
+                                       Transcript& tr,
+                                       std::optional<uint32_t> max_new_tokens_opt) {
     replica_cm.validate();
     if (!replica_cm.is_replica) {
         throw std::runtime_error(
@@ -6848,7 +6919,9 @@ void verify_online_pools(const PublicStaticCommitment& replica_cm,
         throw std::runtime_error("verify_online_pools: replica_cm regime/pow_bits mismatch");
     }
     const TierConfig tier = TierConfig::get(replica_cm.tier_id);
-    authenticate_tokenizer_spec(tok, tier);
+    const TokenizerSpec& tok = auth_tok.tok();
+    ARCHZKP_CHECK(auth_tok.tier_id() == tier.tier_id);
+    ARCHZKP_CHECK(tok.V_tok <= tok.valid_vocab.size() && tok.V_tok <= tok.is_eos.size());
     if (!ct_digest_eq_local(tok.tokenizer_digest, replica_cm.tokenizer_digest)) {
         throw std::runtime_error("verify_online_pools: tokenizer_digest authentication/binding mismatch");
     }
@@ -6856,7 +6929,7 @@ void verify_online_pools(const PublicStaticCommitment& replica_cm,
         throw std::runtime_error("verify_online_pools: invalid response length");
     }
     const uint32_t eff_max_new = max_new_tokens_opt.value_or(static_cast<uint32_t>(response.size()));
-    tok.validate_online_io(prompt, response, eff_max_new, tier);
+    validate_authenticated_online_io(auth_tok, prompt, response, eff_max_new, tier);
     const auto tok_dims = TokenizerDims::from_v_tok(tok.V_tok, tok.D);
     const auto sdims = SessionDims::compute(
         static_cast<uint32_t>(prompt.size()), static_cast<uint32_t>(response.size()), tier.T_max);
@@ -6897,6 +6970,66 @@ void verify_online_pools(const PublicStaticCommitment& replica_cm,
     run_online_constraints<false>(
         tier, tok, sdims, plan, ch, prompt, response, pcs, t1_sink, t1_aliases, fn_targets,
         tr, prf_ref, nullptr, {}, {}, nullptr, nullptr);
+}
+
+}  // namespace detail
+
+OnlinePoolsProof prove_online_pools(const StaticModelBundle& model,
+                                    const TokenizerSpec& tok,
+                                    const JointMasterTree& static_tree,
+                                    const PublicStaticCommitment& replica_cm,
+                                    const BatchWitnessBus& bus,
+                                    const std::vector<uint32_t>& prompt,
+                                    const std::vector<uint32_t>& response,
+                                    const RegimeParams& regime,
+                                    const Seed256& online_prf_seed,
+                                    const Seed256& session_seed,
+                                    Transcript& tr,
+                                    bool prefer_cuda,
+                                    BatchWitnessBus* disposable_bus_opt) {
+    replica_cm.validate();
+    if (!replica_cm.is_replica) {
+        throw std::invalid_argument(
+            "prove_online_pools: direct online proving on sealed master C_{M,0} (!is_replica) is forbidden");
+    }
+    if (replica_cm.max_openings < 2ULL) {
+        throw std::invalid_argument("prove_online_pools: replica_cm.max_openings must be >= 2");
+    }
+    if (replica_cm.tier_id != model.tier.tier_id) {
+        throw std::invalid_argument("prove_online_pools: replica_cm.tier_id mismatch with model");
+    }
+    if (replica_cm.regime != regime.regime || replica_cm.pow_bits != regime.pow_bits) {
+        throw std::invalid_argument("prove_online_pools: replica_cm regime/pow_bits mismatch");
+    }
+    const auto auth_tok = detail::authenticate_tokenizer_for_tier(tok, model.tier);
+    return detail::prove_online_pools_authenticated(
+        model, auth_tok, static_tree, replica_cm, bus, prompt, response,
+        regime, online_prf_seed, session_seed, tr, prefer_cuda, disposable_bus_opt);
+}
+
+void verify_online_pools(const PublicStaticCommitment& replica_cm,
+                         const TokenizerSpec& tok,
+                         const std::vector<uint32_t>& prompt,
+                         const std::vector<uint32_t>& response,
+                         const OnlinePoolsProof& proof,
+                         const RegimeParams& regime,
+                         Transcript& tr,
+                         std::optional<uint32_t> max_new_tokens_opt) {
+    replica_cm.validate();
+    if (!replica_cm.is_replica) {
+        throw std::runtime_error(
+            "verify_online_pools: rejecting direct online verification on sealed master C_{M,0} (!is_replica)");
+    }
+    if (replica_cm.max_openings < 2ULL) {
+        throw std::runtime_error("verify_online_pools: rejecting replica_cm with max_openings < 2");
+    }
+    if (replica_cm.regime != regime.regime || replica_cm.pow_bits != regime.pow_bits) {
+        throw std::runtime_error("verify_online_pools: replica_cm regime/pow_bits mismatch");
+    }
+    const TierConfig tier = TierConfig::get(replica_cm.tier_id);
+    const auto auth_tok = detail::authenticate_tokenizer_for_tier(tok, tier);
+    detail::verify_online_pools_authenticated(
+        replica_cm, auth_tok, prompt, response, proof, regime, tr, max_new_tokens_opt);
 }
 
 }  // namespace archzkp

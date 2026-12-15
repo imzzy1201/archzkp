@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <charconv>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
@@ -13,20 +14,57 @@
 #include <omp.h>
 #endif
 
+#if defined(__AVX512F__)
+#include <immintrin.h>
+#endif
+
 namespace archzkp {
 
 namespace {
 
+struct StackLabel {
+    char buf[128];
+    size_t len = 0;
+
+    void clear() noexcept { len = 0; }
+
+    void append(std::string_view sv) noexcept {
+        const size_t n = std::min(sv.size(), sizeof(buf) - len);
+        if (n > 0) {
+            std::memcpy(buf + len, sv.data(), n);
+            len += n;
+        }
+    }
+
+    void append_u64(uint64_t v) noexcept {
+        auto [ptr, ec] = std::to_chars(buf + len, buf + sizeof(buf), v);
+        if (ec == std::errc{}) {
+            len = static_cast<size_t>(ptr - buf);
+        }
+    }
+
+    std::string_view view() const noexcept { return std::string_view(buf, len); }
+};
+
 inline ExtField squeeze_ext_nonzero(Transcript& tr, std::string_view label) {
-    for (uint64_t attempt = 0;; ++attempt) {
-        std::string lbl(label);
-        if (attempt > 0ULL) {
+    const ExtField first = tr.squeeze_ext(label);
+    if (!first.is_zero()) {
+        return first;
+    }
+    for (uint64_t attempt = 1;; ++attempt) {
+        if (label.size() <= 96ULL) {
+            StackLabel sl;
+            sl.append(label);
+            sl.append("#");
+            sl.append_u64(attempt);
+            const ExtField e = tr.squeeze_ext(sl.view());
+            if (!e.is_zero()) return e;
+        } else {
+            std::string lbl(label);
             lbl += "#";
             lbl += std::to_string(attempt);
-        }
-        const ExtField e = tr.squeeze_ext(lbl);
-        if (!e.is_zero()) {
-            return e;
+            const ExtField e = tr.squeeze_ext(lbl);
+            if (!e.is_zero()) return e;
         }
     }
 }
@@ -212,6 +250,7 @@ inline std::span<const ExtField> table_span_ext(const JointMasterTree& tree, uin
     return tree.data_ext().subspan(offset, static_cast<size_t>(tb.num_elems));
 }
 
+#if defined(ARCHZKP_CUDA_ENABLED)
 // Deterministic high-entropy pseudo-random ExtField generator for Schwartz-Zippel RPN verification.
 inline uint64_t sz_splitmix64(uint64_t& state) noexcept {
     uint64_t z = (state += 0x9E3779B97F4A7C15ULL);
@@ -479,6 +518,7 @@ std::vector<GpuPolyInst> try_build_auto_gpu_prog(const PointwisePolyCallback& po
 
     return {};
 }
+#endif  // defined(ARCHZKP_CUDA_ENABLED)
 
 // Unified ZK hiding polynomial for Gruen equality rounds (POINTWISE / EQ_EVAL) and plain rounds (SUM).
 // Layout of mask slots starting at `slot_base`:
@@ -1153,12 +1193,38 @@ std::vector<ExtField> PcsColRef::endpoint_sub_point(std::span<const ExtField> fu
 }
 
 void PcsColRef::absorb_into(Transcript& tr, std::string_view prefix) const {
+    const uint64_t flags = (is_single_elem ? 1ULL : 0ULL) | (is_ext ? 2ULL : 0ULL) | (is_virtual ? 4ULL : 0ULL);
+    const auto lbl_bytes = std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(label.data()), label.size());
+    if (prefix.size() <= 96ULL) {
+        StackLabel sl;
+        auto mk = [&](std::string_view suf) -> std::string_view {
+            sl.clear();
+            sl.append(prefix);
+            sl.append(suf);
+            return sl.view();
+        };
+        auto mk_idx = [&](std::string_view suf, size_t idx) -> std::string_view {
+            sl.clear();
+            sl.append(prefix);
+            sl.append(suf);
+            sl.append_u64(idx);
+            return sl.view();
+        };
+        tr.absorb_bytes(mk("/lbl"), lbl_bytes);
+        tr.absorb_u64(mk("/tree"), tree_idx);
+        tr.absorb_u64(mk("/tbl"), table_id);
+        tr.absorb_u64(mk("/flags"), flags);
+        tr.absorb_u64(mk("/ndim"), full_shape.size());
+        for (size_t i = 0; i < full_shape.size(); ++i) tr.absorb_u64(mk_idx("/d", i), full_shape[i]);
+        tr.absorb_u64(mk("/nkept"), kept_axes.size());
+        for (size_t i = 0; i < kept_axes.size(); ++i) tr.absorb_u64(mk_idx("/k", i), kept_axes[i]);
+        return;
+    }
     const std::string p(prefix);
-    tr.absorb_bytes(p + "/lbl",
-                    std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(label.data()), label.size()));
+    tr.absorb_bytes(p + "/lbl", lbl_bytes);
     tr.absorb_u64(p + "/tree", tree_idx);
     tr.absorb_u64(p + "/tbl", table_id);
-    tr.absorb_u64(p + "/flags", (is_single_elem ? 1ULL : 0ULL) | (is_ext ? 2ULL : 0ULL) | (is_virtual ? 4ULL : 0ULL));
+    tr.absorb_u64(p + "/flags", flags);
     tr.absorb_u64(p + "/ndim", full_shape.size());
     for (size_t i = 0; i < full_shape.size(); ++i) tr.absorb_u64(p + "/d" + std::to_string(i), full_shape[i]);
     tr.absorb_u64(p + "/nkept", kept_axes.size());
@@ -1325,6 +1391,34 @@ uint64_t PublicCol::bit_dep_mask() const {
     return compute_bit_dependency_mask(full_shape, kept_axes, is_const);
 }
 
+namespace {
+
+inline const std::vector<Fp>& cached_lut_fn_val_fp() {
+    static const std::vector<Fp> tbl = []() {
+        const auto& luts = PublicLuts::instance();
+        std::vector<Fp> vals(luts.t_fn_out.size());
+        for (size_t i = 0; i < vals.size(); ++i) {
+            vals[i] = Fp::from_signed(luts.t_fn_out[i]);
+        }
+        return vals;
+    }();
+    return tbl;
+}
+
+inline const std::vector<Fp>& cached_lut_norm_scale_fp() {
+    static const std::vector<Fp> tbl = []() {
+        const auto& luts = PublicLuts::instance();
+        std::vector<Fp> vals(T_NORM_SCALE_MAX_DIM);
+        for (uint32_t i = 0; i < T_NORM_SCALE_MAX_DIM; ++i) {
+            vals[i] = Fp(luts.t_norm_scale[i + 1U]);
+        }
+        return vals;
+    }();
+    return tbl;
+}
+
+}  // namespace
+
 ExtField PublicCol::eval_at_point(std::span<const ExtField> full_pt) const {
     ARCHZKP_CHECK(kind != PublicColKind::UNINITIALIZED);
     if (kind == PublicColKind::CONST_FP) return ExtField(const_fp_val);
@@ -1355,20 +1449,12 @@ ExtField PublicCol::eval_at_point(std::span<const ExtField> full_pt) const {
             const std::span<const ExtField> pt_t(sub_pt.data() + half, half);
             return causal_ge_mle(pt_t, pt_j);
         }
-        case PublicColKind::LUT_FN_VAL: {
-            const auto& luts = PublicLuts::instance();
-            std::vector<Fp> vals(luts.t_fn_out.size());
-            for (size_t i = 0; i < vals.size(); ++i) vals[i] = Fp::from_signed(luts.t_fn_out[i]);
-            return mle_eval_fp(vals, sub_pt);
-        }
+        case PublicColKind::LUT_FN_VAL:
+            return mle_eval_fp(cached_lut_fn_val_fp(), sub_pt);
         case PublicColKind::LUT_NORM_DIM:
             return linear_index_mle(sub_pt) + ExtField::one();
-        case PublicColKind::LUT_NORM_SCALE: {
-            const auto& luts = PublicLuts::instance();
-            std::vector<Fp> vals(T_NORM_SCALE_MAX_DIM);
-            for (uint32_t i = 0; i < T_NORM_SCALE_MAX_DIM; ++i) vals[i] = Fp(luts.t_norm_scale[i + 1U]);
-            return mle_eval_fp(vals, sub_pt);
-        }
+        case PublicColKind::LUT_NORM_SCALE:
+            return mle_eval_fp(cached_lut_norm_scale_fp(), sub_pt);
         case PublicColKind::EXPLICIT_FP:
             return mle_eval_fp(explicit_fp_data, sub_pt);
         default:
@@ -1410,23 +1496,15 @@ std::vector<Fp> PublicCol::materialize_sub_fp() const {
             }
             return out;
         }
-        case PublicColKind::LUT_FN_VAL: {
-            const auto& luts = PublicLuts::instance();
-            std::vector<Fp> out(luts.t_fn_out.size());
-            for (size_t i = 0; i < out.size(); ++i) out[i] = Fp::from_signed(luts.t_fn_out[i]);
-            return out;
-        }
+        case PublicColKind::LUT_FN_VAL:
+            return cached_lut_fn_val_fp();
         case PublicColKind::LUT_NORM_DIM: {
             std::vector<Fp> out(T_NORM_SCALE_MAX_DIM);
             for (uint32_t i = 0; i < T_NORM_SCALE_MAX_DIM; ++i) out[i] = Fp::from_raw_unchecked(i + 1ULL);
             return out;
         }
-        case PublicColKind::LUT_NORM_SCALE: {
-            const auto& luts = PublicLuts::instance();
-            std::vector<Fp> out(T_NORM_SCALE_MAX_DIM);
-            for (uint32_t i = 0; i < T_NORM_SCALE_MAX_DIM; ++i) out[i] = Fp(luts.t_norm_scale[i + 1U]);
-            return out;
-        }
+        case PublicColKind::LUT_NORM_SCALE:
+            return cached_lut_norm_scale_fp();
         case PublicColKind::EXPLICIT_FP:
             return explicit_fp_data;
         default:
@@ -1466,10 +1544,49 @@ std::vector<ExtField> PublicCol::materialize_sub_ext() const {
 
 void PublicCol::absorb_into(Transcript& tr, std::string_view prefix) const {
     ARCHZKP_CHECK(kind != PublicColKind::UNINITIALIZED);
+    const auto lbl_bytes = std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(label.data()), label.size());
+    if (prefix.size() <= 96ULL) {
+        StackLabel sl;
+        auto mk = [&](std::string_view suf) -> std::string_view {
+            sl.clear();
+            sl.append(prefix);
+            sl.append(suf);
+            return sl.view();
+        };
+        auto mk_idx = [&](std::string_view suf, size_t idx) -> std::string_view {
+            sl.clear();
+            sl.append(prefix);
+            sl.append(suf);
+            sl.append_u64(idx);
+            return sl.view();
+        };
+        tr.absorb_u64(mk("/kind"), static_cast<uint64_t>(kind));
+        tr.absorb_bytes(mk("/lbl"), lbl_bytes);
+        tr.absorb_u64(mk("/ndim"), full_shape.size());
+        for (size_t i = 0; i < full_shape.size(); ++i) tr.absorb_u64(mk_idx("/d", i), full_shape[i]);
+        tr.absorb_u64(mk("/nkept"), kept_axes.size());
+        for (size_t i = 0; i < kept_axes.size(); ++i) tr.absorb_u64(mk_idx("/k", i), kept_axes[i]);
+        if (kind == PublicColKind::CONST_FP) {
+            tr.absorb_fp(mk("/cfp"), const_fp_val);
+        } else if (kind == PublicColKind::CONST_EXT) {
+            tr.absorb_ext(mk("/cext"), const_ext_val);
+        } else if (kind == PublicColKind::EQ_POINT) {
+            tr.absorb_ext_vec(mk("/tpt"), target_point);
+        } else if (kind == PublicColKind::SCALED_EQ_POINT) {
+            tr.absorb_ext_vec(mk("/tpt"), target_point);
+            tr.absorb_ext(mk("/scale"), const_ext_val);
+        } else if (kind == PublicColKind::SCALED_EQ_POINT_MSB_PAIR) {
+            tr.absorb_ext_vec(mk("/tpt"), target_point);
+            tr.absorb_ext(mk("/scale0"), const_ext_val);
+            tr.absorb_ext(mk("/scale1"), pair_ext_val);
+        } else if (kind == PublicColKind::EXPLICIT_FP) {
+            tr.absorb_fp_vec(mk("/exp"), explicit_fp_data);
+        }
+        return;
+    }
     const std::string p(prefix);
     tr.absorb_u64(p + "/kind", static_cast<uint64_t>(kind));
-    tr.absorb_bytes(p + "/lbl",
-                    std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(label.data()), label.size()));
+    tr.absorb_bytes(p + "/lbl", lbl_bytes);
     tr.absorb_u64(p + "/ndim", full_shape.size());
     for (size_t i = 0; i < full_shape.size(); ++i) tr.absorb_u64(p + "/d" + std::to_string(i), full_shape[i]);
     tr.absorb_u64(p + "/nkept", kept_axes.size());
@@ -2599,16 +2716,27 @@ ZeroCheckOutput verify_gruen_zerocheck(
         throw std::runtime_error("Verifier ZeroCheckProof vector length mismatch");
     }
 
-    const std::string sid(stmt_id);
-    tr.absorb_bytes("zc/stmt", std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(sid.data()), sid.size()));
+    StackLabel lbl;
+    tr.absorb_bytes("zc/stmt",
+                    std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(stmt_id.data()), stmt_id.size()));
     tr.absorb_u64("zc/mode", static_cast<uint64_t>(mode));
     tr.absorb_u64("zc/ell", ell);
     tr.absorb_u64("zc/deg", d);
     tr.absorb_u64("zc/pdeg", d_y);
     tr.absorb_u64("zc/npriv", priv_cols.size());
-    for (size_t i = 0; i < priv_cols.size(); ++i) priv_cols[i].absorb_into(tr, "zc/p" + std::to_string(i));
+    for (size_t i = 0; i < priv_cols.size(); ++i) {
+        lbl.clear();
+        lbl.append("zc/p");
+        lbl.append_u64(i);
+        priv_cols[i].absorb_into(tr, lbl.view());
+    }
     tr.absorb_u64("zc/npub", pub_cols.size());
-    for (size_t i = 0; i < pub_cols.size(); ++i) pub_cols[i].absorb_into(tr, "zc/b" + std::to_string(i));
+    for (size_t i = 0; i < pub_cols.size(); ++i) {
+        lbl.clear();
+        lbl.append("zc/b");
+        lbl.append_u64(i);
+        pub_cols[i].absorb_into(tr, lbl.view());
+    }
     absorb_zc_roots_and_start_form(tr, pcs, priv_cols, start_form_opt);
 
     std::vector<ExtField> tau;
@@ -2638,10 +2766,18 @@ ZeroCheckOutput verify_gruen_zerocheck(
             for (uint32_t k = 1U; k <= d; ++k) {
                 const ExtField gk = proof.round_scalars[static_cast<size_t>(r) * d + (k - 1U)];
                 sum_g += gk;
-                tr.absorb_ext("zc/r" + std::to_string(r) + "_g" + std::to_string(k), gk);
+                lbl.clear();
+                lbl.append("zc/r");
+                lbl.append_u64(r);
+                lbl.append("_g");
+                lbl.append_u64(k);
+                tr.absorb_ext(lbl.view(), gk);
             }
             const ExtField g0 = cur - tau[r] * sum_g;
-            const ExtField gr = tr.squeeze_ext("zc/g" + std::to_string(r));
+            lbl.clear();
+            lbl.append("zc/g");
+            lbl.append_u64(r);
+            const ExtField gr = tr.squeeze_ext(lbl.view());
             gammas[r] = gr;
             ExtField next_cur = proof.round_scalars[static_cast<size_t>(r) * d + (d - 1U)];
             for (int k = static_cast<int>(d) - 2; k >= 0; --k) {
@@ -2652,12 +2788,24 @@ ZeroCheckOutput verify_gruen_zerocheck(
             std::array<ExtField, 4> h_ev{};
             h_ev[0] = proof.round_scalars[static_cast<size_t>(r) * d + 0U];
             h_ev[1] = cur - h_ev[0];  // Reconstruct omitted h(1)!
-            tr.absorb_ext("zc/r" + std::to_string(r) + "_h0", h_ev[0]);
+            lbl.clear();
+            lbl.append("zc/r");
+            lbl.append_u64(r);
+            lbl.append("_h0");
+            tr.absorb_ext(lbl.view(), h_ev[0]);
             for (uint32_t k = 2U; k <= d; ++k) {
                 h_ev[k] = proof.round_scalars[static_cast<size_t>(r) * d + (k - 1U)];
-                tr.absorb_ext("zc/r" + std::to_string(r) + "_h" + std::to_string(k), h_ev[k]);
+                lbl.clear();
+                lbl.append("zc/r");
+                lbl.append_u64(r);
+                lbl.append("_h");
+                lbl.append_u64(k);
+                tr.absorb_ext(lbl.view(), h_ev[k]);
             }
-            const ExtField gr = tr.squeeze_ext("zc/g" + std::to_string(r));
+            lbl.clear();
+            lbl.append("zc/g");
+            lbl.append_u64(r);
+            const ExtField gr = tr.squeeze_ext(lbl.view());
             gammas[r] = gr;
             cur = eval_univariate_from_evals(std::span<const ExtField>(h_ev.data(), d + 1U), gr);
             prod_gamma *= gr;
@@ -2676,7 +2824,10 @@ ZeroCheckOutput verify_gruen_zerocheck(
 
     if (d_y > 0U) {
         for (uint32_t k = 1U; k <= d_y; ++k) {
-            tr.absorb_ext("zc/yq" + std::to_string(k), proof.y_coeffs[k - 1U]);
+            lbl.clear();
+            lbl.append("zc/yq");
+            lbl.append_u64(k);
+            tr.absorb_ext(lbl.view(), proof.y_coeffs[k - 1U]);
         }
         beta = squeeze_ext_nonzero(tr, "zc/beta");
         ExtField bpow = beta;
@@ -2688,7 +2839,10 @@ ZeroCheckOutput verify_gruen_zerocheck(
         for (size_t c = 0; c < priv_cols.size(); ++c) {
             const ExtField v_hat = proof.end_values[c];
             out.end_refs[c] = HiddenScalarRef{end_slot_base + static_cast<uint32_t>(c), v_hat, beta};
-            tr.absorb_ext("zc/vhat" + std::to_string(c), v_hat);
+            lbl.clear();
+            lbl.append("zc/vhat");
+            lbl.append_u64(c);
+            tr.absorb_ext(lbl.view(), v_hat);
         }
         s0_eval = poly.eval_ext(proof.end_values.data(), end_pub_vals.data());
     } else {
@@ -3961,6 +4115,202 @@ LogUpGkrProof prove_logup_gkr(std::string_view stmt_id,
     // cached VRAM) so multi-segment K > 1 lookups (e.g. K = 67 su/lu_u16) never hoard VRAM or lock d_arena!
     std::vector<ExtField> q_root_a(K), q_root_b(K);
 #if defined(ARCHZKP_CUDA_ENABLED)
+    // Automatically compact huge uncached host Fp columns (>= 2^26 elems) into u8 / u8_4k / u16 HBM3
+    // (4x-8x smaller than raw Fp!) with per-segment lifecycle and rebuilt-aware eviction so giant
+    // multi-segment lookups (e.g. 8B Setup su/lu_u16 W_lo 16 GiB + W_hi 8 GiB) never starve CudaLogUpGkrTree!
+    cuda::ScopedGpuCompactFpCache compact_fp_cache;
+    struct GiantCompactSpan {
+        std::span<const Fp> span{};
+        size_t first_use_step = 0ULL;
+        size_t last_use_step = 0ULL;
+        uint64_t est_bytes = 0ULL;
+        uint32_t pinned_ref_count = 0U;
+    };
+    std::vector<GiantCompactSpan> giant_spans;
+    std::vector<std::vector<size_t>> step_giant_ids(K + 1ULL);
+    std::vector<std::vector<std::span<const Fp>>> step_all_fp_spans(K + 1ULL);
+
+    if (pcs.prefer_cuda() && d_col <= 8U && is_cuda_available()) {
+        auto register_giant_priv = [&](size_t step, const PcsColRef& ref) {
+            if (ref.is_ext || ref.is_virtual || ref.is_single_elem) return;
+            std::span<const Fp> sp{};
+            if (jagged_sink != nullptr && ref.tree_idx == jagged_sink->tree_idx) {
+                sp = jagged_sink->raw_slice_fp(ref.table_id);
+            } else {
+                const auto& tree = pcs.tree(ref.tree_idx);
+                if (tree.layout().is_ext) return;
+                sp = table_span_fp(tree, ref.table_id);
+            }
+            if (!sp.empty()) {
+                step_all_fp_spans[step].push_back(sp);
+            }
+            if (sp.size() < (1ULL << 26)) return;
+            if (compact_fp_cache.is_cached_fp(sp)) return;
+
+            size_t gid = giant_spans.size();
+            for (size_t i = 0; i < giant_spans.size(); ++i) {
+                if (giant_spans[i].span.data() == sp.data() && giant_spans[i].span.size() == sp.size()) {
+                    gid = i;
+                    break;
+                }
+            }
+            if (gid == giant_spans.size()) {
+                const uint64_t est_b = cuda::ScopedGpuCompactFpCache::estimate_compact_bytes(sp);
+                if (est_b == 0ULL) return;
+                giant_spans.push_back(GiantCompactSpan{sp, step, step, est_b, 0U});
+            } else {
+                giant_spans[gid].last_use_step = std::max(giant_spans[gid].last_use_step, step);
+            }
+            auto& ids = step_giant_ids[step];
+            if (std::find(ids.begin(), ids.end(), gid) == ids.end()) {
+                ids.push_back(gid);
+            }
+        };
+        auto register_giant_col = [&](size_t step, const LookupAffineCol& lc) {
+            if (!lc.is_public) {
+                register_giant_priv(step, lc.priv_col);
+                if (lc.has_second_priv) register_giant_priv(step, lc.priv_col2);
+            }
+        };
+        for (size_t s = 0; s < K; ++s) {
+            for (const auto& c : queries[s].cols) register_giant_col(s, c);
+            if (!queries[s].mu_is_public) register_giant_priv(s, queries[s].mu_priv);
+        }
+        for (const auto& c : table.cols) register_giant_col(K, c);
+        if (!table.mult_is_public) register_giant_priv(K, table.mult_priv);
+    }
+
+    auto spans_overlap = [](std::span<const Fp> a, std::span<const Fp> b) noexcept -> bool {
+        if (a.empty() || b.empty()) return false;
+        if (a.size() > (static_cast<size_t>(UINTPTR_MAX) / sizeof(Fp)) ||
+            b.size() > (static_cast<size_t>(UINTPTR_MAX) / sizeof(Fp))) {
+            return true;
+        }
+        const uintptr_t a_beg = reinterpret_cast<uintptr_t>(a.data());
+        const uintptr_t b_beg = reinterpret_cast<uintptr_t>(b.data());
+        const uintptr_t a_bytes = static_cast<uintptr_t>(a.size() * sizeof(Fp));
+        const uintptr_t b_bytes = static_cast<uintptr_t>(b.size() * sizeof(Fp));
+        const uintptr_t a_end = (a_beg <= UINTPTR_MAX - a_bytes) ? (a_beg + a_bytes) : UINTPTR_MAX;
+        const uintptr_t b_end = (b_beg <= UINTPTR_MAX - b_bytes) ? (b_beg + b_bytes) : UINTPTR_MAX;
+        return !(a_end <= b_beg || b_end <= a_beg);
+    };
+    for (size_t i = 0; i < giant_spans.size(); ++i) {
+        for (size_t step = 0; step <= K; ++step) {
+            for (const auto& sp : step_all_fp_spans[step]) {
+                if (spans_overlap(giant_spans[i].span, sp)) {
+                    giant_spans[i].last_use_step = std::max(giant_spans[i].last_use_step, step);
+                }
+            }
+        }
+    }
+
+    auto step_uses_giant = [&](size_t step, size_t gid) noexcept -> bool {
+        const auto& target = giant_spans[gid].span;
+        for (size_t used_gid : step_giant_ids[step]) {
+            if (used_gid == gid || spans_overlap(giant_spans[used_gid].span, target)) {
+                return true;
+            }
+        }
+        for (const auto& sp : step_all_fp_spans[step]) {
+            if (spans_overlap(sp, target)) {
+                return true;
+            }
+        }
+        return false;
+    };
+    auto pin_step_giants = [&](size_t step) noexcept {
+        for (size_t gid = 0; gid < giant_spans.size(); ++gid) {
+            if (step_uses_giant(step, gid)) {
+                ++giant_spans[gid].pinned_ref_count;
+            }
+        }
+    };
+    auto unpin_step_giants = [&](size_t step) noexcept {
+        for (size_t gid = 0; gid < giant_spans.size(); ++gid) {
+            if (step_uses_giant(step, gid) && giant_spans[gid].pinned_ref_count > 0U) {
+                --giant_spans[gid].pinned_ref_count;
+            }
+        }
+    };
+    auto ensure_step_giants_pass1 = [&](size_t step) {
+        constexpr uint64_t kPass1Headroom = 3ULL << 30;
+        for (size_t gid : step_giant_ids[step]) {
+            const auto& gs = giant_spans[gid];
+            if (compact_fp_cache.is_cached_fp(gs.span)) continue;
+            if (cuda::cuda_iop_effective_free_vram_bytes() < gs.est_bytes + kPass1Headroom) {
+                for (size_t og = 0; og < giant_spans.size(); ++og) {
+                    if (step_uses_giant(step, og) || giant_spans[og].pinned_ref_count > 0U) continue;
+                    if (compact_fp_cache.owned_vram_bytes_for(giant_spans[og].span) > 0ULL) {
+                        (void)compact_fp_cache.release_span(giant_spans[og].span);
+                        if (cuda::cuda_iop_effective_free_vram_bytes() >= gs.est_bytes + kPass1Headroom) break;
+                    }
+                }
+            }
+            (void)compact_fp_cache.try_cache_compact_fp(gs.span, kPass1Headroom);
+        }
+    };
+    auto prepare_step_giants_pass2 = [&](size_t step, uint32_t seg_ell, bool seg_unit_p) {
+        if (giant_spans.empty()) return;
+        const uint64_t min_tree_headroom =
+            cuda::CudaLogUpGkrTree::estimate_vram_bytes(
+                std::max<uint32_t>(seg_ell, 1U), seg_unit_p, cuda::CudaLogUpGkrTree::kMaxRebuilt) +
+            (2ULL << 30);
+        // 1. Ensure every giant span needed by this step is compact-cached (evicting non-needed spans if needed).
+        for (size_t gid : step_giant_ids[step]) {
+            const auto& gs = giant_spans[gid];
+            if (compact_fp_cache.is_cached_fp(gs.span)) continue;
+            if (cuda::cuda_iop_effective_free_vram_bytes() < gs.est_bytes + min_tree_headroom) {
+                for (size_t og = 0; og < giant_spans.size(); ++og) {
+                    if (step_uses_giant(step, og) || giant_spans[og].pinned_ref_count > 0U) continue;
+                    if (compact_fp_cache.owned_vram_bytes_for(giant_spans[og].span) > 0ULL) {
+                        (void)compact_fp_cache.release_span(giant_spans[og].span);
+                        if (cuda::cuda_iop_effective_free_vram_bytes() >= gs.est_bytes + min_tree_headroom) break;
+                    }
+                }
+            }
+            (void)compact_fp_cache.try_cache_compact_fp(gs.span, min_tree_headroom);
+        }
+        // 2. Evict currently-cached giant spans NOT used by this step ONLY if freeing them strictly
+        //    lowers CudaLogUpGkrTree::rebuilt (e.g. upgrading 8B su/lu_u16 from rb=4 -> rb=3!).
+        const uint64_t eff_now = cuda::cuda_iop_effective_free_vram_bytes();
+        const uint32_t rb_now = cuda::CudaLogUpGkrTree::select_rebuilt(seg_ell, seg_unit_p, eff_now);
+        std::vector<std::pair<uint64_t, size_t>> evictable;
+        uint64_t total_evictable = 0ULL;
+        for (size_t og = 0; og < giant_spans.size(); ++og) {
+            if (step_uses_giant(step, og) || giant_spans[og].pinned_ref_count > 0U) continue;
+            const uint64_t ob = compact_fp_cache.owned_vram_bytes_for(giant_spans[og].span);
+            if (ob > 0ULL) {
+                evictable.emplace_back(ob, og);
+                total_evictable += ob;
+            }
+        }
+        if (total_evictable > 0ULL) {
+            const uint32_t rb_best =
+                cuda::CudaLogUpGkrTree::select_rebuilt(seg_ell, seg_unit_p, eff_now + total_evictable);
+            if (rb_best < rb_now) {
+                std::sort(evictable.begin(), evictable.end(),
+                          [](const auto& a, const auto& b) { return a.first > b.first; });
+                for (const auto& [ob, og] : evictable) {
+                    (void)ob;
+                    (void)compact_fp_cache.release_span(giant_spans[og].span);
+                    if (cuda::CudaLogUpGkrTree::select_rebuilt(
+                            seg_ell, seg_unit_p, cuda::cuda_iop_effective_free_vram_bytes()) <= rb_best) {
+                        break;
+                    }
+                }
+            }
+        }
+    };
+    auto release_expired_giants_after_step = [&](size_t step) {
+        for (size_t gid = 0; gid < giant_spans.size(); ++gid) {
+            if (step_uses_giant(step, gid) &&
+                giant_spans[gid].last_use_step <= step &&
+                giant_spans[gid].pinned_ref_count == 0U) {
+                (void)compact_fp_cache.release_span(giant_spans[gid].span);
+            }
+        }
+    };
+
     std::vector<std::unique_ptr<OwnedGpuLogUpSegment>> cached_q_segs(K);
     std::vector<std::unique_ptr<cuda::CudaLogUpGkrTree>> cached_q_trees(K);
     std::unique_ptr<OwnedGpuLogUpSegment> cached_t_seg;
@@ -3981,6 +4331,7 @@ LogUpGkrProof prove_logup_gkr(std::string_view stmt_id,
         const uint32_t q_ell = queries[s].log2_rows();
         const bool q_unit_p = is_unit_query(queries[s]);
         if (pcs.prefer_cuda() && queries[s].num_rows() >= 4096ULL && d_col <= 8U && is_cuda_available()) {
+            ensure_step_giants_pass1(s);
             const uint64_t eff_free = cuda::cuda_iop_effective_free_vram_bytes();
             const uint64_t cache_budget = (eff_free > (4ULL << 30)) ? (eff_free - (4ULL << 30)) : 0ULL;
             const uint32_t rb_cache = cuda::CudaLogUpGkrTree::select_rebuilt(q_ell, q_unit_p, cache_budget);
@@ -3999,6 +4350,7 @@ LogUpGkrProof prove_logup_gkr(std::string_view stmt_id,
                 cached_q_segs[s] = std::make_unique<OwnedGpuLogUpSegment>(
                     build_gpu_query_segment(queries[s], alphas, gamma, pcs, jagged_sink));
                 cached_q_trees[s] = std::make_unique<cuda::CudaLogUpGkrTree>(cached_q_segs[s]->src, sid, rb_cache);
+                pin_step_giants(s);
                 std::tie(ra, rb) = cached_q_trees[s]->root_values();
                 cached_total_bytes += est_q_bytes;
                 ++cached_q_count;
@@ -4035,6 +4387,7 @@ LogUpGkrProof prove_logup_gkr(std::string_view stmt_id,
 #if defined(ARCHZKP_CUDA_ENABLED)
         const uint32_t t_ell = table.log2_rows();
         if (pcs.prefer_cuda() && table.num_rows() >= 4096ULL && d_col <= 8U && is_cuda_available()) {
+            ensure_step_giants_pass1(K);
             const uint64_t eff_free = cuda::cuda_iop_effective_free_vram_bytes();
             const uint64_t cache_budget = (eff_free > (4ULL << 30)) ? (eff_free - (4ULL << 30)) : 0ULL;
             const uint32_t rb_cache = cuda::CudaLogUpGkrTree::select_rebuilt(t_ell, false, cache_budget);
@@ -4055,6 +4408,7 @@ LogUpGkrProof prove_logup_gkr(std::string_view stmt_id,
                 cached_t_seg = std::make_unique<OwnedGpuLogUpSegment>(
                     build_gpu_table_segment(table, alphas, gamma, pcs, jagged_sink));
                 cached_t_tree = std::make_unique<cuda::CudaLogUpGkrTree>(cached_t_seg->src, sid, rb_cache);
+                pin_step_giants(K);
                 std::tie(ta, tb) = cached_t_tree->root_values();
                 used_gpu_root = true;
             } else if (eff_free >= (1024ULL << 20)) {
@@ -4229,6 +4583,7 @@ LogUpGkrProof prove_logup_gkr(std::string_view stmt_id,
         bool used_gpu_tree = false;
 #if defined(ARCHZKP_CUDA_ENABLED)
         const uint32_t q_ell = queries[s].log2_rows();
+        const bool q_unit_p = is_unit_query(queries[s]);
         if (cached_q_trees[s] != nullptr) {
             prf.query_trees[s] = prove_single_gkr_tree_gpu(
                 sid + "/q" + std::to_string(s), *cached_q_trees[s],
@@ -4236,10 +4591,12 @@ LogUpGkrProof prove_logup_gkr(std::string_view stmt_id,
                 pcs, tr, r_leaf, cp_leaf, cq_leaf);
             cached_q_trees[s].reset();
             cached_q_segs[s].reset();
+            unpin_step_giants(s);
             used_gpu_tree = true;
         } else if (pcs.prefer_cuda() && q_ell >= 12U && d_col <= 8U && is_cuda_available()) {
+            prepare_step_giants_pass2(s, q_ell, q_unit_p);
             const uint32_t rb = cuda::CudaLogUpGkrTree::select_rebuilt(
-                q_ell, is_unit_query(queries[s]), cuda::cuda_iop_effective_free_vram_bytes());
+                q_ell, q_unit_p, cuda::cuda_iop_effective_free_vram_bytes());
             if (rb != UINT32_MAX) {
                 const auto seg = build_gpu_query_segment(queries[s], alphas, gamma, pcs, jagged_sink);
                 cuda::CudaLogUpGkrTree gpu_tree(seg.src, sid, rb);
@@ -4250,6 +4607,7 @@ LogUpGkrProof prove_logup_gkr(std::string_view stmt_id,
                 used_gpu_tree = true;
             }
         }
+        release_expired_giants_after_step(s);
 #endif
         if (!used_gpu_tree) {
             std::vector<ExtField> p_leaf, q_leaf;
@@ -4294,8 +4652,10 @@ LogUpGkrProof prove_logup_gkr(std::string_view stmt_id,
                 pcs, tr, r_leaf, cp_leaf, cq_leaf);
             cached_t_tree.reset();
             cached_t_seg.reset();
+            unpin_step_giants(K);
             used_gpu_tree = true;
         } else if (pcs.prefer_cuda() && t_ell >= 12U && d_col <= 8U && is_cuda_available()) {
+            prepare_step_giants_pass2(K, t_ell, false);
             const uint32_t rb = cuda::CudaLogUpGkrTree::select_rebuilt(
                 t_ell, false, cuda::cuda_iop_effective_free_vram_bytes());
             if (rb != UINT32_MAX) {
@@ -4308,6 +4668,7 @@ LogUpGkrProof prove_logup_gkr(std::string_view stmt_id,
                 used_gpu_tree = true;
             }
         }
+        release_expired_giants_after_step(K);
 #endif
         if (!used_gpu_tree) {
             std::vector<ExtField> t_p_leaf, t_q_leaf;
@@ -6289,12 +6650,10 @@ JaggedReductionProof prove_jagged_reduction(std::string_view stmt_id,
         // Round 0: materialize full W when <= 32M elems (single pass), else stream 8M-elem chunks!
         constexpr size_t kFullMatCap = 1ULL << 25;
         constexpr size_t kStreamChunk = 1ULL << 23;  // Even length -> aligned pairs!
-        const bool use_gpu_r0 =
 #if defined(ARCHZKP_CUDA_ENABLED)
+        const bool use_gpu_r0 =
             pcs.prefer_cuda() && n_pack >= 16384ULL && is_cuda_available() &&
             cuda::cuda_query_free_vram_bytes() >= (56ULL * static_cast<uint64_t>(kStreamChunk) + (256ULL << 20));
-#else
-            false;
 #endif
 
         if (n_pack <= kFullMatCap) {
@@ -6473,13 +6832,25 @@ void verify_jagged_reduction(std::string_view stmt_id,
 
     std::vector<ExtField> gammas(ell);
     ExtField prod_gamma = ExtField::one();
+    StackLabel jlbl;
     for (uint32_t r = 0U; r < ell; ++r) {
         const ExtField h0 = prf.round_scalars[static_cast<size_t>(r) * 2ULL + 0ULL];
         const ExtField h2 = prf.round_scalars[static_cast<size_t>(r) * 2ULL + 1ULL];
         const std::array<ExtField, 3> h_ev = {h0, cur - h0, h2};
-        tr.absorb_ext("jag/r" + std::to_string(r) + "_h0", h0);
-        tr.absorb_ext("jag/r" + std::to_string(r) + "_h2", h2);
-        const ExtField gr = tr.squeeze_ext("jag/g" + std::to_string(r));
+        jlbl.clear();
+        jlbl.append("jag/r");
+        jlbl.append_u64(r);
+        jlbl.append("_h0");
+        tr.absorb_ext(jlbl.view(), h0);
+        jlbl.clear();
+        jlbl.append("jag/r");
+        jlbl.append_u64(r);
+        jlbl.append("_h2");
+        tr.absorb_ext(jlbl.view(), h2);
+        jlbl.clear();
+        jlbl.append("jag/g");
+        jlbl.append_u64(r);
+        const ExtField gr = tr.squeeze_ext(jlbl.view());
         gammas[r] = gr;
         cur = eval_univariate_from_evals(h_ev, gr);
         prod_gamma *= gr;
@@ -6539,6 +6910,123 @@ void parallel_host_memcpy_omp(void* dst, const void* src, size_t bytes) noexcept
     }
 #endif
     std::memcpy(dst, src, bytes);
+}
+
+bool parallel_pack_fp_to_u8_omp(uint8_t* dst, const Fp* src, size_t count) noexcept {
+    static_assert(sizeof(Fp) == sizeof(uint64_t), "Fp must be 8 bytes");
+    if (count == 0ULL) return true;
+    std::atomic<bool> overflow{false};
+    constexpr size_t kChunk = 1ULL << 16;
+    const size_t nchunks = (count + kChunk - 1ULL) / kChunk;
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (count >= (1ULL << 18))
+#endif
+    for (int64_t ci = 0; ci < static_cast<int64_t>(nchunks); ++ci) {
+        if (overflow.load(std::memory_order_relaxed)) continue;
+        const size_t beg = static_cast<size_t>(ci) * kChunk;
+        const size_t end = std::min(count, beg + kChunk);
+        uint64_t or_all = 0ULL;
+        size_t i = beg;
+#if defined(__AVX512F__)
+        __m512i or_vec = _mm512_setzero_si512();
+        for (; i + 8ULL <= end; i += 8ULL) {
+            const __m512i v = _mm512_loadu_si512(reinterpret_cast<const void*>(src + i));
+            or_vec = _mm512_or_si512(or_vec, v);
+            const __m128i packed = _mm512_cvtepi64_epi8(v);
+            _mm_storel_epi64(reinterpret_cast<__m128i*>(dst + i), packed);
+        }
+        alignas(64) uint64_t lanes[8];
+        _mm512_store_si512(reinterpret_cast<void*>(lanes), or_vec);
+        or_all |= (lanes[0] | lanes[1] | lanes[2] | lanes[3] | lanes[4] | lanes[5] | lanes[6] | lanes[7]);
+#endif
+        for (; i < end; ++i) {
+            const uint64_t v = src[i].v;
+            or_all |= v;
+            dst[i] = static_cast<uint8_t>(v);
+        }
+        if ((or_all & ~255ULL) != 0ULL) {
+            overflow.store(true, std::memory_order_relaxed);
+        }
+    }
+    return !overflow.load(std::memory_order_relaxed);
+}
+
+bool parallel_pack_fp_to_u8_4k_omp(uint8_t* dst, const Fp* src, size_t count) noexcept {
+    static_assert(sizeof(Fp) == sizeof(uint64_t), "Fp must be 8 bytes");
+    if (count == 0ULL) return true;
+    std::atomic<bool> overflow{false};
+    constexpr size_t kChunk = 1ULL << 16;
+    const size_t nchunks = (count + kChunk - 1ULL) / kChunk;
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (count >= (1ULL << 18))
+#endif
+    for (int64_t ci = 0; ci < static_cast<int64_t>(nchunks); ++ci) {
+        if (overflow.load(std::memory_order_relaxed)) continue;
+        const size_t beg = static_cast<size_t>(ci) * kChunk;
+        const size_t end = std::min(count, beg + kChunk);
+        uint64_t or_all = 0ULL;
+        size_t i = beg;
+#if defined(__AVX512F__)
+        __m512i or_vec = _mm512_setzero_si512();
+        for (; i + 8ULL <= end; i += 8ULL) {
+            const __m512i v = _mm512_loadu_si512(reinterpret_cast<const void*>(src + i));
+            or_vec = _mm512_or_si512(or_vec, v);
+            const __m128i packed = _mm512_cvtepi64_epi8(_mm512_srli_epi64(v, 12));
+            _mm_storel_epi64(reinterpret_cast<__m128i*>(dst + i), packed);
+        }
+        alignas(64) uint64_t lanes[8];
+        _mm512_store_si512(reinterpret_cast<void*>(lanes), or_vec);
+        or_all |= (lanes[0] | lanes[1] | lanes[2] | lanes[3] | lanes[4] | lanes[5] | lanes[6] | lanes[7]);
+#endif
+        for (; i < end; ++i) {
+            const uint64_t v = src[i].v;
+            or_all |= v;
+            dst[i] = static_cast<uint8_t>(v >> 12U);
+        }
+        if ((or_all & ~0xFF000ULL) != 0ULL) {
+            overflow.store(true, std::memory_order_relaxed);
+        }
+    }
+    return !overflow.load(std::memory_order_relaxed);
+}
+
+bool parallel_pack_fp_to_u16_omp(uint16_t* dst, const Fp* src, size_t count) noexcept {
+    static_assert(sizeof(Fp) == sizeof(uint64_t), "Fp must be 8 bytes");
+    if (count == 0ULL) return true;
+    std::atomic<bool> overflow{false};
+    constexpr size_t kChunk = 1ULL << 16;
+    const size_t nchunks = (count + kChunk - 1ULL) / kChunk;
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (count >= (1ULL << 18))
+#endif
+    for (int64_t ci = 0; ci < static_cast<int64_t>(nchunks); ++ci) {
+        if (overflow.load(std::memory_order_relaxed)) continue;
+        const size_t beg = static_cast<size_t>(ci) * kChunk;
+        const size_t end = std::min(count, beg + kChunk);
+        uint64_t or_all = 0ULL;
+        size_t i = beg;
+#if defined(__AVX512F__)
+        __m512i or_vec = _mm512_setzero_si512();
+        for (; i + 8ULL <= end; i += 8ULL) {
+            const __m512i v = _mm512_loadu_si512(reinterpret_cast<const void*>(src + i));
+            or_vec = _mm512_or_si512(or_vec, v);
+            const __m128i packed = _mm512_cvtepi64_epi16(v);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), packed);
+        }
+        alignas(64) uint64_t lanes[8];
+        _mm512_store_si512(reinterpret_cast<void*>(lanes), or_vec);
+        or_all |= (lanes[0] | lanes[1] | lanes[2] | lanes[3] | lanes[4] | lanes[5] | lanes[6] | lanes[7]);
+#endif
+        for (; i < end; ++i) {
+            const uint64_t v = src[i].v;
+            or_all |= v;
+            dst[i] = static_cast<uint16_t>(v);
+        }
+        if ((or_all & ~65535ULL) != 0ULL) {
+            overflow.store(true, std::memory_order_relaxed);
+        }
+    }
+    return !overflow.load(std::memory_order_relaxed);
 }
 
 }  // namespace cuda

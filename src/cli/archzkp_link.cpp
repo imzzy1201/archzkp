@@ -267,7 +267,7 @@ int main(int argc, char** argv) {
             {{"--master-vault", master_vault_dir}, {"--replica-vault", replica_vault_dir}});
 
         const auto master_cm = archzkp::PublicStaticCommitment::load_from_file(master_cm_path);
-        auto model = archzkp::StaticModelBundle::load_from_file(model_path);
+        auto model = archzkp::StaticModelBundle::load_from_file(model_path, /*use_mmap=*/true);
 
         if (!has_max_queries) {
             max_queries = static_cast<uint64_t>(model.tier.Q_rep_default);

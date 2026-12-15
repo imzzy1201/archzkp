@@ -1,6 +1,7 @@
 #include "archzkp/vm/vm.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <fstream>
@@ -10,6 +11,14 @@
 
 #ifdef _OPENMP
 #include <omp.h>
+#endif
+
+#if defined(__linux__)
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace archzkp {
@@ -212,16 +221,145 @@ void read_u64_table(std::ifstream& ifs, std::vector<uint64_t>& out, uint64_t n, 
     read_exact(ifs, out.data(), static_cast<size_t>(n) * sizeof(uint64_t), name.c_str());
 }
 
-void read_w_packed_table(std::ifstream& ifs, std::vector<uint8_t>& out, uint64_t n_elems, const std::string& name) {
+void read_w_packed_table(
+    std::ifstream& ifs,
+    const std::string& path,
+    StaticModelBundle& bundle,
+    uint64_t n_elems,
+    const std::string& name,
+    bool use_mmap,
+    uint64_t expected_file_size) {
     read_table_header(ifs, AZKP_ELEM_I24_PACKED3, n_elems, name);
+    if (n_elems > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) / 3ULL) {
+        throw std::runtime_error("Table byte size overflow for " + name);
+    }
     const size_t total_bytes = static_cast<size_t>(n_elems) * 3ULL;
-    out.resize(total_bytes);
+    if (total_bytes == 0ULL) {
+        bundle.W_packed.clear();
+        bundle.w_packed_mmap_.reset();
+        return;
+    }
+#if defined(__linux__)
+    struct ScopedFd {
+        int fd = -1;
+        explicit ScopedFd(int f) noexcept : fd(f) {}
+        ~ScopedFd() {
+            if (fd >= 0) {
+                ::close(fd);
+            }
+        }
+        ScopedFd(const ScopedFd&) = delete;
+        ScopedFd& operator=(const ScopedFd&) = delete;
+        void close_now() noexcept {
+            if (fd >= 0) {
+                ::close(fd);
+                fd = -1;
+            }
+        }
+    };
+
+    const std::streamoff raw_pos = ifs.tellg();
+    if (raw_pos >= 0) {
+        const uint64_t file_off = static_cast<uint64_t>(raw_pos);
+        ScopedFd sfd(::open(path.c_str(), O_RDONLY));
+        if (sfd.fd >= 0) {
+            struct stat st{};
+            if (::fstat(sfd.fd, &st) != 0 || st.st_size < 0) {
+                throw std::runtime_error("Failed to stat table " + name + " from " + path);
+            }
+            const uint64_t st_size = static_cast<uint64_t>(st.st_size);
+            if (st_size != expected_file_size) {
+                throw std::runtime_error("File size changed while reading table " + name + " from " + path);
+            }
+            if (st_size < file_off || (st_size - file_off) < static_cast<uint64_t>(total_bytes)) {
+                throw std::runtime_error("Unexpected EOF while reading table " + name + " from " + path);
+            }
+            if (use_mmap) {
+                const long page_sz_raw = ::sysconf(_SC_PAGESIZE);
+                const size_t page_sz = (page_sz_raw > 0) ? static_cast<size_t>(page_sz_raw) : 4096ULL;
+                const uint64_t aligned_off = file_off & ~(static_cast<uint64_t>(page_sz) - 1ULL);
+                const size_t delta = static_cast<size_t>(file_off - aligned_off);
+                if (delta > std::numeric_limits<size_t>::max() - total_bytes) {
+                    throw std::runtime_error("Mapping length overflow for table " + name + " from " + path);
+                }
+                const size_t map_len = delta + total_bytes;
+                // Allocate RAII owner BEFORE ::mmap so std::bad_alloc can never leak a mapping.
+                auto backing = std::make_shared<StaticModelBundle::WPackedMmapBacking>();
+                void* map_base = ::mmap(
+                    nullptr, map_len, PROT_READ, MAP_PRIVATE, sfd.fd, static_cast<off_t>(aligned_off));
+                sfd.close_now();
+                if (map_base != MAP_FAILED) {
+                    backing->map_base = map_base;
+                    backing->map_len = map_len;
+                    backing->data_ptr = static_cast<const uint8_t*>(map_base) + delta;
+                    backing->data_len = total_bytes;
+                    (void)::madvise(map_base, map_len, MADV_SEQUENTIAL);
+                    bundle.w_packed_mmap_ = std::move(backing);
+                    bundle.W_packed.clear();
+                    ifs.seekg(static_cast<std::streamoff>(file_off + total_bytes), std::ios::beg);
+                    if (!ifs) {
+                        throw std::runtime_error("Failed seeking past mmap W table in " + path);
+                    }
+                    return;
+                }
+            } else {
+                (void)::posix_fadvise(
+                    sfd.fd, static_cast<off_t>(file_off), static_cast<off_t>(total_bytes), POSIX_FADV_SEQUENTIAL);
+                bundle.W_packed.resize(total_bytes);
+                constexpr size_t kStripe = 64ULL * 1024ULL * 1024ULL;
+                const size_t n_stripes = (total_bytes + kStripe - 1ULL) / kStripe;
+                std::atomic<int> io_err{0};
+                uint8_t* dst_base = bundle.W_packed.data();
+                const int raw_fd = sfd.fd;
+#ifdef _OPENMP
+                const int max_t = omp_get_max_threads();
+                const int n_threads = static_cast<int>(std::min<size_t>(
+                    static_cast<size_t>(max_t > 0 ? max_t : 1),
+                    std::min<size_t>(n_stripes, 16ULL)));
+#pragma omp parallel for schedule(dynamic, 1) num_threads(n_threads) if (n_stripes > 1ULL && n_threads > 1)
+#endif
+                for (int64_t s_i = 0; s_i < static_cast<int64_t>(n_stripes); ++s_i) {
+                    if (io_err.load(std::memory_order_relaxed) != 0) continue;
+                    const size_t off = static_cast<size_t>(s_i) * kStripe;
+                    const size_t want = std::min<size_t>(kStripe, total_bytes - off);
+                    size_t got = 0;
+                    while (got < want) {
+                        const ssize_t rc = ::pread(
+                            raw_fd, dst_base + off + got, want - got, static_cast<off_t>(file_off + off + got));
+                        if (rc > 0) {
+                            got += static_cast<size_t>(rc);
+                        } else if (rc < 0 && errno == EINTR) {
+                            continue;
+                        } else {
+                            io_err.store(1, std::memory_order_relaxed);
+                            break;
+                        }
+                    }
+                }
+                sfd.close_now();
+                if (io_err.load(std::memory_order_relaxed) != 0) {
+                    throw std::runtime_error("Parallel pread failed while reading table " + name + " from " + path);
+                }
+                ifs.seekg(static_cast<std::streamoff>(file_off + total_bytes), std::ios::beg);
+                if (!ifs) {
+                    throw std::runtime_error("Failed seeking past W table in " + path);
+                }
+                return;
+            }
+        }
+    }
+#else
+    (void)path;
+    (void)use_mmap;
+    (void)expected_file_size;
+#endif
+    bundle.W_packed.resize(total_bytes);
     // Stream in 64 MiB chunks to stay clean across 24 GiB 8B models
     const size_t chunk = 64ULL * 1024ULL * 1024ULL;
     size_t off = 0;
     while (off < total_bytes) {
         const size_t step = std::min(chunk, total_bytes - off);
-        read_exact(ifs, out.data() + off, step, name.c_str());
+        read_exact(ifs, bundle.W_packed.data() + off, step, name.c_str());
         off += step;
     }
 }
@@ -313,16 +451,22 @@ Digest256 TokenizerSpec::compute_digest() const {
         st.update(le8, 8);
     }
     const size_t packed_bytes = static_cast<size_t>(V_pad) / 8ULL;
-    std::vector<uint8_t> packed(packed_bytes, 0U);
+    std::vector<uint8_t> packed(packed_bytes);
     auto pack_bits_le = [&](const std::vector<uint8_t>& bits) {
-        std::fill(packed.begin(), packed.end(), 0U);
-        for (size_t i = 0; i < V_pad; ++i) {
-            if (bits[i] > 1U) {
-                throw std::runtime_error("TokenizerSpec bitmap entry must be 0 or 1");
-            }
-            if (bits[i] == 1U) {
-                packed[i >> 3U] |= static_cast<uint8_t>(1U << (i & 7U));
-            }
+        const uint8_t* p = bits.data();
+        uint8_t bad = 0U;
+        for (size_t bi = 0; bi < packed_bytes; ++bi) {
+            const uint8_t b0 = p[8 * bi + 0], b1 = p[8 * bi + 1],
+                          b2 = p[8 * bi + 2], b3 = p[8 * bi + 3],
+                          b4 = p[8 * bi + 4], b5 = p[8 * bi + 5],
+                          b6 = p[8 * bi + 6], b7 = p[8 * bi + 7];
+            bad |= static_cast<uint8_t>((b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7) & 0xFEU);
+            packed[bi] = static_cast<uint8_t>(
+                b0 | (b1 << 1U) | (b2 << 2U) | (b3 << 3U) |
+                (b4 << 4U) | (b5 << 5U) | (b6 << 6U) | (b7 << 7U));
+        }
+        if (bad != 0U) {
+            throw std::runtime_error("TokenizerSpec bitmap entry must be 0 or 1");
         }
         st.update(packed.data(), packed.size());
     };
@@ -415,7 +559,7 @@ uint32_t TokenizerSpec::greedy_select_token(const int32_t* logits_v_pad) const {
 // 2. StaticModelBundle Loading & Full Phase-1 Validation
 // ============================================================================
 
-StaticModelBundle StaticModelBundle::load_from_file(const std::string& path) {
+StaticModelBundle StaticModelBundle::load_from_file(const std::string& path, bool use_mmap) {
     std::ifstream ifs(path, std::ios::binary | std::ios::ate);
     if (!ifs) {
         throw std::runtime_error("Failed to open .azkp_model file: " + path);
@@ -473,7 +617,7 @@ StaticModelBundle StaticModelBundle::load_from_file(const std::string& path) {
     };
 
     read_u32_table(ifs, b.active_drawer, expect_name("active_drawer"), "active_drawer");
-    read_w_packed_table(ifs, b.W_packed, expect_name("W"), "W");
+    read_w_packed_table(ifs, path, b, expect_name("W"), "W", use_mmap, file_size);
     read_u32_table(ifs, b.is_real_emb, expect_name("is_real_emb"), "is_real_emb");
     read_u32_table(ifs, b.dst_emb, expect_name("dst_emb"), "dst_emb");
     read_u32_table(ifs, b.emb_base, expect_name("emb_base"), "emb_base");
@@ -539,8 +683,9 @@ void StaticModelBundle::validate_metadata(const TokenizerSpec& tok) const {
     const auto& luts = PublicLuts::instance();
 
     // Check exact sizes of ALL 44 static tables BEFORE indexing into any vector
+    const auto w_sp = w_packed_span();
     ARCHZKP_CHECK(active_drawer.size() == tier.S_cap);
-    ARCHZKP_CHECK(W_packed.size() == static_cast<size_t>(tier.R_cap) * D * D * 3ULL);
+    ARCHZKP_CHECK(w_sp.size() == static_cast<size_t>(tier.R_cap) * D * D * 3ULL);
     ARCHZKP_CHECK(is_real_emb.size() == tier.B_emb_max);
     ARCHZKP_CHECK(dst_emb.size() == tier.B_emb_max);
     ARCHZKP_CHECK(emb_base.size() == tier.B_emb_max);
@@ -592,7 +737,7 @@ void StaticModelBundle::validate_metadata(const TokenizerSpec& tok) const {
     // W[0] must be identically zero
     const size_t tile_bytes = static_cast<size_t>(D) * D * 3ULL;
     for (size_t i = 0; i < tile_bytes; ++i) {
-        ARCHZKP_CHECK(W_packed[i] == 0U);
+        ARCHZKP_CHECK(w_sp[i] == 0U);
     }
 
     check_bool_vec(active_drawer, "active_drawer");
@@ -749,20 +894,19 @@ void StaticModelBundle::validate_metadata(const TokenizerSpec& tok) const {
 
 void StaticModelBundle::validate(const TokenizerSpec& tok) const {
     validate_metadata(tok);
-    // Full int20 range scan over W_packed (byte2 signed int8 must lie in [-8, 7])
+    // Full int20 range scan over W_packed (byte2 signed int8 must lie in [-8, 7] <=> uint8_t(t2 + 8) <= 15U)
     const uint32_t D = tier.D;
     const size_t total_w_elems = static_cast<size_t>(tier.R_cap) * D * D;
-    bool w_ok = true;
+    const uint8_t* __restrict__ w_ptr = w_packed_span().data();
+    uint8_t bad = 0U;
 #ifdef _OPENMP
-#pragma omp parallel for reduction(&& : w_ok) schedule(static)
+#pragma omp parallel for reduction(| : bad) schedule(static)
 #endif
     for (int64_t i = 0; i < static_cast<int64_t>(total_w_elems); ++i) {
-        const int8_t t2 = static_cast<int8_t>(W_packed[static_cast<size_t>(i) * 3ULL + 2ULL]);
-        if (t2 < -8 || t2 > 7) {
-            w_ok = false;
-        }
+        const int8_t t2 = static_cast<int8_t>(w_ptr[static_cast<size_t>(i) * 3ULL + 2ULL]);
+        bad |= static_cast<uint8_t>(static_cast<uint8_t>(t2 + 8) > 15U);
     }
-    ARCHZKP_CHECK(w_ok);
+    ARCHZKP_CHECK(bad == 0U);
 }
 
 // ============================================================================
@@ -1032,7 +1176,7 @@ public:
                 const uint32_t wid_e = m_.emb_base[u] + q_tok;
                 int32_t* dst = row_ptr(m_.dst_emb[u], t);
                 const size_t base_off = (static_cast<size_t>(wid_e) * D * D + static_cast<size_t>(r_tok) * D) * 3ULL;
-                const uint8_t* wptr = m_.W_packed.data() + base_off;
+                const uint8_t* wptr = m_.w_packed_span().data() + base_off;
                 for (uint32_t c = 0; c < D; ++c) {
                     dst[c] = unpack_i24_3bytes(wptr + c * 3ULL);
                 }
@@ -1051,7 +1195,7 @@ public:
                 const uint32_t p1 = sched_.lin_mm_offsets[u + 1U];
                 for (uint32_t p = p0; p < p1; ++p) {
                     const int32_t* x_row = row_ptr(sched_.lin_mm_src_x[p], t);
-                    const uint8_t* w_tile = m_.W_packed.data() + static_cast<size_t>(sched_.lin_mm_wid[p]) * D * D * 3ULL;
+                    const uint8_t* w_tile = m_.w_packed_span().data() + static_cast<size_t>(sched_.lin_mm_wid[p]) * D * D * 3ULL;
                     for (uint32_t k = 0; k < D; ++k) {
                         const int64_t xk = static_cast<int64_t>(x_row[k]);
                         if (xk == 0) continue;
@@ -1204,7 +1348,7 @@ public:
         }
     }
 
-    void copy_active_bus_to_X(uint32_t T, std::vector<int32_t>& X_out) const {
+    void copy_active_bus_to_X(uint32_t T, UninitVector<int32_t>& X_out) const {
         const uint32_t D = m_.tier.D;
         X_out.assign(static_cast<size_t>(m_.tier.S_cap) * T * D, 0);
         for (uint32_t s : sched_.ordered_active_drawers) {
@@ -1301,7 +1445,18 @@ GenerationResult generate_greedy_cpu(
     }
     const auto t_end = std::chrono::steady_clock::now();
 
-    tok.validate_online_io(prompt, res.response_tokens, max_new_tokens, model.tier);
+    // Response bounds/EOS check (tok.validate_for_tier and prompt tokens already validated above)
+    ARCHZKP_CHECK(!res.response_tokens.empty() && res.response_tokens.size() <= eff_budget);
+    for (size_t i = 0; i < res.response_tokens.size(); ++i) {
+        const uint32_t tid = res.response_tokens[i];
+        ARCHZKP_CHECK(tid < tok.V_tok && tok.valid_vocab[tid] == 1U);
+        if (i + 1 < res.response_tokens.size()) {
+            ARCHZKP_CHECK(tok.is_eos[tid] == 0U);
+        }
+    }
+    if (res.response_tokens.size() < eff_budget) {
+        ARCHZKP_CHECK(tok.is_eos[res.response_tokens.back()] == 1U);
+    }
     res.prefill_ms = std::chrono::duration<double, std::milli>(t_prefill - t_start).count();
     res.decode_ms = std::chrono::duration<double, std::milli>(t_end - t_prefill).count();
     res.total_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
@@ -1373,8 +1528,9 @@ BatchWitnessBus run_batch_witness_cpu(
             bus.wid_emb[static_cast<size_t>(u) * T + t] = w_e;
             const size_t w_off = (static_cast<size_t>(w_e) * D * D + static_cast<size_t>(bus.r_tok[t]) * D) * 3ULL;
             int32_t* y_ptr = bus.Y_emb.data() + (static_cast<size_t>(u) * T + t) * D;
+            const uint8_t* w_base = m.w_packed_span().data() + w_off;
             for (uint32_t c = 0; c < D; ++c) {
-                y_ptr[c] = unpack_i24_3bytes(m.W_packed.data() + w_off + c * 3ULL);
+                y_ptr[c] = unpack_i24_3bytes(w_base + c * 3ULL);
             }
         }
     }
@@ -1431,7 +1587,7 @@ BatchWitnessBus run_batch_witness_cpu(
             int64_t* acc_u = bus.Acc_lin.data() + (static_cast<size_t>(u) * T + t) * D;
             for (uint32_t p = p0; p < p1; ++p) {
                 const int32_t* x_row = bus.X.data() + (static_cast<size_t>(sched.lin_mm_src_x[p]) * T + t) * D;
-                const uint8_t* w_tile = m.W_packed.data() + static_cast<size_t>(sched.lin_mm_wid[p]) * D * D * 3ULL;
+                const uint8_t* w_tile = m.w_packed_span().data() + static_cast<size_t>(sched.lin_mm_wid[p]) * D * D * 3ULL;
                 for (uint32_t k = 0; k < D; ++k) {
                     const int64_t xk = static_cast<int64_t>(x_row[k]);
                     const uint8_t* wk = w_tile + static_cast<size_t>(k) * D * 3ULL;
@@ -1778,12 +1934,12 @@ CudaVmEngine::CudaVmEngine(const StaticModelBundle&, const TokenizerSpec&, uint3
 CudaVmEngine::~CudaVmEngine() = default;
 
 GenerationResult CudaVmEngine::generate_greedy(
-    const std::vector<uint32_t>&, uint32_t, CudaLinearKernelMode) {
+    const std::vector<uint32_t>&, uint32_t, CudaLinearKernelMode, bool) {
     throw std::runtime_error("ArchZKP was built without CUDA support");
 }
 
 BatchWitnessBus CudaVmEngine::run_batch_witness(
-    const std::vector<uint32_t>&, const std::vector<uint32_t>&, uint32_t, CudaLinearKernelMode, bool) {
+    const std::vector<uint32_t>&, const std::vector<uint32_t>&, uint32_t, CudaLinearKernelMode, bool, bool) {
     throw std::runtime_error("ArchZKP was built without CUDA support");
 }
 

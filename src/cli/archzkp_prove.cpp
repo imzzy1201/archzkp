@@ -199,7 +199,7 @@ uint64_t query_free_vram_bytes_cli() noexcept {
 bool cuda_vm_fits_free_vram_cli(const archzkp::StaticModelBundle& model, uint32_t max_seq_len) noexcept {
     constexpr uint64_t kScratchBytes = 1024ULL * 1024ULL * 1024ULL;
     const uint64_t eff_len = std::max<uint64_t>(2ULL, std::min<uint64_t>(max_seq_len, model.tier.T_max));
-    const uint64_t w_bytes = static_cast<uint64_t>(model.W_packed.size());
+    const uint64_t w_bytes = static_cast<uint64_t>(model.w_packed_bytes());
     const uint64_t s_rows = static_cast<uint64_t>(model.tier.S_cap) + 1ULL;
     const uint64_t row_bytes = eff_len * static_cast<uint64_t>(model.tier.D) * 4ULL;
     if (row_bytes > 0ULL && s_rows > (std::numeric_limits<uint64_t>::max() / row_bytes)) {
@@ -330,7 +330,7 @@ int main(int argc, char** argv) {
         }
 
         const auto tok = archzkp::TokenizerSpec::load_from_file(tok_path);
-        auto model = archzkp::StaticModelBundle::load_from_file(model_path);
+        auto model = archzkp::StaticModelBundle::load_from_file(model_path, /*use_mmap=*/true);
         const auto replica_cm = archzkp::PublicStaticCommitment::load_from_file(replica_cm_path);
         const auto prompt = parse_id_list(prompt_csv, "--prompt-ids");
 
@@ -428,13 +428,14 @@ int main(int argc, char** argv) {
                                            ? archzkp::CudaLinearKernelMode::PTX_IMMA_3X3
                                            : archzkp::CudaLinearKernelMode::DENSE_SCALAR;
                     if (!have_response) {
-                        const auto gen = eng.generate_greedy(prompt, eff_max_new);
+                        const auto gen = eng.generate_greedy(prompt, eff_max_new, kmode, /*return_checked_logits=*/false);
                         response = gen.response_tokens;
                         have_response = true;
                     }
-                    tok.validate_online_io(prompt, response, max_new_tokens, model.tier);
                     const auto t0 = std::chrono::steady_clock::now();
-                    bus = eng.run_batch_witness(prompt, response, max_new_tokens, kmode, true);
+                    bus = eng.run_batch_witness(
+                        prompt, response, max_new_tokens, kmode, /*materialize_aux_tables=*/true,
+                        /*minimal_online_bus=*/true);
                     const auto t1 = std::chrono::steady_clock::now();
                     vm_witness_ms_cli = std::chrono::duration<double, std::milli>(t1 - t0).count();
                     have_bus = true;
@@ -450,7 +451,6 @@ int main(int argc, char** argv) {
                 have_response = true;
             }
             if (!have_bus) {
-                tok.validate_online_io(prompt, response, max_new_tokens, model.tier);
                 const auto t0 = std::chrono::steady_clock::now();
                 bus = archzkp::run_batch_witness_cpu(model, tok, prompt, response, max_new_tokens, true);
                 const auto t1 = std::chrono::steady_clock::now();
@@ -471,8 +471,8 @@ int main(int argc, char** argv) {
                 "archzkp_prove: reconstructed static tree static_ood_evals mismatch with replica_cm");
         }
 
-        // 4. Immediately release model.W_packed (-24 GiB Host RAM on 8B!) now that VM & Tree 0 are complete.
-        std::vector<uint8_t>{}.swap(model.W_packed);
+        // 4. Immediately release model W_packed (-24 GiB Host RAM / mmap on 8B!) now that VM & Tree 0 are complete.
+        model.release_w_packed();
 #if defined(__GLIBC__)
         (void)malloc_trim(0);
 #endif

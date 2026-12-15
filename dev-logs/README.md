@@ -15,7 +15,7 @@ Record repository maintenance, architectural decisions, C++20/CUDA implementatio
 
 - [2026-12-13](2026-12-13.md): Built & independently audited M0–M4 to `PASS` (`7.8ms` PoW, `97.3ms` `2^26` NTT, `111.1 tok/s` `IMMA`, `1.00x` G8, `0.52 GiB` PCS, `1.24 MiB` setup, `0.97 MiB` link); M5–M6 benchmarks & red-team audit active.
 - [2026-12-14](2026-12-14.md): Completed M5–M6, 3 `Codex` `gpt-6.2-sol` (`max`) audit rounds (`0 CRITICAL/HIGH`), and H200 long-seq benchmarks (`SMALL` `T<=512` `1.99 MiB`/`125ms` ver; `1B` `T<=4096` gen & `T<=64` ZK; `8B` `T<=2048`).
-- [2026-12-15](2026-12-15.md): Landed `ARCHZKP-PROD-V2`, single-H100 `8B` E2E, Mistral support & `0.5B/1.5B/3B/8B` preset ladder (`0.5B` `10.9s` SU/`5.0s` T64; `1.5B` `33.0s`/`6.2s`; `3B` `85.5s`/`33.1s`; `8B` `215.9s`/`121.5s`).
+- [2026-12-15](2026-12-15.md): Landed `ARCHZKP-PROD-V2`, `0.5B..8B` presets & 3-audit zero-proto-change H100 loop (`8B` SU `72.6s`, Link `24.8s`, T64 `28.3s`, T128 `65.6s`; `3B` SU `34.7s`/T128 `32.6s`; Verify `78–133ms`).
 
 ## Template for a New Date
 

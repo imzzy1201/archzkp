@@ -1,4 +1,5 @@
 #include "archzkp/vm/vm.hpp"
+#include "archzkp/pcs/pcs.hpp"
 
 #include <cuda_runtime.h>
 
@@ -22,8 +23,8 @@
 #include <sys/mman.h>
 #endif
 
-#if defined(__SSE2__)
-#include <emmintrin.h>
+#if defined(__AVX512F__) || defined(__AVX2__) || defined(__SSE2__)
+#include <immintrin.h>
 #endif
 
 namespace archzkp {
@@ -463,8 +464,19 @@ inline void madvise_hugepage(void* ptr, size_t nbytes) noexcept {
 }
 
 // Aligned non-temporal streaming store helpers (eliminates RFO DRAM reads on large write-only
-// witness buffers -> 260+ GB/s on Sapphire Rapids; safely falls back to memcpy if unaligned/non-x86).
+// witness buffers -> 260+ GB/s on Sapphire Rapids; safely falls back to SSE2 / memcpy if unaligned/non-x86).
 inline void nt_store_i32_row(int32_t* __restrict__ dst, const int32_t* __restrict__ src, size_t n) noexcept {
+#if defined(__AVX512F__)
+    if ((reinterpret_cast<uintptr_t>(dst) & 63ULL) == 0ULL && n >= 16ULL) {
+        size_t i = 0;
+        for (; i + 16ULL <= n; i += 16ULL) {
+            const __m512i v = _mm512_loadu_si512(reinterpret_cast<const void*>(src + i));
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + i), v);
+        }
+        for (; i < n; ++i) dst[i] = src[i];
+        return;
+    }
+#endif
 #if defined(__SSE2__)
     if ((reinterpret_cast<uintptr_t>(dst) & 15ULL) == 0ULL) {
         size_t i = 0;
@@ -484,6 +496,17 @@ inline void nt_store_u32_row(uint32_t* __restrict__ dst, const uint32_t* __restr
 }
 
 inline void nt_store_i64_row(int64_t* __restrict__ dst, const int64_t* __restrict__ src, size_t n) noexcept {
+#if defined(__AVX512F__)
+    if ((reinterpret_cast<uintptr_t>(dst) & 63ULL) == 0ULL && n >= 8ULL) {
+        size_t i = 0;
+        for (; i + 8ULL <= n; i += 8ULL) {
+            const __m512i v = _mm512_loadu_si512(reinterpret_cast<const void*>(src + i));
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + i), v);
+        }
+        for (; i < n; ++i) dst[i] = src[i];
+        return;
+    }
+#endif
 #if defined(__SSE2__)
     if ((reinterpret_cast<uintptr_t>(dst) & 15ULL) == 0ULL) {
         size_t i = 0;
@@ -518,31 +541,6 @@ template <typename T>
 inline void resize_uninit_thp(UninitVector<T>& vec, size_t n) {
     // DefaultInitAllocator allocates 2 MiB-aligned THP memory on Linux with zero single-threaded memset!
     vec.resize(n);
-}
-
-// Fault a single buffer in parallel across all host threads on exact 2 MiB hugepage boundaries (~150 GB/s)
-inline void prefault_buffer_thp(HostThreadPool& pool, void* ptr, size_t nbytes) {
-    if (ptr == nullptr || nbytes < (2ULL << 20)) return;
-    const uintptr_t base = reinterpret_cast<uintptr_t>(ptr);
-    const uintptr_t end = base + nbytes;
-    const uintptr_t first_2m = (base + (2ULL << 20) - 1ULL) & ~static_cast<uintptr_t>((2ULL << 20) - 1ULL);
-    const uintptr_t last_2m  = end & ~static_cast<uintptr_t>((2ULL << 20) - 1ULL);
-    for (uintptr_t a = base; a < std::min(end, first_2m); a += 4096ULL) {
-        *reinterpret_cast<volatile uint8_t*>(a) = 0U;
-    }
-    if (last_2m > first_2m) {
-        const size_t n_pages = static_cast<size_t>((last_2m - first_2m) >> 21U);
-        pool.parallel_for(n_pages, [first_2m](size_t b, size_t e) {
-            for (size_t pi = b; pi < e; ++pi) {
-                *reinterpret_cast<volatile uint8_t*>(first_2m + (pi << 21U)) = 0U;
-            }
-        });
-    }
-    if (last_2m >= first_2m) {
-        for (uintptr_t a = last_2m; a < end; a += 4096ULL) {
-            *reinterpret_cast<volatile uint8_t*>(a) = 0U;
-        }
-    }
 }
 
 // Fault a list of buffers in ONE 64-thread 2 MiB-aligned sweep (1 barrier, ~153 GB/s)
@@ -1145,9 +1143,10 @@ __global__ void kernel_wave_embed(
     X[(static_cast<size_t>(dst_emb[u]) * stride_T + t) * D + c] = unpack_i24_from_row_u32_signed(s_row, c);
 }
 
-// Coalesced 128-bit (uint4 / cp.async.cg.16) Split-K Decode GEMV for D=128 (t_count == 1):
-// Every block loads 16 full rows (16 * 384 B = 6,144 B = 384 uint4s = 48 exact 128B cache lines!)
-// with 100.0% cache-line sector efficiency, zero warp-shuffle reduction, and zero register spills.
+// Coalesced 128-bit (uint4 / cp.async.cg.16) 3-Stage Pipelined Split-K Decode GEMV for D=128 (t_count == 1):
+// - 3-stage cp.async ring buffer cuts SMEM barriers in half (1 __syncthreads() per 16-row kt chunk!).
+// - Fused Split-K epilogue via coherent L2 partial buffer + self-resetting atomic arrival counter
+//   eliminates separate epilogue kernel launches (~100 fewer launches/tok, 100% bit-exact int64 sum!).
 // Grid: (num_slots, num_splits), Block: 128 threads (1 thread per output column c = 0..127).
 __launch_bounds__(128, 8)
 __global__ void kernel_wave_linear_gemv_u4_128(
@@ -1165,6 +1164,7 @@ __global__ void kernel_wave_linear_gemv_u4_128(
     uint32_t stride_T,
     int32_t* __restrict__ X,
     int64_t* __restrict__ partial_acc_opt,
+    uint32_t* __restrict__ arrive_cnt_opt,
     const uint32_t* __restrict__ d_t_ptr) {
     const uint32_t s_idx = blockIdx.x;
     const uint32_t split_id = blockIdx.y;
@@ -1183,8 +1183,8 @@ __global__ void kernel_wave_linear_gemv_u4_128(
     int64_t acc = 0LL;
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-    alignas(16) __shared__ uint8_t sRaw[2][6144];
-    alignas(16) __shared__ int32_t sX[2][16];
+    alignas(16) __shared__ uint8_t sRaw[3][6144];
+    alignas(16) __shared__ int32_t sX[3][16];
 
     const uint32_t w0 = (tid * 3U) >> 2U;
     const uint32_t w1 = (tid * 3U + 2U) >> 2U;
@@ -1206,20 +1206,27 @@ __global__ void kernel_wave_linear_gemv_u4_128(
         }
     };
 
-    if (kt_begin < kt_end) {
+    const uint32_t n_kt = kt_end - kt_begin;
+    if (n_kt > 0U) {
         issue_kt(kt_begin, 0U);
+        if (n_kt > 1U) {
+            issue_kt(kt_begin + 1U, 1U);
+        }
     }
 
-    for (uint32_t kt = kt_begin; kt < kt_end; ++kt) {
-        const uint32_t st = (kt - kt_begin) & 1U;
-        const uint32_t nst = st ^ 1U;
-        if (kt + 1U < kt_end) {
-            issue_kt(kt + 1U, nst);
+    uint32_t st = 0U;
+    uint32_t issue_st = 2U;
+    for (uint32_t it = 0U; it < n_kt; ++it) {
+        if (it + 1U < n_kt) {
             cp_async_wait_group<1>();
         } else {
             cp_async_wait_group<0>();
         }
-        __syncthreads();
+        __syncthreads();  // 1 barrier/iter: guarantees stage `st` is ready AND stage `issue_st` was consumed!
+
+        if (it + 2U < n_kt) {
+            issue_kt(kt_begin + it + 2U, issue_st);
+        }
 
         const uint32_t* srow = reinterpret_cast<const uint32_t*>(&sRaw[st][0]);
         #pragma unroll
@@ -1228,7 +1235,9 @@ __global__ void kernel_wave_linear_gemv_u4_128(
             const int32_t wv = static_cast<int32_t>(__byte_perm(rp[w0], rp[w1], perm));
             acc += static_cast<int64_t>(sX[st][kr]) * static_cast<int64_t>(wv);
         }
-        __syncthreads();
+
+        st = (st == 2U) ? 0U : (st + 1U);
+        issue_st = (issue_st == 2U) ? 0U : (issue_st + 1U);
     }
 #else
     for (uint32_t kt = kt_begin; kt < kt_end; ++kt) {
@@ -1253,39 +1262,43 @@ __global__ void kernel_wave_linear_gemv_u4_128(
         X[(static_cast<size_t>(dst_lin[u]) * stride_T + t) * 128ULL + tid] = static_cast<int32_t>(clamp_int24(z));
     } else {
         partial_acc_opt[(static_cast<size_t>(s_idx) * num_splits + split_id) * 128ULL + tid] = acc;
+        __threadfence();
+        __syncthreads();
+        __shared__ uint32_t s_is_last;
+        if (tid == 0U) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+            uint32_t prev = 0U;
+            asm volatile(
+                "atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;\n"
+                : "=r"(prev)
+                : "l"(&arrive_cnt_opt[s_idx])
+                : "memory");
+#else
+            const uint32_t prev = atomicAdd(&arrive_cnt_opt[s_idx], 1U);
+            __threadfence();
+#endif
+            if (prev + 1U == num_splits) {
+                atomicExch(&arrive_cnt_opt[s_idx], 0U);
+                s_is_last = 1U;
+            } else {
+                s_is_last = 0U;
+            }
+        }
+        __syncthreads();
+        if (s_is_last != 0U) {
+            int64_t total_acc = 0LL;
+            const size_t base = static_cast<size_t>(s_idx) * num_splits * 128ULL + tid;
+            for (uint32_t s = 0U; s < num_splits; ++s) {
+                total_acc += __ldcg(&partial_acc_opt[base + static_cast<size_t>(s) * 128ULL]);
+            }
+            const int32_t q = sat_round_shift12(total_acc);
+            const int32_t bv = beta[static_cast<size_t>(u) * 128ULL + tid];
+            const int32_t rv = X[(static_cast<size_t>(src_res[u]) * stride_T + t) * 128ULL + tid];
+            const int64_t z = static_cast<int64_t>(q) + static_cast<int64_t>(bv) +
+                              static_cast<int64_t>(res_en[u]) * static_cast<int64_t>(rv);
+            X[(static_cast<size_t>(dst_lin[u]) * stride_T + t) * 128ULL + tid] = static_cast<int32_t>(clamp_int24(z));
+        }
     }
-}
-
-__global__ void kernel_wave_linear_gemv_epilogue_128(
-    const uint32_t* __restrict__ slots,
-    uint32_t num_slots,
-    uint32_t num_splits,
-    const uint32_t* __restrict__ dst_lin,
-    const uint32_t* __restrict__ res_en,
-    const uint32_t* __restrict__ src_res,
-    const int32_t*  __restrict__ beta,
-    const int64_t*  __restrict__ partial_acc,
-    uint32_t t_val,
-    uint32_t stride_T,
-    int32_t* __restrict__ X,
-    const uint32_t* __restrict__ d_t_ptr) {
-    const uint32_t s_idx = blockIdx.x;
-    const uint32_t c = threadIdx.x;
-    if (s_idx >= num_slots || c >= 128U) return;
-
-    const uint32_t u = slots[s_idx];
-    const uint32_t t = (d_t_ptr != nullptr) ? *d_t_ptr : t_val;
-    int64_t total_acc = 0LL;
-    const size_t base = static_cast<size_t>(s_idx) * num_splits * 128ULL + c;
-    for (uint32_t s = 0U; s < num_splits; ++s) {
-        total_acc += partial_acc[base + static_cast<size_t>(s) * 128ULL];
-    }
-    const int32_t q = sat_round_shift12(total_acc);
-    const int32_t bv = beta[static_cast<size_t>(u) * 128ULL + c];
-    const int32_t rv = X[(static_cast<size_t>(src_res[u]) * stride_T + t) * 128ULL + c];
-    const int64_t z = static_cast<int64_t>(q) + static_cast<int64_t>(bv) +
-                      static_cast<int64_t>(res_en[u]) * static_cast<int64_t>(rv);
-    X[(static_cast<size_t>(dst_lin[u]) * stride_T + t) * 128ULL + c] = static_cast<int32_t>(clamp_int24(z));
 }
 
 // Coalesced Vectorized Decode GEMV Kernel (t_count == 1, used for D=16):
@@ -1612,7 +1625,7 @@ __global__ void kernel_wave_linear_scalar_tiled(
         const int64_t z = static_cast<int64_t>(q) + static_cast<int64_t>(bv) + r_en * static_cast<int64_t>(rv);
         const int32_t out_val = static_cast<int32_t>(clamp_int24(z));
         if (idle_sink_opt != nullptr) {
-            const uint32_t bucket = (s_idx + r) & (IDLE_SINK_BUCKETS - 1U);
+            const uint32_t bucket = (u + r) & (IDLE_SINK_BUCKETS - 1U);
             atomicAdd(&idle_sink_opt[static_cast<size_t>(bucket) * D_CONST + cc], static_cast<unsigned int>(out_val));
         } else {
             X[(static_cast<size_t>(d_drawer) * stride_T + t) * D_CONST + cc] = out_val;
@@ -1628,13 +1641,14 @@ __global__ void kernel_wave_linear_scalar_tiled(
 }
 
 // Hopper sm_90a 3x3 PTX IMMA Kernel — Batch/Prefill Path (t_count > 16):
-// Parameterized by NUM_WARPS:
-//   NUM_WARPS=4 -> M_tile=64  (128 threads, 4x weight reuse, <= 128 regs -> 4 blocks/SM!)
-//   NUM_WARPS=8 -> M_tile=128 (256 threads, 8x weight reuse -> 2x HBM reduction at T>=128, 2 blocks/SM!)
+// 2D warp tiling (M_WARPS x N_WARPS): each warp computes 16x16 (~90 regs/thread -> 0 B spills!).
+//   D=128, M_WARPS=4, N_WARPS=2 -> M_tile=64,  N_tile=32 (256 threads, 2 blocks/SM, COL_TILES=4)
+//   D=128, M_WARPS=8, N_WARPS=2 -> M_tile=128, N_tile=32 (512 threads, 1 block/SM,  COL_TILES=4, 8x W reuse)
+//   D=16,  M_WARPS=4/8, N_WARPS=1 -> M_tile=64/128, N_tile=16 (COL_TILES=1)
 // Zero sX SMEM (direct uint4 register load + __byte_perm), cp.async.cg double-buffered sRaw,
 // conflict-free swizzled sW0/sW1/sW2, 5-diagonal int32 IMMA accumulation, zero sRed, fused Acc_lin capture!
-template <uint32_t D_CONST, uint32_t NUM_WARPS>
-__launch_bounds__(NUM_WARPS * 32U, 16U / NUM_WARPS)
+template <uint32_t D_CONST, uint32_t M_WARPS, uint32_t N_WARPS>
+__launch_bounds__(M_WARPS * N_WARPS * 32U, (M_WARPS * N_WARPS >= 16U) ? 1U : ((M_WARPS * N_WARPS >= 8U) ? 2U : 4U))
 __global__ void kernel_wave_linear_imma_batch(
     const uint32_t* __restrict__ slots,
     uint32_t num_slots,
@@ -1653,11 +1667,15 @@ __global__ void kernel_wave_linear_imma_batch(
     unsigned int* __restrict__ idle_sink_opt,
     int64_t* __restrict__ acc_out_opt,
     uint32_t acc_index_by_u) {
-    constexpr uint32_t M_TILE = NUM_WARPS * 16U;
-    constexpr uint32_t COL_TILES = (D_CONST == 128U) ? 8U : 1U;
+    constexpr uint32_t M_TILE = M_WARPS * 16U;
+    constexpr uint32_t N_TILE = N_WARPS * 16U;        // 32 for D=128, 16 for D=16
+    constexpr uint32_t COL_TILES = D_CONST / N_TILE;  // 4 for D=128, 1 for D=16
     constexpr uint32_t K_TILE = (D_CONST == 128U) ? 32U : 16U;
-    constexpr uint32_t K_SUBS = D_CONST / K_TILE;  // 4 for D=128, 1 for D=16
-    constexpr uint32_t N_CP_VECS = K_TILE * 3U;    // 96 for D=128, 48 for D=16
+    constexpr uint32_t K_SUBS = D_CONST / K_TILE;     // 4 for D=128, 1 for D=16
+    constexpr uint32_t ROW_BYTES = N_TILE * 3U;       // 96 for N_TILE=32, 48 for N_TILE=16
+    constexpr uint32_t VECS_PER_ROW = ROW_BYTES / 16U;
+    constexpr uint32_t N_CP_VECS = K_TILE * VECS_PER_ROW;  // 192 for D=128/N32, 48 for D=16/N16
+    constexpr uint32_t UNPACK_TOTAL = N_TILE * 8U;    // 256 for N_TILE=32, 128 for N_TILE=16
 
     const uint32_t s_idx = blockIdx.x / COL_TILES;
     const uint32_t col_tile = blockIdx.x - s_idx * COL_TILES;
@@ -1665,22 +1683,24 @@ __global__ void kernel_wave_linear_imma_batch(
     if (s_idx >= num_slots || t_tile >= t_count) return;
 
     const uint32_t u = slots[s_idx];
-    const uint32_t c_base = col_tile * 16U;
+    const uint32_t c_base = col_tile * N_TILE;
     const uint32_t p0 = lin_mm_offsets[u];
     const uint32_t p1 = lin_mm_offsets[u + 1U];
     const uint32_t rows_active = (t_count - t_tile < M_TILE) ? (t_count - t_tile) : M_TILE;
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-    const uint32_t tid = threadIdx.x;    // 0..(NUM_WARPS*32 - 1)
-    const uint32_t warp_id = tid >> 5U;  // 0..(NUM_WARPS - 1) -> owns 16 rows [warp_id*16 .. warp_id*16+15]
+    const uint32_t tid = threadIdx.x;    // 0..(M_WARPS * N_WARPS * 32 - 1)
+    const uint32_t warp_id = tid >> 5U;
+    const uint32_t warp_m = (N_WARPS == 2U) ? (warp_id >> 1U) : warp_id;
+    const uint32_t warp_n = (N_WARPS == 2U) ? (warp_id & 1U) : 0U;
     const uint32_t lane = tid & 31U;
     const uint32_t g_id = lane >> 2U;    // 0..7
     const uint32_t t_grp = lane & 3U;    // 0..3
 
-    alignas(16) __shared__ uint8_t  sRaw[2][K_TILE][48];
-    alignas(16) __shared__ uint32_t sW0[16][8];
-    alignas(16) __shared__ uint32_t sW1[16][8];
-    alignas(16) __shared__ uint32_t sW2[16][8];
+    alignas(16) __shared__ uint8_t  sRaw[2][K_TILE][ROW_BYTES];
+    alignas(16) __shared__ uint32_t sW0[N_TILE][8];
+    alignas(16) __shared__ uint32_t sW1[N_TILE][8];
+    alignas(16) __shared__ uint32_t sW2[N_TILE][8];
 
     int64_t acc64[2][4] = {{0LL, 0LL, 0LL, 0LL}, {0LL, 0LL, 0LL, 0LL}};
     ImmaDiagAcc diag[2];
@@ -1688,15 +1708,15 @@ __global__ void kernel_wave_linear_imma_batch(
     diag[1].zero();
 
     const uint32_t total_kt = (p1 - p0) * K_SUBS;
-    const uint32_t r0 = warp_id * 16U + g_id;
+    const uint32_t r0 = warp_m * 16U + g_id;
     const bool r0_valid = (r0 < rows_active);
     const bool r1_valid = (r0 + 8U < rows_active);
     const uint32_t t0_glob = t_start + t_tile + r0;
 
     auto issue_w = [&](uint32_t kt, uint32_t stage) {
         if (tid < N_CP_VECS) {
-            const uint32_t cp_kr = tid / 3U;
-            const uint32_t cp_vec = tid - cp_kr * 3U;
+            const uint32_t cp_kr = tid / VECS_PER_ROW;
+            const uint32_t cp_vec = tid - cp_kr * VECS_PER_ROW;
             const uint32_t p = p0 + ((K_SUBS == 4U) ? (kt >> 2U) : kt);
             const uint32_t k0 = (K_SUBS == 4U) ? ((kt & 3U) * 32U) : 0U;
             const uint8_t* w_tile = W_packed + static_cast<size_t>(lin_mm_wid[p]) * D_CONST * D_CONST * 3ULL;
@@ -1727,10 +1747,10 @@ __global__ void kernel_wave_linear_imma_batch(
         }
         __syncthreads();
 
-        // Unpack W from sRaw[st] into conflict-free sW0/sW1/sW2 (128 threads -> 1 entry each; recomputed inline to cut register pressure!)
-        if (tid < 128U) {
-            const uint32_t unpack_c = tid & 15U;
-            const uint32_t unpack_kg = tid >> 4U;  // 0..7
+        // Unpack W from sRaw[st] into conflict-free sW0/sW1/sW2 (1 entry per thread for tid < UNPACK_TOTAL!)
+        if (tid < UNPACK_TOTAL) {
+            const uint32_t unpack_c = tid & (N_TILE - 1U);
+            const uint32_t unpack_kg = tid >> ((N_WARPS == 2U) ? 5U : 4U);  // 0..7
             const uint32_t unpack_w0 = (unpack_c * 3U) >> 2U;
             const uint32_t unpack_w1 = (unpack_c * 3U + 2U) >> 2U;
             const uint32_t unpack_perm = col_extract_perm_raw(unpack_c);
@@ -1803,9 +1823,10 @@ __global__ void kernel_wave_linear_imma_batch(
 
         __syncthreads();
 
+        const uint32_t wn_c0 = warp_n * 16U;
         #pragma unroll
         for (uint32_t sl = 0U; sl < 2U; ++sl) {
-            const uint32_t cb = sl * 8U + g_id;
+            const uint32_t cb = wn_c0 + sl * 8U + g_id;
             const uint32_t sw0 = sw_swizzle(cb, t_grp);
             const uint32_t sw1 = sw_swizzle(cb, 4U + t_grp);
             diag[sl].mma_3x3(
@@ -1845,7 +1866,7 @@ __global__ void kernel_wave_linear_imma_batch(
         const int32_t o0 = static_cast<int32_t>(clamp_int24(static_cast<int64_t>(q0) + static_cast<int64_t>(bv.x) + r_en * static_cast<int64_t>(rv.x)));
         const int32_t o1 = static_cast<int32_t>(clamp_int24(static_cast<int64_t>(q1) + static_cast<int64_t>(bv.y) + r_en * static_cast<int64_t>(rv.y)));
         if (idle_sink_opt != nullptr) {
-            const uint32_t bucket = (s_idx + r_local) & (IDLE_SINK_BUCKETS - 1U);
+            const uint32_t bucket = (u + r_local) & (IDLE_SINK_BUCKETS - 1U);
             atomicAdd(&idle_sink_opt[static_cast<size_t>(bucket) * D_CONST + cc0], static_cast<unsigned int>(o0));
             atomicAdd(&idle_sink_opt[static_cast<size_t>(bucket) * D_CONST + cc0 + 1U], static_cast<unsigned int>(o1));
         } else {
@@ -1859,7 +1880,7 @@ __global__ void kernel_wave_linear_imma_batch(
 
     #pragma unroll
     for (uint32_t sl = 0U; sl < 2U; ++sl) {
-        const uint32_t cc0 = c_base + sl * 8U + t_grp * 2U;
+        const uint32_t cc0 = c_base + warp_n * 16U + sl * 8U + t_grp * 2U;
         store_pair(r0_valid, r0, t0_glob, cc0, acc64[sl][0], acc64[sl][1]);
         store_pair(r1_valid, r0 + 8U, t0_glob + 8U, cc0, acc64[sl][2], acc64[sl][3]);
     }
@@ -1867,7 +1888,7 @@ __global__ void kernel_wave_linear_imma_batch(
     for (uint32_t r = 0U; r < rows_active; ++r) {
         const uint32_t t = t_start + t_tile + r;
         const uint32_t c_loc = threadIdx.x;
-        if (c_loc < 16U) {
+        if (c_loc < N_TILE) {
             const uint32_t cc = c_base + c_loc;
             int64_t acc = 0LL;
             for (uint32_t p = p0; p < p1; ++p) {
@@ -1884,7 +1905,7 @@ __global__ void kernel_wave_linear_imma_batch(
             const int32_t out_val = static_cast<int32_t>(clamp_int24(
                 static_cast<int64_t>(q) + static_cast<int64_t>(bv) + static_cast<int64_t>(res_en[u]) * static_cast<int64_t>(rv)));
             if (idle_sink_opt != nullptr) {
-                const uint32_t bucket = (s_idx + r) & (IDLE_SINK_BUCKETS - 1U);
+                const uint32_t bucket = (u + r) & (IDLE_SINK_BUCKETS - 1U);
                 atomicAdd(&idle_sink_opt[static_cast<size_t>(bucket) * D_CONST + cc], static_cast<unsigned int>(out_val));
             } else {
                 X[(static_cast<size_t>(dst_lin[u]) * stride_T + t) * D_CONST + cc] = out_val;
@@ -2129,7 +2150,7 @@ __global__ void kernel_wave_linear_imma_m16(
         const int32_t out_val = static_cast<int32_t>(clamp_int24(
             static_cast<int64_t>(q) + static_cast<int64_t>(bv) + r_en * static_cast<int64_t>(rv)));
         if (idle_sink_opt != nullptr) {
-            const uint32_t bucket = (s_idx + r) & (IDLE_SINK_BUCKETS - 1U);
+            const uint32_t bucket = (u + r) & (IDLE_SINK_BUCKETS - 1U);
             atomicAdd(&idle_sink_opt[static_cast<size_t>(bucket) * D_CONST + cc], static_cast<unsigned int>(out_val));
         } else {
             X[(static_cast<size_t>(d_drawer) * stride_T + t) * D_CONST + cc] = out_val;
@@ -2159,7 +2180,7 @@ __global__ void kernel_wave_linear_imma_m16(
             const int32_t out_val = static_cast<int32_t>(clamp_int24(
                 static_cast<int64_t>(q) + static_cast<int64_t>(bv) + static_cast<int64_t>(res_en[u]) * static_cast<int64_t>(rv)));
             if (idle_sink_opt != nullptr) {
-                const uint32_t bucket = (s_idx + r) & (IDLE_SINK_BUCKETS - 1U);
+                const uint32_t bucket = (u + r) & (IDLE_SINK_BUCKETS - 1U);
                 atomicAdd(&idle_sink_opt[static_cast<size_t>(bucket) * D_CONST + cc], static_cast<unsigned int>(out_val));
             } else {
                 X[(static_cast<size_t>(dst_lin[u]) * stride_T + t) * D_CONST + cc] = out_val;
@@ -2173,7 +2194,7 @@ __global__ void kernel_wave_linear_imma_m16(
 #endif
 }
 
-// Upgraded Wave RMSNorm using warp-shuffle reduction (2 barriers instead of 8!)
+// Upgraded Wave RMSNorm using warp-shuffle reduction + zero-spill u_eff caching (halves HBM3 reads!)
 __global__ void kernel_wave_rmsnorm(
     const uint32_t* __restrict__ norm_groups,
     uint32_t num_groups,
@@ -2198,18 +2219,35 @@ __global__ void kernel_wave_rmsnorm(
 
     __shared__ uint64_t s_warp[4];
     __shared__ uint64_t s_rinv;
+    // Bank-conflict-free SMEM cache for up to 32 slots (covers 0.5B..8B d_model=4096 with 0 B local spills!)
+    __shared__ int32_t s_ueff[32][128];
 
     const uint32_t g = norm_groups[g_idx];
     const uint32_t t = (d_t_ptr != nullptr ? *d_t_ptr : t_start) + t_rel;
     const uint32_t p0 = norm_grp_offsets[g];
     const uint32_t p1 = norm_grp_offsets[g + 1U];
+    const uint32_t n_slots = p1 - p0;
 
+    int32_t reg_u0 = 0;
     uint64_t local_sq = 0ULL;
-    for (uint32_t p = p0; p < p1; ++p) {
-        const uint32_t su = norm_grp_slots[p];
+    if (n_slots == 1U) {
+        const uint32_t su = norm_grp_slots[p0];
         const uint32_t vc = valid_norm_col[static_cast<size_t>(su) * D + c];
-        const int64_t v = vc ? static_cast<int64_t>(X[(static_cast<size_t>(src_norm[su]) * stride_T + t) * D + c]) : 0LL;
-        local_sq += static_cast<uint64_t>(v * v);
+        const int32_t v32 = vc ? X[(static_cast<size_t>(src_norm[su]) * stride_T + t) * D + c] : 0;
+        reg_u0 = v32;
+        const int64_t v = static_cast<int64_t>(v32);
+        local_sq = static_cast<uint64_t>(v * v);
+    } else {
+        for (uint32_t k = 0U; k < n_slots; ++k) {
+            const uint32_t su = norm_grp_slots[p0 + k];
+            const uint32_t vc = valid_norm_col[static_cast<size_t>(su) * D + c];
+            const int32_t v32 = vc ? X[(static_cast<size_t>(src_norm[su]) * stride_T + t) * D + c] : 0;
+            if (k < 32U) {
+                s_ueff[k][c] = v32;
+            }
+            const int64_t v = static_cast<int64_t>(v32);
+            local_sq += static_cast<uint64_t>(v * v);
+        }
     }
 
     if (D == 128U) {
@@ -2240,13 +2278,25 @@ __global__ void kernel_wave_rmsnorm(
     __syncthreads();
 
     const int64_t r_inv_g = static_cast<int64_t>(s_rinv);
-    for (uint32_t p = p0; p < p1; ++p) {
-        const uint32_t su = norm_grp_slots[p];
-        const uint32_t vc = valid_norm_col[static_cast<size_t>(su) * D + c];
-        const int64_t u_eff = vc ? static_cast<int64_t>(X[(static_cast<size_t>(src_norm[su]) * stride_T + t) * D + c]) : 0LL;
-        const int32_t n_mid = sat_round_shift12(u_eff * r_inv_g);
+    if (n_slots == 1U) {
+        const uint32_t su = norm_grp_slots[p0];
+        const int32_t n_mid = sat_round_shift12(static_cast<int64_t>(reg_u0) * r_inv_g);
         const int32_t y_out = sat_round_shift12(static_cast<int64_t>(n_mid) * static_cast<int64_t>(gamma[static_cast<size_t>(su) * D + c]));
         X[(static_cast<size_t>(dst_norm[su]) * stride_T + t) * D + c] = y_out;
+    } else {
+        for (uint32_t k = 0U; k < n_slots; ++k) {
+            const uint32_t su = norm_grp_slots[p0 + k];
+            int64_t u_eff = 0LL;
+            if (k < 32U) {
+                u_eff = static_cast<int64_t>(s_ueff[k][c]);
+            } else {
+                const uint32_t vc = valid_norm_col[static_cast<size_t>(su) * D + c];
+                u_eff = vc ? static_cast<int64_t>(X[(static_cast<size_t>(src_norm[su]) * stride_T + t) * D + c]) : 0LL;
+            }
+            const int32_t n_mid = sat_round_shift12(u_eff * r_inv_g);
+            const int32_t y_out = sat_round_shift12(static_cast<int64_t>(n_mid) * static_cast<int64_t>(gamma[static_cast<size_t>(su) * D + c]));
+            X[(static_cast<size_t>(dst_norm[su]) * stride_T + t) * D + c] = y_out;
+        }
     }
 }
 
@@ -2932,7 +2982,9 @@ __global__ void kernel_gather_logits_and_block_argmax(
 
     const uint32_t v = b * D + c;
     const int32_t val = X[(static_cast<size_t>(s_logit_base + b) * stride_T + t) * D + c];
-    out_logits[v] = val;
+    if (out_logits != nullptr) {
+        out_logits[v] = val;
+    }
 
     int64_t bv = (valid_vocab[v] == 1U) ? static_cast<int64_t>(val) : INT64_MIN;
     uint32_t bi = (valid_vocab[v] == 1U) ? v : V_pad;
@@ -3399,6 +3451,7 @@ struct DeviceWave {
     DeviceBuf<uint32_t> rope_slots;
     DeviceBuf<uint32_t> swiglu_slots;
     DeviceBuf<uint32_t> attn_slots;
+    uint32_t gemv_num_splits = 1U;
 };
 
 struct CudaVmEngine::Impl {
@@ -3407,12 +3460,11 @@ struct CudaVmEngine::Impl {
     CompiledSchedule sched;
     uint32_t max_seq_len = 0;
 
-    // Persistent cgroup-aware host worker pool + 5 dedicated async resize slots
-    // so ALL strict std::vector::resize() calls overlap GPU forward pass & PCIe DMA completely.
+    // Persistent cgroup-aware host worker pool + async resize slot for remaining strict std::vector (O_attn)
     HostThreadPool host_pool;
-    PersistentAsyncSlot bg_resize[5];
+    PersistentAsyncSlot bg_resize[1];
 
-    // Streams & events for overlapping GPU compute and pinned async D2H DMA
+    // Streams & events for overlapping GPU compute and pinned async H2D/D2H DMA
     cudaStream_t compute_stream = nullptr;
     cudaStream_t d2h_stream = nullptr;
     cudaEvent_t  ev_comp_done[2] = {nullptr, nullptr};
@@ -3463,7 +3515,7 @@ struct CudaVmEngine::Impl {
     DeviceBuf<int32_t>  d_idle_beta;
     DeviceBuf<unsigned int> d_idle_sink;
 
-    // Device activation bus X[S_cap, max_seq_len, D] & online decode scratch
+    // Device activation bus X[S_cap, max_seq_len, D] & lazily-allocated online decode scratch
     DeviceBuf<int32_t>  d_X;
     DeviceBuf<uint32_t> d_tok_ids;
     DeviceBuf<int32_t>  d_logits_row[2];
@@ -3472,6 +3524,7 @@ struct CudaVmEngine::Impl {
     DeviceBuf<uint32_t> d_win_id;
     DeviceBuf<uint32_t> d_decode_t;
     DeviceBuf<int64_t>  d_gemv_partial;
+    DeviceBuf<uint32_t> d_gemv_arrive;
     DeviceBuf<int64_t>  d_attn_dec_scores;
     DeviceBuf<int64_t>  d_attn_dec_wmax;
     DeviceBuf<int64_t>  d_attn_dec_z;
@@ -3480,19 +3533,80 @@ struct CudaVmEngine::Impl {
     PinnedBuf<uint32_t> h_pinned_decode_t;
     PinnedBuf<int32_t>  h_pinned_logits[2];
 
-    // Zero-update CUDA Graph executables for double-buffered decode steps (slots 0 & 1)
-    cudaGraphExec_t decode_graph_exec[2] = {nullptr, nullptr};
-    bool decode_graph_ready = false;
+    size_t max_gemv_partials_req = 0;
+    size_t max_lin_wave_slots = 0;
+    size_t max_attn_wave_slots_req = 0;
+    bool decode_bufs_ready = false;
+    bool decode_long_attn_ready = false;
 
-    // Reusable double-buffered contiguous GPU & pinned host staging pools (pre-allocated in ctor!)
+    // Lazily-captured zero-update CUDA Graph executables:
+    //   short (t < 1024): single-kernel fused decode attention
+    //   long  (t >= 1024): 3-kernel split-J decode attention
+    cudaGraphExec_t decode_graph_short[2] = {nullptr, nullptr};
+    cudaGraphExec_t decode_graph_long[2]  = {nullptr, nullptr};
+    bool decode_graph_short_ready = false;
+    bool decode_graph_short_tried = false;
+    bool decode_graph_long_ready  = false;
+    bool decode_graph_long_tried  = false;
+
+    // Lazily-allocated double-buffered contiguous GPU & pinned host staging pools (allocated on first run_batch_witness)
     size_t stage_cap_bytes = STAGE_SLOT_CAP_BYTES;
+    bool witness_staging_ready = false;
     DeviceBuf<uint8_t> d_stage[2];
     PinnedBuf<uint8_t> h_stage[2];
 
-    // Cached resident Acc_lin (dynamic up to 4 GiB when ample VRAM is free) & compact Norm scratch
+    // Lazily-allocated resident Acc_lin & compact Norm scratch
     DeviceBuf<int64_t>  d_acc_lin_cache;
     DeviceBuf<uint64_t> d_sg_ext_cache;
     DeviceBuf<uint64_t> d_ri_cache;
+
+    void upload_large_pinned(const uint8_t* host_src, size_t total_bytes, DeviceBuf<uint8_t>& dst) {
+        if (total_bytes == 0) {
+            dst.free();
+            return;
+        }
+        dst.alloc(total_bytes);
+        if (total_bytes < (8ULL << 20)) {
+            AZKP_CUDA_CHECK(cudaMemcpy(dst.ptr, host_src, total_bytes, cudaMemcpyHostToDevice));
+            return;
+        }
+        const size_t chunk_cap = std::min<size_t>(total_bytes, 64ULL << 20);
+        PinnedBuf<uint8_t> tmp_h[2];
+        // Declared AFTER tmp_h so reverse-order RAII unwind ALWAYS syncs d2h_stream BEFORE cudaFreeHost!
+        struct StreamSyncGuard {
+            cudaStream_t s;
+            ~StreamSyncGuard() noexcept {
+                if (s != nullptr) {
+                    (void)cudaStreamSynchronize(s);
+                }
+            }
+        } d2h_sync_guard{d2h_stream};
+        tmp_h[0].ensure(chunk_cap);
+        tmp_h[1].ensure(chunk_cap);
+        const size_t n_chunks = (total_bytes + chunk_cap - 1ULL) / chunk_cap;
+        constexpr size_t kSubBytes = 2ULL << 20;
+        for (size_t ch = 0; ch < n_chunks; ++ch) {
+            const size_t slot = ch & 1ULL;
+            const size_t off = ch * chunk_cap;
+            const size_t len = std::min<size_t>(chunk_cap, total_bytes - off);
+            if (ch >= 2ULL) {
+                AZKP_CUDA_CHECK(cudaEventSynchronize(ev_d2h_done[slot]));
+            }
+            const size_t n_sub = (len + kSubBytes - 1ULL) / kSubBytes;
+            uint8_t* dst_pinned = tmp_h[slot].ptr;
+            const uint8_t* src_base = host_src + off;
+            host_pool.parallel_for_capped(n_sub, 16U, [&](size_t b, size_t e) {
+                const size_t byte_b = b * kSubBytes;
+                const size_t byte_e = std::min<size_t>(len, e * kSubBytes);
+                std::memcpy(dst_pinned + byte_b, src_base + byte_b, byte_e - byte_b);
+            });
+            AZKP_CUDA_CHECK(cudaMemcpyAsync(
+                dst.ptr + off, dst_pinned, len, cudaMemcpyHostToDevice, d2h_stream));
+            AZKP_CUDA_CHECK(cudaEventRecord(ev_d2h_done[slot], d2h_stream));
+        }
+        AZKP_CUDA_CHECK(cudaStreamSynchronize(d2h_stream));
+        d2h_sync_guard.s = nullptr;
+    }
 
     Impl(const StaticModelBundle& m, const TokenizerSpec& t, uint32_t max_seq)
         : model(m), tok(t), sched(CompiledSchedule::build(m)),
@@ -3529,7 +3643,8 @@ struct CudaVmEngine::Impl {
 
         d_valid_vocab.upload(tok.valid_vocab);
 
-        d_W_packed.upload(model.W_packed);
+        const auto w_sp = model.w_packed_span();
+        upload_large_pinned(w_sp.data(), w_sp.size(), d_W_packed);
         d_dst_emb.upload(model.dst_emb);
         d_emb_base.upload(model.emb_base);
         d_lin_mm_offsets.upload(sched.lin_mm_offsets);
@@ -3564,8 +3679,6 @@ struct CudaVmEngine::Impl {
         d_W_swa.upload(model.W_swa);
 
         d_waves.resize(sched.waves.size());
-        size_t max_gemv_partials = 0;
-        size_t max_attn_wave_slots = 0;
         for (size_t w = 0; w < sched.waves.size(); ++w) {
             d_waves[w].emb_slots.upload(sched.waves[w].emb_slots);
             d_waves[w].lin_slots.upload(sched.waves[w].lin_slots);
@@ -3575,11 +3688,25 @@ struct CudaVmEngine::Impl {
             d_waves[w].attn_slots.upload(sched.waves[w].attn_slots);
             const uint32_t ns = static_cast<uint32_t>(sched.waves[w].lin_slots.size());
             active_lin_count += ns;
-            if (model.tier.D == 128U && ns > 0U && ns < 128U) {
-                const uint32_t sp = (ns < 16U) ? 16U : ((ns < 32U) ? 8U : 4U);
-                max_gemv_partials = std::max<size_t>(max_gemv_partials, static_cast<size_t>(ns) * sp);
+            if (model.tier.D == 128U && ns > 0U) {
+                uint32_t max_kt = 0U;
+                for (uint32_t u : sched.waves[w].lin_slots) {
+                    const uint32_t kt_u = (sched.lin_mm_offsets[u + 1U] - sched.lin_mm_offsets[u]) * 8U;
+                    if (kt_u > max_kt) max_kt = kt_u;
+                }
+                if (max_kt >= 2U) {
+                    const uint32_t need = (528U + ns - 1U) / ns;
+                    const uint32_t cap = std::min<uint32_t>(32U, max_kt / 2U);
+                    const uint32_t sp = std::clamp<uint32_t>(need, 1U, std::max<uint32_t>(1U, cap));
+                    d_waves[w].gemv_num_splits = sp;
+                    if (sp > 1U) {
+                        max_gemv_partials_req = std::max<size_t>(
+                            max_gemv_partials_req, static_cast<size_t>(ns) * sp);
+                        max_lin_wave_slots = std::max<size_t>(max_lin_wave_slots, ns);
+                    }
+                }
             }
-            max_attn_wave_slots = std::max<size_t>(max_attn_wave_slots, sched.waves[w].attn_slots.size());
+            max_attn_wave_slots_req = std::max<size_t>(max_attn_wave_slots_req, sched.waves[w].attn_slots.size());
         }
 
         // Precompute G8 constant-work idle complement descriptors
@@ -3590,7 +3717,11 @@ struct CudaVmEngine::Impl {
             idle_lin_slots_count = (idle_mm_count + fanin_chunk - 1U) / fanin_chunk;
             std::vector<uint32_t> h_slots(idle_lin_slots_count);
             std::vector<uint32_t> h_off(idle_lin_slots_count + 1U, 0U);
-            std::vector<uint32_t> h_sx(idle_mm_count, 0U);
+            const uint32_t sx_span = std::min<uint32_t>(fanin_chunk, model.tier.S_cap);
+            std::vector<uint32_t> h_sx(idle_mm_count);
+            for (uint32_t k_sx = 0U; k_sx < idle_mm_count; ++k_sx) {
+                h_sx[k_sx] = k_sx % sx_span;
+            }
             std::vector<uint32_t> h_wid(idle_mm_count);
             std::vector<uint32_t> h_dst(idle_lin_slots_count, 0U);
             std::vector<uint32_t> h_ren(idle_lin_slots_count, 0U);
@@ -3625,61 +3756,18 @@ struct CudaVmEngine::Impl {
         d_idle_sink.alloc(static_cast<size_t>(IDLE_SINK_BUCKETS) * model.tier.D);
         d_idle_sink.zero();
         d_tok_ids.alloc(max_seq_len);
-        d_logits_row[0].alloc(tok.V_pad);
-        d_logits_row[1].alloc(tok.V_pad);
-        d_blk_val.alloc(tok.B_V);
-        d_blk_id.alloc(tok.B_V);
-        d_win_id.alloc(1);
-        d_decode_t.alloc(1);
-        d_decode_t.zero();
-        if (max_gemv_partials > 0) {
-            d_gemv_partial.alloc(max_gemv_partials * 128ULL);
-        }
-        if (model.tier.D == 128U && max_attn_wave_slots > 0) {
-            d_attn_dec_scores.alloc(max_attn_wave_slots * max_seq_len);
-            d_attn_dec_wmax.alloc(max_attn_wave_slots * DECODE_ATTN_SPLIT_J);
-            d_attn_dec_z.alloc(max_attn_wave_slots * DECODE_ATTN_SPLIT_J);
-            d_attn_dec_acc.alloc(max_attn_wave_slots * DECODE_ATTN_SPLIT_J * 128ULL);
-        }
-        h_pinned_win_id.ensure(1);
-        h_pinned_decode_t.ensure(1);
-        h_pinned_logits[0].ensure(tok.V_pad);
-        h_pinned_logits[1].ensure(tok.V_pad);
 
-        // Pre-allocate double-buffered GPU & pinned host staging pools in constructor
-        // (eliminates 150+ ms cold cudaHostAlloc spike on the first run_batch_witness call!)
+        // Witness staging/caches and decode scratch/graphs are allocated lazily on first use,
+        // saving ~0.5..4.3 GiB VRAM for pure serve workloads and avoiding unused graph captures!
         stage_cap_bytes = (model.tier.D == 128U) ? STAGE_SLOT_CAP_BYTES : (16ULL << 20);
-        d_stage[0].ensure(stage_cap_bytes);
-        d_stage[1].ensure(stage_cap_bytes);
-        h_stage[0].ensure(stage_cap_bytes);
-        h_stage[1].ensure(stage_cap_bytes);
-
-        // Pre-allocate resident d_acc_lin_cache & compact Norm scratch for max_seq_len
-        // (eliminates implicit cudaDeviceSynchronize() from cudaMalloc/cudaFree inside run_batch_witness!)
-        d_sg_ext_cache.ensure(static_cast<size_t>(model.tier.G_norm + NORM_GRP_SINK_BUCKETS) * max_seq_len);
-        d_ri_cache.ensure(static_cast<size_t>(model.tier.G_norm) * max_seq_len);
-
-        const size_t max_lin_elems = static_cast<size_t>(model.tier.N_lin) * max_seq_len * model.tier.D;
-        const size_t max_acc_bytes = max_lin_elems * sizeof(int64_t);
-        if (max_acc_bytes <= ACC_LIN_GPU_BUDGET_BYTES) {
-            d_acc_lin_cache.ensure(max_lin_elems);
-        } else if (max_acc_bytes <= ACC_LIN_GPU_MAX_BYTES) {
-            size_t free_b = 0, total_b = 0;
-            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
-                free_b > max_acc_bytes + (4096ULL << 20)) {
-                d_acc_lin_cache.ensure(max_lin_elems);
-            }
-        }
-
-        // Capture zero-update CUDA Graphs for double-buffered decode steps
-        capture_decode_graphs();
     }
 
     ~Impl() {
         if (compute_stream) cudaStreamSynchronize(compute_stream);
         if (d2h_stream) cudaStreamSynchronize(d2h_stream);
         for (int i = 0; i < 2; ++i) {
-            if (decode_graph_exec[i]) cudaGraphExecDestroy(decode_graph_exec[i]);
+            if (decode_graph_short[i]) cudaGraphExecDestroy(decode_graph_short[i]);
+            if (decode_graph_long[i]) cudaGraphExecDestroy(decode_graph_long[i]);
             if (ev_comp_done[i]) cudaEventDestroy(ev_comp_done[i]);
             if (ev_d2h_done[i]) cudaEventDestroy(ev_d2h_done[i]);
         }
@@ -3687,7 +3775,55 @@ struct CudaVmEngine::Impl {
         if (d2h_stream) cudaStreamDestroy(d2h_stream);
     }
 
-    void capture_decode_graphs() {
+    void ensure_decode_buffers(bool need_long_attn, bool need_logits_host) {
+        if (!decode_bufs_ready) {
+            d_logits_row[0].alloc(tok.V_pad);
+            d_logits_row[1].alloc(tok.V_pad);
+            d_blk_val.alloc(tok.B_V);
+            d_blk_id.alloc(tok.B_V);
+            d_win_id.alloc(1);
+            d_decode_t.alloc(1);
+            d_decode_t.zero();
+            if (max_gemv_partials_req > 0) {
+                d_gemv_partial.alloc(max_gemv_partials_req * 128ULL);
+                d_gemv_arrive.alloc(max_lin_wave_slots);
+                d_gemv_arrive.zero();
+            }
+            h_pinned_win_id.ensure(1);
+            h_pinned_decode_t.ensure(1);
+            decode_bufs_ready = true;
+        }
+        if (need_logits_host) {
+            h_pinned_logits[0].ensure(tok.V_pad);
+            h_pinned_logits[1].ensure(tok.V_pad);
+        }
+        if (need_long_attn && !decode_long_attn_ready &&
+            model.tier.D == 128U && max_attn_wave_slots_req > 0) {
+            d_attn_dec_scores.alloc(max_attn_wave_slots_req * max_seq_len);
+            d_attn_dec_wmax.alloc(max_attn_wave_slots_req * DECODE_ATTN_SPLIT_J);
+            d_attn_dec_z.alloc(max_attn_wave_slots_req * DECODE_ATTN_SPLIT_J);
+            d_attn_dec_acc.alloc(max_attn_wave_slots_req * DECODE_ATTN_SPLIT_J * 128ULL);
+            decode_long_attn_ready = true;
+        }
+    }
+
+    void ensure_witness_staging() {
+        if (!witness_staging_ready) {
+            d_stage[0].ensure(stage_cap_bytes);
+            d_stage[1].ensure(stage_cap_bytes);
+            h_stage[0].ensure(stage_cap_bytes);
+            h_stage[1].ensure(stage_cap_bytes);
+            d_sg_ext_cache.ensure(static_cast<size_t>(model.tier.G_norm + NORM_GRP_SINK_BUCKETS) * max_seq_len);
+            d_ri_cache.ensure(static_cast<size_t>(model.tier.G_norm) * max_seq_len);
+            witness_staging_ready = true;
+        }
+    }
+
+    void capture_decode_graphs(bool long_attn) {
+        cudaGraphExec_t* dst_exec = long_attn ? decode_graph_long : decode_graph_short;
+        bool& ready_flag = long_attn ? decode_graph_long_ready : decode_graph_short_ready;
+        bool& tried_flag = long_attn ? decode_graph_long_tried : decode_graph_short_tried;
+        tried_flag = true;
         const uint32_t D = model.tier.D;
         const uint32_t s_logit_base = model.tier.S_cap - tok.B_V;
         AZKP_CUDA_CHECK(cudaStreamSynchronize(compute_stream));
@@ -3696,17 +3832,17 @@ struct CudaVmEngine::Impl {
             const cudaError_t beg = cudaStreamBeginCapture(compute_stream, cudaStreamCaptureModeThreadLocal);
             if (beg != cudaSuccess) {
                 for (int j = 0; j < slot; ++j) {
-                    if (decode_graph_exec[j]) {
-                        cudaGraphExecDestroy(decode_graph_exec[j]);
-                        decode_graph_exec[j] = nullptr;
+                    if (dst_exec[j]) {
+                        cudaGraphExecDestroy(dst_exec[j]);
+                        dst_exec[j] = nullptr;
                     }
                 }
-                decode_graph_ready = false;
+                ready_flag = false;
                 return;
             }
             run_waves_range(
                 0U, 1U, max_seq_len, CudaLinearKernelMode::PTX_IMMA_3X3,
-                nullptr, nullptr, d_decode_t.ptr);
+                nullptr, nullptr, d_decode_t.ptr, long_attn);
             kernel_gather_logits_and_block_argmax<<<tok.B_V, D, 0, compute_stream>>>(
                 d_X.ptr, d_valid_vocab.ptr, s_logit_base, tok.B_V, 0U,
                 max_seq_len, D, tok.V_pad,
@@ -3718,32 +3854,32 @@ struct CudaVmEngine::Impl {
             if (end != cudaSuccess || graph == nullptr) {
                 if (graph) cudaGraphDestroy(graph);
                 for (int j = 0; j < slot; ++j) {
-                    if (decode_graph_exec[j]) {
-                        cudaGraphExecDestroy(decode_graph_exec[j]);
-                        decode_graph_exec[j] = nullptr;
+                    if (dst_exec[j]) {
+                        cudaGraphExecDestroy(dst_exec[j]);
+                        dst_exec[j] = nullptr;
                     }
                 }
-                decode_graph_ready = false;
+                ready_flag = false;
                 return;
             }
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
-            const cudaError_t inst = cudaGraphInstantiate(&decode_graph_exec[slot], graph, 0ULL);
+            const cudaError_t inst = cudaGraphInstantiate(&dst_exec[slot], graph, 0ULL);
 #else
-            const cudaError_t inst = cudaGraphInstantiate(&decode_graph_exec[slot], graph, nullptr, nullptr, 0ULL);
+            const cudaError_t inst = cudaGraphInstantiate(&dst_exec[slot], graph, nullptr, nullptr, 0ULL);
 #endif
             cudaGraphDestroy(graph);
             if (inst != cudaSuccess) {
                 for (int j = 0; j <= slot; ++j) {
-                    if (decode_graph_exec[j]) {
-                        cudaGraphExecDestroy(decode_graph_exec[j]);
-                        decode_graph_exec[j] = nullptr;
+                    if (dst_exec[j]) {
+                        cudaGraphExecDestroy(dst_exec[j]);
+                        dst_exec[j] = nullptr;
                     }
                 }
-                decode_graph_ready = false;
+                ready_flag = false;
                 return;
             }
         }
-        decode_graph_ready = true;
+        ready_flag = true;
     }
 
     void ensure_stage(size_t bytes_per_slot) {
@@ -3895,22 +4031,18 @@ struct CudaVmEngine::Impl {
         unsigned int* idle_sink_opt,
         int64_t* acc_out_opt,
         uint32_t acc_index_by_u,
-        const uint32_t* d_t_ptr = nullptr) {
+        const uint32_t* d_t_ptr = nullptr,
+        uint32_t gemv_splits_override = 1U) {
         const uint32_t D = model.tier.D;
         const uint32_t col_tiles = (D == 128U) ? 8U : 1U;
 
-        // Decode fast path (t_count == 1, non-witness): 100%-coalesced cp.async uint4 Split-K GEMV
+        // Decode fast path (t_count == 1, non-witness): 3-stage cp.async uint4 Split-K GEMV with fused epilogue
         if (t_count == 1U && idle_sink_opt == nullptr && acc_out_opt == nullptr) {
             if (D == 128U) {
-                uint32_t num_splits = 1U;
-                if (num_slots < 16U) {
-                    num_splits = 16U;
-                } else if (num_slots < 32U) {
-                    num_splits = 8U;
-                } else if (num_slots < 128U) {
-                    num_splits = 4U;
-                }
-                if (num_splits > 1U && d_gemv_partial.count < static_cast<size_t>(num_slots) * num_splits * 128ULL) {
+                uint32_t num_splits = std::max<uint32_t>(1U, gemv_splits_override);
+                if (num_splits > 1U &&
+                    (d_gemv_partial.count < static_cast<size_t>(num_slots) * num_splits * 128ULL ||
+                     d_gemv_arrive.count < static_cast<size_t>(num_slots))) {
                     num_splits = 1U;
                 }
                 dim3 grid(num_slots, num_splits);
@@ -3918,12 +4050,9 @@ struct CudaVmEngine::Impl {
                     slots_ptr, num_slots, mm_offsets_ptr, mm_src_x_ptr, mm_wid_ptr,
                     dst_lin_ptr, res_en_ptr, src_res_ptr, beta_ptr, d_W_packed.ptr,
                     t_start, stride_T, d_X.ptr,
-                    (num_splits > 1U) ? d_gemv_partial.ptr : nullptr, d_t_ptr);
-                if (num_splits > 1U) {
-                    kernel_wave_linear_gemv_epilogue_128<<<num_slots, 128, 0, compute_stream>>>(
-                        slots_ptr, num_slots, num_splits, dst_lin_ptr, res_en_ptr, src_res_ptr,
-                        beta_ptr, d_gemv_partial.ptr, t_start, stride_T, d_X.ptr, d_t_ptr);
-                }
+                    (num_splits > 1U) ? d_gemv_partial.ptr : nullptr,
+                    (num_splits > 1U) ? d_gemv_arrive.ptr : nullptr,
+                    d_t_ptr);
             } else {
                 kernel_wave_linear_gemv_vec<16U><<<num_slots, 64, 0, compute_stream>>>(
                     slots_ptr, num_slots, mm_offsets_ptr, mm_src_x_ptr, mm_wid_ptr,
@@ -3936,27 +4065,29 @@ struct CudaVmEngine::Impl {
 
         if (mode == CudaLinearKernelMode::PTX_IMMA_3X3) {
             if (t_count > 64U) {
-                dim3 grid(num_slots * col_tiles, (t_count + 127U) / 128U);
                 if (D == 128U) {
-                    kernel_wave_linear_imma_batch<128U, 8U><<<grid, 256, 0, compute_stream>>>(
+                    dim3 grid(num_slots * 4U, (t_count + 127U) / 128U);
+                    kernel_wave_linear_imma_batch<128U, 8U, 2U><<<grid, 512, 0, compute_stream>>>(
                         slots_ptr, num_slots, mm_offsets_ptr, mm_src_x_ptr, mm_wid_ptr,
                         dst_lin_ptr, res_en_ptr, src_res_ptr, beta_ptr, d_W_packed.ptr,
                         t_start, t_count, stride_T, d_X.ptr, idle_sink_opt, acc_out_opt, acc_index_by_u);
                 } else {
-                    kernel_wave_linear_imma_batch<16U, 8U><<<grid, 256, 0, compute_stream>>>(
+                    dim3 grid(num_slots, (t_count + 127U) / 128U);
+                    kernel_wave_linear_imma_batch<16U, 8U, 1U><<<grid, 256, 0, compute_stream>>>(
                         slots_ptr, num_slots, mm_offsets_ptr, mm_src_x_ptr, mm_wid_ptr,
                         dst_lin_ptr, res_en_ptr, src_res_ptr, beta_ptr, d_W_packed.ptr,
                         t_start, t_count, stride_T, d_X.ptr, idle_sink_opt, acc_out_opt, acc_index_by_u);
                 }
             } else if (t_count > 16U) {
-                dim3 grid(num_slots * col_tiles, (t_count + 63U) / 64U);
                 if (D == 128U) {
-                    kernel_wave_linear_imma_batch<128U, 4U><<<grid, 128, 0, compute_stream>>>(
+                    dim3 grid(num_slots * 4U, (t_count + 63U) / 64U);
+                    kernel_wave_linear_imma_batch<128U, 4U, 2U><<<grid, 256, 0, compute_stream>>>(
                         slots_ptr, num_slots, mm_offsets_ptr, mm_src_x_ptr, mm_wid_ptr,
                         dst_lin_ptr, res_en_ptr, src_res_ptr, beta_ptr, d_W_packed.ptr,
                         t_start, t_count, stride_T, d_X.ptr, idle_sink_opt, acc_out_opt, acc_index_by_u);
                 } else {
-                    kernel_wave_linear_imma_batch<16U, 4U><<<grid, 128, 0, compute_stream>>>(
+                    dim3 grid(num_slots, (t_count + 63U) / 64U);
+                    kernel_wave_linear_imma_batch<16U, 4U, 1U><<<grid, 128, 0, compute_stream>>>(
                         slots_ptr, num_slots, mm_offsets_ptr, mm_src_x_ptr, mm_wid_ptr,
                         dst_lin_ptr, res_en_ptr, src_res_ptr, beta_ptr, d_W_packed.ptr,
                         t_start, t_count, stride_T, d_X.ptr, idle_sink_opt, acc_out_opt, acc_index_by_u);
@@ -3999,7 +4130,8 @@ struct CudaVmEngine::Impl {
         CudaLinearKernelMode mode,
         int64_t* resident_acc_lin_opt = nullptr,
         UninitVector<int64_t>* host_stream_acc_lin_opt = nullptr,
-        const uint32_t* d_t_ptr = nullptr) {
+        const uint32_t* d_t_ptr = nullptr,
+        bool decode_use_split_attn = false) {
         const uint32_t D = model.tier.D;
         const size_t slot_acc_bytes = static_cast<size_t>(stride_T) * D * sizeof(int64_t);
         uint32_t stream_s_batch = 0U;
@@ -4081,7 +4213,8 @@ struct CudaVmEngine::Impl {
                         d_lin_mm_offsets.ptr, d_lin_mm_src_x.ptr, d_lin_mm_wid.ptr,
                         d_dst_lin.ptr, d_res_en.ptr, d_src_res.ptr, d_beta.ptr,
                         t_start, t_count, stride_T, mode, nullptr,
-                        resident_acc_lin_opt, /*acc_index_by_u=*/1U, d_t_ptr);
+                        resident_acc_lin_opt, /*acc_index_by_u=*/1U, d_t_ptr,
+                        dw.gemv_num_splits);
                 }
             }
             if (dw.norm_groups.count > 0) {
@@ -4113,7 +4246,7 @@ struct CudaVmEngine::Impl {
             }
             if (dw.attn_slots.count > 0) {
                 const uint32_t na = static_cast<uint32_t>(dw.attn_slots.count);
-                if (t_count == 1U && D == 128U &&
+                if (decode_use_split_attn && t_count == 1U && D == 128U &&
                     d_attn_dec_scores.count >= static_cast<size_t>(na) * stride_T) {
                     dim3 g_split(DECODE_ATTN_SPLIT_J, na);
                     kernel_wave_attn_decode_p1_128<<<g_split, 128, 0, compute_stream>>>(
@@ -4152,11 +4285,15 @@ struct CudaVmEngine::Impl {
     void run_idle_complement(uint32_t T, CudaLinearKernelMode mode, bool pad_stream_d2h_for_g8 = false) {
         const uint32_t D = model.tier.D;
         if (idle_lin_slots_count > 0U) {
-            launch_linear_wave(
-                d_idle_lin_slots.ptr, idle_lin_slots_count,
-                d_idle_mm_offsets.ptr, d_idle_mm_src_x.ptr, d_idle_mm_wid.ptr,
-                d_idle_dst_lin.ptr, d_idle_res_en.ptr, d_idle_src_res.ptr, d_idle_beta.ptr,
-                0U, T, T, mode, d_idle_sink.ptr, nullptr, 0U);
+            const uint32_t idle_wave_slots = (D == 128U) ? 256U : 128U;
+            for (uint32_t s_off = 0U; s_off < idle_lin_slots_count; s_off += idle_wave_slots) {
+                const uint32_t s_cnt = std::min<uint32_t>(idle_wave_slots, idle_lin_slots_count - s_off);
+                launch_linear_wave(
+                    d_idle_lin_slots.ptr + s_off, s_cnt,
+                    d_idle_mm_offsets.ptr, d_idle_mm_src_x.ptr, d_idle_mm_wid.ptr,
+                    d_idle_dst_lin.ptr, d_idle_res_en.ptr, d_idle_src_res.ptr, d_idle_beta.ptr,
+                    0U, T, T, mode, d_idle_sink.ptr, nullptr, 0U);
+            }
         }
         if (idle_attn_count > 0U) {
             dim3 grid(T, idle_attn_count);
@@ -4195,7 +4332,8 @@ CudaVmEngine::~CudaVmEngine() = default;
 GenerationResult CudaVmEngine::generate_greedy(
     const std::vector<uint32_t>& prompt,
     uint32_t max_new_tokens,
-    CudaLinearKernelMode mode) {
+    CudaLinearKernelMode mode,
+    bool return_checked_logits) {
     auto& imp = *impl_;
     const auto& tier = imp.model.tier;
     imp.tok.validate_for_tier(tier);
@@ -4224,6 +4362,18 @@ GenerationResult CudaVmEngine::generate_greedy(
     const uint32_t D = tier.D;
     const uint32_t s_logit_base = tier.S_cap - imp.tok.B_V;
 
+    // Lazily allocate decode scratch and capture only the needed decode graph regime(s) before timing!
+    const bool need_long_attn = (required_total > 1024ULL);
+    imp.ensure_decode_buffers(need_long_attn, return_checked_logits);
+    if (eff_budget > 1U) {
+        if ((p_len < 1024U || !imp.decode_long_attn_ready) && !imp.decode_graph_short_tried) {
+            imp.capture_decode_graphs(/*long_attn=*/false);
+        }
+        if (need_long_attn && imp.decode_long_attn_ready && !imp.decode_graph_long_tried) {
+            imp.capture_decode_graphs(/*long_attn=*/true);
+        }
+    }
+
     // Only drawer 0 must be zero (all active drawers are SSA-written before read)
     AZKP_CUDA_CHECK(cudaMemsetAsync(
         imp.d_X.ptr, 0, static_cast<size_t>(imp.max_seq_len) * D * sizeof(int32_t), imp.compute_stream));
@@ -4236,7 +4386,9 @@ GenerationResult CudaVmEngine::generate_greedy(
 
     GenerationResult res;
     res.response_tokens.reserve(eff_budget);
-    res.checked_logits.resize(static_cast<size_t>(eff_budget) * imp.tok.V_pad);
+    if (return_checked_logits) {
+        res.checked_logits.resize(static_cast<size_t>(eff_budget) * imp.tok.V_pad);
+    }
 
     AZKP_CUDA_CHECK(cudaStreamSynchronize(imp.compute_stream));
     const auto t_start = std::chrono::steady_clock::now();
@@ -4250,7 +4402,7 @@ GenerationResult CudaVmEngine::generate_greedy(
     int cur_lslot = 0;
 
     auto drain_prev_logits = [&]() {
-        if (prev_lslot < 0) return;
+        if (!return_checked_logits || prev_lslot < 0) return;
         AZKP_CUDA_CHECK(cudaEventSynchronize(imp.ev_d2h_done[prev_lslot]));
         std::memcpy(
             res.checked_logits.data() + static_cast<size_t>(prev_step) * imp.tok.V_pad,
@@ -4266,19 +4418,25 @@ GenerationResult CudaVmEngine::generate_greedy(
         kernel_gather_logits_and_block_argmax<<<imp.tok.B_V, D, 0, imp.compute_stream>>>(
             imp.d_X.ptr, imp.d_valid_vocab.ptr, s_logit_base, imp.tok.B_V, cur_t,
             imp.max_seq_len, D, imp.tok.V_pad,
-            imp.d_logits_row[0].ptr, imp.d_blk_val.ptr, imp.d_blk_id.ptr);
+            return_checked_logits ? imp.d_logits_row[0].ptr : nullptr,
+            imp.d_blk_val.ptr, imp.d_blk_id.ptr);
         AZKP_CUDA_CHECK(cudaGetLastError());
         kernel_reduce_block_argmax<<<1, 256, 0, imp.compute_stream>>>(
             imp.d_blk_val.ptr, imp.d_blk_id.ptr, imp.tok.B_V, imp.tok.V_pad,
             imp.d_win_id.ptr, has_next ? imp.d_tok_ids.ptr : nullptr, cur_t + 1U, imp.max_seq_len);
         AZKP_CUDA_CHECK(cudaGetLastError());
 
-        AZKP_CUDA_CHECK(cudaEventRecord(imp.ev_comp_done[0], imp.compute_stream));
-        AZKP_CUDA_CHECK(cudaStreamWaitEvent(imp.d2h_stream, imp.ev_comp_done[0], 0));
-        AZKP_CUDA_CHECK(cudaMemcpyAsync(
-            imp.h_pinned_logits[0].ptr, imp.d_logits_row[0].ptr,
-            imp.tok.V_pad * sizeof(int32_t), cudaMemcpyDeviceToHost, imp.d2h_stream));
-        AZKP_CUDA_CHECK(cudaEventRecord(imp.ev_d2h_done[0], imp.d2h_stream));
+        if (return_checked_logits) {
+            AZKP_CUDA_CHECK(cudaEventRecord(imp.ev_comp_done[0], imp.compute_stream));
+            AZKP_CUDA_CHECK(cudaStreamWaitEvent(imp.d2h_stream, imp.ev_comp_done[0], 0));
+            AZKP_CUDA_CHECK(cudaMemcpyAsync(
+                imp.h_pinned_logits[0].ptr, imp.d_logits_row[0].ptr,
+                imp.tok.V_pad * sizeof(int32_t), cudaMemcpyDeviceToHost, imp.d2h_stream));
+            AZKP_CUDA_CHECK(cudaEventRecord(imp.ev_d2h_done[0], imp.d2h_stream));
+            prev_lslot = 0;
+            prev_step = 0U;
+            cur_lslot = 1;
+        }
 
         AZKP_CUDA_CHECK(cudaMemcpyAsync(
             imp.h_pinned_win_id.ptr, imp.d_win_id.ptr, sizeof(uint32_t),
@@ -4287,36 +4445,50 @@ GenerationResult CudaVmEngine::generate_greedy(
 
         const uint32_t win_id = imp.h_pinned_win_id.ptr[0];
         res.response_tokens.push_back(win_id);
-        prev_lslot = 0;
-        prev_step = 0U;
-        cur_lslot = 1;
 
         if (!(imp.tok.is_eos[win_id] == 1U || !has_next)) {
+            bool prev_used_graph = true;
             for (uint32_t step = 1U; step < eff_budget; ++step) {
-                AZKP_CUDA_CHECK(cudaStreamWaitEvent(imp.compute_stream, imp.ev_d2h_done[cur_lslot], 0));
-                if (imp.decode_graph_ready) {
-                    AZKP_CUDA_CHECK(cudaGraphLaunch(imp.decode_graph_exec[cur_lslot], imp.compute_stream));
+                const uint32_t cur_t_step = p_len - 1U + step;
+                const bool use_long = (cur_t_step >= 1024U) && imp.decode_long_attn_ready;
+                const bool graph_ready = use_long ? imp.decode_graph_long_ready : imp.decode_graph_short_ready;
+                if (return_checked_logits) {
+                    AZKP_CUDA_CHECK(cudaStreamWaitEvent(imp.compute_stream, imp.ev_d2h_done[cur_lslot], 0));
+                }
+                if (graph_ready) {
+                    if (!prev_used_graph) {
+                        imp.h_pinned_decode_t.ptr[0] = cur_t_step;
+                        AZKP_CUDA_CHECK(cudaMemcpyAsync(
+                            imp.d_decode_t.ptr, imp.h_pinned_decode_t.ptr, sizeof(uint32_t),
+                            cudaMemcpyHostToDevice, imp.compute_stream));
+                    }
+                    cudaGraphExec_t exec = use_long ? imp.decode_graph_long[cur_lslot] : imp.decode_graph_short[cur_lslot];
+                    AZKP_CUDA_CHECK(cudaGraphLaunch(exec, imp.compute_stream));
+                    prev_used_graph = true;
                 } else {
-                    const uint32_t cur_t_step = p_len - 1U + step;
                     const bool step_has_next = (step + 1U) < eff_budget;
-                    imp.run_waves_range(cur_t_step, 1U, imp.max_seq_len, mode);
+                    imp.run_waves_range(cur_t_step, 1U, imp.max_seq_len, mode, nullptr, nullptr, nullptr, use_long);
                     kernel_gather_logits_and_block_argmax<<<imp.tok.B_V, D, 0, imp.compute_stream>>>(
                         imp.d_X.ptr, imp.d_valid_vocab.ptr, s_logit_base, imp.tok.B_V, cur_t_step,
                         imp.max_seq_len, D, imp.tok.V_pad,
-                        imp.d_logits_row[cur_lslot].ptr, imp.d_blk_val.ptr, imp.d_blk_id.ptr);
+                        return_checked_logits ? imp.d_logits_row[cur_lslot].ptr : nullptr,
+                        imp.d_blk_val.ptr, imp.d_blk_id.ptr);
                     kernel_reduce_block_argmax<<<1, 256, 0, imp.compute_stream>>>(
                         imp.d_blk_val.ptr, imp.d_blk_id.ptr, imp.tok.B_V, imp.tok.V_pad,
                         imp.d_win_id.ptr, step_has_next ? imp.d_tok_ids.ptr : nullptr,
                         cur_t_step + 1U, imp.max_seq_len);
                     AZKP_CUDA_CHECK(cudaGetLastError());
+                    prev_used_graph = false;
                 }
 
-                AZKP_CUDA_CHECK(cudaEventRecord(imp.ev_comp_done[cur_lslot], imp.compute_stream));
-                AZKP_CUDA_CHECK(cudaStreamWaitEvent(imp.d2h_stream, imp.ev_comp_done[cur_lslot], 0));
-                AZKP_CUDA_CHECK(cudaMemcpyAsync(
-                    imp.h_pinned_logits[cur_lslot].ptr, imp.d_logits_row[cur_lslot].ptr,
-                    imp.tok.V_pad * sizeof(int32_t), cudaMemcpyDeviceToHost, imp.d2h_stream));
-                AZKP_CUDA_CHECK(cudaEventRecord(imp.ev_d2h_done[cur_lslot], imp.d2h_stream));
+                if (return_checked_logits) {
+                    AZKP_CUDA_CHECK(cudaEventRecord(imp.ev_comp_done[cur_lslot], imp.compute_stream));
+                    AZKP_CUDA_CHECK(cudaStreamWaitEvent(imp.d2h_stream, imp.ev_comp_done[cur_lslot], 0));
+                    AZKP_CUDA_CHECK(cudaMemcpyAsync(
+                        imp.h_pinned_logits[cur_lslot].ptr, imp.d_logits_row[cur_lslot].ptr,
+                        imp.tok.V_pad * sizeof(int32_t), cudaMemcpyDeviceToHost, imp.d2h_stream));
+                    AZKP_CUDA_CHECK(cudaEventRecord(imp.ev_d2h_done[cur_lslot], imp.d2h_stream));
+                }
 
                 AZKP_CUDA_CHECK(cudaMemcpyAsync(
                     imp.h_pinned_win_id.ptr, imp.d_win_id.ptr, sizeof(uint32_t),
@@ -4328,9 +4500,11 @@ GenerationResult CudaVmEngine::generate_greedy(
                 AZKP_CUDA_CHECK(cudaStreamSynchronize(imp.compute_stream));
                 const uint32_t step_win = imp.h_pinned_win_id.ptr[0];
                 res.response_tokens.push_back(step_win);
-                prev_lslot = cur_lslot;
-                prev_step = step;
-                cur_lslot ^= 1;
+                if (return_checked_logits) {
+                    prev_lslot = cur_lslot;
+                    prev_step = step;
+                    cur_lslot ^= 1;
+                }
 
                 if (imp.tok.is_eos[step_win] == 1U) {
                     break;
@@ -4340,13 +4514,33 @@ GenerationResult CudaVmEngine::generate_greedy(
     }
 
     drain_prev_logits();
-    res.checked_logits.resize(res.response_tokens.size() * imp.tok.V_pad);
+    if (return_checked_logits) {
+        res.checked_logits.resize(res.response_tokens.size() * imp.tok.V_pad);
+    }
 
     AZKP_CUDA_CHECK(cudaStreamSynchronize(imp.compute_stream));
-    AZKP_CUDA_CHECK(cudaStreamSynchronize(imp.d2h_stream));
+    if (return_checked_logits) {
+        AZKP_CUDA_CHECK(cudaStreamSynchronize(imp.d2h_stream));
+    }
     const auto t_end = std::chrono::steady_clock::now();
 
-    imp.tok.validate_online_io(prompt, res.response_tokens, max_new_tokens, tier);
+    // Prompt and tokenizer spec were already validated above; verify response bounds/EOS directly
+    // without recomputing the full TokenizerSpec BLAKE2b digest a second time.
+    if (res.response_tokens.empty() || res.response_tokens.size() > eff_budget) {
+        throw std::runtime_error("Internal error: generated response length out of bounds");
+    }
+    for (size_t i = 0; i < res.response_tokens.size(); ++i) {
+        const uint32_t tid = res.response_tokens[i];
+        if (tid >= imp.tok.V_tok || imp.tok.valid_vocab[tid] != 1U) {
+            throw std::runtime_error("Internal error: generated invalid token ID");
+        }
+        if (i + 1U < res.response_tokens.size() && imp.tok.is_eos[tid] == 1U) {
+            throw std::runtime_error("Internal error: EOS appeared before final generated token");
+        }
+    }
+    if (res.response_tokens.size() < eff_budget) {
+        ARCHZKP_CHECK(imp.tok.is_eos[res.response_tokens.back()] == 1U);
+    }
     res.prefill_ms = std::chrono::duration<double, std::milli>(t_prefill - t_start).count();
     res.decode_ms = std::chrono::duration<double, std::milli>(t_end - t_prefill).count();
     res.total_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
@@ -4361,7 +4555,8 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
     const std::vector<uint32_t>& response,
     uint32_t max_new_tokens,
     CudaLinearKernelMode mode,
-    bool materialize_aux_tables) {
+    bool materialize_aux_tables,
+    bool minimal_online_bus) {
     auto& imp = *impl_;
     const auto& m = imp.model;
     const auto& tier = m.tier;
@@ -4406,7 +4601,11 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
     const size_t lin_elems = static_cast<size_t>(tier.N_lin) * T * D;
     const size_t acc_total_bytes = lin_elems * sizeof(int64_t);
 
-    // Dynamic resident Acc_lin policy (purely a function of public tier & free VRAM -> 100% G8-safe!)
+    if (materialize_aux_tables) {
+        imp.ensure_witness_staging();
+    }
+
+    // Dynamic resident Acc_lin policy (respects ARCHZKP_RESERVE_H100_80G via cuda_query_free_vram_bytes, 100% G8-safe!)
     bool use_resident_acc = false;
     if (materialize_aux_tables) {
         if (acc_total_bytes <= ACC_LIN_GPU_BUDGET_BYTES) {
@@ -4416,11 +4615,9 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
             if (already_alloc >= acc_total_bytes) {
                 use_resident_acc = true;
             } else {
-                size_t free_b = 0, total_b = 0;
-                if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
-                    if (free_b + already_alloc > acc_total_bytes + (4096ULL << 20)) {
-                        use_resident_acc = true;
-                    }
+                const size_t free_b = cuda::cuda_query_free_vram_bytes();
+                if (free_b + already_alloc > acc_total_bytes + (4096ULL << 20)) {
+                    use_resident_acc = true;
                 }
             }
         }
@@ -4449,11 +4646,10 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
     AZKP_CUDA_CHECK(cudaMemcpyAsync(
         imp.d_tok_ids.ptr, bus.tok.data(), T * sizeof(uint32_t), cudaMemcpyHostToDevice, imp.compute_stream));
 
-    // Helper: O(1) mmap allocation of all UninitVectors + fully asynchronous background resize of ALL
-    // large strict std::vectors + bounded GPU-overlapped THP prefault (never overshoots GPU forward pass!).
+    // Helper: O(1) mmap allocation of all UninitVectors + async background resize of O_attn + GPU-overlapped THP prefault.
     struct BgResizeGuard {
         PersistentAsyncSlot* slots = nullptr;
-        bool launched[5] = {false, false, false, false, false};
+        bool launched[1] = {false};
         void wait_slot(int idx) {
             if (launched[idx]) {
                 launched[idx] = false;
@@ -4461,34 +4657,40 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
             }
         }
         ~BgResizeGuard() {
-            for (int i = 0; i < 5; ++i) {
-                if (launched[i]) {
-                    try { slots[i].wait(); } catch (...) {}
-                }
+            if (launched[0]) {
+                try { slots[0].wait(); } catch (...) {}
             }
         }
     } bg_guard{imp.bg_resize};
 
     auto prepare_host_buffers_and_embed = [&](bool skip_acc_lin) {
         // 1. O(1) DefaultInitAllocator allocations from the coalescing 2 MiB THP arena (~0.05 ms!).
-        //    Allocate Linear + Greedy FIRST so they claim the warmest low-address arena prefix first!
+        resize_uninit_thp(bus.X, x_elems);
+        const size_t y_emb_n = static_cast<size_t>(tier.B_emb_max) * T * D;
+        resize_uninit_thp(bus.Y_emb, y_emb_n);
         if (materialize_aux_tables) {
             if (!skip_acc_lin) {
                 resize_uninit_thp(bus.Acc_lin, lin_elems);
             }
-            resize_uninit_thp(bus.Q_lin, lin_elems);
+            if (!minimal_online_bus) {
+                resize_uninit_thp(bus.Q_lin, lin_elems);
+            }
+            resize_uninit_thp(bus.Res_lin, lin_elems);
             resize_uninit_thp(bus.Z_lin, lin_elems);
             resize_uninit_thp(bus.Y_lin, lin_elems);
         }
         resize_uninit_thp(bus.Z_logit, static_cast<size_t>(T) * tok.V_pad);
         resize_uninit_thp(bus.delta_greedy, static_cast<size_t>(T) * tok.V_pad);
         if (materialize_aux_tables) {
+            resize_uninit_thp(bus.U_norm, norm_td);
+            resize_uninit_thp(bus.U_eff, norm_td);
             resize_uninit_thp(bus.N_mid, norm_td);
             resize_uninit_thp(bus.Y_norm, norm_td);
             resize_uninit_thp(bus.U_gate, swi_td);
             resize_uninit_thp(bus.V_up, swi_td);
             resize_uninit_thp(bus.S_silu, swi_td);
             resize_uninit_thp(bus.Y_swiglu, swi_td);
+            resize_uninit_thp(bus.U_rope, rope_td);
             resize_uninit_thp(bus.q_rot, rope_h);
             resize_uninit_thp(bus.phi_rot, rope_h);
             resize_uninit_thp(bus.lo_rot, rope_h);
@@ -4497,10 +4699,16 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
             resize_uninit_thp(bus.c_rot, rope_h);
             resize_uninit_thp(bus.s_rot, rope_h);
             resize_uninit_thp(bus.Y_rope, rope_td);
+            resize_uninit_thp(bus.Q_attn, attn_td);
+            resize_uninit_thp(bus.K_attn, attn_td);
+            resize_uninit_thp(bus.V_attn, attn_td);
+            resize_uninit_thp(bus.Acc_attn, attn_td);
             resize_uninit_thp(bus.Q_hat, attn_td);
             resize_uninit_thp(bus.rem_attn, attn_td);
             resize_uninit_thp(bus.M_win, attn_tt);
-            resize_uninit_thp(bus.b_out, attn_tt);
+            if (!minimal_online_bus) {
+                resize_uninit_thp(bus.b_out, attn_tt);
+            }
             resize_uninit_thp(bus.d_in, attn_tt);
             resize_uninit_thp(bus.d_out, attn_tt);
             resize_uninit_thp(bus.S_qk, attn_tt);
@@ -4510,71 +4718,31 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
             resize_uninit_thp(bus.u_idx, attn_tt);
             resize_uninit_thp(bus.d_big, attn_tt);
             resize_uninit_thp(bus.raw_exp, attn_tt);
-            resize_uninit_thp(bus.m_keep, attn_tt);
+            if (!minimal_online_bus) {
+                resize_uninit_thp(bus.m_keep, attn_tt);
+            }
             resize_uninit_thp(bus.E_attn, attn_tt);
         }
 
         const bool use_bg_resize = (x_elems * sizeof(int32_t) >= (32ULL << 20));
-        if (use_bg_resize) {
-            // 2. Reserve + prefault bus.X -> launch bg_resize[0] IMMEDIATELY (starts 10+ ms earlier!),
-            //    then bus.Res_lin -> bg_resize[1], then reserve remaining strict vectors BEFORE any
-            //    further prefaulting so bg_resize[2..4] never contend on mm->mmap_lock!
-            reserve_vec_thp(bus.X, x_elems);
-            prefault_buffer_thp(imp.host_pool, bus.X.data(), x_elems * sizeof(int32_t));
-            imp.bg_resize[0].launch([&bus, x_elems]() { bus.X.resize(x_elems); });
-            bg_guard.launched[0] = true;
-
-            if (materialize_aux_tables) {
-                reserve_vec_thp(bus.Res_lin, lin_elems);
-                prefault_buffer_thp(imp.host_pool, bus.Res_lin.data(), lin_elems * sizeof(int32_t));
-                imp.bg_resize[1].launch([&bus, lin_elems]() { bus.Res_lin.resize(lin_elems); });
-                bg_guard.launched[1] = true;
-
-                reserve_vec_thp(bus.Acc_attn, attn_td);
-                reserve_vec_thp(bus.Q_attn, attn_td);
-                reserve_vec_thp(bus.K_attn, attn_td);
-                reserve_vec_thp(bus.V_attn, attn_td);
+        bus.wid_emb.resize(static_cast<size_t>(tier.B_emb_max) * T);
+        bus.z_star.resize(T);
+        if (materialize_aux_tables) {
+            if (use_bg_resize) {
                 reserve_vec_thp(bus.O_attn, attn_td);
                 reserve_vec_thp(bus.m_max, attn_t);
                 reserve_vec_thp(bus.j_peak, attn_t);
                 reserve_vec_thp(bus.Z_attn, attn_t);
-                reserve_vec_thp(bus.U_rope, rope_td);
-                reserve_vec_thp(bus.U_norm, norm_td);
-                reserve_vec_thp(bus.U_eff, norm_td);
-
-                imp.bg_resize[2].launch([&bus, attn_td]() {
-                    bus.Acc_attn.resize(attn_td);
-                    bus.Q_attn.resize(attn_td);
-                    bus.K_attn.resize(attn_td);
-                });
-                bg_guard.launched[2] = true;
-
-                imp.bg_resize[3].launch([&bus, attn_td, attn_t, rope_td]() {
-                    bus.V_attn.resize(attn_td);
+                imp.bg_resize[0].launch([&bus, attn_td, attn_t]() {
                     bus.O_attn.resize(attn_td);
                     bus.m_max.resize(attn_t);
                     bus.j_peak.resize(attn_t);
                     bus.Z_attn.resize(attn_t);
-                    bus.U_rope.resize(rope_td);
                 });
-                bg_guard.launched[3] = true;
+                bg_guard.launched[0] = true;
 
-                imp.bg_resize[4].launch([&bus, norm_td]() {
-                    bus.U_norm.resize(norm_td);
-                    bus.U_eff.resize(norm_td);
-                });
-                bg_guard.launched[4] = true;
-            }
-
-            // 4. Parallel resize of remaining small strict vectors (~48 MiB at 1B T=256 -> ~1.5 ms!)
-            bus.wid_emb.resize(static_cast<size_t>(tier.B_emb_max) * T);
-            bus.z_star.resize(T);
-            std::vector<std::function<void()>> small_rt;
-            small_rt.reserve(10);
-            const size_t y_emb_n = static_cast<size_t>(tier.B_emb_max) * T * D;
-            reserve_vec_thp(bus.Y_emb, y_emb_n);
-            small_rt.emplace_back([&bus, y_emb_n]() { bus.Y_emb.resize(y_emb_n); });
-            if (materialize_aux_tables) {
+                std::vector<std::function<void()>> small_rt;
+                small_rt.reserve(8);
                 reserve_vec_thp(bus.sigma_part, norm_t);
                 reserve_vec_thp(bus.Sigma_grp, grp_t);
                 reserve_vec_thp(bus.sigma_grp, grp_t);
@@ -4591,18 +4759,8 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
                 small_rt.emplace_back([&bus, grp_t]() { bus.r_inv.resize(grp_t); });
                 small_rt.emplace_back([&bus, grp_t]() { bus.rem_inv.resize(grp_t); });
                 small_rt.emplace_back([&bus, norm_t]() { bus.r_slot.resize(norm_t); });
-            }
-            imp.host_pool.run_tasks(small_rt, 12U);
-        } else {
-            // Fast synchronous resize for TINY/SMALL tiers (< 32 MiB -> zero background thread wakeup overhead!)
-            bus.X.resize(x_elems);
-            bus.wid_emb.resize(static_cast<size_t>(tier.B_emb_max) * T);
-            bus.Y_emb.resize(static_cast<size_t>(tier.B_emb_max) * T * D);
-            bus.z_star.resize(T);
-            if (materialize_aux_tables) {
-                bus.Res_lin.resize(lin_elems);
-                bus.U_norm.resize(norm_td);
-                bus.U_eff.resize(norm_td);
+                imp.host_pool.run_tasks(small_rt, 8U);
+            } else {
                 bus.sigma_part.resize(norm_t);
                 bus.Sigma_grp.resize(grp_t);
                 bus.sigma_grp.resize(grp_t);
@@ -4611,19 +4769,15 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
                 bus.r_inv.resize(grp_t);
                 bus.rem_inv.resize(grp_t);
                 bus.r_slot.resize(norm_t);
-                bus.U_rope.resize(rope_td);
-                bus.Q_attn.resize(attn_td);
-                bus.K_attn.resize(attn_td);
-                bus.V_attn.resize(attn_td);
                 bus.m_max.resize(attn_t);
                 bus.j_peak.resize(attn_t);
                 bus.Z_attn.resize(attn_t);
-                bus.Acc_attn.resize(attn_td);
                 bus.O_attn.resize(attn_td);
             }
         }
 
-        // 5. Pool 1A (EmbedPool): branchless full-container CPU unpack directly from model.W_packed
+        // 5. Pool 1A (EmbedPool): branchless full-container CPU unpack directly from model.w_packed_span()
+        const auto w_sp = m.w_packed_span();
         imp.host_pool.parallel_for(tier.B_emb_max, [&](size_t u_b, size_t u_e) {
             for (size_t u = u_b; u < u_e; ++u) {
                 const uint32_t eb = m.emb_base[u];
@@ -4634,7 +4788,7 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
                     const uint32_t w_e = eb + is_r * bus.q_tok[t];
                     wid_u[t] = w_e;
                     const size_t w_off = (static_cast<size_t>(w_e) * D * D + static_cast<size_t>(bus.r_tok[t]) * D) * 3ULL;
-                    const uint8_t* __restrict__ wp = m.W_packed.data() + w_off;
+                    const uint8_t* __restrict__ wp = w_sp.data() + w_off;
                     int32_t* __restrict__ y_row = y_u + static_cast<size_t>(t) * D;
                     for (uint32_t c = 0U; c < D; ++c) {
                         y_row[c] = unpack_i24_3bytes(wp + c * 3ULL);
@@ -4647,7 +4801,7 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
         //    budget so we use 100% of the GPU forward pass window without ever overshooting or re-faulting warm pages!
         if (use_bg_resize) {
             std::vector<std::pair<void*, size_t>> cold_ranges;
-            cold_ranges.reserve(40);
+            cold_ranges.reserve(44);
             size_t pf_budget = (T <= 128U) ? (256ULL << 20)
                                            : ((T <= 256U) ? (768ULL << 20) : (1024ULL << 20));
             auto add_cold = [&](void* p, size_t nb) {
@@ -4662,19 +4816,27 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
                 cold_ranges.emplace_back(tail.first, take);
                 pf_budget -= take;
             };
+            add_cold(bus.X.data(), x_elems * sizeof(int32_t));
             if (materialize_aux_tables) {
                 if (!skip_acc_lin) add_cold(bus.Acc_lin.data(), acc_total_bytes);
-                add_cold(bus.Q_lin.data(), lin_elems * sizeof(int32_t));
+                if (!minimal_online_bus) add_cold(bus.Q_lin.data(), lin_elems * sizeof(int32_t));
+                add_cold(bus.Res_lin.data(), lin_elems * sizeof(int32_t));
                 add_cold(bus.Z_lin.data(), lin_elems * sizeof(int64_t));
                 add_cold(bus.Y_lin.data(), lin_elems * sizeof(int32_t));
                 add_cold(bus.Z_logit.data(), static_cast<size_t>(T) * tok.V_pad * sizeof(int32_t));
                 add_cold(bus.delta_greedy.data(), static_cast<size_t>(T) * tok.V_pad * sizeof(int64_t));
+                add_cold(bus.U_norm.data(), norm_td * sizeof(int32_t));
+                add_cold(bus.U_eff.data(), norm_td * sizeof(int32_t));
                 add_cold(bus.N_mid.data(), norm_td * sizeof(int32_t));
                 add_cold(bus.Y_norm.data(), norm_td * sizeof(int32_t));
                 add_cold(bus.U_gate.data(), swi_td * sizeof(int32_t));
                 add_cold(bus.V_up.data(), swi_td * sizeof(int32_t));
                 add_cold(bus.S_silu.data(), swi_td * sizeof(int32_t));
                 add_cold(bus.Y_swiglu.data(), swi_td * sizeof(int32_t));
+                add_cold(bus.Acc_attn.data(), attn_td * sizeof(int64_t));
+                add_cold(bus.Q_attn.data(), attn_td * sizeof(int32_t));
+                add_cold(bus.K_attn.data(), attn_td * sizeof(int32_t));
+                add_cold(bus.V_attn.data(), attn_td * sizeof(int32_t));
                 add_cold(bus.Q_hat.data(), attn_td * sizeof(int32_t));
                 add_cold(bus.rem_attn.data(), attn_td * sizeof(uint64_t));
                 add_cold(bus.S_qk.data(), attn_tt * sizeof(int64_t));
@@ -4790,7 +4952,7 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
         alignas(64) std::atomic<size_t> ready_chunk{0};
 
         imp.host_pool.run_indexed(24U, [&](uint32_t tid, uint32_t /*active*/) {
-            alignas(16) int32_t tmp_q[128];
+            alignas(64) int32_t tmp_q[128];
             auto drain_chunk_tasks = [&](size_t ch) {
                 const uint32_t off0 = static_cast<uint32_t>(ch * u_batch);
                 const uint32_t cnt0 = std::min<uint32_t>(u_batch, tier.N_lin - off0);
@@ -4807,15 +4969,22 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
                         const size_t u = static_cast<size_t>(off0) + sl;
                         const int64_t* __restrict__ src_u = stage_acc + sl * td_n;
                         int64_t* __restrict__ acc_u = bus.Acc_lin.data() + u * td_n;
-                        int32_t* __restrict__ q_u   = bus.Q_lin.data()   + u * td_n;
-                        for (uint32_t t = 0U; t < T; ++t) {
-                            const size_t td = static_cast<size_t>(t) * D;
-                            const int64_t* __restrict__ src_row = src_u + td;
-                            for (uint32_t c = 0U; c < D; ++c) {
-                                tmp_q[c] = sat_round_shift12(src_row[c]);
+                        if (minimal_online_bus) {
+                            for (uint32_t t = 0U; t < T; ++t) {
+                                const size_t td = static_cast<size_t>(t) * D;
+                                nt_store_i64_row(acc_u + td, src_u + td, D);
                             }
-                            nt_store_i64_row(acc_u + td, src_row, D);
-                            nt_store_i32_row(q_u   + td, tmp_q,   D);
+                        } else {
+                            int32_t* __restrict__ q_u = bus.Q_lin.data() + u * td_n;
+                            for (uint32_t t = 0U; t < T; ++t) {
+                                const size_t td = static_cast<size_t>(t) * D;
+                                const int64_t* __restrict__ src_row = src_u + td;
+                                for (uint32_t c = 0U; c < D; ++c) {
+                                    tmp_q[c] = sat_round_shift12(src_row[c]);
+                                }
+                                nt_store_i64_row(acc_u + td, src_row, D);
+                                nt_store_i32_row(q_u   + td, tmp_q,   D);
+                            }
                         }
                     }
                     cstates[ch].tasks_done.fetch_add(1U, std::memory_order_release);
@@ -4884,8 +5053,7 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
     }
 
     if (!materialize_aux_tables) {
-        // Wait for bus.X background resize & download d_X via pinned staging
-        bg_guard.wait_slot(0);
+        // bus.X is an UninitVector (already allocated in O(1)); download d_X via pinned staging
         imp.download_large_pinned(
             imp.d_X.ptr, bus.X.data(), x_elems * sizeof(int32_t), imp.ev_comp_done[0]);
 
@@ -4893,8 +5061,8 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
         const uint8_t* __restrict__ valid_v = tok.valid_vocab.data();
         std::atomic<uint32_t> greedy_err{0U};
         imp.host_pool.parallel_for(T, [&](size_t t_b, size_t t_e) {
-            alignas(16) int64_t tmp_dg[128];
-            alignas(16) int64_t zero_dg[128] = {};
+            alignas(64) int64_t tmp_dg[128];
+            alignas(64) int64_t zero_dg[128] = {};
             for (size_t t_i = t_b; t_i < t_e; ++t_i) {
                 const uint32_t t = static_cast<uint32_t>(t_i);
                 const uint32_t wt = bus.win[t];
@@ -5053,8 +5221,7 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
 
         auto drain_attn_compact = [&]() {
             if (prev_slot < 0) return;
-            bg_guard.wait_slot(2);
-            bg_guard.wait_slot(3);
+            bg_guard.wait_slot(0);
             AZKP_CUDA_CHECK(cudaEventSynchronize(imp.ev_d2h_done[prev_slot]));
             const uint8_t* hp = imp.h_stage[prev_slot].ptr;
             const auto* s_dot  = reinterpret_cast<const int64_t*>(hp + off_dot);
@@ -5068,8 +5235,8 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
             const size_t tt_n = static_cast<size_t>(T) * T;
 
             auto run_out_heads = [&](uint32_t hl_b, uint32_t hl_e) {
-                alignas(16) int32_t  b_oa[128];
-                alignas(16) uint64_t b_rem[128];
+                alignas(64) int32_t  b_oa[128];
+                alignas(64) uint64_t b_rem[128];
                 for (uint32_t hl = hl_b; hl < hl_e; ++hl) {
                     const size_t h = static_cast<size_t>(off0) + hl;
                     const size_t td_h = h * td_n;
@@ -5122,7 +5289,7 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
 
             auto run_tt_geom_heads = [&](uint32_t hl_b, uint32_t hl_e) {
                 constexpr uint32_t JB = 64U;
-                alignas(16) uint32_t b_mw[JB], b_bo[JB], b_di[JB], b_do[JB];
+                alignas(64) uint32_t b_mw[JB], b_bo[JB], b_di[JB], b_do[JB];
                 for (uint32_t hl = hl_b; hl < hl_e; ++hl) {
                     const size_t h = static_cast<size_t>(off0) + hl;
                     const int64_t w_swa = static_cast<int64_t>(m.W_swa[h]);
@@ -5142,7 +5309,9 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
                             }
                             const size_t go = tt_glob + j0;
                             nt_store_u32_row(bus.M_win.data() + go, b_mw, jn);
-                            nt_store_u32_row(bus.b_out.data() + go, b_bo, jn);
+                            if (!minimal_online_bus) {
+                                nt_store_u32_row(bus.b_out.data() + go, b_bo, jn);
+                            }
                             nt_store_u32_row(bus.d_in.data()  + go, b_di, jn);
                             nt_store_u32_row(bus.d_out.data() + go, b_do, jn);
                         }
@@ -5153,8 +5322,8 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
 
             auto run_tt_exp_heads = [&](uint32_t hl_b, uint32_t hl_e) {
                 constexpr uint32_t JB = 64U;
-                alignas(16) uint32_t b_bb[JB], b_ui[JB], b_re[JB], b_mk[JB], b_ea[JB];
-                alignas(16) int64_t  b_sqk[JB], b_rqk[JB], b_ud[JB], b_db[JB];
+                alignas(64) uint32_t b_bb[JB], b_ui[JB], b_re[JB], b_mk[JB], b_ea[JB];
+                alignas(64) int64_t  b_sqk[JB], b_rqk[JB], b_ud[JB], b_db[JB];
                 for (uint32_t hl = hl_b; hl < hl_e; ++hl) {
                     const size_t h = static_cast<size_t>(off0) + hl;
                     const int64_t w_swa = static_cast<int64_t>(m.W_swa[h]);
@@ -5196,7 +5365,9 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
                             nt_store_u32_row(bus.u_idx.data()   + go, b_ui,  jn);
                             nt_store_i64_row(bus.d_big.data()   + go, b_db,  jn);
                             nt_store_u32_row(bus.raw_exp.data() + go, b_re,  jn);
-                            nt_store_u32_row(bus.m_keep.data()  + go, b_mk,  jn);
+                            if (!minimal_online_bus) {
+                                nt_store_u32_row(bus.m_keep.data() + go, b_mk, jn);
+                            }
                             nt_store_u32_row(bus.E_attn.data()  + go, b_ea,  jn);
                         }
                     }
@@ -5236,11 +5407,11 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
                 const size_t total_ht = static_cast<size_t>(cnt0) * T;
                 imp.host_pool.parallel_for(total_ht, [&](size_t ib, size_t ie) {
                     constexpr uint32_t JB = 64U;
-                    alignas(16) int32_t  b_oa[128];
-                    alignas(16) uint64_t b_rem[128];
-                    alignas(16) uint32_t b_mw[JB], b_bo[JB], b_di[JB], b_do[JB];
-                    alignas(16) uint32_t b_bb[JB], b_ui[JB], b_re[JB], b_mk[JB], b_ea[JB];
-                    alignas(16) int64_t  b_sqk[JB], b_rqk[JB], b_ud[JB], b_db[JB];
+                    alignas(64) int32_t  b_oa[128];
+                    alignas(64) uint64_t b_rem[128];
+                    alignas(64) uint32_t b_mw[JB], b_bo[JB], b_di[JB], b_do[JB];
+                    alignas(64) uint32_t b_bb[JB], b_ui[JB], b_re[JB], b_mk[JB], b_ea[JB];
+                    alignas(64) int64_t  b_sqk[JB], b_rqk[JB], b_ud[JB], b_db[JB];
 
                     for (size_t idx = ib; idx < ie; ++idx) {
                         const size_t hl = idx / T;
@@ -5306,7 +5477,9 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
                             }
                             const size_t go = tt_glob + j0;
                             nt_store_u32_row(bus.M_win.data()   + go, b_mw,  jn);
-                            nt_store_u32_row(bus.b_out.data()   + go, b_bo,  jn);
+                            if (!minimal_online_bus) {
+                                nt_store_u32_row(bus.b_out.data() + go, b_bo, jn);
+                            }
                             nt_store_u32_row(bus.d_in.data()    + go, b_di,  jn);
                             nt_store_u32_row(bus.d_out.data()   + go, b_do,  jn);
                             nt_store_i64_row(bus.S_qk.data()    + go, b_sqk, jn);
@@ -5316,7 +5489,9 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
                             nt_store_u32_row(bus.u_idx.data()   + go, b_ui,  jn);
                             nt_store_i64_row(bus.d_big.data()   + go, b_db,  jn);
                             nt_store_u32_row(bus.raw_exp.data() + go, b_re,  jn);
-                            nt_store_u32_row(bus.m_keep.data()  + go, b_mk,  jn);
+                            if (!minimal_online_bus) {
+                                nt_store_u32_row(bus.m_keep.data() + go, b_mk, jn);
+                            }
                             nt_store_u32_row(bus.E_attn.data()  + go, b_ea,  jn);
                         }
                     }
@@ -5368,22 +5543,18 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
         drain_attn_compact();
     }
 
-    // Wait for bus.X background resize (0.0 ms, hidden behind gpuFwd + dlAcc + norm2d + attn!) & download d_X!
-    bg_guard.wait_slot(0);
+    // bus.X is an UninitVector (allocated in O(1)); download d_X!
     imp.download_large_pinned(imp.d_X.ptr, bus.X.data(), x_elems * sizeof(int32_t), nullptr);
 
     // Unified Hugepage-Aligned Dynamic Work-Stealing Dispatch over ALL 6 bus.X-dependent host pools:
-    //   1. LinearPool Stage 2 (Res_lin, Z_lin, Y_lin; + Q_lin in stream fallback)
+    //   1. LinearPool Stage 2 (Res_lin, Z_lin, Y_lin; + Q_lin unless minimal_online_bus)
     //   2. Pool 1B Greedy (Z_logit, delta_greedy, z_star)
     //   3. Pool 3C SwiGLU (U_gate, V_up, S_silu, Y_swiglu)
     //   4. Pool 3A RMSNorm 3D (U_norm, U_eff, N_mid, Y_norm, r_slot)
     //   5. Pool 3B RoPE (U_rope, Y_rope, q_rot..s_rot)
     //   6. Pool 4B Attention Q/K/V/Q_hat
     // ONE single barrier, 0 cross-VMA hugepage collisions, 0 tail stragglers, 100% branchless G8-safe!
-    bg_guard.wait_slot(1);
-    bg_guard.wait_slot(2);
-    bg_guard.wait_slot(3);
-    bg_guard.wait_slot(4);
+    bg_guard.wait_slot(0);
     {
         const size_t td_n = static_cast<size_t>(T) * D;
         const uint32_t half = D >> 1U;
@@ -5396,9 +5567,9 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
         std::atomic<uint32_t> greedy_err{0U};
 
         auto run_lin2_slice = [&](size_t u_begin, size_t u_end) {
-            if (use_resident_acc) {
-                alignas(16) int64_t tmp_z[128];
-                alignas(16) int32_t tmp_y[128];
+            if (use_resident_acc && !minimal_online_bus) {
+                alignas(64) int64_t tmp_z[128];
+                alignas(64) int32_t tmp_y[128];
                 for (size_t u = u_begin; u < u_end; ++u) {
                     const int64_t re = static_cast<int64_t>(m.res_en[u]);
                     const int32_t* __restrict__ beta_u = m.beta.data() + u * D;
@@ -5424,16 +5595,16 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
                     }
                 }
             } else {
-                alignas(16) int32_t tmp_q[128];
-                alignas(16) int64_t tmp_z[128];
-                alignas(16) int32_t tmp_y[128];
+                alignas(64) int32_t tmp_q[128];
+                alignas(64) int64_t tmp_z[128];
+                alignas(64) int32_t tmp_y[128];
                 for (size_t u = u_begin; u < u_end; ++u) {
                     const int64_t re = static_cast<int64_t>(m.res_en[u]);
                     const int32_t* __restrict__ beta_u = m.beta.data() + u * D;
                     const int32_t* __restrict__ res_slot_base = bus.X.data() + static_cast<size_t>(m.src_res[u]) * td_n;
                     const size_t u_base = u * td_n;
                     const int64_t* __restrict__ acc_u = bus.Acc_lin.data() + u_base;
-                    int32_t* __restrict__ q_u   = bus.Q_lin.data()   + u_base;
+                    int32_t* __restrict__ q_u   = minimal_online_bus ? nullptr : (bus.Q_lin.data() + u_base);
                     int32_t* __restrict__ res_u = bus.Res_lin.data() + u_base;
                     int64_t* __restrict__ z_u   = bus.Z_lin.data()   + u_base;
                     int32_t* __restrict__ y_u   = bus.Y_lin.data()   + u_base;
@@ -5449,7 +5620,9 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
                             tmp_z[c] = z;
                             tmp_y[c] = static_cast<int32_t>(clamp_int24(z));
                         }
-                        nt_store_i32_row(q_u   + td, tmp_q, D);
+                        if (q_u != nullptr) {
+                            nt_store_i32_row(q_u + td, tmp_q, D);
+                        }
                         nt_store_i32_row(res_u + td, rsrc,  D);
                         nt_store_i64_row(z_u   + td, tmp_z, D);
                         nt_store_i32_row(y_u   + td, tmp_y, D);
@@ -5460,7 +5633,7 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
         };
 
         auto run_attn_qkv_slice = [&](size_t h_b, size_t h_e) {
-            alignas(16) int32_t b_qh[128];
+            alignas(64) int32_t b_qh[128];
             for (size_t h = h_b; h < h_e; ++h) {
                 const int64_t qs = static_cast<int64_t>(m.q_scale[h]);
                 const size_t td_h = h * td_n;
@@ -5489,7 +5662,7 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
         };
 
         auto run_norm_slice = [&](size_t u_b, size_t u_e) {
-            alignas(16) int32_t b_ue[128], b_nm[128], b_yn[128];
+            alignas(64) int32_t b_ue[128], b_nm[128], b_yn[128];
             for (size_t u = u_b; u < u_e; ++u) {
                 const uint32_t g = m.grp_id[u];
                 const uint32_t* __restrict__ vcol = m.valid_norm_col.data() + u * D;
@@ -5525,8 +5698,8 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
         };
 
         auto run_greedy_slice = [&](size_t t_b, size_t t_e) {
-            alignas(16) int64_t tmp_dg[128];
-            alignas(16) int64_t zero_dg[128] = {};
+            alignas(64) int64_t tmp_dg[128];
+            alignas(64) int64_t zero_dg[128] = {};
             uint32_t local_err = 0U;
             // Clean 1-token sequential 2-stream NT-store; fast-path public mu_chk[t]==0 (SessionDims prompt/pad)
             for (size_t t_i = t_b; t_i < t_e; ++t_i) {
@@ -5571,9 +5744,9 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
         };
 
         auto run_rope_slice = [&](size_t u_b, size_t u_e) {
-            alignas(16) uint32_t b_qr[64], b_pr[64], b_lr[64];
-            alignas(16) int32_t  b_crw[64], b_srw[64], b_crt[64], b_srt[64];
-            alignas(16) int32_t  b_yr[128];
+            alignas(64) uint32_t b_qr[64], b_pr[64], b_lr[64];
+            alignas(64) int32_t  b_crw[64], b_srw[64], b_crt[64], b_srt[64];
+            alignas(64) int32_t  b_yr[128];
             for (size_t u = u_b; u < u_e; ++u) {
                 const uint32_t* __restrict__ om = m.Omega.data() + u * half;
                 const int64_t amp = static_cast<int64_t>(m.rope_amp[u]);
@@ -5627,7 +5800,7 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
         };
 
         auto run_swi_slice = [&](size_t u_b, size_t u_e) {
-            alignas(16) int32_t b_ss[128], b_ys[128];
+            alignas(64) int32_t b_ss[128], b_ys[128];
             for (size_t u = u_b; u < u_e; ++u) {
                 const int32_t* __restrict__ sg_u = bus.X.data() + static_cast<size_t>(m.src_gate[u]) * td_n;
                 const int32_t* __restrict__ su_u = bus.X.data() + static_cast<size_t>(m.src_up[u]) * td_n;

@@ -369,7 +369,7 @@ int main(int argc, char** argv) {
 
         const auto t_load0 = std::chrono::steady_clock::now();
         const auto tok = archzkp::TokenizerSpec::load_from_file(tok_path);
-        const auto model = archzkp::StaticModelBundle::load_from_file(model_path);
+        const auto model = archzkp::StaticModelBundle::load_from_file(model_path, /*use_mmap=*/true);
         if (do_validate) {
             model.validate(tok);
         } else {
@@ -404,9 +404,9 @@ int main(int argc, char** argv) {
                                   : archzkp::CudaLinearKernelMode::DENSE_SCALAR;
             archzkp::CudaVmEngine engine(model, tok, engine_seq);
             for (uint32_t w = 0; w < warmup; ++w) {
-                (void)engine.generate_greedy(prompt, max_new_tokens, mode);
+                (void)engine.generate_greedy(prompt, max_new_tokens, mode, /*return_checked_logits=*/false);
             }
-            res = engine.generate_greedy(prompt, max_new_tokens, mode);
+            res = engine.generate_greedy(prompt, max_new_tokens, mode, /*return_checked_logits=*/false);
             if (!dump_witness_bin.empty()) {
                 const auto bus = engine.run_batch_witness(prompt,
                                                           res.response_tokens, max_new_tokens, mode, true);

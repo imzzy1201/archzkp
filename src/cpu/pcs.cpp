@@ -1,6 +1,9 @@
 #include "archzkp/pcs/pcs.hpp"
 
 #include <algorithm>
+#include <bit>
+#include <charconv>
+#include <cstddef>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -10,6 +13,10 @@
 
 #if defined(_OPENMP)
 #include <omp.h>
+#endif
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
 #endif
 
 #if !defined(_WIN32)
@@ -620,13 +627,21 @@ inline ExtField eq_at_points_local(std::span<const ExtField> a, std::span<const 
 }
 
 // Compute inner product sum_r w[r] * a[r] where a is Fp and w is ExtField.
+// Uses 160-bit delayed Goldilocks accumulation (1 reduction instead of 3*n reductions).
 inline ExtField dot_ext_fp(std::span<const ExtField> w, std::span<const Fp> a) {
     ARCHZKP_CHECK(w.size() == a.size());
-    ExtField acc = ExtField::zero();
-    for (size_t i = 0; i < w.size(); ++i) {
-        acc += w[i] * a[i];
+    detail::WideAcc acc0{}, acc1{}, acc2{};
+    const size_t n = w.size();
+    for (size_t i = 0; i < n; ++i) {
+        const uint64_t av = a[i].v;
+        acc0.add_mul(w[i].c0.v, av);
+        acc1.add_mul(w[i].c1.v, av);
+        acc2.add_mul(w[i].c2.v, av);
     }
-    return acc;
+    return ExtField(
+        Fp::from_raw_unchecked(detail::reduce160_raw(acc0.lo, acc0.hi, acc0.carry)),
+        Fp::from_raw_unchecked(detail::reduce160_raw(acc1.lo, acc1.hi, acc1.carry)),
+        Fp::from_raw_unchecked(detail::reduce160_raw(acc2.lo, acc2.hi, acc2.carry)));
 }
 
 // Evaluate P(x) for P in E[X] at a base-field point x in F_P (3x fewer F_P muls than ExtField * ExtField).
@@ -876,6 +891,121 @@ void eval_univariate_ext_at_fp_batch(std::span<const ExtField> coeffs,
     for (; idx < q; ++idx) {
         out[idx] = eval_univariate_ext_at_fp(coeffs, xs[idx]);
     }
+}
+
+// Direct coset-query evaluation of a degree-<k_msg E[X] polynomial at q codeword indices
+// positions[k] in [0 .. k_msg * rate_inv):
+//   out[k] = RS_encode(coeffs, rate_inv)[positions[k]] = P(omega_{n_code}^{positions[k]}).
+// Eliminates allocating full n_code = rate_inv * k_msg buffers and 8-way strided false sharing!
+void eval_rs_poly_ext_at_positions(std::span<const ExtField> coeffs,
+                                   uint32_t rate_inv,
+                                   std::span<const uint64_t> positions,
+                                   std::span<ExtField> out) {
+    const size_t q = positions.size();
+    const size_t k_msg = coeffs.size();
+    ARCHZKP_CHECK(out.size() == q);
+    if (q == 0) return;
+    if (k_msg == 0) {
+        std::fill(out.begin(), out.end(), ExtField::zero());
+        return;
+    }
+    if (k_msg == 1) {
+        std::fill(out.begin(), out.end(), coeffs[0]);
+        return;
+    }
+    ARCHZKP_CHECK(is_pow2_u64(k_msg) && is_pow2_u64(rate_inv));
+    const uint64_t n_code = static_cast<uint64_t>(k_msg) * static_cast<uint64_t>(rate_inv);
+    const uint32_t log_k = log2_exact_u64(k_msg);
+    const uint32_t log_r = log2_exact_u64(rate_inv);
+    const uint64_t r_mask = static_cast<uint64_t>(rate_inv - 1U);
+
+    // Bucket query indices by coset c = pos & (rate_inv - 1).
+    std::vector<std::vector<size_t>> coset_qs(rate_inv);
+    for (size_t k = 0; k < q; ++k) {
+        ARCHZKP_CHECK(positions[k] < n_code);
+        coset_qs[static_cast<size_t>(positions[k] & r_mask)].push_back(k);
+    }
+    std::vector<uint32_t> active_cosets;
+    active_cosets.reserve(rate_inv);
+    for (uint32_t c = 0U; c < rate_inv; ++c) {
+        if (!coset_qs[c].empty()) {
+            active_cosets.push_back(c);
+        }
+    }
+
+    const size_t touched = active_cosets.size();
+    const size_t ntt_threshold = (touched * static_cast<size_t>(log_k)) / 2ULL + touched;
+    if (k_msg >= 256 && q >= ntt_threshold) {
+        const uint32_t log_n_code = log2_exact_u64(n_code);
+        const Fp omega_n = primitive_root_of_unity(log_n_code);
+        std::vector<Fp> coset_steps(rate_inv, Fp::one());
+        for (uint32_t c = 1U; c < rate_inv; ++c) {
+            coset_steps[c] = coset_steps[c - 1U] * omega_n;
+        }
+        const auto run_coset = [&](uint32_t c, std::vector<ExtField>& work) {
+            if (c == 0U) {
+                std::memcpy(work.data(), coeffs.data(), k_msg * sizeof(ExtField));
+            } else {
+                const Fp step = coset_steps[c];
+                Fp cur = Fp::one();
+                for (size_t i = 0; i < k_msg; ++i) {
+                    work[i] = coeffs[i] * cur;
+                    cur *= step;
+                }
+            }
+            ntt_forward_ext(work, /*prefer_cuda=*/false);
+            for (size_t k : coset_qs[c]) {
+                out[k] = work[static_cast<size_t>(positions[k] >> log_r)];
+            }
+        };
+
+#if defined(_OPENMP)
+        const int n_thr = static_cast<int>(
+            std::min<size_t>({static_cast<size_t>(std::max(1, omp_get_max_threads())), touched, 8ULL}));
+        if (n_thr > 1) {
+#pragma omp parallel num_threads(n_thr)
+            {
+                std::vector<ExtField> work(k_msg);
+#pragma omp for schedule(static)
+                for (int64_t ai = 0; ai < static_cast<int64_t>(touched); ++ai) {
+                    run_coset(active_cosets[static_cast<size_t>(ai)], work);
+                }
+            }
+            return;
+        }
+#endif
+        std::vector<ExtField> work(k_msg);
+        for (uint32_t c : active_cosets) {
+            run_coset(c, work);
+        }
+        return;
+    }
+
+    // Batched 4-way ILP Horner path (parallelized across <= 8 OMP threads when non-trivial).
+    std::vector<Fp> pts(q);
+    for (size_t k = 0; k < q; ++k) {
+        pts[k] = ntt_domain_point(n_code, positions[k]);
+    }
+#if defined(_OPENMP)
+    if (q >= 16 && q * k_msg >= 8192ULL) {
+        const int n_thr = static_cast<int>(
+            std::min<size_t>({static_cast<size_t>(std::max(1, omp_get_max_threads())), q / 4ULL, 8ULL}));
+        if (n_thr > 1) {
+            const size_t n_groups = (q + 3ULL) / 4ULL;
+#pragma omp parallel for schedule(static) num_threads(n_thr)
+            for (int64_t g = 0; g < static_cast<int64_t>(n_groups); ++g) {
+                const size_t s0 = static_cast<size_t>(g) * 4ULL;
+                const size_t cnt = std::min<size_t>(4ULL, q - s0);
+                eval_univariate_ext_at_fp_batch(
+                    coeffs,
+                    std::span<const Fp>(pts.data() + s0, cnt),
+                    std::span<ExtField>(out.data() + s0, cnt));
+            }
+            return;
+        }
+    }
+#endif
+    eval_univariate_ext_at_fp_batch(coeffs, pts, out);
 }
 
 // Plain-round degree-2 hiding polynomial U(X_0..X_{l-1}) = sum_j u_j(X_j) prod_{i>j} X_i.
@@ -1388,11 +1518,35 @@ struct TreeClaimCache {
     std::vector<CompactClaim> cclaims;  // tensor_groups followed by dense_terms (populated iff need_a_proj)
 };
 
+struct SharedRowDotsCache {
+    struct CachedTensorProj {
+        const void* data_ptr = nullptr;
+        bool is_ext = false;
+        uint64_t m_rows = 0;
+        uint64_t k_data = 0;
+        size_t col_offset = 0;
+        uint32_t active_bits = 0;
+        std::vector<ExtField> active_pt;
+        std::vector<ExtField> a_proj;
+    };
+    struct CachedDenseProj {
+        const void* data_ptr = nullptr;
+        bool is_ext = false;
+        uint64_t m_rows = 0;
+        uint64_t k_data = 0;
+        std::vector<ExtField> q_col;
+        std::vector<ExtField> a_proj;
+    };
+    std::vector<CachedTensorProj> tensor_projs;
+    std::vector<CachedDenseProj> dense_projs;
+};
+
 TreeClaimCache build_tree_claim_cache(const JointMasterTree& tree,
                                       std::span<const TensorMatrixTerm> tensor_terms,
                                       std::span<const DenseMatrixTerm> dense_terms,
                                       bool need_a_proj,
-                                      bool prefer_cuda) {
+                                      bool prefer_cuda,
+                                      SharedRowDotsCache* shared_cache_opt = nullptr) {
     const auto& layout = tree.layout();
     const size_t m_pow2 = static_cast<size_t>(layout.m_rows_pow2);
     const size_t m_act = static_cast<size_t>(layout.m_rows);
@@ -1648,11 +1802,42 @@ TreeClaimCache build_tree_claim_cache(const JointMasterTree& tree,
     (void)prefer_cuda;
 #endif
 
+    const void* tree_data_ptr = !layout.is_ext
+                                    ? static_cast<const void*>(tree.data_fp().data())
+                                    : static_cast<const void*>(tree.data_ext().data());
+    const bool can_share_cache = (shared_cache_opt != nullptr && tree_data_ptr != nullptr);
+    std::vector<size_t> new_tg_indices;
+    std::vector<size_t> new_dm_indices;
+    if (can_share_cache) {
+        new_tg_indices.reserve(num_tg);
+        new_dm_indices.reserve(num_dm);
+    }
+
     for (size_t g = 0; g < num_tg; ++g) {
         const auto& tg = cache.tensor_groups[g];
+#if defined(ARCHZKP_CUDA_ENABLED)
         const size_t span_len = size_t(1) << tg.active_bits;
+#endif
         const auto active_pt = std::span<const ExtField>(tg.col_pt_data).first(tg.active_bits);
         const auto out_sp = std::span<ExtField>(cache.cclaims[g].a_proj.data(), m_act);
+
+        if (can_share_cache) {
+            bool hit = false;
+            for (const auto& cp : shared_cache_opt->tensor_projs) {
+                if (cp.data_ptr == tree_data_ptr && cp.is_ext == layout.is_ext &&
+                    cp.m_rows == layout.m_rows && cp.k_data == layout.k_data &&
+                    cp.col_offset == tg.col_offset && cp.active_bits == tg.active_bits &&
+                    cp.active_pt.size() == active_pt.size() &&
+                    std::equal(cp.active_pt.begin(), cp.active_pt.end(), active_pt.begin())) {
+                    std::memcpy(out_sp.data(), cp.a_proj.data(), m_act * sizeof(ExtField));
+                    hit = true;
+                    break;
+                }
+            }
+            if (hit) continue;
+            new_tg_indices.push_back(g);
+        }
+
 #if defined(ARCHZKP_CUDA_ENABLED)
         if (allow_gpu_dots && m_act * span_len >= 65536ULL) {
             gpu_tensor_queries.push_back(cuda::TensorDotQuery{tg.col_offset, tg.active_bits, active_pt, out_sp});
@@ -1664,6 +1849,23 @@ TreeClaimCache build_tree_claim_cache(const JointMasterTree& tree,
 
     for (size_t d = 0; d < num_dm; ++d) {
         const auto out_sp = std::span<ExtField>(cache.cclaims[num_tg + d].a_proj.data(), m_act);
+
+        if (can_share_cache) {
+            bool hit = false;
+            for (const auto& cp : shared_cache_opt->dense_projs) {
+                if (cp.data_ptr == tree_data_ptr && cp.is_ext == layout.is_ext &&
+                    cp.m_rows == layout.m_rows && cp.k_data == layout.k_data &&
+                    cp.q_col.size() == dense_terms[d].q_col.size() &&
+                    std::equal(cp.q_col.begin(), cp.q_col.end(), dense_terms[d].q_col.begin())) {
+                    std::memcpy(out_sp.data(), cp.a_proj.data(), m_act * sizeof(ExtField));
+                    hit = true;
+                    break;
+                }
+            }
+            if (hit) continue;
+            new_dm_indices.push_back(d);
+        }
+
 #if defined(ARCHZKP_CUDA_ENABLED)
         if (allow_gpu_dots && m_act * dense_terms[d].q_col.size() >= 65536ULL) {
             gpu_dense_queries.push_back(cuda::RowDotQuery{0ULL, dense_terms[d].q_col, out_sp});
@@ -1693,6 +1895,35 @@ TreeClaimCache build_tree_claim_cache(const JointMasterTree& tree,
         }
     }
 #endif
+
+    if (can_share_cache) {
+        for (size_t g : new_tg_indices) {
+            const auto& tg = cache.tensor_groups[g];
+            SharedRowDotsCache::CachedTensorProj entry;
+            entry.data_ptr = tree_data_ptr;
+            entry.is_ext = layout.is_ext;
+            entry.m_rows = layout.m_rows;
+            entry.k_data = layout.k_data;
+            entry.col_offset = tg.col_offset;
+            entry.active_bits = tg.active_bits;
+            entry.active_pt.assign(tg.col_pt_data.begin(),
+                                   tg.col_pt_data.begin() + static_cast<ptrdiff_t>(tg.active_bits));
+            entry.a_proj.assign(cache.cclaims[g].a_proj.begin(),
+                                cache.cclaims[g].a_proj.begin() + static_cast<ptrdiff_t>(m_act));
+            shared_cache_opt->tensor_projs.push_back(std::move(entry));
+        }
+        for (size_t d : new_dm_indices) {
+            SharedRowDotsCache::CachedDenseProj entry;
+            entry.data_ptr = tree_data_ptr;
+            entry.is_ext = layout.is_ext;
+            entry.m_rows = layout.m_rows;
+            entry.k_data = layout.k_data;
+            entry.q_col = dense_terms[d].q_col;
+            entry.a_proj.assign(cache.cclaims[num_tg + d].a_proj.begin(),
+                                cache.cclaims[num_tg + d].a_proj.begin() + static_cast<ptrdiff_t>(m_act));
+            shared_cache_opt->dense_projs.push_back(std::move(entry));
+        }
+    }
 
     return cache;
 }
@@ -2530,6 +2761,857 @@ void JointMatrixLayout::table_point_to_tensor_weights(uint32_t table_id,
 }
 
 // ============================================================================
+// SIMD Batch Equal-Length BLAKE3-256 Leaf Hasher (AVX-512F 16-way / AVX2 8-way)
+// Accelerates VerifierPcsSession Merkle leaf verification bit-exact with scalar BLAKE3.
+// ============================================================================
+
+namespace {
+
+constexpr uint32_t kPcsB3Iv[8] = {
+    0x6A09E667U, 0xBB67AE85U, 0x3C6EF372U, 0xA54FF53AU,
+    0x510E527FU, 0x9B05688CU, 0x1F83D9ABU, 0x5BE0CD19U,
+};
+
+constexpr uint8_t kPcsB3MsgSchedule[7][16] = {
+    {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
+    {2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8},
+    {3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1},
+    {10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6},
+    {12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4},
+    {9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7},
+    {11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13},
+};
+
+constexpr uint32_t kPcsB3FlagChunkStart = 1U << 0;
+constexpr uint32_t kPcsB3FlagChunkEnd   = 1U << 1;
+constexpr uint32_t kPcsB3FlagParent     = 1U << 2;
+constexpr uint32_t kPcsB3FlagRoot       = 1U << 3;
+
+inline int detect_cpu_simd_level_pcs() noexcept {
+#if defined(__AVX512F__)
+    return 2;
+#elif (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+    static const int level = []() noexcept -> int {
+        __builtin_cpu_init();
+        if (__builtin_cpu_supports("avx512f")) return 2;
+        if (__builtin_cpu_supports("avx2")) return 1;
+        return 0;
+    }();
+    return level;
+#elif defined(__AVX2__)
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+inline void assemble_boundary_block(uint8_t dst[64],
+                                    const uint8_t* hdr,
+                                    size_t hdr_len,
+                                    const uint8_t* body,
+                                    size_t off,
+                                    size_t blk_len) noexcept {
+    if (blk_len < 64) {
+        std::memset(dst + blk_len, 0, 64 - blk_len);
+    }
+    size_t written = 0;
+    if (off < hdr_len) {
+        const size_t from_hdr = std::min(blk_len, hdr_len - off);
+        std::memcpy(dst, hdr + off, from_hdr);
+        written = from_hdr;
+    }
+    if (written < blk_len) {
+        const size_t body_off = (off + written) - hdr_len;
+        std::memcpy(dst + written, body + body_off, blk_len - written);
+    }
+}
+
+#if defined(__AVX2__) || ((defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__)))
+#define ARCHZKP_PCS_HAS_AVX2_IMPL 1
+#if defined(__AVX2__)
+#define ARCHZKP_PCS_TARGET_AVX2
+#else
+#define ARCHZKP_PCS_TARGET_AVX2 __attribute__((target("avx2")))
+#endif
+
+ARCHZKP_PCS_TARGET_AVX2 inline void pcs_b3_g_avx2(__m256i& a, __m256i& b, __m256i& c, __m256i& d,
+                                                  __m256i mx, __m256i my,
+                                                  __m256i shuf16, __m256i shuf8) noexcept {
+    a = _mm256_add_epi32(_mm256_add_epi32(a, b), mx);
+    d = _mm256_shuffle_epi8(_mm256_xor_si256(d, a), shuf16);
+    c = _mm256_add_epi32(c, d);
+    __m256i t = _mm256_xor_si256(b, c);
+    b = _mm256_or_si256(_mm256_srli_epi32(t, 12), _mm256_slli_epi32(t, 20));
+    a = _mm256_add_epi32(_mm256_add_epi32(a, b), my);
+    d = _mm256_shuffle_epi8(_mm256_xor_si256(d, a), shuf8);
+    c = _mm256_add_epi32(c, d);
+    t = _mm256_xor_si256(b, c);
+    b = _mm256_or_si256(_mm256_srli_epi32(t, 7), _mm256_slli_epi32(t, 25));
+}
+
+ARCHZKP_PCS_TARGET_AVX2 inline void pcs_b3_compress_avx2_8x(__m256i cv[8],
+                                                            const __m256i m[16],
+                                                            uint64_t counter,
+                                                            uint32_t block_len,
+                                                            uint32_t flags) noexcept {
+    const __m256i shuf16 = _mm256_setr_epi8(
+        2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13,
+        2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13);
+    const __m256i shuf8 = _mm256_setr_epi8(
+        1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12,
+        1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12);
+
+    __m256i s[16] = {
+        cv[0], cv[1], cv[2], cv[3],
+        cv[4], cv[5], cv[6], cv[7],
+        _mm256_set1_epi32(static_cast<int>(kPcsB3Iv[0])),
+        _mm256_set1_epi32(static_cast<int>(kPcsB3Iv[1])),
+        _mm256_set1_epi32(static_cast<int>(kPcsB3Iv[2])),
+        _mm256_set1_epi32(static_cast<int>(kPcsB3Iv[3])),
+        _mm256_set1_epi32(static_cast<int>(static_cast<uint32_t>(counter))),
+        _mm256_set1_epi32(static_cast<int>(static_cast<uint32_t>(counter >> 32))),
+        _mm256_set1_epi32(static_cast<int>(block_len)),
+        _mm256_set1_epi32(static_cast<int>(flags)),
+    };
+
+    for (int r = 0; r < 7; ++r) {
+        const uint8_t* p = kPcsB3MsgSchedule[r];
+        pcs_b3_g_avx2(s[0], s[4], s[8], s[12], m[p[0]], m[p[1]], shuf16, shuf8);
+        pcs_b3_g_avx2(s[1], s[5], s[9], s[13], m[p[2]], m[p[3]], shuf16, shuf8);
+        pcs_b3_g_avx2(s[2], s[6], s[10], s[14], m[p[4]], m[p[5]], shuf16, shuf8);
+        pcs_b3_g_avx2(s[3], s[7], s[11], s[15], m[p[6]], m[p[7]], shuf16, shuf8);
+        pcs_b3_g_avx2(s[0], s[5], s[10], s[15], m[p[8]], m[p[9]], shuf16, shuf8);
+        pcs_b3_g_avx2(s[1], s[6], s[11], s[12], m[p[10]], m[p[11]], shuf16, shuf8);
+        pcs_b3_g_avx2(s[2], s[7], s[8], s[13], m[p[12]], m[p[13]], shuf16, shuf8);
+        pcs_b3_g_avx2(s[3], s[4], s[9], s[14], m[p[14]], m[p[15]], shuf16, shuf8);
+    }
+
+    for (int i = 0; i < 8; ++i) {
+        cv[i] = _mm256_xor_si256(s[i], s[i + 8]);
+    }
+}
+
+ARCHZKP_PCS_TARGET_AVX2 inline void pcs_avx2_transpose_8x8(const __m256i in[8], __m256i out[8]) noexcept {
+    const __m256i t0 = _mm256_unpacklo_epi32(in[0], in[1]);
+    const __m256i t1 = _mm256_unpackhi_epi32(in[0], in[1]);
+    const __m256i t2 = _mm256_unpacklo_epi32(in[2], in[3]);
+    const __m256i t3 = _mm256_unpackhi_epi32(in[2], in[3]);
+    const __m256i t4 = _mm256_unpacklo_epi32(in[4], in[5]);
+    const __m256i t5 = _mm256_unpackhi_epi32(in[4], in[5]);
+    const __m256i t6 = _mm256_unpacklo_epi32(in[6], in[7]);
+    const __m256i t7 = _mm256_unpackhi_epi32(in[6], in[7]);
+
+    const __m256i u0 = _mm256_unpacklo_epi64(t0, t2);
+    const __m256i u1 = _mm256_unpackhi_epi64(t0, t2);
+    const __m256i u2 = _mm256_unpacklo_epi64(t1, t3);
+    const __m256i u3 = _mm256_unpackhi_epi64(t1, t3);
+    const __m256i u4 = _mm256_unpacklo_epi64(t4, t6);
+    const __m256i u5 = _mm256_unpackhi_epi64(t4, t6);
+    const __m256i u6 = _mm256_unpacklo_epi64(t5, t7);
+    const __m256i u7 = _mm256_unpackhi_epi64(t5, t7);
+
+    out[0] = _mm256_permute2x128_si256(u0, u4, 0x20);
+    out[1] = _mm256_permute2x128_si256(u1, u5, 0x20);
+    out[2] = _mm256_permute2x128_si256(u2, u6, 0x20);
+    out[3] = _mm256_permute2x128_si256(u3, u7, 0x20);
+    out[4] = _mm256_permute2x128_si256(u0, u4, 0x31);
+    out[5] = _mm256_permute2x128_si256(u1, u5, 0x31);
+    out[6] = _mm256_permute2x128_si256(u2, u6, 0x31);
+    out[7] = _mm256_permute2x128_si256(u3, u7, 0x31);
+}
+
+ARCHZKP_PCS_TARGET_AVX2 void pcs_b3_hash_equal_len_avx2_8x(const uint8_t* const hdr_ptrs[8],
+                                                           size_t hdr_len,
+                                                           const uint8_t* const body_ptrs[8],
+                                                           size_t body_len,
+                                                           size_t n_valid,
+                                                           Digest256* out) noexcept {
+    const size_t total_len = hdr_len + body_len;
+    __m256i iv_v[8];
+    __m256i cv[8];
+    for (int w = 0; w < 8; ++w) {
+        iv_v[w] = _mm256_set1_epi32(static_cast<int>(kPcsB3Iv[w]));
+        cv[w] = iv_v[w];
+    }
+
+    __m256i cv_stack[54][8];
+    uint32_t cv_stack_len = 0U;
+    uint64_t chunk_counter = 0ULL;
+    uint32_t block_in_chunk = 0U;
+
+    for (size_t off = 0; off < total_len; off += 64) {
+        const size_t rem = total_len - off;
+        const bool is_end = (rem <= 64);
+        const uint32_t blk_len = static_cast<uint32_t>(is_end ? rem : 64);
+
+        __m256i lo_in[8], hi_in[8];
+        if (off >= hdr_len && blk_len == 64U) {
+            const size_t boff = off - hdr_len;
+            for (int lane = 0; lane < 8; ++lane) {
+                const uint8_t* p = body_ptrs[lane] + boff;
+                lo_in[lane] = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
+                hi_in[lane] = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 32));
+            }
+        } else if (off + 64 <= hdr_len) {
+            for (int lane = 0; lane < 8; ++lane) {
+                const uint8_t* p = hdr_ptrs[lane] + off;
+                lo_in[lane] = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
+                hi_in[lane] = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 32));
+            }
+        } else {
+            alignas(32) uint8_t blk[8][64];
+            for (int lane = 0; lane < 8; ++lane) {
+                assemble_boundary_block(blk[lane], hdr_ptrs[lane], hdr_len, body_ptrs[lane], off, blk_len);
+                lo_in[lane] = _mm256_load_si256(reinterpret_cast<const __m256i*>(blk[lane]));
+                hi_in[lane] = _mm256_load_si256(reinterpret_cast<const __m256i*>(blk[lane] + 32));
+            }
+        }
+
+        __m256i m[16];
+        pcs_avx2_transpose_8x8(lo_in, m);
+        pcs_avx2_transpose_8x8(hi_in, m + 8);
+
+        const bool is_chunk_end = is_end || (block_in_chunk == 15U);
+        uint32_t flg = (block_in_chunk == 0U) ? kPcsB3FlagChunkStart : 0U;
+        if (is_chunk_end) flg |= kPcsB3FlagChunkEnd;
+        if (is_end && cv_stack_len == 0U) flg |= kPcsB3FlagRoot;
+
+        pcs_b3_compress_avx2_8x(cv, m, chunk_counter, blk_len, flg);
+
+        if (!is_end) {
+            if (block_in_chunk == 15U) {
+                ++chunk_counter;
+                uint64_t total_chunks = chunk_counter;
+                while ((total_chunks & 1ULL) == 0ULL) {
+                    --cv_stack_len;
+                    __m256i pm[16];
+                    for (int w = 0; w < 8; ++w) {
+                        pm[w] = cv_stack[cv_stack_len][w];
+                        pm[w + 8] = cv[w];
+                        cv[w] = iv_v[w];
+                    }
+                    pcs_b3_compress_avx2_8x(cv, pm, 0ULL, 64U, kPcsB3FlagParent);
+                    total_chunks >>= 1ULL;
+                }
+                for (int w = 0; w < 8; ++w) {
+                    cv_stack[cv_stack_len][w] = cv[w];
+                    cv[w] = iv_v[w];
+                }
+                ++cv_stack_len;
+                block_in_chunk = 0U;
+            } else {
+                ++block_in_chunk;
+            }
+        }
+    }
+
+    while (cv_stack_len > 0U) {
+        --cv_stack_len;
+        __m256i pm[16];
+        for (int w = 0; w < 8; ++w) {
+            pm[w] = cv_stack[cv_stack_len][w];
+            pm[w + 8] = cv[w];
+            cv[w] = iv_v[w];
+        }
+        const uint32_t pflg = kPcsB3FlagParent | ((cv_stack_len == 0U) ? kPcsB3FlagRoot : 0U);
+        pcs_b3_compress_avx2_8x(cv, pm, 0ULL, 64U, pflg);
+    }
+
+    __m256i out_v[8];
+    pcs_avx2_transpose_8x8(cv, out_v);
+    for (size_t lane = 0; lane < n_valid; ++lane) {
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(out[lane].data()), out_v[lane]);
+    }
+}
+#endif  // ARCHZKP_PCS_HAS_AVX2_IMPL
+
+#if defined(__AVX512F__) || ((defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__)))
+#define ARCHZKP_PCS_HAS_AVX512_IMPL 1
+#if defined(__AVX512F__)
+#define ARCHZKP_PCS_TARGET_AVX512F
+#else
+#define ARCHZKP_PCS_TARGET_AVX512F __attribute__((target("avx512f")))
+#endif
+
+ARCHZKP_PCS_TARGET_AVX512F inline void pcs_b3_g_avx512(__m512i& a, __m512i& b, __m512i& c, __m512i& d,
+                                                       __m512i mx, __m512i my) noexcept {
+    a = _mm512_add_epi32(_mm512_add_epi32(a, b), mx);
+    d = _mm512_ror_epi32(_mm512_xor_si512(d, a), 16);
+    c = _mm512_add_epi32(c, d);
+    b = _mm512_ror_epi32(_mm512_xor_si512(b, c), 12);
+    a = _mm512_add_epi32(_mm512_add_epi32(a, b), my);
+    d = _mm512_ror_epi32(_mm512_xor_si512(d, a), 8);
+    c = _mm512_add_epi32(c, d);
+    b = _mm512_ror_epi32(_mm512_xor_si512(b, c), 7);
+}
+
+ARCHZKP_PCS_TARGET_AVX512F inline void pcs_b3_compress_avx512_16x(__m512i cv[8],
+                                                                  const __m512i m[16],
+                                                                  uint64_t counter,
+                                                                  uint32_t block_len,
+                                                                  uint32_t flags) noexcept {
+    __m512i s[16] = {
+        cv[0], cv[1], cv[2], cv[3],
+        cv[4], cv[5], cv[6], cv[7],
+        _mm512_set1_epi32(static_cast<int>(kPcsB3Iv[0])),
+        _mm512_set1_epi32(static_cast<int>(kPcsB3Iv[1])),
+        _mm512_set1_epi32(static_cast<int>(kPcsB3Iv[2])),
+        _mm512_set1_epi32(static_cast<int>(kPcsB3Iv[3])),
+        _mm512_set1_epi32(static_cast<int>(static_cast<uint32_t>(counter))),
+        _mm512_set1_epi32(static_cast<int>(static_cast<uint32_t>(counter >> 32))),
+        _mm512_set1_epi32(static_cast<int>(block_len)),
+        _mm512_set1_epi32(static_cast<int>(flags)),
+    };
+
+    for (int r = 0; r < 7; ++r) {
+        const uint8_t* p = kPcsB3MsgSchedule[r];
+        pcs_b3_g_avx512(s[0], s[4], s[8], s[12], m[p[0]], m[p[1]]);
+        pcs_b3_g_avx512(s[1], s[5], s[9], s[13], m[p[2]], m[p[3]]);
+        pcs_b3_g_avx512(s[2], s[6], s[10], s[14], m[p[4]], m[p[5]]);
+        pcs_b3_g_avx512(s[3], s[7], s[11], s[15], m[p[6]], m[p[7]]);
+        pcs_b3_g_avx512(s[0], s[5], s[10], s[15], m[p[8]], m[p[9]]);
+        pcs_b3_g_avx512(s[1], s[6], s[11], s[12], m[p[10]], m[p[11]]);
+        pcs_b3_g_avx512(s[2], s[7], s[8], s[13], m[p[12]], m[p[13]]);
+        pcs_b3_g_avx512(s[3], s[4], s[9], s[14], m[p[14]], m[p[15]]);
+    }
+
+    for (int i = 0; i < 8; ++i) {
+        cv[i] = _mm512_xor_si512(s[i], s[i + 8]);
+    }
+}
+
+ARCHZKP_PCS_TARGET_AVX512F inline void pcs_avx512_transpose_16x8_fwd(const __m512i v[8], __m512i out[8]) noexcept {
+    const __m512i t0 = _mm512_unpacklo_epi32(v[0], v[1]);
+    const __m512i t1 = _mm512_unpackhi_epi32(v[0], v[1]);
+    const __m512i t2 = _mm512_unpacklo_epi32(v[2], v[3]);
+    const __m512i t3 = _mm512_unpackhi_epi32(v[2], v[3]);
+    const __m512i t4 = _mm512_unpacklo_epi32(v[4], v[5]);
+    const __m512i t5 = _mm512_unpackhi_epi32(v[4], v[5]);
+    const __m512i t6 = _mm512_unpacklo_epi32(v[6], v[7]);
+    const __m512i t7 = _mm512_unpackhi_epi32(v[6], v[7]);
+
+    const __m512i u0 = _mm512_unpacklo_epi64(t0, t2);
+    const __m512i u1 = _mm512_unpackhi_epi64(t0, t2);
+    const __m512i u2 = _mm512_unpacklo_epi64(t1, t3);
+    const __m512i u3 = _mm512_unpackhi_epi64(t1, t3);
+    const __m512i u4 = _mm512_unpacklo_epi64(t4, t6);
+    const __m512i u5 = _mm512_unpackhi_epi64(t4, t6);
+    const __m512i u6 = _mm512_unpacklo_epi64(t5, t7);
+    const __m512i u7 = _mm512_unpackhi_epi64(t5, t7);
+
+    out[0] = _mm512_shuffle_i32x4(u0, u4, 0x88);
+    out[1] = _mm512_shuffle_i32x4(u1, u5, 0x88);
+    out[2] = _mm512_shuffle_i32x4(u2, u6, 0x88);
+    out[3] = _mm512_shuffle_i32x4(u3, u7, 0x88);
+    out[4] = _mm512_shuffle_i32x4(u0, u4, 0xDD);
+    out[5] = _mm512_shuffle_i32x4(u1, u5, 0xDD);
+    out[6] = _mm512_shuffle_i32x4(u2, u6, 0xDD);
+    out[7] = _mm512_shuffle_i32x4(u3, u7, 0xDD);
+}
+
+ARCHZKP_PCS_TARGET_AVX512F inline void pcs_avx512_transpose_16x8_inv(const __m512i cv[8], __m512i out[8]) noexcept {
+    const __m512i t0 = _mm512_unpacklo_epi32(cv[0], cv[1]);
+    const __m512i t1 = _mm512_unpackhi_epi32(cv[0], cv[1]);
+    const __m512i t2 = _mm512_unpacklo_epi32(cv[2], cv[3]);
+    const __m512i t3 = _mm512_unpackhi_epi32(cv[2], cv[3]);
+    const __m512i t4 = _mm512_unpacklo_epi32(cv[4], cv[5]);
+    const __m512i t5 = _mm512_unpackhi_epi32(cv[4], cv[5]);
+    const __m512i t6 = _mm512_unpacklo_epi32(cv[6], cv[7]);
+    const __m512i t7 = _mm512_unpackhi_epi32(cv[6], cv[7]);
+
+    const __m512i u0 = _mm512_unpacklo_epi64(t0, t2);
+    const __m512i u1 = _mm512_unpackhi_epi64(t0, t2);
+    const __m512i u2 = _mm512_unpacklo_epi64(t1, t3);
+    const __m512i u3 = _mm512_unpackhi_epi64(t1, t3);
+    const __m512i u4 = _mm512_unpacklo_epi64(t4, t6);
+    const __m512i u5 = _mm512_unpackhi_epi64(t4, t6);
+    const __m512i u6 = _mm512_unpacklo_epi64(t5, t7);
+    const __m512i u7 = _mm512_unpackhi_epi64(t5, t7);
+
+    const __m512i idx_lo = _mm512_setr_epi64(0, 1, 8, 9, 2, 3, 10, 11);
+    const __m512i idx_hi = _mm512_setr_epi64(4, 5, 12, 13, 6, 7, 14, 15);
+    out[0] = _mm512_permutex2var_epi64(u0, idx_lo, u4);
+    out[1] = _mm512_permutex2var_epi64(u1, idx_lo, u5);
+    out[2] = _mm512_permutex2var_epi64(u2, idx_lo, u6);
+    out[3] = _mm512_permutex2var_epi64(u3, idx_lo, u7);
+    out[4] = _mm512_permutex2var_epi64(u0, idx_hi, u4);
+    out[5] = _mm512_permutex2var_epi64(u1, idx_hi, u5);
+    out[6] = _mm512_permutex2var_epi64(u2, idx_hi, u6);
+    out[7] = _mm512_permutex2var_epi64(u3, idx_hi, u7);
+}
+
+ARCHZKP_PCS_TARGET_AVX512F inline __m512i pcs_load_pair_256(const uint8_t* p0, const uint8_t* p1) noexcept {
+    const __m256i lo = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p0));
+    const __m256i hi = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p1));
+    return _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
+}
+
+ARCHZKP_PCS_TARGET_AVX512F void pcs_b3_hash_equal_len_avx512_16x(const uint8_t* const hdr_ptrs[16],
+                                                                 size_t hdr_len,
+                                                                 const uint8_t* const body_ptrs[16],
+                                                                 size_t body_len,
+                                                                 size_t n_valid,
+                                                                 Digest256* out) noexcept {
+    const size_t total_len = hdr_len + body_len;
+    __m512i iv_v[8];
+    __m512i cv[8];
+    for (int w = 0; w < 8; ++w) {
+        iv_v[w] = _mm512_set1_epi32(static_cast<int>(kPcsB3Iv[w]));
+        cv[w] = iv_v[w];
+    }
+
+    __m512i cv_stack[54][8];
+    uint32_t cv_stack_len = 0U;
+    uint64_t chunk_counter = 0ULL;
+    uint32_t block_in_chunk = 0U;
+
+    for (size_t off = 0; off < total_len; off += 64) {
+        const size_t rem = total_len - off;
+        const bool is_end = (rem <= 64);
+        const uint32_t blk_len = static_cast<uint32_t>(is_end ? rem : 64);
+
+        __m512i lo_in[8], hi_in[8];
+        if (off >= hdr_len && blk_len == 64U) {
+            const size_t boff = off - hdr_len;
+            for (int k = 0; k < 8; ++k) {
+                const uint8_t* p0 = body_ptrs[2 * k] + boff;
+                const uint8_t* p1 = body_ptrs[2 * k + 1] + boff;
+                lo_in[k] = pcs_load_pair_256(p0, p1);
+                hi_in[k] = pcs_load_pair_256(p0 + 32, p1 + 32);
+            }
+        } else if (off + 64 <= hdr_len) {
+            for (int k = 0; k < 8; ++k) {
+                const uint8_t* p0 = hdr_ptrs[2 * k] + off;
+                const uint8_t* p1 = hdr_ptrs[2 * k + 1] + off;
+                lo_in[k] = pcs_load_pair_256(p0, p1);
+                hi_in[k] = pcs_load_pair_256(p0 + 32, p1 + 32);
+            }
+        } else {
+            alignas(64) uint8_t blk[16][64];
+            for (int lane = 0; lane < 16; ++lane) {
+                assemble_boundary_block(blk[lane], hdr_ptrs[lane], hdr_len, body_ptrs[lane], off, blk_len);
+            }
+            for (int k = 0; k < 8; ++k) {
+                lo_in[k] = pcs_load_pair_256(blk[2 * k], blk[2 * k + 1]);
+                hi_in[k] = pcs_load_pair_256(blk[2 * k] + 32, blk[2 * k + 1] + 32);
+            }
+        }
+
+        __m512i m[16];
+        pcs_avx512_transpose_16x8_fwd(lo_in, m);
+        pcs_avx512_transpose_16x8_fwd(hi_in, m + 8);
+
+        const bool is_chunk_end = is_end || (block_in_chunk == 15U);
+        uint32_t flg = (block_in_chunk == 0U) ? kPcsB3FlagChunkStart : 0U;
+        if (is_chunk_end) flg |= kPcsB3FlagChunkEnd;
+        if (is_end && cv_stack_len == 0U) flg |= kPcsB3FlagRoot;
+
+        pcs_b3_compress_avx512_16x(cv, m, chunk_counter, blk_len, flg);
+
+        if (!is_end) {
+            if (block_in_chunk == 15U) {
+                ++chunk_counter;
+                uint64_t total_chunks = chunk_counter;
+                while ((total_chunks & 1ULL) == 0ULL) {
+                    --cv_stack_len;
+                    __m512i pm[16];
+                    for (int w = 0; w < 8; ++w) {
+                        pm[w] = cv_stack[cv_stack_len][w];
+                        pm[w + 8] = cv[w];
+                        cv[w] = iv_v[w];
+                    }
+                    pcs_b3_compress_avx512_16x(cv, pm, 0ULL, 64U, kPcsB3FlagParent);
+                    total_chunks >>= 1ULL;
+                }
+                for (int w = 0; w < 8; ++w) {
+                    cv_stack[cv_stack_len][w] = cv[w];
+                    cv[w] = iv_v[w];
+                }
+                ++cv_stack_len;
+                block_in_chunk = 0U;
+            } else {
+                ++block_in_chunk;
+            }
+        }
+    }
+
+    while (cv_stack_len > 0U) {
+        --cv_stack_len;
+        __m512i pm[16];
+        for (int w = 0; w < 8; ++w) {
+            pm[w] = cv_stack[cv_stack_len][w];
+            pm[w + 8] = cv[w];
+            cv[w] = iv_v[w];
+        }
+        const uint32_t pflg = kPcsB3FlagParent | ((cv_stack_len == 0U) ? kPcsB3FlagRoot : 0U);
+        pcs_b3_compress_avx512_16x(cv, pm, 0ULL, 64U, pflg);
+    }
+
+    __m512i out_v[8];
+    pcs_avx512_transpose_16x8_inv(cv, out_v);
+    for (size_t k = 0; k < 8; ++k) {
+        const size_t i0 = 2 * k;
+        const size_t i1 = i0 + 1;
+        if (i0 < n_valid) {
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(out[i0].data()), _mm512_castsi512_si256(out_v[k]));
+        }
+        if (i1 < n_valid) {
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(out[i1].data()), _mm512_extracti64x4_epi64(out_v[k], 1));
+        }
+    }
+}
+#endif  // ARCHZKP_PCS_HAS_AVX512_IMPL
+
+inline void fill_master_leaf_hdr_le(uint8_t hdr[88],
+                                    const JointMatrixLayout& lay,
+                                    uint32_t flags,
+                                    uint64_t col_idx,
+                                    const Salt128& salt,
+                                    const ExtField* pmask) noexcept {
+    hdr[0] = 0x00;
+    static constexpr uint8_t kTag[7] = {'A', 'Z', 'K', 'P', 'L', 'F', '2'};
+    std::memcpy(hdr + 1, kTag, 7);
+    std::memcpy(hdr + 8, &lay.tree_id, 4);
+    std::memcpy(hdr + 12, &flags, 4);
+    std::memcpy(hdr + 16, &lay.m_rows, 8);
+    std::memcpy(hdr + 24, &lay.k_msg, 8);
+    std::memcpy(hdr + 32, &lay.n_code, 8);
+    std::memcpy(hdr + 40, &col_idx, 8);
+    std::memcpy(hdr + 48, salt.data(), 16);
+    if (pmask != nullptr) {
+        std::memcpy(hdr + 64, pmask, 24);
+    }
+}
+
+inline void fill_aux_leaf_hdr_le(uint8_t hdr[48],
+                                 uint32_t tree_tag,
+                                 uint32_t num_rows,
+                                 uint64_t n_code,
+                                 uint64_t col_idx,
+                                 const Salt128& salt) noexcept {
+    hdr[0] = 0x00;
+    static constexpr uint8_t kTag[7] = {'A', 'Z', 'K', 'P', 'A', 'X', '2'};
+    std::memcpy(hdr + 1, kTag, 7);
+    std::memcpy(hdr + 8, &tree_tag, 4);
+    std::memcpy(hdr + 12, &num_rows, 4);
+    std::memcpy(hdr + 16, &n_code, 8);
+    std::memcpy(hdr + 24, &col_idx, 8);
+    std::memcpy(hdr + 32, salt.data(), 16);
+}
+
+void hash_master_leaves_batch_raw_le(const JointMatrixLayout& lay,
+                                     std::span<const uint64_t> col_indices,
+                                     std::span<const Salt128> salts,
+                                     std::span<const ExtField> pmask_cells,
+                                     const uint8_t* body_base,
+                                     size_t body_bytes_per_leaf,
+                                     std::span<Digest256> out_leaves) {
+    const size_t q = col_indices.size();
+    const uint32_t flags = (lay.is_ext ? 1U : 0U) | (lay.has_periodic_mask ? 2U : 0U);
+    const size_t hdr_len = lay.has_periodic_mask ? 88ULL : 64ULL;
+    const size_t total_len = hdr_len + body_bytes_per_leaf;
+    const int simd = detect_cpu_simd_level_pcs();
+    (void)total_len;
+
+#if defined(ARCHZKP_PCS_HAS_AVX512_IMPL)
+    if (simd >= 2) {
+        const size_t n_grp = (q + 15ULL) / 16ULL;
+#if defined(_OPENMP)
+        const int n_thr = static_cast<int>(std::min<size_t>(
+            {static_cast<size_t>(std::max(1, omp_get_max_threads())), n_grp, 8ULL}));
+#pragma omp parallel for schedule(static) num_threads(n_thr) if (n_grp >= 2 && total_len >= 512)
+#endif
+        for (int64_t gi = 0; gi < static_cast<int64_t>(n_grp); ++gi) {
+            const size_t base = static_cast<size_t>(gi) * 16ULL;
+            const size_t n_valid = std::min<size_t>(16ULL, q - base);
+            alignas(64) uint8_t hdrs[16][96];
+            const uint8_t* hdr_ptrs[16];
+            const uint8_t* body_ptrs[16];
+            for (size_t lane = 0; lane < 16ULL; ++lane) {
+                const size_t idx = base + ((lane < n_valid) ? lane : 0ULL);
+                const ExtField* pm = lay.has_periodic_mask ? &pmask_cells[idx] : nullptr;
+                fill_master_leaf_hdr_le(hdrs[lane], lay, flags, col_indices[idx], salts[idx], pm);
+                hdr_ptrs[lane] = hdrs[lane];
+                body_ptrs[lane] = body_base + idx * body_bytes_per_leaf;
+            }
+            pcs_b3_hash_equal_len_avx512_16x(
+                hdr_ptrs, hdr_len, body_ptrs, body_bytes_per_leaf, n_valid, out_leaves.data() + base);
+        }
+        return;
+    }
+#endif
+#if defined(ARCHZKP_PCS_HAS_AVX2_IMPL)
+    if (simd >= 1) {
+        const size_t n_grp = (q + 7ULL) / 8ULL;
+#if defined(_OPENMP)
+        const int n_thr = static_cast<int>(std::min<size_t>(
+            {static_cast<size_t>(std::max(1, omp_get_max_threads())), n_grp, 8ULL}));
+#pragma omp parallel for schedule(static) num_threads(n_thr) if (n_grp >= 2 && total_len >= 512)
+#endif
+        for (int64_t gi = 0; gi < static_cast<int64_t>(n_grp); ++gi) {
+            const size_t base = static_cast<size_t>(gi) * 8ULL;
+            const size_t n_valid = std::min<size_t>(8ULL, q - base);
+            alignas(32) uint8_t hdrs[8][96];
+            const uint8_t* hdr_ptrs[8];
+            const uint8_t* body_ptrs[8];
+            for (size_t lane = 0; lane < 8ULL; ++lane) {
+                const size_t idx = base + ((lane < n_valid) ? lane : 0ULL);
+                const ExtField* pm = lay.has_periodic_mask ? &pmask_cells[idx] : nullptr;
+                fill_master_leaf_hdr_le(hdrs[lane], lay, flags, col_indices[idx], salts[idx], pm);
+                hdr_ptrs[lane] = hdrs[lane];
+                body_ptrs[lane] = body_base + idx * body_bytes_per_leaf;
+            }
+            pcs_b3_hash_equal_len_avx2_8x(
+                hdr_ptrs, hdr_len, body_ptrs, body_bytes_per_leaf, n_valid, out_leaves.data() + base);
+        }
+        return;
+    }
+#endif
+    (void)simd;
+    (void)flags;
+    (void)hdr_len;
+    (void)body_base;
+    (void)body_bytes_per_leaf;
+    (void)out_leaves;
+    (void)salts;
+    (void)pmask_cells;
+}
+
+void hash_master_leaves_batch_fp(const JointMatrixLayout& lay,
+                                 std::span<const uint64_t> col_indices,
+                                 std::span<const Salt128> salts,
+                                 std::span<const ExtField> pmask_cells,
+                                 std::span<const Fp> opened_fp,
+                                 std::span<Digest256> out_leaves) {
+    const size_t q = col_indices.size();
+    const size_t m_rows = static_cast<size_t>(lay.m_rows);
+    if (q == 0) return;
+    if constexpr (std::endian::native == std::endian::little) {
+        if (detect_cpu_simd_level_pcs() >= 1 && q >= 4) {
+            hash_master_leaves_batch_raw_le(
+                lay, col_indices, salts, pmask_cells,
+                reinterpret_cast<const uint8_t*>(opened_fp.data()),
+                m_rows * sizeof(Fp), out_leaves);
+            return;
+        }
+    }
+#if defined(_OPENMP)
+    const int n_leaf_thr = std::min(std::max(1, omp_get_max_threads()), 8);
+#pragma omp parallel for schedule(static) num_threads(n_leaf_thr) if (q >= 16 && m_rows >= 4)
+#endif
+    for (int64_t ki = 0; ki < static_cast<int64_t>(q); ++ki) {
+        const size_t k = static_cast<size_t>(ki);
+        const ExtField* pmask = lay.has_periodic_mask ? &pmask_cells[k] : nullptr;
+        out_leaves[k] = hash_master_leaf_fp(
+            lay, col_indices[k], salts[k], pmask,
+            std::span<const Fp>(opened_fp.data() + k * m_rows, m_rows));
+    }
+}
+
+void hash_master_leaves_batch_ext(const JointMatrixLayout& lay,
+                                  std::span<const uint64_t> col_indices,
+                                  std::span<const Salt128> salts,
+                                  std::span<const ExtField> pmask_cells,
+                                  std::span<const ExtField> opened_ext,
+                                  std::span<Digest256> out_leaves) {
+    const size_t q = col_indices.size();
+    const size_t m_rows = static_cast<size_t>(lay.m_rows);
+    if (q == 0) return;
+    if constexpr (std::endian::native == std::endian::little) {
+        if (detect_cpu_simd_level_pcs() >= 1 && q >= 4) {
+            hash_master_leaves_batch_raw_le(
+                lay, col_indices, salts, pmask_cells,
+                reinterpret_cast<const uint8_t*>(opened_ext.data()),
+                m_rows * sizeof(ExtField), out_leaves);
+            return;
+        }
+    }
+#if defined(_OPENMP)
+    const int n_leaf_thr = std::min(std::max(1, omp_get_max_threads()), 8);
+#pragma omp parallel for schedule(static) num_threads(n_leaf_thr) if (q >= 16 && m_rows >= 4)
+#endif
+    for (int64_t ki = 0; ki < static_cast<int64_t>(q); ++ki) {
+        const size_t k = static_cast<size_t>(ki);
+        const ExtField* pmask = lay.has_periodic_mask ? &pmask_cells[k] : nullptr;
+        out_leaves[k] = hash_master_leaf_ext(
+            lay, col_indices[k], salts[k], pmask,
+            std::span<const ExtField>(opened_ext.data() + k * m_rows, m_rows));
+    }
+}
+
+void hash_aux_tree_leaves_batch_ext(uint32_t tree_tag,
+                                    uint32_t num_rows,
+                                    uint64_t n_code,
+                                    std::span<const uint64_t> col_indices,
+                                    std::span<const Salt128> salts,
+                                    std::span<const ExtField> opened_cols,
+                                    std::span<Digest256> out_leaves) {
+    const size_t q = col_indices.size();
+    if (q == 0) return;
+    if constexpr (std::endian::native == std::endian::little) {
+        const int simd = detect_cpu_simd_level_pcs();
+        const size_t body_bytes = static_cast<size_t>(num_rows) * sizeof(ExtField);
+        const auto* body_base = reinterpret_cast<const uint8_t*>(opened_cols.data());
+#if defined(ARCHZKP_PCS_HAS_AVX512_IMPL)
+        if (simd >= 2 && q >= 4) {
+            const size_t n_grp = (q + 15ULL) / 16ULL;
+#if defined(_OPENMP)
+            const int n_thr = static_cast<int>(std::min<size_t>(
+                {static_cast<size_t>(std::max(1, omp_get_max_threads())), n_grp, 8ULL}));
+#pragma omp parallel for schedule(static) num_threads(n_thr) if (n_grp >= 4)
+#endif
+            for (int64_t gi = 0; gi < static_cast<int64_t>(n_grp); ++gi) {
+                const size_t base = static_cast<size_t>(gi) * 16ULL;
+                const size_t n_valid = std::min<size_t>(16ULL, q - base);
+                alignas(64) uint8_t hdrs[16][64];
+                const uint8_t* hdr_ptrs[16];
+                const uint8_t* body_ptrs[16];
+                for (size_t lane = 0; lane < 16ULL; ++lane) {
+                    const size_t idx = base + ((lane < n_valid) ? lane : 0ULL);
+                    fill_aux_leaf_hdr_le(hdrs[lane], tree_tag, num_rows, n_code, col_indices[idx], salts[idx]);
+                    hdr_ptrs[lane] = hdrs[lane];
+                    body_ptrs[lane] = body_base + idx * body_bytes;
+                }
+                pcs_b3_hash_equal_len_avx512_16x(
+                    hdr_ptrs, 48ULL, body_ptrs, body_bytes, n_valid, out_leaves.data() + base);
+            }
+            return;
+        }
+#endif
+#if defined(ARCHZKP_PCS_HAS_AVX2_IMPL)
+        if (simd >= 1 && q >= 4) {
+            const size_t n_grp = (q + 7ULL) / 8ULL;
+#if defined(_OPENMP)
+            const int n_thr = static_cast<int>(std::min<size_t>(
+                {static_cast<size_t>(std::max(1, omp_get_max_threads())), n_grp, 8ULL}));
+#pragma omp parallel for schedule(static) num_threads(n_thr) if (n_grp >= 4)
+#endif
+            for (int64_t gi = 0; gi < static_cast<int64_t>(n_grp); ++gi) {
+                const size_t base = static_cast<size_t>(gi) * 8ULL;
+                const size_t n_valid = std::min<size_t>(8ULL, q - base);
+                alignas(32) uint8_t hdrs[8][64];
+                const uint8_t* hdr_ptrs[8];
+                const uint8_t* body_ptrs[8];
+                for (size_t lane = 0; lane < 8ULL; ++lane) {
+                    const size_t idx = base + ((lane < n_valid) ? lane : 0ULL);
+                    fill_aux_leaf_hdr_le(hdrs[lane], tree_tag, num_rows, n_code, col_indices[idx], salts[idx]);
+                    hdr_ptrs[lane] = hdrs[lane];
+                    body_ptrs[lane] = body_base + idx * body_bytes;
+                }
+                pcs_b3_hash_equal_len_avx2_8x(
+                    hdr_ptrs, 48ULL, body_ptrs, body_bytes, n_valid, out_leaves.data() + base);
+            }
+            return;
+        }
+#endif
+        (void)simd;
+        (void)body_bytes;
+        (void)body_base;
+    }
+#if defined(_OPENMP)
+    const int n_fold_thr = std::min(std::max(1, omp_get_max_threads()), 8);
+#pragma omp parallel for schedule(static) num_threads(n_fold_thr) if (q >= 32)
+#endif
+    for (int64_t ki = 0; ki < static_cast<int64_t>(q); ++ki) {
+        const size_t k = static_cast<size_t>(ki);
+        out_leaves[k] = hash_aux_tree_leaf_ext(
+            tree_tag, num_rows, n_code, col_indices[k], salts[k],
+            std::span<const ExtField>(opened_cols.data() + k * num_rows, num_rows));
+    }
+}
+
+void hash_aux_b0_b1_leaves_batch_ext(uint32_t tree_tag,
+                                     bool has_b1,
+                                     uint64_t n_code,
+                                     std::span<const uint64_t> col_indices,
+                                     std::span<const Salt128> salts,
+                                     std::span<const ExtField> b0_opened,
+                                     std::span<const ExtField> b1_opened,
+                                     std::span<Digest256> out_leaves) {
+    const size_t q = col_indices.size();
+    const uint32_t b0_rows = has_b1 ? 2U : 1U;
+    if (q == 0) return;
+    if (!has_b1) {
+        hash_aux_tree_leaves_batch_ext(tree_tag, 1U, n_code, col_indices, salts, b0_opened, out_leaves);
+        return;
+    }
+    if constexpr (std::endian::native == std::endian::little) {
+        const int simd = detect_cpu_simd_level_pcs();
+#if defined(ARCHZKP_PCS_HAS_AVX512_IMPL)
+        if (simd >= 2 && q >= 4) {
+            const size_t n_grp = (q + 15ULL) / 16ULL;
+#if defined(_OPENMP)
+            const int n_thr = static_cast<int>(std::min<size_t>(
+                {static_cast<size_t>(std::max(1, omp_get_max_threads())), n_grp, 8ULL}));
+#pragma omp parallel for schedule(static) num_threads(n_thr) if (n_grp >= 4)
+#endif
+            for (int64_t gi = 0; gi < static_cast<int64_t>(n_grp); ++gi) {
+                const size_t base = static_cast<size_t>(gi) * 16ULL;
+                const size_t n_valid = std::min<size_t>(16ULL, q - base);
+                alignas(64) uint8_t hdrs[16][64];
+                alignas(64) ExtField bodies[16][2];
+                const uint8_t* hdr_ptrs[16];
+                const uint8_t* body_ptrs[16];
+                for (size_t lane = 0; lane < 16ULL; ++lane) {
+                    const size_t idx = base + ((lane < n_valid) ? lane : 0ULL);
+                    fill_aux_leaf_hdr_le(hdrs[lane], tree_tag, b0_rows, n_code, col_indices[idx], salts[idx]);
+                    bodies[lane][0] = b0_opened[idx];
+                    bodies[lane][1] = b1_opened[idx];
+                    hdr_ptrs[lane] = hdrs[lane];
+                    body_ptrs[lane] = reinterpret_cast<const uint8_t*>(bodies[lane]);
+                }
+                pcs_b3_hash_equal_len_avx512_16x(
+                    hdr_ptrs, 48ULL, body_ptrs, 2ULL * sizeof(ExtField), n_valid, out_leaves.data() + base);
+            }
+            return;
+        }
+#endif
+#if defined(ARCHZKP_PCS_HAS_AVX2_IMPL)
+        if (simd >= 1 && q >= 4) {
+            const size_t n_grp = (q + 7ULL) / 8ULL;
+#if defined(_OPENMP)
+            const int n_thr = static_cast<int>(std::min<size_t>(
+                {static_cast<size_t>(std::max(1, omp_get_max_threads())), n_grp, 8ULL}));
+#pragma omp parallel for schedule(static) num_threads(n_thr) if (n_grp >= 4)
+#endif
+            for (int64_t gi = 0; gi < static_cast<int64_t>(n_grp); ++gi) {
+                const size_t base = static_cast<size_t>(gi) * 8ULL;
+                const size_t n_valid = std::min<size_t>(8ULL, q - base);
+                alignas(32) uint8_t hdrs[8][64];
+                alignas(32) ExtField bodies[8][2];
+                const uint8_t* hdr_ptrs[8];
+                const uint8_t* body_ptrs[8];
+                for (size_t lane = 0; lane < 8ULL; ++lane) {
+                    const size_t idx = base + ((lane < n_valid) ? lane : 0ULL);
+                    fill_aux_leaf_hdr_le(hdrs[lane], tree_tag, b0_rows, n_code, col_indices[idx], salts[idx]);
+                    bodies[lane][0] = b0_opened[idx];
+                    bodies[lane][1] = b1_opened[idx];
+                    hdr_ptrs[lane] = hdrs[lane];
+                    body_ptrs[lane] = reinterpret_cast<const uint8_t*>(bodies[lane]);
+                }
+                pcs_b3_hash_equal_len_avx2_8x(
+                    hdr_ptrs, 48ULL, body_ptrs, 2ULL * sizeof(ExtField), n_valid, out_leaves.data() + base);
+            }
+            return;
+        }
+#endif
+        (void)simd;
+    }
+#if defined(_OPENMP)
+    const int n_b0_thr = std::min(std::max(1, omp_get_max_threads()), 8);
+#pragma omp parallel for schedule(static) num_threads(n_b0_thr) if (q >= 64)
+#endif
+    for (int64_t ki = 0; ki < static_cast<int64_t>(q); ++ki) {
+        const size_t k = static_cast<size_t>(ki);
+        const ExtField vals[2] = {b0_opened[k], b1_opened[k]};
+        out_leaves[k] = hash_aux_tree_leaf_ext(
+            tree_tag, b0_rows, n_code, col_indices[k], salts[k], std::span<const ExtField>(vals, 2));
+    }
+}
+
+}  // namespace
+
+// ============================================================================
 // Domain-Separated Leaf Hashing & Fixed-Depth Cap-Layer Merkle Proofs
 // ============================================================================
 
@@ -2541,27 +3623,54 @@ Digest256 hash_master_leaf_fp(const JointMatrixLayout& layout,
     ARCHZKP_CHECK(!layout.is_ext);
     ARCHZKP_CHECK(col_vals.size() == layout.m_rows);
     ARCHZKP_CHECK(layout.has_periodic_mask == (periodic_mask_cell != nullptr));
+    static_assert(sizeof(Fp) == 8 && alignof(Fp) == 8);
+    static_assert(sizeof(ExtField) == 24 && offsetof(ExtField, c0) == 0 &&
+                  offsetof(ExtField, c1) == 8 && offsetof(ExtField, c2) == 16);
 
     Blake3State st;
     st.init();
-    st.update_u8(0x00);  // Strictly disjoint from internal node prefix 0x01
-    static constexpr uint8_t kTag[7] = {'A', 'Z', 'K', 'P', 'L', 'F', '2'};
-    st.update(kTag);
-    st.update_u32_le(layout.tree_id);
     const uint32_t flags = (layout.is_ext ? 1U : 0U) | (layout.has_periodic_mask ? 2U : 0U);
-    st.update_u32_le(flags);
-    st.update_u64_le(layout.m_rows);
-    st.update_u64_le(layout.k_msg);
-    st.update_u64_le(layout.n_code);
-    st.update_u64_le(col_idx);
-    st.update(salt);
-    if (periodic_mask_cell != nullptr) {
-        st.update_u64_le(periodic_mask_cell->c0.v);
-        st.update_u64_le(periodic_mask_cell->c1.v);
-        st.update_u64_le(periodic_mask_cell->c2.v);
-    }
-    for (const Fp& x : col_vals) {
-        st.update_u64_le(x.v);
+    if constexpr (std::endian::native == std::endian::little) {
+        uint8_t hdr[88];
+        hdr[0] = 0x00;  // Strictly disjoint from internal node prefix 0x01
+        static constexpr uint8_t kTag[7] = {'A', 'Z', 'K', 'P', 'L', 'F', '2'};
+        std::memcpy(hdr + 1, kTag, 7);
+        std::memcpy(hdr + 8, &layout.tree_id, 4);
+        std::memcpy(hdr + 12, &flags, 4);
+        std::memcpy(hdr + 16, &layout.m_rows, 8);
+        std::memcpy(hdr + 24, &layout.k_msg, 8);
+        std::memcpy(hdr + 32, &layout.n_code, 8);
+        std::memcpy(hdr + 40, &col_idx, 8);
+        std::memcpy(hdr + 48, salt.data(), 16);
+        size_t hdr_len = 64;
+        if (periodic_mask_cell != nullptr) {
+            std::memcpy(hdr + 64, periodic_mask_cell, 24);
+            hdr_len = 88;
+        }
+        st.update(std::span<const uint8_t>(hdr, hdr_len));
+        if (!col_vals.empty()) {
+            st.update(std::span<const uint8_t>(
+                reinterpret_cast<const uint8_t*>(col_vals.data()), col_vals.size() * sizeof(Fp)));
+        }
+    } else {
+        st.update_u8(0x00);
+        static constexpr uint8_t kTag[7] = {'A', 'Z', 'K', 'P', 'L', 'F', '2'};
+        st.update(kTag);
+        st.update_u32_le(layout.tree_id);
+        st.update_u32_le(flags);
+        st.update_u64_le(layout.m_rows);
+        st.update_u64_le(layout.k_msg);
+        st.update_u64_le(layout.n_code);
+        st.update_u64_le(col_idx);
+        st.update(salt);
+        if (periodic_mask_cell != nullptr) {
+            st.update_u64_le(periodic_mask_cell->c0.v);
+            st.update_u64_le(periodic_mask_cell->c1.v);
+            st.update_u64_le(periodic_mask_cell->c2.v);
+        }
+        for (const Fp& x : col_vals) {
+            st.update_u64_le(x.v);
+        }
     }
     return st.finalize_256();
 }
@@ -2574,29 +3683,55 @@ Digest256 hash_master_leaf_ext(const JointMatrixLayout& layout,
     ARCHZKP_CHECK(layout.is_ext);
     ARCHZKP_CHECK(col_vals.size() == layout.m_rows);
     ARCHZKP_CHECK(layout.has_periodic_mask == (periodic_mask_cell != nullptr));
+    static_assert(sizeof(ExtField) == 24 && offsetof(ExtField, c0) == 0 &&
+                  offsetof(ExtField, c1) == 8 && offsetof(ExtField, c2) == 16);
 
     Blake3State st;
     st.init();
-    st.update_u8(0x00);
-    static constexpr uint8_t kTag[7] = {'A', 'Z', 'K', 'P', 'L', 'F', '2'};
-    st.update(kTag);
-    st.update_u32_le(layout.tree_id);
     const uint32_t flags = (layout.is_ext ? 1U : 0U) | (layout.has_periodic_mask ? 2U : 0U);
-    st.update_u32_le(flags);
-    st.update_u64_le(layout.m_rows);
-    st.update_u64_le(layout.k_msg);
-    st.update_u64_le(layout.n_code);
-    st.update_u64_le(col_idx);
-    st.update(salt);
-    if (periodic_mask_cell != nullptr) {
-        st.update_u64_le(periodic_mask_cell->c0.v);
-        st.update_u64_le(periodic_mask_cell->c1.v);
-        st.update_u64_le(periodic_mask_cell->c2.v);
-    }
-    for (const ExtField& e : col_vals) {
-        st.update_u64_le(e.c0.v);
-        st.update_u64_le(e.c1.v);
-        st.update_u64_le(e.c2.v);
+    if constexpr (std::endian::native == std::endian::little) {
+        uint8_t hdr[88];
+        hdr[0] = 0x00;
+        static constexpr uint8_t kTag[7] = {'A', 'Z', 'K', 'P', 'L', 'F', '2'};
+        std::memcpy(hdr + 1, kTag, 7);
+        std::memcpy(hdr + 8, &layout.tree_id, 4);
+        std::memcpy(hdr + 12, &flags, 4);
+        std::memcpy(hdr + 16, &layout.m_rows, 8);
+        std::memcpy(hdr + 24, &layout.k_msg, 8);
+        std::memcpy(hdr + 32, &layout.n_code, 8);
+        std::memcpy(hdr + 40, &col_idx, 8);
+        std::memcpy(hdr + 48, salt.data(), 16);
+        size_t hdr_len = 64;
+        if (periodic_mask_cell != nullptr) {
+            std::memcpy(hdr + 64, periodic_mask_cell, 24);
+            hdr_len = 88;
+        }
+        st.update(std::span<const uint8_t>(hdr, hdr_len));
+        if (!col_vals.empty()) {
+            st.update(std::span<const uint8_t>(
+                reinterpret_cast<const uint8_t*>(col_vals.data()), col_vals.size() * sizeof(ExtField)));
+        }
+    } else {
+        st.update_u8(0x00);
+        static constexpr uint8_t kTag[7] = {'A', 'Z', 'K', 'P', 'L', 'F', '2'};
+        st.update(kTag);
+        st.update_u32_le(layout.tree_id);
+        st.update_u32_le(flags);
+        st.update_u64_le(layout.m_rows);
+        st.update_u64_le(layout.k_msg);
+        st.update_u64_le(layout.n_code);
+        st.update_u64_le(col_idx);
+        st.update(salt);
+        if (periodic_mask_cell != nullptr) {
+            st.update_u64_le(periodic_mask_cell->c0.v);
+            st.update_u64_le(periodic_mask_cell->c1.v);
+            st.update_u64_le(periodic_mask_cell->c2.v);
+        }
+        for (const ExtField& e : col_vals) {
+            st.update_u64_le(e.c0.v);
+            st.update_u64_le(e.c1.v);
+            st.update_u64_le(e.c2.v);
+        }
     }
     return st.finalize_256();
 }
@@ -2608,20 +3743,40 @@ Digest256 hash_aux_tree_leaf_ext(uint32_t tree_tag,
                                  const Salt128& salt,
                                  std::span<const ExtField> col_vals) {
     ARCHZKP_CHECK(col_vals.size() == num_rows);
+    static_assert(sizeof(ExtField) == 24 && offsetof(ExtField, c0) == 0 &&
+                  offsetof(ExtField, c1) == 8 && offsetof(ExtField, c2) == 16);
+
     Blake3State st;
     st.init();
-    st.update_u8(0x00);
-    static constexpr uint8_t kTag[7] = {'A', 'Z', 'K', 'P', 'A', 'X', '2'};
-    st.update(kTag);
-    st.update_u32_le(tree_tag);
-    st.update_u32_le(num_rows);
-    st.update_u64_le(n_code);
-    st.update_u64_le(col_idx);
-    st.update(salt);
-    for (const ExtField& e : col_vals) {
-        st.update_u64_le(e.c0.v);
-        st.update_u64_le(e.c1.v);
-        st.update_u64_le(e.c2.v);
+    if constexpr (std::endian::native == std::endian::little) {
+        uint8_t hdr[48];
+        hdr[0] = 0x00;
+        static constexpr uint8_t kTag[7] = {'A', 'Z', 'K', 'P', 'A', 'X', '2'};
+        std::memcpy(hdr + 1, kTag, 7);
+        std::memcpy(hdr + 8, &tree_tag, 4);
+        std::memcpy(hdr + 12, &num_rows, 4);
+        std::memcpy(hdr + 16, &n_code, 8);
+        std::memcpy(hdr + 24, &col_idx, 8);
+        std::memcpy(hdr + 32, salt.data(), 16);
+        st.update(std::span<const uint8_t>(hdr, 48));
+        if (!col_vals.empty()) {
+            st.update(std::span<const uint8_t>(
+                reinterpret_cast<const uint8_t*>(col_vals.data()), col_vals.size() * sizeof(ExtField)));
+        }
+    } else {
+        st.update_u8(0x00);
+        static constexpr uint8_t kTag[7] = {'A', 'Z', 'K', 'P', 'A', 'X', '2'};
+        st.update(kTag);
+        st.update_u32_le(tree_tag);
+        st.update_u32_le(num_rows);
+        st.update_u64_le(n_code);
+        st.update_u64_le(col_idx);
+        st.update(salt);
+        for (const ExtField& e : col_vals) {
+            st.update_u64_le(e.c0.v);
+            st.update_u64_le(e.c1.v);
+            st.update_u64_le(e.c2.v);
+        }
     }
     return st.finalize_256();
 }
@@ -2698,13 +3853,20 @@ bool verify_cap_root(const Digest256& expected_root, std::span<const Digest256> 
         return cap_nodes[0] == expected_root;
     }
     std::vector<Digest256> cur(cap_nodes.begin(), cap_nodes.end());
+    std::vector<Digest256> left_buf;
+    std::vector<Digest256> right_buf;
+    std::vector<Digest256> next;
     while (cur.size() > 1) {
         const size_t half = cur.size() >> 1;
-        std::vector<Digest256> next(half);
+        left_buf.resize(half);
+        right_buf.resize(half);
+        next.resize(half);
         for (size_t i = 0; i < half; ++i) {
-            next[i] = blake3_merkle_node(cur[2 * i], cur[2 * i + 1]);
+            left_buf[i] = cur[2 * i];
+            right_buf[i] = cur[2 * i + 1];
         }
-        cur = std::move(next);
+        blake3_merkle_nodes_batch(left_buf.data(), right_buf.data(), next.data(), half);
+        cur.swap(next);
     }
     return cur[0] == expected_root;
 }
@@ -2726,25 +3888,41 @@ bool verify_cap_merkle_opening(const Digest256& expected_root,
 
     const uint64_t n_code = 1ULL << opening.tree_depth;
     const size_t steps = static_cast<size_t>(opening.tree_depth - opening.cap_depth);
-    if (opening.sibling_hashes.size() != col_indices.size() * steps) return false;
+    const size_t q = col_indices.size();
+    if (opening.sibling_hashes.size() != q * steps) return false;
+    if (q == 0) return true;
 
-    for (size_t k = 0; k < col_indices.size(); ++k) {
-        const uint64_t pos = col_indices[k];
-        if (pos >= n_code) return false;
-        Digest256 cur = leaf_hashes[k];
-        uint64_t idx = n_code + pos;
-        const size_t sib_off = k * steps;
+    std::vector<Digest256> cur(leaf_hashes.begin(), leaf_hashes.end());
+    std::vector<uint64_t> idxs(q);
+    for (size_t k = 0; k < q; ++k) {
+        if (col_indices[k] >= n_code) return false;
+        idxs[k] = n_code + col_indices[k];
+    }
+
+    if (steps > 0) {
+        std::vector<Digest256> left_buf(q);
+        std::vector<Digest256> right_buf(q);
+        std::vector<Digest256> next_cur(q);
         for (size_t s = 0; s < steps; ++s) {
-            const Digest256& sib = opening.sibling_hashes[sib_off + s];
-            if (idx & 1ULL) {
-                cur = blake3_merkle_node(sib, cur);
-            } else {
-                cur = blake3_merkle_node(cur, sib);
+            for (size_t k = 0; k < q; ++k) {
+                const Digest256& sib = opening.sibling_hashes[k * steps + s];
+                if (idxs[k] & 1ULL) {
+                    left_buf[k] = sib;
+                    right_buf[k] = cur[k];
+                } else {
+                    left_buf[k] = cur[k];
+                    right_buf[k] = sib;
+                }
+                idxs[k] >>= 1U;
             }
-            idx >>= 1U;
+            blake3_merkle_nodes_batch(left_buf.data(), right_buf.data(), next_cur.data(), q);
+            cur.swap(next_cur);
         }
-        const size_t cap_idx = static_cast<size_t>(idx - cap_size);
-        if (cap_idx >= cap_size || cur != opening.cap_nodes[cap_idx]) {
+    }
+
+    for (size_t k = 0; k < q; ++k) {
+        const size_t cap_idx = static_cast<size_t>(idxs[k] - cap_size);
+        if (cap_idx >= cap_size || cur[k] != opening.cap_nodes[cap_idx]) {
             return false;
         }
     }
@@ -2969,19 +4147,24 @@ void JointMasterTree::finish_commit_fp() {
     // Wave-4 100% in-VRAM zero-bounce GPU BLAKE3 commit + HBM3-resident data/Merkle fast path
 #if defined(ARCHZKP_CUDA_ENABLED)
     if (prefer_cuda && n_code >= 256 && k_msg >= 2 && is_cuda_available()) {
+        const Fp* existing_d_data = static_cast<const Fp*>(gpu_data_.get());
         cuda::GpuCommitResult gpu_res;
         if (cuda::cuda_commit_master_tree_fp(
                 layout, prf_seed, dfp, periodic_mask_cw_,
                 cache_coeffs ? std::span<Fp>(coeffs_fp_) : std::span<Fp>{},
                 cache_cw ? std::span<Fp>(codeword_fp_) : std::span<Fp>{},
-                /*allow_gpu_resident_tree=*/true, gpu_res, /*allow_gpu_resident_data=*/true)) {
+                /*allow_gpu_resident_tree=*/true, gpu_res,
+                /*allow_gpu_resident_data=*/(existing_d_data == nullptr),
+                existing_d_data)) {
             root_ = gpu_res.root;
             tree_nodes_ = std::move(gpu_res.host_tree_nodes);
             if (!gpu_res.host_tree_nodes_aligned.empty()) {
                 tree_nodes_aligned_ = std::make_shared<AlignedDigestBuffer>(std::move(gpu_res.host_tree_nodes_aligned));
             }
             gpu_tree_nodes_ = std::move(gpu_res.gpu_tree_nodes);
-            gpu_data_ = std::move(gpu_res.gpu_data);
+            if (existing_d_data == nullptr) {
+                gpu_data_ = std::move(gpu_res.gpu_data);
+            }
             if (layout.has_static_ood_anchor) {
                 compute_static_ood_anchor();
             }
@@ -3187,6 +4370,113 @@ JointMasterTree JointMasterTree::commit_fp_owned(const JointMatrixLayout& layout
     tree.data_fp_aligned_ = std::make_shared<AlignedFpBuffer>(std::move(packed_data_fp));
     tree.finish_commit_fp();
     return tree;
+}
+
+JointMasterTree JointMasterTree::commit_fp_shared(const JointMatrixLayout& layout,
+                                                  const Seed256& prf_seed,
+                                                  std::shared_ptr<AlignedFpBuffer> shared_data,
+                                                  std::shared_ptr<void> shared_gpu_data_opt,
+                                                  bool prefer_cuda) {
+    ARCHZKP_CHECK(!layout.is_ext);
+    ARCHZKP_CHECK(shared_data != nullptr);
+    const size_t expected = static_cast<size_t>(layout.m_rows) * static_cast<size_t>(layout.k_data);
+    ARCHZKP_CHECK(shared_data->size() == expected);
+
+    JointMasterTree tree;
+    tree.layout_ = layout;
+    tree.prf_seed_ = prf_seed;
+    tree.prefer_cuda_ = prefer_cuda;
+    tree.data_fp_aligned_ = std::move(shared_data);
+#if defined(ARCHZKP_CUDA_ENABLED)
+    tree.gpu_data_ = std::move(shared_gpu_data_opt);
+#else
+    (void)shared_gpu_data_opt;
+#endif
+    tree.finish_commit_fp();
+    return tree;
+}
+
+std::pair<JointMasterTree, JointMasterTree> JointMasterTree::commit_fp_dual_pair(
+    const JointMatrixLayout& layout0,
+    const Seed256& prf_seed0,
+    const JointMatrixLayout& layout1,
+    const Seed256& prf_seed1,
+    AlignedFpBuffer&& packed_data_fp,
+    bool prefer_cuda) {
+    ARCHZKP_CHECK(!layout0.is_ext && !layout1.is_ext);
+    const size_t expected0 = static_cast<size_t>(layout0.m_rows) * static_cast<size_t>(layout0.k_data);
+    const size_t expected1 = static_cast<size_t>(layout1.m_rows) * static_cast<size_t>(layout1.k_data);
+    ARCHZKP_CHECK(packed_data_fp.size() == expected0 && expected0 == expected1);
+
+    auto shared_data = std::make_shared<AlignedFpBuffer>(std::move(packed_data_fp));
+
+#if defined(ARCHZKP_CUDA_ENABLED)
+    const bool same_shape =
+        !layout0.has_periodic_mask && !layout1.has_periodic_mask &&
+        layout0.m_rows == layout1.m_rows && layout0.k_data == layout1.k_data &&
+        layout0.k_msg == layout1.k_msg && layout0.rate_inv == layout1.rate_inv &&
+        layout0.n_code == layout1.n_code &&
+        layout0.n_code >= 256ULL && layout0.k_msg >= 2ULL && layout0.k_data > 0ULL;
+    const uint64_t total_msg_elems = layout0.m_rows * layout0.k_msg;
+    if (prefer_cuda && same_shape && total_msg_elems > (1ULL << 18) && is_cuda_available()) {
+        cuda::GpuCommitResult res0, res1;
+        if (cuda::cuda_commit_master_tree_dual_fp(
+                layout0, prf_seed0, layout1, prf_seed1, shared_data->span(),
+                /*allow_gpu_resident_tree=*/true, res0, res1,
+                /*allow_gpu_resident_data=*/true, nullptr)) {
+            JointMasterTree t0, t1;
+            t0.layout_ = layout0;
+            t0.prf_seed_ = prf_seed0;
+            t0.prefer_cuda_ = prefer_cuda;
+            t0.data_fp_aligned_ = shared_data;
+            t0.root_ = res0.root;
+            t0.tree_nodes_ = std::move(res0.host_tree_nodes);
+            if (!res0.host_tree_nodes_aligned.empty()) {
+                t0.tree_nodes_aligned_ = std::make_shared<AlignedDigestBuffer>(std::move(res0.host_tree_nodes_aligned));
+            }
+            t0.gpu_tree_nodes_ = std::move(res0.gpu_tree_nodes);
+            t0.gpu_data_ = std::move(res0.gpu_data);
+
+            t1.layout_ = layout1;
+            t1.prf_seed_ = prf_seed1;
+            t1.prefer_cuda_ = prefer_cuda;
+            t1.data_fp_aligned_ = shared_data;
+            t1.root_ = res1.root;
+            t1.tree_nodes_ = std::move(res1.host_tree_nodes);
+            if (!res1.host_tree_nodes_aligned.empty()) {
+                t1.tree_nodes_aligned_ = std::make_shared<AlignedDigestBuffer>(std::move(res1.host_tree_nodes_aligned));
+            }
+            t1.gpu_tree_nodes_ = std::move(res1.gpu_tree_nodes);
+            t1.gpu_data_ = std::move(res1.gpu_data);
+
+            if (layout0.has_static_ood_anchor && layout1.has_static_ood_anchor) {
+                const uint64_t active_max = layout0.k_data + std::max(layout0.b_tail, layout1.b_tail);
+                if (layout0.m_rows * active_max >= 16384ULL &&
+                    cuda::cuda_query_free_vram_bytes() >= (512ULL << 20)) {
+                    const ExtField z0 = derive_static_ood_point(layout0, t0.root_);
+                    const ExtField z1 = derive_static_ood_point(layout1, t1.root_);
+                    t0.static_ood_evals_.resize(static_cast<size_t>(layout0.m_rows));
+                    t1.static_ood_evals_.resize(static_cast<size_t>(layout1.m_rows));
+                    cuda::cuda_eval_rows_fp_at_ext_dual(
+                        t0.prf_seed_, layout0.tree_id, layout0.b_tail, z0, t0.static_ood_evals_,
+                        t1.prf_seed_, layout1.tree_id, layout1.b_tail, z1, t1.static_ood_evals_,
+                        shared_data->span(), layout0.m_rows, layout0.k_data, t0.device_data_fp());
+                } else {
+                    t0.compute_static_ood_anchor();
+                    t1.compute_static_ood_anchor();
+                }
+            } else {
+                if (layout0.has_static_ood_anchor) t0.compute_static_ood_anchor();
+                if (layout1.has_static_ood_anchor) t1.compute_static_ood_anchor();
+            }
+            return {std::move(t0), std::move(t1)};
+        }
+    }
+#endif
+
+    JointMasterTree t0 = commit_fp_shared(layout0, prf_seed0, shared_data, nullptr, prefer_cuda);
+    JointMasterTree t1 = commit_fp_shared(layout1, prf_seed1, shared_data, t0.gpu_data_shared(), prefer_cuda);
+    return {std::move(t0), std::move(t1)};
 }
 
 JointMasterTree JointMasterTree::commit_fp(const JointMatrixLayout& layout,
@@ -3798,6 +5088,36 @@ void JointMasterTree::open_columns(std::span<const uint64_t> col_indices,
     }
 }
 
+void JointMasterTree::open_merkle_and_periodic_only(std::span<const uint64_t> col_indices,
+                                                    uint32_t requested_cap_depth,
+                                                    CapMerkleOpening& merkle_out,
+                                                    std::vector<ExtField>& periodic_mask_out) const {
+    const size_t q = col_indices.size();
+    const PrfDeriver prf(prf_seed_);
+    std::vector<Salt128> salts(q);
+    for (size_t k = 0; k < q; ++k) {
+        ARCHZKP_CHECK(col_indices[k] < layout_.n_code);
+        salts[k] = prf.derive_column_salt(layout_.tree_id, col_indices[k]);
+    }
+#if defined(ARCHZKP_CUDA_ENABLED)
+    if (gpu_tree_nodes_ != nullptr) {
+        merkle_out = cuda::cuda_extract_cap_merkle_opening_from_gpu_tree(
+            gpu_tree_nodes_.get(), layout_.n_code, requested_cap_depth, col_indices, salts);
+    } else
+#endif
+    {
+        merkle_out = extract_cap_merkle_opening(tree_nodes(), layout_.n_code, requested_cap_depth, col_indices, salts);
+    }
+    periodic_mask_out.clear();
+    if (layout_.has_periodic_mask) {
+        periodic_mask_out.resize(q);
+        const uint64_t zk_mask = layout_.n_zk_code - 1ULL;
+        for (size_t k = 0; k < q; ++k) {
+            periodic_mask_out[k] = periodic_mask_cw_[static_cast<size_t>(col_indices[k] & zk_mask)];
+        }
+    }
+}
+
 std::vector<ExtField> JointMasterTree::combine_rows(std::span<const ExtField> w_row, bool prefer_cuda) const {
     const size_t m_rows = static_cast<size_t>(layout_.m_rows);
     const size_t k_msg = static_cast<size_t>(layout_.k_msg);
@@ -3897,34 +5217,61 @@ void LinearForm::add_mask(uint32_t slot, ExtField coeff) {
 }
 
 void absorb_linear_form(Transcript& tr, std::string_view prefix, const LinearForm& cl) {
-    const std::string p(prefix);
-    tr.absorb_ext(p + "/c", cl.const_term);
-    tr.absorb_u64(p + "/nm", cl.mask_terms.size());
-    for (size_t i = 0; i < cl.mask_terms.size(); ++i) {
-        const std::string mp = p + "/m" + std::to_string(i);
-        tr.absorb_u64(mp + "/s", cl.mask_terms[i].first);
-        tr.absorb_ext(mp + "/k", cl.mask_terms[i].second);
+    char stack_buf[96];
+    std::string heap_buf;
+    const size_t p_len = prefix.size();
+    char* base = stack_buf;
+    if (p_len <= 64ULL) {
+        if (p_len > 0) std::memcpy(stack_buf, prefix.data(), p_len);
+    } else {
+        heap_buf.resize(p_len + 32ULL);
+        std::memcpy(heap_buf.data(), prefix.data(), p_len);
+        base = heap_buf.data();
     }
-    tr.absorb_u64(p + "/nt", cl.table_terms.size());
+
+    auto make_lbl = [&](std::string_view suffix) noexcept -> std::string_view {
+        std::memcpy(base + p_len, suffix.data(), suffix.size());
+        return std::string_view(base, p_len + suffix.size());
+    };
+    auto make_idx_prefix = [&](char tag_c, size_t idx) noexcept -> size_t {
+        base[p_len] = '/';
+        base[p_len + 1] = tag_c;
+        auto [ptr, ec] = std::to_chars(base + p_len + 2, base + p_len + 24, idx);
+        (void)ec;
+        return static_cast<size_t>(ptr - base);
+    };
+    auto make_sub = [&](size_t sub_len, std::string_view suffix) noexcept -> std::string_view {
+        std::memcpy(base + sub_len, suffix.data(), suffix.size());
+        return std::string_view(base, sub_len + suffix.size());
+    };
+
+    tr.absorb_ext(make_lbl("/c"), cl.const_term);
+    tr.absorb_u64(make_lbl("/nm"), cl.mask_terms.size());
+    for (size_t i = 0; i < cl.mask_terms.size(); ++i) {
+        const size_t sub = make_idx_prefix('m', i);
+        tr.absorb_u64(make_sub(sub, "/s"), cl.mask_terms[i].first);
+        tr.absorb_ext(make_sub(sub, "/k"), cl.mask_terms[i].second);
+    }
+    tr.absorb_u64(make_lbl("/nt"), cl.table_terms.size());
     for (size_t i = 0; i < cl.table_terms.size(); ++i) {
         const auto& tm = cl.table_terms[i];
-        const std::string tp = p + "/t" + std::to_string(i);
-        tr.absorb_u64(tp + "/tr", tm.tree_idx);
-        tr.absorb_u64(tp + "/tb", tm.table_id);
-        tr.absorb_u64(tp + "/pl", tm.point.size());
-        tr.absorb_ext_vec(tp + "/pt", tm.point);
-        tr.absorb_ext(tp + "/k", tm.coeff);
+        const size_t sub = make_idx_prefix('t', i);
+        tr.absorb_u64(make_sub(sub, "/tr"), tm.tree_idx);
+        tr.absorb_u64(make_sub(sub, "/tb"), tm.table_id);
+        tr.absorb_u64(make_sub(sub, "/pl"), tm.point.size());
+        tr.absorb_ext_vec(make_sub(sub, "/pt"), tm.point);
+        tr.absorb_ext(make_sub(sub, "/k"), tm.coeff);
     }
-    tr.absorb_u64(p + "/nb", cl.bilinear_terms.size());
+    tr.absorb_u64(make_lbl("/nb"), cl.bilinear_terms.size());
     for (size_t i = 0; i < cl.bilinear_terms.size(); ++i) {
         const auto& bm = cl.bilinear_terms[i];
-        const std::string bp = p + "/b" + std::to_string(i);
-        tr.absorb_u64(bp + "/tr", bm.tree_idx);
-        tr.absorb_u64(bp + "/rl", bm.q_row.size());
-        tr.absorb_ext_vec(bp + "/qr", bm.q_row);
-        tr.absorb_u64(bp + "/cl", bm.q_col.size());
-        tr.absorb_ext_vec(bp + "/qc", bm.q_col);
-        tr.absorb_ext(bp + "/k", bm.coeff);
+        const size_t sub = make_idx_prefix('b', i);
+        tr.absorb_u64(make_sub(sub, "/tr"), bm.tree_idx);
+        tr.absorb_u64(make_sub(sub, "/rl"), bm.q_row.size());
+        tr.absorb_ext_vec(make_sub(sub, "/qr"), bm.q_row);
+        tr.absorb_u64(make_sub(sub, "/cl"), bm.q_col.size());
+        tr.absorb_ext_vec(make_sub(sub, "/qc"), bm.q_col);
+        tr.absorb_ext(make_sub(sub, "/k"), bm.coeff);
     }
 }
 
@@ -4434,6 +5781,25 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
     std::vector<std::vector<ExtField>> mc_tree(num_trees, std::vector<ExtField>(k_zk, ExtField::zero()));
 
     // Step 1: Per-tree Row-Merge ZK Sum-Check (single-pass deduplicated GPU/OpenMP row projections!)
+    // Detect shared backing data matrices (e.g. Replica Link master + replica) to deduplicate a_proj RowDots!
+    bool has_shared_backing_trees = false;
+    for (size_t t1 = 0; t1 < num_trees && !has_shared_backing_trees; ++t1) {
+        const auto& l1 = trees_[t1]->layout();
+        const void* p1 = !l1.is_ext ? static_cast<const void*>(trees_[t1]->data_fp().data())
+                                    : static_cast<const void*>(trees_[t1]->data_ext().data());
+        if (p1 == nullptr) continue;
+        for (size_t t2 = t1 + 1; t2 < num_trees; ++t2) {
+            const auto& l2 = trees_[t2]->layout();
+            const void* p2 = !l2.is_ext ? static_cast<const void*>(trees_[t2]->data_fp().data())
+                                        : static_cast<const void*>(trees_[t2]->data_ext().data());
+            if (p1 == p2 && l1.is_ext == l2.is_ext && l1.m_rows == l2.m_rows && l1.k_data == l2.k_data) {
+                has_shared_backing_trees = true;
+                break;
+            }
+        }
+    }
+    SharedRowDotsCache shared_dots_cache;
+
     std::vector<TreeClaimCache> tree_caches(num_trees);
     for (size_t t = 0; t < num_trees; ++t) {
         const auto& lay = trees_[t]->layout();
@@ -4444,7 +5810,8 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
 
         const bool need_a_proj = is_non_last || (lay.log2_m_rows > 0U);
         tree_caches[t] = build_tree_claim_cache(
-            *trees_[t], tree_tensors[t], tree_denses[t], need_a_proj, prefer_cuda_);
+            *trees_[t], tree_tensors[t], tree_denses[t], need_a_proj, prefer_cuda_,
+            has_shared_backing_trees ? &shared_dots_cache : nullptr);
 
         ExtField pub_c_t = ExtField::zero();
         ExtField diff_pub_minus_c_t = ExtField::zero();
@@ -4557,7 +5924,9 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
     for (size_t t = 0; t < num_trees; ++t) {
         const auto& lay = trees_[t]->layout();
         const size_t k_msg = static_cast<size_t>(lay.k_msg);
+#if defined(ARCHZKP_CUDA_ENABLED)
         const size_t m_act = static_cast<size_t>(lay.m_rows);
+#endif
         const uint32_t b0_stream = 0x10000000U | static_cast<uint32_t>(t);
         const uint32_t b0_tree_tag = 0x20000000U | static_cast<uint32_t>(t);
 
@@ -4612,8 +5981,20 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
             }
             cuda::GpuCommitResult b0_res;
             ExtField b0_dot_q = ExtField::zero();
-            const uint64_t min_free_for_step3 = std::max<uint64_t>(
+            bool has_larger_later_tree = false;
+            for (size_t t2 = t + 1; t2 < num_trees; ++t2) {
+                if (trees_[t2]->layout().n_code > lay.n_code) {
+                    has_larger_later_tree = true;
+                    break;
+                }
+            }
+            uint64_t min_free_for_step3 = std::max<uint64_t>(
                 16ULL << 30, 8ULL * lay.k_msg * sizeof(ExtField) + (4ULL << 30));
+            if (has_larger_later_tree) {
+                // Do not pin Tree 0 b0 Merkle heap in VRAM if remaining free_vram < 36 GiB
+                // while a larger Tree 1 b0 is still waiting to commit!
+                min_free_for_step3 = std::max<uint64_t>(min_free_for_step3, 36ULL << 30);
+            }
             if (cs_ws[t].init_tree_b0_and_q(
                     lay, hedged_session_seed, b0_stream, b0_tree_tag, b1_cw,
                     ft_terms, fd_terms, /*allow_gpu_resident_tree=*/true, b0_res, b0_dot_q,
@@ -4708,6 +6089,39 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
     // Step 3: Recursive 16x Fold + Code-Switch Commit & Fold Rounds (Pass 1)
     std::vector<std::vector<AuxExtTree>> fold_trees(num_trees);
     ExtField v0_sum_prev = ExtField::zero();
+
+#if defined(ARCHZKP_CUDA_ENABLED)
+    // Fuse Step-3 form_u0_fp sweeps for any two active GPU Fp trees sharing the exact same packed data_fp
+    // (e.g. Replica Link master + replica: uploads 64 GiB data_fp ONCE over PCIe instead of TWICE!).
+    std::vector<ExtField> precomputed_v0(num_trees, ExtField::zero());
+    std::vector<bool> has_precomputed_v0(num_trees, false);
+    if (prefer_cuda_ && num_trees >= 2 && is_cuda_available()) {
+        for (size_t t0 = 0; t0 < num_trees; ++t0) {
+            if (has_precomputed_v0[t0] || !cs_ws[t0].active()) continue;
+            const auto& l0 = trees_[t0]->layout();
+            if (l0.is_ext || l0.k_data == 0ULL || trees_[t0]->data_fp().data() == nullptr) continue;
+            for (size_t t1 = t0 + 1; t1 < num_trees; ++t1) {
+                if (has_precomputed_v0[t1] || !cs_ws[t1].active()) continue;
+                const auto& l1 = trees_[t1]->layout();
+                if (l1.is_ext || l1.m_rows != l0.m_rows || l1.k_data != l0.k_data) continue;
+                if (trees_[t1]->data_fp().data() != trees_[t0]->data_fp().data()) continue;
+                if (trees_[t1]->device_data_fp() != trees_[t0]->device_data_fp()) continue;
+                const uint64_t need_vram =
+                    (l0.k_msg + l1.k_msg) * sizeof(ExtField) + (4ULL << 30);
+                if (static_cast<uint64_t>(cuda::cuda_query_free_vram_bytes()) < need_vram) continue;
+                const auto [v0_a, v0_b] = cuda::CudaCodeSwitchWorkspace::form_u0_fp_pair(
+                    cs_ws[t0], trees_[t0]->prf_seed(), l0.tree_id, l0.b_tail, rm_outcomes[t0].w_row,
+                    cs_ws[t1], trees_[t1]->prf_seed(), l1.tree_id, l1.b_tail, rm_outcomes[t1].w_row,
+                    trees_[t0]->data_fp(), l0.m_rows, l0.k_data, lambda_init, trees_[t0]->device_data_fp());
+                precomputed_v0[t0] = v0_a;
+                precomputed_v0[t1] = v0_b;
+                has_precomputed_v0[t0] = true;
+                has_precomputed_v0[t1] = true;
+                break;
+            }
+        }
+    }
+#endif
 
     for (size_t t = 0; t < num_trees; ++t) {
         const auto& lay = trees_[t]->layout();
@@ -4886,7 +6300,9 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
 #if defined(ARCHZKP_CUDA_ENABLED)
         if (cs_ws[t].active()) {
             ExtField v_cur = ExtField::zero();
-            if (!lay.is_ext) {
+            if (has_precomputed_v0[t]) {
+                v_cur = precomputed_v0[t];
+            } else if (!lay.is_ext) {
                 v_cur = cs_ws[t].form_u0_fp(
                     trees_[t]->prf_seed(), lay.tree_id, trees_[t]->data_fp(),
                     lay.m_rows, lay.k_data, lay.b_tail, rm_outcomes[t].w_row, lambda_init,
@@ -5096,26 +6512,84 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
         proof.pow_nonce = tr.grind_pow("pcs/open_pow", regime_.pow_bits, prefer_cuda_);
     }
 
+    // Pre-squeeze column indices in exact tree order 0..num_trees-1 (zero absorbs happen in Step 4,
+    // so transcript state is 100% bit-exact while enabling fused dual-tree GPU column opening!).
+    std::vector<std::vector<CodeSwitchStepShape>> all_sched(num_trees);
+    std::vector<std::vector<uint64_t>> all_col0(num_trees);
     for (size_t t = 0; t < num_trees; ++t) {
         const auto& lay = trees_[t]->layout();
-        auto& tp = proof.tree_proofs[t];
-        const auto sched = compute_code_switch_schedule(lay.k_msg, regime_);
-        const uint64_t n_base = sched.empty() ? lay.n_code : sched.back().n_next;
+        all_sched[t] = compute_code_switch_schedule(lay.k_msg, regime_);
+        const uint64_t n_base = all_sched[t].empty() ? lay.n_code : all_sched[t].back().n_next;
         const uint64_t n_min = lay.has_periodic_mask ? std::min<uint64_t>(n_base, lay.n_zk_code) : n_base;
         const uint64_t lift_ratio = lay.n_code / n_min;
 
         const auto base_cols = tr.squeeze_distinct_indices(
             "pcs/t" + std::to_string(t) + "/base_cols", n_min, regime_.q_pcs);
-        std::vector<uint64_t> col0(regime_.q_pcs);
+        all_col0[t].resize(regime_.q_pcs);
         for (uint32_t k = 0; k < regime_.q_pcs; ++k) {
             const uint64_t shift = squeeze_uniform_pow2(
                 tr, "pcs/t" + std::to_string(t) + "/lift_" + std::to_string(k), lift_ratio);
-            col0[k] = base_cols[k] + shift * n_min;
+            all_col0[t][k] = base_cols[k] + shift * n_min;
         }
+    }
 
-        trees_[t]->open_columns(col0, regime_.cap_depth, tp.master_merkle,
-                                tp.master_opened_fp, tp.master_opened_ext, tp.master_opened_periodic,
-                                prefer_cuda_ ? 1 : 0);
+    std::vector<bool> master_opened(num_trees, false);
+#if defined(ARCHZKP_CUDA_ENABLED)
+    if (prefer_cuda_ && num_trees >= 2 && regime_.q_pcs > 0U && is_cuda_available() &&
+        cuda::cuda_query_free_vram_bytes() >= (768ULL << 20)) {
+        for (size_t t0 = 0; t0 < num_trees; ++t0) {
+            if (master_opened[t0] || trees_[t0]->has_cached_codeword()) continue;
+            const auto& l0 = trees_[t0]->layout();
+            if (l0.is_ext || l0.k_data == 0ULL || trees_[t0]->data_fp().data() == nullptr) continue;
+            for (size_t t1 = t0 + 1; t1 < num_trees; ++t1) {
+                if (master_opened[t1] || trees_[t1]->has_cached_codeword()) continue;
+                const auto& l1 = trees_[t1]->layout();
+                if (l1.is_ext || l1.m_rows != l0.m_rows || l1.k_data != l0.k_data) continue;
+                if (trees_[t1]->data_fp().data() != trees_[t0]->data_fp().data()) continue;
+                if (trees_[t1]->device_data_fp() != trees_[t0]->device_data_fp()) continue;
+                const uint64_t active_max = l0.k_data + std::max(l0.b_tail, l1.b_tail);
+                if (l0.m_rows * active_max < 16384ULL) continue;
+
+                const size_t q = regime_.q_pcs;
+                std::vector<Fp> xs0(q), xs1(q);
+                for (size_t k = 0; k < q; ++k) {
+                    xs0[k] = ntt_domain_point(l0.n_code, all_col0[t0][k]);
+                    xs1[k] = ntt_domain_point(l1.n_code, all_col0[t1][k]);
+                }
+                auto& tp0 = proof.tree_proofs[t0];
+                auto& tp1 = proof.tree_proofs[t1];
+                tp0.master_opened_fp.resize(q * static_cast<size_t>(l0.m_rows));
+                tp0.master_opened_ext.clear();
+                tp1.master_opened_fp.resize(q * static_cast<size_t>(l1.m_rows));
+                tp1.master_opened_ext.clear();
+
+                cuda::cuda_open_columns_fp_dual(
+                    trees_[t0]->prf_seed(), l0.tree_id, l0.b_tail, xs0, tp0.master_opened_fp,
+                    trees_[t1]->prf_seed(), l1.tree_id, l1.b_tail, xs1, tp1.master_opened_fp,
+                    trees_[t0]->data_fp(), l0.m_rows, l0.k_data, trees_[t0]->device_data_fp());
+                trees_[t0]->open_merkle_and_periodic_only(
+                    all_col0[t0], regime_.cap_depth, tp0.master_merkle, tp0.master_opened_periodic);
+                trees_[t1]->open_merkle_and_periodic_only(
+                    all_col0[t1], regime_.cap_depth, tp1.master_merkle, tp1.master_opened_periodic);
+                master_opened[t0] = true;
+                master_opened[t1] = true;
+                break;
+            }
+        }
+    }
+#endif
+
+    for (size_t t = 0; t < num_trees; ++t) {
+        const auto& lay = trees_[t]->layout();
+        auto& tp = proof.tree_proofs[t];
+        const auto& sched = all_sched[t];
+        const auto& col0 = all_col0[t];
+
+        if (!master_opened[t]) {
+            trees_[t]->open_columns(col0, regime_.cap_depth, tp.master_merkle,
+                                    tp.master_opened_fp, tp.master_opened_ext, tp.master_opened_periodic,
+                                    prefer_cuda_ ? 1 : 0);
+        }
 
         // Open and release Step-3 fold_trees BEFORE B_0 Merkle opening so any GPU-resident
         // fold trees are freed before recompute_and_open_b0_merkle needs VRAM headroom.
@@ -5621,11 +7095,85 @@ void VerifierPcsSession::finalize_and_verify(const BatSigmaPcsProof& proof, Tran
         }
         const uint32_t rem_bits = lay.log2_k_msg - bit_offset;
         ARCHZKP_CHECK((1ULL << rem_bits) == k_base);
+        // Deduplicate identical rem_bits coordinate suffixes & accumulate via Split-Eq (0 per-claim k_base allocs!).
+        struct DedupBaseTail {
+            std::span<const ExtField> sub_pt;
+            ExtField scale = ExtField::zero();
+        };
+        std::vector<DedupBaseTail> dedup_tails;
+        dedup_tails.reserve(ft_claims.size());
         for (const auto& ft : ft_claims) {
             if (ft.eff_scale.is_zero()) continue;
-            const auto eq_rem = build_eq_table(std::span<const ExtField>(ft.col_point).subspan(bit_offset, rem_bits));
-            for (size_t c = 0; c < eq_rem.size(); ++c) {
-                q_base[c] += ft.eff_scale * eq_rem[c];
+            const auto sp = std::span<const ExtField>(ft.col_point).subspan(bit_offset, rem_bits);
+            bool merged = false;
+            for (auto& dt : dedup_tails) {
+                if (sp.empty() || (dt.sub_pt[0] == sp[0] && std::equal(dt.sub_pt.begin(), dt.sub_pt.end(), sp.begin()))) {
+                    dt.scale += ft.eff_scale;
+                    merged = true;
+                    break;
+                }
+            }
+            if (!merged) {
+                dedup_tails.push_back(DedupBaseTail{sp, ft.eff_scale});
+            }
+        }
+        // Filter out any cancelled zero scales and fold sparse single-point tails in O(1).
+        std::vector<DedupBaseTail> active_tails;
+        active_tails.reserve(dedup_tails.size());
+        for (const auto& dt : dedup_tails) {
+            if (dt.scale.is_zero()) continue;
+            const auto meta = analyze_sparse_eq_col(dt.sub_pt, rem_bits);
+            if (meta.active_bits == 0U) {
+                q_base[meta.col_offset] += dt.scale;
+            } else {
+                active_tails.push_back(dt);
+            }
+        }
+        auto accum_tail_split_eq = [&](const DedupBaseTail& dt, std::span<ExtField> dst) {
+            const auto meta = analyze_sparse_eq_col(dt.sub_pt, rem_bits);
+            const uint32_t abits = meta.active_bits;
+            const size_t off = meta.col_offset;
+            const auto apt = dt.sub_pt.first(abits);
+            const uint32_t log_lo = std::min<uint32_t>(abits, 8U);
+            const uint32_t log_hi = abits - log_lo;
+            const size_t n_lo = size_t(1) << log_lo;
+            const size_t n_hi = size_t(1) << log_hi;
+            const auto eq_lo = build_eq_table(apt.first(log_lo));
+            const auto eq_hi = build_eq_table(apt.subspan(log_lo, log_hi));
+            for (size_t hi = 0; hi < n_hi; ++hi) {
+                const ExtField eh = dt.scale * eq_hi[hi];
+                ExtField* dptr = dst.data() + off + (hi << log_lo);
+                for (size_t lo = 0; lo < n_lo; ++lo) {
+                    dptr[lo] += eh * eq_lo[lo];
+                }
+            }
+        };
+        if (!active_tails.empty()) {
+#if defined(_OPENMP)
+            if (active_tails.size() >= 4 && k_base >= 256ULL) {
+                const int n_thr = static_cast<int>(std::min<size_t>(
+                    {static_cast<size_t>(std::max(1, omp_get_max_threads())), active_tails.size(), 8ULL}));
+                if (n_thr > 1) {
+#pragma omp parallel num_threads(n_thr)
+                    {
+                        std::vector<ExtField> local_q(static_cast<size_t>(k_base), ExtField::zero());
+#pragma omp for schedule(static)
+                        for (int64_t ti = 0; ti < static_cast<int64_t>(active_tails.size()); ++ti) {
+                            accum_tail_split_eq(active_tails[static_cast<size_t>(ti)], local_q);
+                        }
+#pragma omp critical
+                        {
+                            for (size_t c = 0; c < q_base.size(); ++c) {
+                                q_base[c] += local_q[c];
+                            }
+                        }
+                    }
+                    active_tails.clear();
+                }
+            }
+#endif
+            for (const auto& dt : active_tails) {
+                accum_tail_split_eq(dt, q_base);
             }
         }
         for (const auto& oc : ood_claims) {
@@ -5680,22 +7228,16 @@ void VerifierPcsSession::finalize_and_verify(const BatSigmaPcsProof& proof, Tran
             if (tp.master_opened_fp.size() != q * m_rows) {
                 throw std::runtime_error("Verifier: master_opened_fp size mismatch");
             }
-            for (size_t k = 0; k < q; ++k) {
-                const ExtField* pmask = lay.has_periodic_mask ? &tp.master_opened_periodic[k] : nullptr;
-                master_leaves[k] = hash_master_leaf_fp(
-                    lay, col0[k], tp.master_merkle.col_salts[k], pmask,
-                    std::span<const Fp>(tp.master_opened_fp.data() + k * m_rows, m_rows));
-            }
+            hash_master_leaves_batch_fp(
+                lay, col0, tp.master_merkle.col_salts, tp.master_opened_periodic,
+                tp.master_opened_fp, master_leaves);
         } else {
             if (tp.master_opened_ext.size() != q * m_rows) {
                 throw std::runtime_error("Verifier: master_opened_ext size mismatch");
             }
-            for (size_t k = 0; k < q; ++k) {
-                const ExtField* pmask = lay.has_periodic_mask ? &tp.master_opened_periodic[k] : nullptr;
-                master_leaves[k] = hash_master_leaf_ext(
-                    lay, col0[k], tp.master_merkle.col_salts[k], pmask,
-                    std::span<const ExtField>(tp.master_opened_ext.data() + k * m_rows, m_rows));
-            }
+            hash_master_leaves_batch_ext(
+                lay, col0, tp.master_merkle.col_salts, tp.master_opened_periodic,
+                tp.master_opened_ext, master_leaves);
         }
         if (!verify_cap_merkle_opening(trees_[t].root, tp.master_merkle, col0, master_leaves)) {
             throw std::runtime_error("Verifier: Master Tree Cap-Layer Merkle verification failed");
@@ -5711,16 +7253,10 @@ void VerifierPcsSession::finalize_and_verify(const BatSigmaPcsProof& proof, Tran
             throw std::runtime_error("Verifier: B_0/B_1 opened columns size mismatch");
         }
         const uint32_t b0_tree_tag = 0x20000000U | static_cast<uint32_t>(t);
-        const uint32_t b0_rows = lay.has_periodic_mask ? 2U : 1U;
         std::vector<Digest256> b0_leaves(q);
-        for (size_t k = 0; k < q; ++k) {
-            ExtField vals[2];
-            vals[0] = tp.b0_opened[k];
-            if (lay.has_periodic_mask) vals[1] = tp.b1_opened[k];
-            b0_leaves[k] = hash_aux_tree_leaf_ext(
-                b0_tree_tag, b0_rows, lay.n_code, col0[k], tp.b0_merkle.col_salts[k],
-                std::span<const ExtField>(vals, b0_rows));
-        }
+        hash_aux_b0_b1_leaves_batch_ext(
+            b0_tree_tag, lay.has_periodic_mask, lay.n_code, col0, tp.b0_merkle.col_salts,
+            tp.b0_opened, tp.b1_opened, b0_leaves);
         if (!verify_cap_merkle_opening(tp.b0_root, tp.b0_merkle, col0, b0_leaves)) {
             throw std::runtime_error("Verifier: B_0 Tree Cap-Layer Merkle verification failed");
         }
@@ -5728,25 +7264,15 @@ void VerifierPcsSession::finalize_and_verify(const BatSigmaPcsProof& proof, Tran
         // 4.3 Verify Periodic Mask Row consistency: B_1(y) + lambda_init * M_short(y) == m_blind(y)
         if (lay.has_periodic_mask) {
             const uint64_t zk_mask = lay.n_zk_code - 1ULL;
-            const bool use_zk_ntt = (k_zk >= 256 && q >= 4ULL * static_cast<size_t>(log2_exact_u64(k_zk)));
-            std::vector<ExtField> m_blind_cw;
-            std::vector<ExtField> m_blind_evals;
-            if (use_zk_ntt) {
-                m_blind_cw.resize(static_cast<size_t>(lay.n_zk_code));
-                rs_encode_rows_ext(proof.m_blind, 1, k_zk, lay.rate_inv, m_blind_cw, /*prefer_cuda=*/false);
-            } else {
-                std::vector<Fp> y_pts(q);
-                for (size_t k = 0; k < q; ++k) {
-                    y_pts[k] = ntt_domain_point(lay.n_zk_code, col0[k] & zk_mask);
-                }
-                m_blind_evals.resize(q);
-                eval_univariate_ext_at_fp_batch(proof.m_blind, y_pts, m_blind_evals);
+            std::vector<uint64_t> zk_pos(q);
+            for (size_t k = 0; k < q; ++k) {
+                zk_pos[k] = col0[k] & zk_mask;
             }
+            std::vector<ExtField> m_blind_evals(q);
+            eval_rs_poly_ext_at_positions(proof.m_blind, lay.rate_inv, zk_pos, m_blind_evals);
             for (size_t k = 0; k < q; ++k) {
                 const ExtField lhs = tp.b1_opened[k] + lambda_init * tp.master_opened_periodic[k];
-                const ExtField rhs =
-                    use_zk_ntt ? m_blind_cw[static_cast<size_t>(col0[k] & zk_mask)] : m_blind_evals[k];
-                if (lhs != rhs) {
+                if (lhs != m_blind_evals[k]) {
                     throw std::runtime_error("Verifier: Periodic mask row opening consistency check failed");
                 }
             }
@@ -5769,13 +7295,12 @@ void VerifierPcsSession::finalize_and_verify(const BatSigmaPcsProof& proof, Tran
             }
             const uint32_t fold_tree_tag = 0x50000000U | (static_cast<uint32_t>(t) << 8) | static_cast<uint32_t>(r);
             std::vector<uint64_t> col_r(q);
-            std::vector<Digest256> leaves_r(q);
             for (size_t k = 0; k < q; ++k) {
                 col_r[k] = col0[k] & (n_next - 1ULL);
-                leaves_r[k] = hash_aux_tree_leaf_ext(
-                    fold_tree_tag, F + 1U, n_next, col_r[k], rp.merkle.col_salts[k],
-                    std::span<const ExtField>(rp.opened_cols.data() + k * (F + 1U), F + 1U));
             }
+            std::vector<Digest256> leaves_r(q);
+            hash_aux_tree_leaves_batch_ext(
+                fold_tree_tag, F + 1U, n_next, col_r, rp.merkle.col_salts, rp.opened_cols, leaves_r);
             if (!verify_cap_merkle_opening(rp.root, rp.merkle, col_r, leaves_r)) {
                 throw std::runtime_error("Verifier: Code-Switch Round " + std::to_string(r) +
                                          " Cap-Layer Merkle verification failed");
@@ -5783,24 +7308,12 @@ void VerifierPcsSession::finalize_and_verify(const BatSigmaPcsProof& proof, Tran
         }
 
         // 4.5 Verify EXACT algebraic Fold + Code-Switch chain across all q_pcs columns!
-        const uint64_t k_base_eval = static_cast<uint64_t>(tp.base_poly.size());
-        const bool use_base_ntt =
-            (k_base_eval >= 256ULL && q >= 4ULL * static_cast<size_t>(log2_exact_u64(k_base_eval)));
-        std::vector<ExtField> base_cw;
-        std::vector<ExtField> base_evals;
-        if (use_base_ntt) {
-            base_cw.resize(static_cast<size_t>(n_base));
-            rs_encode_rows_ext(tp.base_poly, 1, static_cast<size_t>(k_base_eval), lay.rate_inv,
-                               base_cw, /*prefer_cuda=*/false);
-        } else {
-            std::vector<Fp> base_pts(q);
-            for (size_t k = 0; k < q; ++k) {
-                const uint64_t pos_base = sched.empty() ? col0[k] : (col0[k] & (n_base - 1ULL));
-                base_pts[k] = ntt_domain_point(sched.empty() ? lay.n_code : n_base, pos_base);
-            }
-            base_evals.resize(q);
-            eval_univariate_ext_at_fp_batch(tp.base_poly, base_pts, base_evals);
+        std::vector<uint64_t> base_pos(q);
+        for (size_t k = 0; k < q; ++k) {
+            base_pos[k] = sched.empty() ? col0[k] : (col0[k] & (n_base - 1ULL));
         }
+        std::vector<ExtField> base_evals(q);
+        eval_rs_poly_ext_at_positions(tp.base_poly, lay.rate_inv, base_pos, base_evals);
 
         for (size_t k = 0; k < q; ++k) {
             ExtField row_dot = ExtField::zero();
@@ -5814,8 +7327,7 @@ void VerifierPcsSession::finalize_and_verify(const BatSigmaPcsProof& proof, Tran
             ExtField lhs = tp.b0_opened[k] + lambda_init * row_dot;
 
             if (sched.empty()) {
-                const ExtField rhs = use_base_ntt ? base_cw[static_cast<size_t>(col0[k])] : base_evals[k];
-                if (lhs != rhs) {
+                if (lhs != base_evals[k]) {
                     throw std::runtime_error("Verifier: Pass-0 base-case polynomial opening mismatch");
                 }
             } else {
@@ -5848,9 +7360,7 @@ void VerifierPcsSession::finalize_and_verify(const BatSigmaPcsProof& proof, Tran
                 }
 
                 // Final level: folded Round R-1 == base_poly(omega_{n_base}^{col_base})
-                const uint64_t pos_base = col0[k] & (n_base - 1ULL);
-                const ExtField rhs_base = use_base_ntt ? base_cw[static_cast<size_t>(pos_base)] : base_evals[k];
-                if (lhs != rhs_base) {
+                if (lhs != base_evals[k]) {
                     throw std::runtime_error("Verifier: Final base-case Code-Switch opening mismatch");
                 }
             }
@@ -6039,5 +7549,51 @@ uint64_t ModelVault::used_queries() const {
 uint64_t ModelVault::max_queries() const {
     return load().max_queries;
 }
+
+namespace cuda {
+
+void parallel_scatter_leaf_slice_omp(Digest256* host_leaves_base,
+                                     const Digest256* src_slice,
+                                     uint64_t q_base,
+                                     uint64_t q_cnt,
+                                     uint32_t rate_inv,
+                                     uint32_t c0,
+                                     uint32_t gc_cnt) noexcept {
+    if (q_cnt == 0ULL || gc_cnt == 0U || host_leaves_base == nullptr || src_slice == nullptr) {
+        return;
+    }
+    if (gc_cnt == rate_inv && c0 == 0U) {
+        constexpr uint64_t kChunkLeaves = 16384ULL;  // 512 KiB per OpenMP chunk
+        const uint64_t total_leaves = q_cnt * static_cast<uint64_t>(gc_cnt);
+        Digest256* dst_base = host_leaves_base + static_cast<size_t>(q_base * static_cast<uint64_t>(rate_inv));
+        const int64_t n_chunks = static_cast<int64_t>((total_leaves + kChunkLeaves - 1ULL) / kChunkLeaves);
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (n_chunks >= 4)
+#endif
+        for (int64_t ci = 0; ci < n_chunks; ++ci) {
+            const uint64_t off = static_cast<uint64_t>(ci) * kChunkLeaves;
+            const uint64_t cnt = std::min<uint64_t>(kChunkLeaves, total_leaves - off);
+            std::memcpy(dst_base + static_cast<size_t>(off),
+                        src_slice + static_cast<size_t>(off),
+                        static_cast<size_t>(cnt) * sizeof(Digest256));
+        }
+        return;
+    }
+    const size_t copy_bytes = static_cast<size_t>(gc_cnt) * sizeof(Digest256);
+    const uint64_t r_inv = static_cast<uint64_t>(rate_inv);
+    const uint64_t c0_u64 = static_cast<uint64_t>(c0);
+    const uint64_t gc_u64 = static_cast<uint64_t>(gc_cnt);
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (q_cnt >= 4096ULL)
+#endif
+    for (int64_t qi = 0; qi < static_cast<int64_t>(q_cnt); ++qi) {
+        const uint64_t qu = static_cast<uint64_t>(qi);
+        std::memcpy(host_leaves_base + static_cast<size_t>((q_base + qu) * r_inv + c0_u64),
+                    src_slice + static_cast<size_t>(qu * gc_u64),
+                    copy_bytes);
+    }
+}
+
+}  // namespace cuda
 
 }  // namespace archzkp

@@ -321,6 +321,25 @@ public:
                                            AlignedFpBuffer&& packed_data_fp,
                                            bool prefer_cuda = true);
 
+    // Zero-copy shared-buffer commit overload: shares caller's packed Fp buffer and optional
+    // HBM3-resident matrix without duplicating 64 GiB Host RAM or re-uploading over PCIe.
+    static JointMasterTree commit_fp_shared(const JointMatrixLayout& layout,
+                                            const Seed256& prf_seed,
+                                            std::shared_ptr<AlignedFpBuffer> shared_data,
+                                            std::shared_ptr<void> shared_gpu_data_opt = nullptr,
+                                            bool prefer_cuda = true);
+
+    // Fused dual-tree shared-buffer commit for two Fp trees over the exact same packed data
+    // (e.g. Replica Link master_tree + replica_tree): uploads packed data ONCE over PCIe instead of TWICE
+    // and fuses both static OOD anchor evaluations into one PCIe sweep. Falls back seamlessly to sequential commit.
+    static std::pair<JointMasterTree, JointMasterTree> commit_fp_dual_pair(
+        const JointMatrixLayout& layout0,
+        const Seed256& prf_seed0,
+        const JointMatrixLayout& layout1,
+        const Seed256& prf_seed1,
+        AlignedFpBuffer&& packed_data_fp,
+        bool prefer_cuda = true);
+
     // Commit heterogeneous extension-field (ExtField) tables packed into one Joint Master Matrix.
     static JointMasterTree commit_ext(const JointMatrixLayout& layout,
                                       const Seed256& prf_seed,
@@ -354,6 +373,7 @@ public:
         if (data_fp_aligned_) return data_fp_aligned_->span();
         return data_fp_;
     }
+    std::shared_ptr<AlignedFpBuffer> data_fp_shared() const noexcept { return data_fp_aligned_; }
     std::span<const ExtField> data_ext() const noexcept {
         if (data_ext_aligned_) return data_ext_aligned_->span();
         return data_ext_;
@@ -367,7 +387,10 @@ public:
     const ExtField* device_data_ext() const noexcept {
         return layout_.is_ext ? static_cast<const ExtField*>(gpu_data_.get()) : nullptr;
     }
+    std::shared_ptr<void> gpu_data_shared() const noexcept { return gpu_data_; }
     void release_device_data() noexcept { gpu_data_.reset(); }
+#else
+    std::shared_ptr<void> gpu_data_shared() const noexcept { return {}; }
 #endif
 
     // Access full polynomial coefficients (row-major: m_rows x k_msg; populated for small/medium trees <= 16M elems).
@@ -399,6 +422,14 @@ public:
                       std::vector<ExtField>& ext_cols_out,
                       std::vector<ExtField>& periodic_mask_out,
                       int prefer_cuda_override = -1) const;
+
+    bool has_cached_codeword() const noexcept { return !codeword_fp_.empty() || !codeword_ext_.empty(); }
+
+    // Extract ONLY Merkle cap-layer opening + optional periodic mask cells (used with fused dual-tree column evals).
+    void open_merkle_and_periodic_only(std::span<const uint64_t> col_indices,
+                                       uint32_t requested_cap_depth,
+                                       CapMerkleOpening& merkle_out,
+                                       std::vector<ExtField>& periodic_mask_out) const;
 
     // Compute row-weighted combination u = w_row^T * A (length k_msg).
     std::vector<ExtField> combine_rows(std::span<const ExtField> w_row, bool prefer_cuda = true) const;
@@ -761,6 +792,7 @@ namespace cuda {
 
 // Lazily enforce optional hardware VRAM envelope env vars (ARCHZKP_RESERVE_H100_80G=1, ARCHZKP_VRAM_CAP_MIB=<mib>).
 void cuda_ensure_vram_envelope() noexcept;
+size_t cuda_vram_envelope_reserved_bytes() noexcept;
 
 size_t cuda_query_free_vram_bytes_with_reclaim(size_t reclaimable_bytes) noexcept;
 size_t cuda_query_free_vram_bytes() noexcept;
@@ -1022,7 +1054,8 @@ bool cuda_commit_master_tree_fp(const JointMatrixLayout& layout,
                                 std::span<Fp> cw_out_optional,
                                 bool allow_gpu_resident_tree,
                                 GpuCommitResult& result_out,
-                                bool allow_gpu_resident_data = true);
+                                bool allow_gpu_resident_data = true,
+                                const Fp* existing_d_data_opt = nullptr);
 
 bool cuda_commit_master_tree_ext(const JointMatrixLayout& layout,
                                  const Seed256& prf_seed,
@@ -1032,7 +1065,53 @@ bool cuda_commit_master_tree_ext(const JointMatrixLayout& layout,
                                  std::span<ExtField> cw_out_optional,
                                  bool allow_gpu_resident_tree,
                                  GpuCommitResult& result_out,
-                                 bool allow_gpu_resident_data = true);
+                                 bool allow_gpu_resident_data = true,
+                                 const ExtField* existing_d_data_opt = nullptr);
+
+// Fused dual-tree in-VRAM commit for two Fp trees sharing identical `data_fp_row_major` (uploads data ONCE!).
+// Returns false if layouts are incompatible or VRAM cannot fit both state buffers (caller falls back to sequential).
+bool cuda_commit_master_tree_dual_fp(const JointMatrixLayout& layout0,
+                                     const Seed256& prf_seed0,
+                                     const JointMatrixLayout& layout1,
+                                     const Seed256& prf_seed1,
+                                     std::span<const Fp> data_fp_row_major,
+                                     bool allow_gpu_resident_tree,
+                                     GpuCommitResult& result0_out,
+                                     GpuCommitResult& result1_out,
+                                     bool allow_gpu_resident_data = true,
+                                     const Fp* existing_d_data_opt = nullptr);
+
+// Fused dual-tree static OOD evaluation for two Fp trees sharing identical `data_fp_row_major` (1 PCIe sweep!).
+void cuda_eval_rows_fp_at_ext_dual(const Seed256& prf_seed0,
+                                   uint32_t tree_id0,
+                                   uint64_t b_tail0,
+                                   ExtField z0,
+                                   std::span<ExtField> out_evals0,
+                                   const Seed256& prf_seed1,
+                                   uint32_t tree_id1,
+                                   uint64_t b_tail1,
+                                   ExtField z1,
+                                   std::span<ExtField> out_evals1,
+                                   std::span<const Fp> data_fp_row_major,
+                                   uint64_t m_rows,
+                                   uint64_t k_data,
+                                   const Fp* d_data_opt = nullptr);
+
+// Fused dual-tree column opening for two Fp trees sharing identical `data_fp_row_major` (1 PCIe sweep!).
+void cuda_open_columns_fp_dual(const Seed256& prf_seed0,
+                               uint32_t tree_id0,
+                               uint64_t b_tail0,
+                               std::span<const Fp> eval_xs0,
+                               std::span<Fp> fp_cols_out0,
+                               const Seed256& prf_seed1,
+                               uint32_t tree_id1,
+                               uint64_t b_tail1,
+                               std::span<const Fp> eval_xs1,
+                               std::span<Fp> fp_cols_out1,
+                               std::span<const Fp> data_fp_row_major,
+                               uint64_t m_rows,
+                               uint64_t k_data,
+                               const Fp* d_data_opt = nullptr);
 
 // Zero-bounce in-VRAM AuxExtTree commit (accepts host h_coeffs OR device d_coeffs_opt).
 bool cuda_commit_aux_tree_ext(uint32_t tree_tag,
@@ -1137,6 +1216,25 @@ public:
                          std::span<const ExtField> w_row,
                          ExtField lambda_init,
                          const ExtField* d_data_opt = nullptr);
+
+    // Fused dual-tree form_u0_fp for two active GPU workspaces sharing identical packed `data_fp_row_major`
+    // (uploads `data_fp_row_major` ONCE over PCIe instead of TWICE!).
+    static std::pair<ExtField, ExtField> form_u0_fp_pair(
+        CudaCodeSwitchWorkspace& ws0,
+        const Seed256& prf_seed0,
+        uint32_t tree_id0,
+        uint64_t b_tail0,
+        std::span<const ExtField> w_row0,
+        CudaCodeSwitchWorkspace& ws1,
+        const Seed256& prf_seed1,
+        uint32_t tree_id1,
+        uint64_t b_tail1,
+        std::span<const ExtField> w_row1,
+        std::span<const Fp> data_fp_row_major,
+        uint64_t m_rows,
+        uint64_t k_data,
+        ExtField lambda_init,
+        const Fp* d_data_opt = nullptr);
 
     // Masked & Static OOD Pinning (II.1, --regime=johnson) directly in HBM3:
     //   eval_b0_ood(z_static): evaluates B_{0,t}(z_static) = sum_c d_b0_[c] * z_static^c on GPU (Step 2).

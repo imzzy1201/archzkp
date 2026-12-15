@@ -310,6 +310,182 @@ void blake3_hash_salted_fp_column_scalar(const uint64_t* row_major_codewords,
     }
 }
 
+inline Fp reduce_512_u32_words_mod_p(const uint32_t words[16]) noexcept {
+    constexpr Fp eps = Fp::from_raw_unchecked(GOLDILOCKS_EPS);
+    auto w64 = [&](int k) noexcept -> uint64_t {
+        return static_cast<uint64_t>(words[2 * k]) |
+               (static_cast<uint64_t>(words[2 * k + 1]) << 32);
+    };
+    Fp acc = Fp(w64(7));
+    for (int k = 6; k >= 0; --k) {
+        acc = acc * eps + Fp(w64(k));
+    }
+    return acc;
+}
+
+inline Digest256 blake3_256_single_chunk(const uint8_t* data, size_t len) noexcept {
+    uint32_t cv[8] = {
+        BLAKE3_IV[0], BLAKE3_IV[1], BLAKE3_IV[2], BLAKE3_IV[3],
+        BLAKE3_IV[4], BLAKE3_IV[5], BLAKE3_IV[6], BLAKE3_IV[7],
+    };
+    size_t off = 0;
+    uint32_t blocks_compressed = 0U;
+    while (len - off > 64) {
+        uint32_t m[16];
+        for (int i = 0; i < 16; ++i) {
+            m[i] = load_u32_le(data + off + 4 * i);
+        }
+        const uint32_t start_flag = (blocks_compressed == 0U) ? BLAKE3_FLAG_CHUNK_START : 0U;
+        blake3_compress_in_place(cv, m, 0ULL, 64U, start_flag);
+        ++blocks_compressed;
+        off += 64;
+    }
+    uint8_t tail[64] = {};
+    const size_t rem = len - off;
+    if (rem > 0) {
+        std::memcpy(tail, data + off, rem);
+    }
+    uint32_t m[16];
+    for (int i = 0; i < 16; ++i) {
+        m[i] = load_u32_le(tail + 4 * i);
+    }
+    const uint32_t last_flags =
+        ((blocks_compressed == 0U) ? BLAKE3_FLAG_CHUNK_START : 0U) |
+        BLAKE3_FLAG_CHUNK_END | BLAKE3_FLAG_ROOT;
+    blake3_compress_in_place(cv, m, 0ULL, static_cast<uint32_t>(rem), last_flags);
+    Digest256 out{};
+    for (int i = 0; i < 8; ++i) {
+        store_u32_le(out.data() + 4 * i, cv[i]);
+    }
+    return out;
+}
+
+inline void transcript_compress_shared_prefix(const uint8_t* prefix,
+                                              size_t prefix_len,
+                                              uint32_t cv[8],
+                                              uint32_t& blocks_compressed,
+                                              uint8_t rem_buf[64],
+                                              size_t& rem_len) noexcept {
+    for (int i = 0; i < 8; ++i) cv[i] = BLAKE3_IV[i];
+    size_t off = 0;
+    blocks_compressed = 0U;
+    while (prefix_len - off >= 64) {
+        uint32_t m[16];
+        for (int i = 0; i < 16; ++i) {
+            m[i] = load_u32_le(prefix + off + 4 * i);
+        }
+        const uint32_t start_flag = (blocks_compressed == 0U) ? BLAKE3_FLAG_CHUNK_START : 0U;
+        blake3_compress_in_place(cv, m, 0ULL, 64U, start_flag);
+        ++blocks_compressed;
+        off += 64;
+    }
+    rem_len = prefix_len - off;
+    std::memset(rem_buf, 0, 64);
+    if (rem_len > 0) {
+        std::memcpy(rem_buf, prefix + off, rem_len);
+    }
+}
+
+inline Digest256 transcript_finalize_256_suffix_1(const uint32_t base_cv[8],
+                                                  uint32_t blocks_compressed,
+                                                  const uint8_t rem_buf[64],
+                                                  size_t rem_len,
+                                                  uint8_t tag_byte) noexcept {
+    uint32_t cv[8];
+    for (int i = 0; i < 8; ++i) cv[i] = base_cv[i];
+    uint8_t block[64];
+    std::memcpy(block, rem_buf, 64);
+    block[rem_len] = tag_byte;
+    uint32_t m[16];
+    for (int i = 0; i < 16; ++i) m[i] = load_u32_le(block + 4 * i);
+    const uint32_t flags =
+        ((blocks_compressed == 0U) ? BLAKE3_FLAG_CHUNK_START : 0U) |
+        BLAKE3_FLAG_CHUNK_END | BLAKE3_FLAG_ROOT;
+    blake3_compress_in_place(cv, m, 0ULL, static_cast<uint32_t>(rem_len + 1), flags);
+    Digest256 out{};
+    for (int i = 0; i < 8; ++i) store_u32_le(out.data() + 4 * i, cv[i]);
+    return out;
+}
+
+inline Fp transcript_finalize_xof_u64_scalar(const uint32_t base_cv[8],
+                                             uint32_t blocks_compressed,
+                                             const uint8_t rem_buf[64],
+                                             size_t rem_len,
+                                             uint64_t idx) noexcept {
+    uint32_t cv[8];
+    for (int i = 0; i < 8; ++i) cv[i] = base_cv[i];
+    const uint32_t start_flag = (blocks_compressed == 0U) ? BLAKE3_FLAG_CHUNK_START : 0U;
+    uint32_t words[16];
+    if (rem_len <= 56) {
+        uint8_t block[64];
+        std::memcpy(block, rem_buf, 64);
+        store_u64_le(block + rem_len, idx);
+        uint32_t m[16];
+        for (int i = 0; i < 16; ++i) m[i] = load_u32_le(block + 4 * i);
+        blake3_compress_xof(cv, m, 0ULL, static_cast<uint32_t>(rem_len + 8),
+                            start_flag | BLAKE3_FLAG_CHUNK_END | BLAKE3_FLAG_ROOT, words);
+    } else {
+        const size_t first_part = 64 - rem_len;
+        const size_t second_part = 8 - first_part;
+        uint8_t b0[64];
+        uint8_t b1[64] = {};
+        uint8_t idx_le[8];
+        store_u64_le(idx_le, idx);
+        std::memcpy(b0, rem_buf, rem_len);
+        std::memcpy(b0 + rem_len, idx_le, first_part);
+        std::memcpy(b1, idx_le + first_part, second_part);
+        uint32_t m0[16], m1[16];
+        for (int i = 0; i < 16; ++i) {
+            m0[i] = load_u32_le(b0 + 4 * i);
+            m1[i] = load_u32_le(b1 + 4 * i);
+        }
+        blake3_compress_in_place(cv, m0, 0ULL, 64U, start_flag);
+        blake3_compress_xof(cv, m1, 0ULL, static_cast<uint32_t>(second_part),
+                            BLAKE3_FLAG_CHUNK_END | BLAKE3_FLAG_ROOT, words);
+    }
+    return reduce_512_u32_words_mod_p(words);
+}
+
+inline Digest256 transcript_finalize_256_u64_scalar(const uint32_t base_cv[8],
+                                                    uint32_t blocks_compressed,
+                                                    const uint8_t rem_buf[64],
+                                                    size_t rem_len,
+                                                    uint64_t idx) noexcept {
+    uint32_t cv[8];
+    for (int i = 0; i < 8; ++i) cv[i] = base_cv[i];
+    const uint32_t start_flag = (blocks_compressed == 0U) ? BLAKE3_FLAG_CHUNK_START : 0U;
+    if (rem_len <= 56) {
+        uint8_t block[64];
+        std::memcpy(block, rem_buf, 64);
+        store_u64_le(block + rem_len, idx);
+        uint32_t m[16];
+        for (int i = 0; i < 16; ++i) m[i] = load_u32_le(block + 4 * i);
+        blake3_compress_in_place(cv, m, 0ULL, static_cast<uint32_t>(rem_len + 8),
+                                 start_flag | BLAKE3_FLAG_CHUNK_END | BLAKE3_FLAG_ROOT);
+    } else {
+        const size_t first_part = 64 - rem_len;
+        const size_t second_part = 8 - first_part;
+        uint8_t b0[64];
+        uint8_t b1[64] = {};
+        uint8_t idx_le[8];
+        store_u64_le(idx_le, idx);
+        std::memcpy(b0, rem_buf, rem_len);
+        std::memcpy(b0 + rem_len, idx_le, first_part);
+        std::memcpy(b1, idx_le + first_part, second_part);
+        uint32_t m0[16], m1[16];
+        for (int i = 0; i < 16; ++i) {
+            m0[i] = load_u32_le(b0 + 4 * i);
+            m1[i] = load_u32_le(b1 + 4 * i);
+        }
+        blake3_compress_in_place(cv, m0, 0ULL, 64U, start_flag);
+        blake3_compress_in_place(cv, m1, 0ULL, static_cast<uint32_t>(second_part),
+                                 BLAKE3_FLAG_CHUNK_END | BLAKE3_FLAG_ROOT);
+    }
+    Digest256 out{};
+    for (int i = 0; i < 8; ++i) store_u32_le(out.data() + 4 * i, cv[i]);
+    return out;
+}
+
 #if defined(__AVX2__) || ((defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__)))
 #define ARCHZKP_HAS_AVX2_IMPL 1
 #if defined(__AVX2__)
@@ -375,29 +551,83 @@ ARCHZKP_TARGET_AVX2 inline void blake3_compress_avx2_8x(__m256i cv[8],
     }
 }
 
-ARCHZKP_TARGET_AVX2 void blake3_merkle_nodes_avx2_8x(const Digest256* children, Digest256* parents) noexcept {
-    __m256i L[8], R[8];
-    for (int w = 0; w < 8; ++w) {
-        L[w] = _mm256_setr_epi32(
-            static_cast<int>(load_u32_le(children[0].data() + 4 * w)),
-            static_cast<int>(load_u32_le(children[2].data() + 4 * w)),
-            static_cast<int>(load_u32_le(children[4].data() + 4 * w)),
-            static_cast<int>(load_u32_le(children[6].data() + 4 * w)),
-            static_cast<int>(load_u32_le(children[8].data() + 4 * w)),
-            static_cast<int>(load_u32_le(children[10].data() + 4 * w)),
-            static_cast<int>(load_u32_le(children[12].data() + 4 * w)),
-            static_cast<int>(load_u32_le(children[14].data() + 4 * w)));
-        R[w] = _mm256_setr_epi32(
-            static_cast<int>(load_u32_le(children[1].data() + 4 * w)),
-            static_cast<int>(load_u32_le(children[3].data() + 4 * w)),
-            static_cast<int>(load_u32_le(children[5].data() + 4 * w)),
-            static_cast<int>(load_u32_le(children[7].data() + 4 * w)),
-            static_cast<int>(load_u32_le(children[9].data() + 4 * w)),
-            static_cast<int>(load_u32_le(children[11].data() + 4 * w)),
-            static_cast<int>(load_u32_le(children[13].data() + 4 * w)),
-            static_cast<int>(load_u32_le(children[15].data() + 4 * w)));
+ARCHZKP_TARGET_AVX2 inline void blake3_compress_xof_avx2_8x(const __m256i cv[8],
+                                                            const __m256i m[16],
+                                                            __m256i ctr_lo,
+                                                            __m256i ctr_hi,
+                                                            __m256i block_len,
+                                                            __m256i flags,
+                                                            __m256i out[16]) noexcept {
+    const __m256i shuf16 = _mm256_setr_epi8(
+        2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13,
+        2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13);
+    const __m256i shuf8 = _mm256_setr_epi8(
+        1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12,
+        1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12);
+
+    __m256i s[16] = {
+        cv[0], cv[1], cv[2], cv[3],
+        cv[4], cv[5], cv[6], cv[7],
+        _mm256_set1_epi32(static_cast<int>(BLAKE3_IV[0])),
+        _mm256_set1_epi32(static_cast<int>(BLAKE3_IV[1])),
+        _mm256_set1_epi32(static_cast<int>(BLAKE3_IV[2])),
+        _mm256_set1_epi32(static_cast<int>(BLAKE3_IV[3])),
+        ctr_lo,
+        ctr_hi,
+        block_len,
+        flags,
+    };
+
+    for (int r = 0; r < 7; ++r) {
+        const uint8_t* p = BLAKE3_MSG_SCHEDULE[r];
+        blake3_g_avx2(s[0], s[4], s[8], s[12], m[p[0]], m[p[1]], shuf16, shuf8);
+        blake3_g_avx2(s[1], s[5], s[9], s[13], m[p[2]], m[p[3]], shuf16, shuf8);
+        blake3_g_avx2(s[2], s[6], s[10], s[14], m[p[4]], m[p[5]], shuf16, shuf8);
+        blake3_g_avx2(s[3], s[7], s[11], s[15], m[p[6]], m[p[7]], shuf16, shuf8);
+        blake3_g_avx2(s[0], s[5], s[10], s[15], m[p[8]], m[p[9]], shuf16, shuf8);
+        blake3_g_avx2(s[1], s[6], s[11], s[12], m[p[10]], m[p[11]], shuf16, shuf8);
+        blake3_g_avx2(s[2], s[7], s[8], s[13], m[p[12]], m[p[13]], shuf16, shuf8);
+        blake3_g_avx2(s[3], s[4], s[9], s[14], m[p[14]], m[p[15]], shuf16, shuf8);
     }
 
+    for (int i = 0; i < 8; ++i) {
+        out[i] = _mm256_xor_si256(s[i], s[i + 8]);
+        out[i + 8] = _mm256_xor_si256(s[i + 8], cv[i]);
+    }
+}
+
+ARCHZKP_TARGET_AVX2 inline void avx2_transpose_8x8(const __m256i in[8], __m256i out[8]) noexcept {
+    const __m256i t0 = _mm256_unpacklo_epi32(in[0], in[1]);
+    const __m256i t1 = _mm256_unpackhi_epi32(in[0], in[1]);
+    const __m256i t2 = _mm256_unpacklo_epi32(in[2], in[3]);
+    const __m256i t3 = _mm256_unpackhi_epi32(in[2], in[3]);
+    const __m256i t4 = _mm256_unpacklo_epi32(in[4], in[5]);
+    const __m256i t5 = _mm256_unpackhi_epi32(in[4], in[5]);
+    const __m256i t6 = _mm256_unpacklo_epi32(in[6], in[7]);
+    const __m256i t7 = _mm256_unpackhi_epi32(in[6], in[7]);
+
+    const __m256i u0 = _mm256_unpacklo_epi64(t0, t2);
+    const __m256i u1 = _mm256_unpackhi_epi64(t0, t2);
+    const __m256i u2 = _mm256_unpacklo_epi64(t1, t3);
+    const __m256i u3 = _mm256_unpackhi_epi64(t1, t3);
+    const __m256i u4 = _mm256_unpacklo_epi64(t4, t6);
+    const __m256i u5 = _mm256_unpackhi_epi64(t4, t6);
+    const __m256i u6 = _mm256_unpacklo_epi64(t5, t7);
+    const __m256i u7 = _mm256_unpackhi_epi64(t5, t7);
+
+    out[0] = _mm256_permute2x128_si256(u0, u4, 0x20);
+    out[1] = _mm256_permute2x128_si256(u1, u5, 0x20);
+    out[2] = _mm256_permute2x128_si256(u2, u6, 0x20);
+    out[3] = _mm256_permute2x128_si256(u3, u7, 0x20);
+    out[4] = _mm256_permute2x128_si256(u0, u4, 0x31);
+    out[5] = _mm256_permute2x128_si256(u1, u5, 0x31);
+    out[6] = _mm256_permute2x128_si256(u2, u6, 0x31);
+    out[7] = _mm256_permute2x128_si256(u3, u7, 0x31);
+}
+
+ARCHZKP_TARGET_AVX2 inline void blake3_merkle_nodes_avx2_8x_core(const __m256i L[8],
+                                                                 const __m256i R[8],
+                                                                 Digest256* parents) noexcept {
     __m256i m[16];
     m[0] = _mm256_or_si256(_mm256_set1_epi32(0x01), _mm256_slli_epi32(L[0], 8));
     for (int w = 1; w < 8; ++w) {
@@ -418,15 +648,35 @@ ARCHZKP_TARGET_AVX2 void blake3_merkle_nodes_avx2_8x(const Digest256* children, 
     for (int i = 1; i < 16; ++i) m2[i] = zero;
     blake3_compress_avx2_8x(cv, m2, 0ULL, 1U, BLAKE3_FLAG_CHUNK_END | BLAKE3_FLAG_ROOT);
 
-    alignas(32) uint32_t out_words[8][8];
-    for (int w = 0; w < 8; ++w) {
-        _mm256_store_si256(reinterpret_cast<__m256i*>(out_words[w]), cv[w]);
-    }
+    __m256i out_vecs[8];
+    avx2_transpose_8x8(cv, out_vecs);
     for (int lane = 0; lane < 8; ++lane) {
-        for (int w = 0; w < 8; ++w) {
-            store_u32_le(parents[lane].data() + 4 * w, out_words[w][lane]);
-        }
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(parents[lane].data()), out_vecs[lane]);
     }
+}
+
+ARCHZKP_TARGET_AVX2 void blake3_merkle_nodes_avx2_8x(const Digest256* children, Digest256* parents) noexcept {
+    __m256i raw_l[8], raw_r[8], L[8], R[8];
+    for (int lane = 0; lane < 8; ++lane) {
+        raw_l[lane] = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(children[2 * lane].data()));
+        raw_r[lane] = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(children[2 * lane + 1].data()));
+    }
+    avx2_transpose_8x8(raw_l, L);
+    avx2_transpose_8x8(raw_r, R);
+    blake3_merkle_nodes_avx2_8x_core(L, R, parents);
+}
+
+ARCHZKP_TARGET_AVX2 void blake3_merkle_nodes_split_avx2_8x(const Digest256* left,
+                                                           const Digest256* right,
+                                                           Digest256* parents) noexcept {
+    __m256i raw_l[8], raw_r[8], L[8], R[8];
+    for (int lane = 0; lane < 8; ++lane) {
+        raw_l[lane] = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(left[lane].data()));
+        raw_r[lane] = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(right[lane].data()));
+    }
+    avx2_transpose_8x8(raw_l, L);
+    avx2_transpose_8x8(raw_r, R);
+    blake3_merkle_nodes_avx2_8x_core(L, R, parents);
 }
 
 ARCHZKP_TARGET_AVX2 inline void load_v8_avx2(const uint64_t* row_major_codewords,
@@ -569,6 +819,206 @@ ARCHZKP_TARGET_AVX2 void blake3_hash_salted_fp_columns_avx2_8x(const uint64_t* r
         }
     }
 }
+
+ARCHZKP_TARGET_AVX2 void transcript_squeeze_ext_avx2_4x(const uint32_t base_cv[8],
+                                                        uint32_t blocks_compressed,
+                                                        const uint8_t rem_buf[64],
+                                                        size_t rem_len,
+                                                        Fp limbs_out[3],
+                                                        Digest256& next_state) noexcept {
+    const uint32_t start_flag = (blocks_compressed == 0U) ? BLAKE3_FLAG_CHUNK_START : 0U;
+    __m256i cv_v[8];
+    for (int i = 0; i < 8; ++i) {
+        cv_v[i] = _mm256_set1_epi32(static_cast<int>(base_cv[i]));
+    }
+    const __m256i zero = _mm256_setzero_si256();
+
+    if (rem_len <= 56) {
+        uint8_t b[4][64] = {};
+        for (int lane = 0; lane < 4; ++lane) {
+            if (rem_len > 0) std::memcpy(b[lane], rem_buf, rem_len);
+        }
+        store_u64_le(b[0] + rem_len, 0ULL);
+        store_u64_le(b[1] + rem_len, 1ULL);
+        store_u64_le(b[2] + rem_len, 2ULL);
+        b[3][rem_len] = 0xFFU;
+
+        __m256i m[16];
+        for (int w = 0; w < 16; ++w) {
+            m[w] = _mm256_setr_epi32(
+                static_cast<int>(load_u32_le(b[0] + 4 * w)),
+                static_cast<int>(load_u32_le(b[1] + 4 * w)),
+                static_cast<int>(load_u32_le(b[2] + 4 * w)),
+                static_cast<int>(load_u32_le(b[3] + 4 * w)),
+                0, 0, 0, 0);
+        }
+        const int len_limb = static_cast<int>(rem_len + 8);
+        const int len_ratchet = static_cast<int>(rem_len + 1);
+        const __m256i blen = _mm256_setr_epi32(len_limb, len_limb, len_limb, len_ratchet, 0, 0, 0, 0);
+        const __m256i flg = _mm256_set1_epi32(
+            static_cast<int>(start_flag | BLAKE3_FLAG_CHUNK_END | BLAKE3_FLAG_ROOT));
+
+        __m256i out_v[16];
+        blake3_compress_xof_avx2_8x(cv_v, m, zero, zero, blen, flg, out_v);
+
+        alignas(32) uint32_t words[16][8];
+        for (int w = 0; w < 16; ++w) {
+            _mm256_store_si256(reinterpret_cast<__m256i*>(words[w]), out_v[w]);
+        }
+        for (int lane = 0; lane < 3; ++lane) {
+            uint32_t lw[16];
+            for (int w = 0; w < 16; ++w) lw[w] = words[w][lane];
+            limbs_out[lane] = reduce_512_u32_words_mod_p(lw);
+        }
+        for (int w = 0; w < 8; ++w) {
+            store_u32_le(next_state.data() + 4 * w, words[w][3]);
+        }
+    } else {
+        // 57 <= rem_len <= 63: lanes 0..2 span 2 blocks, lane 3 (ratchet) fits in 1 block.
+        uint8_t b0[4][64] = {};
+        uint8_t b1[3][64] = {};
+        const size_t first_part = 64 - rem_len;
+        const size_t second_part = 8 - first_part;
+        for (int lane = 0; lane < 4; ++lane) {
+            std::memcpy(b0[lane], rem_buf, rem_len);
+        }
+        for (int lane = 0; lane < 3; ++lane) {
+            uint8_t idx_le[8];
+            store_u64_le(idx_le, static_cast<uint64_t>(lane));
+            std::memcpy(b0[lane] + rem_len, idx_le, first_part);
+            std::memcpy(b1[lane], idx_le + first_part, second_part);
+        }
+        b0[3][rem_len] = 0xFFU;
+
+        __m256i m0[16];
+        for (int w = 0; w < 16; ++w) {
+            m0[w] = _mm256_setr_epi32(
+                static_cast<int>(load_u32_le(b0[0] + 4 * w)),
+                static_cast<int>(load_u32_le(b0[1] + 4 * w)),
+                static_cast<int>(load_u32_le(b0[2] + 4 * w)),
+                static_cast<int>(load_u32_le(b0[3] + 4 * w)),
+                0, 0, 0, 0);
+        }
+        const int len_ratchet = static_cast<int>(rem_len + 1);
+        const __m256i blen0 = _mm256_setr_epi32(64, 64, 64, len_ratchet, 0, 0, 0, 0);
+        const int f_cont = static_cast<int>(start_flag);
+        const int f_done = static_cast<int>(start_flag | BLAKE3_FLAG_CHUNK_END | BLAKE3_FLAG_ROOT);
+        const __m256i flg0 = _mm256_setr_epi32(f_cont, f_cont, f_cont, f_done, 0, 0, 0, 0);
+
+        __m256i out0[16];
+        blake3_compress_xof_avx2_8x(cv_v, m0, zero, zero, blen0, flg0, out0);
+
+        alignas(32) uint32_t st_words[8][8];
+        for (int w = 0; w < 8; ++w) {
+            _mm256_store_si256(reinterpret_cast<__m256i*>(st_words[w]), out0[w]);
+            store_u32_le(next_state.data() + 4 * w, st_words[w][3]);
+            cv_v[w] = out0[w];
+        }
+
+        __m256i m1[16];
+        for (int w = 0; w < 16; ++w) {
+            m1[w] = _mm256_setr_epi32(
+                static_cast<int>(load_u32_le(b1[0] + 4 * w)),
+                static_cast<int>(load_u32_le(b1[1] + 4 * w)),
+                static_cast<int>(load_u32_le(b1[2] + 4 * w)),
+                0, 0, 0, 0, 0);
+        }
+        const __m256i blen1 = _mm256_set1_epi32(static_cast<int>(second_part));
+        const __m256i flg1 = _mm256_set1_epi32(static_cast<int>(BLAKE3_FLAG_CHUNK_END | BLAKE3_FLAG_ROOT));
+        __m256i out1[16];
+        blake3_compress_xof_avx2_8x(cv_v, m1, zero, zero, blen1, flg1, out1);
+
+        alignas(32) uint32_t words[16][8];
+        for (int w = 0; w < 16; ++w) {
+            _mm256_store_si256(reinterpret_cast<__m256i*>(words[w]), out1[w]);
+        }
+        for (int lane = 0; lane < 3; ++lane) {
+            uint32_t lw[16];
+            for (int w = 0; w < 16; ++w) lw[w] = words[w][lane];
+            limbs_out[lane] = reduce_512_u32_words_mod_p(lw);
+        }
+    }
+}
+
+ARCHZKP_TARGET_AVX2 void transcript_squeeze_limbs_avx2_8x(const uint32_t base_cv[8],
+                                                          uint32_t blocks_compressed,
+                                                          const uint8_t rem_buf[64],
+                                                          size_t rem_len,
+                                                          uint64_t k_base,
+                                                          size_t n_valid,
+                                                          Fp* limbs_out) noexcept {
+    const uint32_t start_flag = (blocks_compressed == 0U) ? BLAKE3_FLAG_CHUNK_START : 0U;
+    __m256i cv_v[8];
+    for (int i = 0; i < 8; ++i) {
+        cv_v[i] = _mm256_set1_epi32(static_cast<int>(base_cv[i]));
+    }
+    const __m256i zero = _mm256_setzero_si256();
+    __m256i out_v[16];
+
+    if (rem_len <= 56) {
+        alignas(32) uint32_t m_arr[16][8];
+        for (int w = 0; w < 16; ++w) {
+            const uint32_t sw = load_u32_le(rem_buf + 4 * w);
+            for (int lane = 0; lane < 8; ++lane) m_arr[w][lane] = sw;
+        }
+        uint8_t tmp[64];
+        for (size_t lane = 0; lane < n_valid; ++lane) {
+            std::memcpy(tmp, rem_buf, 64);
+            store_u64_le(tmp + rem_len, k_base + static_cast<uint64_t>(lane));
+            const size_t w_lo = rem_len >> 2U;
+            const size_t w_hi = (rem_len + 7U) >> 2U;
+            for (size_t w = w_lo; w <= w_hi; ++w) {
+                m_arr[w][lane] = load_u32_le(tmp + 4 * w);
+            }
+        }
+        __m256i m[16];
+        for (int w = 0; w < 16; ++w) m[w] = _mm256_load_si256(reinterpret_cast<const __m256i*>(m_arr[w]));
+        const __m256i blen = _mm256_set1_epi32(static_cast<int>(rem_len + 8));
+        const __m256i flg = _mm256_set1_epi32(
+            static_cast<int>(start_flag | BLAKE3_FLAG_CHUNK_END | BLAKE3_FLAG_ROOT));
+        blake3_compress_xof_avx2_8x(cv_v, m, zero, zero, blen, flg, out_v);
+    } else {
+        const size_t first_part = 64 - rem_len;
+        const size_t second_part = 8 - first_part;
+        alignas(32) uint32_t m0_arr[16][8];
+        alignas(32) uint32_t m1_arr[16][8] = {};
+        for (int w = 0; w < 16; ++w) {
+            const uint32_t sw = load_u32_le(rem_buf + 4 * w);
+            for (int lane = 0; lane < 8; ++lane) m0_arr[w][lane] = sw;
+        }
+        for (size_t lane = 0; lane < n_valid; ++lane) {
+            uint8_t b0[64];
+            uint8_t b1[64] = {};
+            std::memcpy(b0, rem_buf, rem_len);
+            uint8_t idx_le[8];
+            store_u64_le(idx_le, k_base + static_cast<uint64_t>(lane));
+            std::memcpy(b0 + rem_len, idx_le, first_part);
+            std::memcpy(b1, idx_le + first_part, second_part);
+            for (size_t w = (rem_len >> 2U); w < 16; ++w) m0_arr[w][lane] = load_u32_le(b0 + 4 * w);
+            m1_arr[0][lane] = load_u32_le(b1);
+            m1_arr[1][lane] = load_u32_le(b1 + 4);
+        }
+        __m256i m0[16], m1[16];
+        for (int w = 0; w < 16; ++w) {
+            m0[w] = _mm256_load_si256(reinterpret_cast<const __m256i*>(m0_arr[w]));
+            m1[w] = _mm256_load_si256(reinterpret_cast<const __m256i*>(m1_arr[w]));
+        }
+        blake3_compress_avx2_8x(cv_v, m0, 0ULL, 64U, start_flag);
+        const __m256i blen1 = _mm256_set1_epi32(static_cast<int>(second_part));
+        const __m256i flg1 = _mm256_set1_epi32(static_cast<int>(BLAKE3_FLAG_CHUNK_END | BLAKE3_FLAG_ROOT));
+        blake3_compress_xof_avx2_8x(cv_v, m1, zero, zero, blen1, flg1, out_v);
+    }
+
+    alignas(32) uint32_t words[16][8];
+    for (int w = 0; w < 16; ++w) {
+        _mm256_store_si256(reinterpret_cast<__m256i*>(words[w]), out_v[w]);
+    }
+    for (size_t lane = 0; lane < n_valid; ++lane) {
+        uint32_t lw[16];
+        for (int w = 0; w < 16; ++w) lw[w] = words[w][lane];
+        limbs_out[lane] = reduce_512_u32_words_mod_p(lw);
+    }
+}
 #endif  // ARCHZKP_HAS_AVX2_IMPL
 
 #if defined(__AVX512F__) || ((defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__)))
@@ -626,19 +1076,110 @@ ARCHZKP_TARGET_AVX512F inline void blake3_compress_avx512_16x(__m512i cv[8],
     }
 }
 
-ARCHZKP_TARGET_AVX512F void blake3_merkle_nodes_avx512_16x(const Digest256* children, Digest256* parents) noexcept {
-    __m512i L[8], R[8];
-    alignas(64) uint32_t l_arr[16];
-    alignas(64) uint32_t r_arr[16];
-    for (int w = 0; w < 8; ++w) {
-        for (int lane = 0; lane < 16; ++lane) {
-            l_arr[lane] = load_u32_le(children[2 * lane].data() + 4 * w);
-            r_arr[lane] = load_u32_le(children[2 * lane + 1].data() + 4 * w);
-        }
-        L[w] = _mm512_load_si512(l_arr);
-        R[w] = _mm512_load_si512(r_arr);
+ARCHZKP_TARGET_AVX512F inline void blake3_compress_xof_avx512_16x(const __m512i cv[8],
+                                                                  const __m512i m[16],
+                                                                  __m512i ctr_lo,
+                                                                  __m512i ctr_hi,
+                                                                  __m512i block_len,
+                                                                  __m512i flags,
+                                                                  __m512i out[16]) noexcept {
+    __m512i s[16] = {
+        cv[0], cv[1], cv[2], cv[3],
+        cv[4], cv[5], cv[6], cv[7],
+        _mm512_set1_epi32(static_cast<int>(BLAKE3_IV[0])),
+        _mm512_set1_epi32(static_cast<int>(BLAKE3_IV[1])),
+        _mm512_set1_epi32(static_cast<int>(BLAKE3_IV[2])),
+        _mm512_set1_epi32(static_cast<int>(BLAKE3_IV[3])),
+        ctr_lo,
+        ctr_hi,
+        block_len,
+        flags,
+    };
+
+    for (int r = 0; r < 7; ++r) {
+        const uint8_t* p = BLAKE3_MSG_SCHEDULE[r];
+        blake3_g_avx512(s[0], s[4], s[8], s[12], m[p[0]], m[p[1]]);
+        blake3_g_avx512(s[1], s[5], s[9], s[13], m[p[2]], m[p[3]]);
+        blake3_g_avx512(s[2], s[6], s[10], s[14], m[p[4]], m[p[5]]);
+        blake3_g_avx512(s[3], s[7], s[11], s[15], m[p[6]], m[p[7]]);
+        blake3_g_avx512(s[0], s[5], s[10], s[15], m[p[8]], m[p[9]]);
+        blake3_g_avx512(s[1], s[6], s[11], s[12], m[p[10]], m[p[11]]);
+        blake3_g_avx512(s[2], s[7], s[8], s[13], m[p[12]], m[p[13]]);
+        blake3_g_avx512(s[3], s[4], s[9], s[14], m[p[14]], m[p[15]]);
     }
 
+    for (int i = 0; i < 8; ++i) {
+        out[i] = _mm512_xor_si512(s[i], s[i + 8]);
+        out[i + 8] = _mm512_xor_si512(s[i + 8], cv[i]);
+    }
+}
+
+// Pure in-register AVX-512 16x8 transpose (zero scalar stack staging!).
+// Input v[k] = [d[2k][0..7], d[2k+1][0..7]]; output out[w] holds word w in lane order
+// [0,2,4,6, 1,3,5,7, 8,10,12,14, 9,11,13,15]. Inverse restores [p[2k][0..7], p[2k+1][0..7]].
+ARCHZKP_TARGET_AVX512F inline void avx512_transpose_16x8_fwd(const __m512i v[8], __m512i out[8]) noexcept {
+    const __m512i t0 = _mm512_unpacklo_epi32(v[0], v[1]);
+    const __m512i t1 = _mm512_unpackhi_epi32(v[0], v[1]);
+    const __m512i t2 = _mm512_unpacklo_epi32(v[2], v[3]);
+    const __m512i t3 = _mm512_unpackhi_epi32(v[2], v[3]);
+    const __m512i t4 = _mm512_unpacklo_epi32(v[4], v[5]);
+    const __m512i t5 = _mm512_unpackhi_epi32(v[4], v[5]);
+    const __m512i t6 = _mm512_unpacklo_epi32(v[6], v[7]);
+    const __m512i t7 = _mm512_unpackhi_epi32(v[6], v[7]);
+
+    const __m512i u0 = _mm512_unpacklo_epi64(t0, t2);
+    const __m512i u1 = _mm512_unpackhi_epi64(t0, t2);
+    const __m512i u2 = _mm512_unpacklo_epi64(t1, t3);
+    const __m512i u3 = _mm512_unpackhi_epi64(t1, t3);
+    const __m512i u4 = _mm512_unpacklo_epi64(t4, t6);
+    const __m512i u5 = _mm512_unpackhi_epi64(t4, t6);
+    const __m512i u6 = _mm512_unpacklo_epi64(t5, t7);
+    const __m512i u7 = _mm512_unpackhi_epi64(t5, t7);
+
+    out[0] = _mm512_shuffle_i32x4(u0, u4, 0x88);
+    out[1] = _mm512_shuffle_i32x4(u1, u5, 0x88);
+    out[2] = _mm512_shuffle_i32x4(u2, u6, 0x88);
+    out[3] = _mm512_shuffle_i32x4(u3, u7, 0x88);
+    out[4] = _mm512_shuffle_i32x4(u0, u4, 0xDD);
+    out[5] = _mm512_shuffle_i32x4(u1, u5, 0xDD);
+    out[6] = _mm512_shuffle_i32x4(u2, u6, 0xDD);
+    out[7] = _mm512_shuffle_i32x4(u3, u7, 0xDD);
+}
+
+ARCHZKP_TARGET_AVX512F inline void avx512_transpose_16x8_inv(const __m512i cv[8], __m512i out[8]) noexcept {
+    const __m512i t0 = _mm512_unpacklo_epi32(cv[0], cv[1]);
+    const __m512i t1 = _mm512_unpackhi_epi32(cv[0], cv[1]);
+    const __m512i t2 = _mm512_unpacklo_epi32(cv[2], cv[3]);
+    const __m512i t3 = _mm512_unpackhi_epi32(cv[2], cv[3]);
+    const __m512i t4 = _mm512_unpacklo_epi32(cv[4], cv[5]);
+    const __m512i t5 = _mm512_unpackhi_epi32(cv[4], cv[5]);
+    const __m512i t6 = _mm512_unpacklo_epi32(cv[6], cv[7]);
+    const __m512i t7 = _mm512_unpackhi_epi32(cv[6], cv[7]);
+
+    const __m512i u0 = _mm512_unpacklo_epi64(t0, t2);
+    const __m512i u1 = _mm512_unpackhi_epi64(t0, t2);
+    const __m512i u2 = _mm512_unpacklo_epi64(t1, t3);
+    const __m512i u3 = _mm512_unpackhi_epi64(t1, t3);
+    const __m512i u4 = _mm512_unpacklo_epi64(t4, t6);
+    const __m512i u5 = _mm512_unpackhi_epi64(t4, t6);
+    const __m512i u6 = _mm512_unpacklo_epi64(t5, t7);
+    const __m512i u7 = _mm512_unpackhi_epi64(t5, t7);
+
+    const __m512i idx_lo = _mm512_setr_epi64(0, 1, 8, 9, 2, 3, 10, 11);
+    const __m512i idx_hi = _mm512_setr_epi64(4, 5, 12, 13, 6, 7, 14, 15);
+    out[0] = _mm512_permutex2var_epi64(u0, idx_lo, u4);
+    out[1] = _mm512_permutex2var_epi64(u1, idx_lo, u5);
+    out[2] = _mm512_permutex2var_epi64(u2, idx_lo, u6);
+    out[3] = _mm512_permutex2var_epi64(u3, idx_lo, u7);
+    out[4] = _mm512_permutex2var_epi64(u0, idx_hi, u4);
+    out[5] = _mm512_permutex2var_epi64(u1, idx_hi, u5);
+    out[6] = _mm512_permutex2var_epi64(u2, idx_hi, u6);
+    out[7] = _mm512_permutex2var_epi64(u3, idx_hi, u7);
+}
+
+ARCHZKP_TARGET_AVX512F inline void blake3_merkle_nodes_avx512_16x_core(const __m512i L[8],
+                                                                       const __m512i R[8],
+                                                                       Digest256* parents) noexcept {
     __m512i m[16];
     m[0] = _mm512_or_si512(_mm512_set1_epi32(0x01), _mm512_slli_epi32(L[0], 8));
     for (int w = 1; w < 8; ++w) {
@@ -659,15 +1200,37 @@ ARCHZKP_TARGET_AVX512F void blake3_merkle_nodes_avx512_16x(const Digest256* chil
     for (int i = 1; i < 16; ++i) m2[i] = zero;
     blake3_compress_avx512_16x(cv, m2, 0ULL, 1U, BLAKE3_FLAG_CHUNK_END | BLAKE3_FLAG_ROOT);
 
-    alignas(64) uint32_t out_words[8][16];
-    for (int w = 0; w < 8; ++w) {
-        _mm512_store_si512(out_words[w], cv[w]);
+    __m512i out_vecs[8];
+    avx512_transpose_16x8_inv(cv, out_vecs);
+    for (int k = 0; k < 8; ++k) {
+        _mm512_storeu_si512(parents[2 * k].data(), out_vecs[k]);
     }
-    for (int lane = 0; lane < 16; ++lane) {
-        for (int w = 0; w < 8; ++w) {
-            store_u32_le(parents[lane].data() + 4 * w, out_words[w][lane]);
-        }
+}
+
+ARCHZKP_TARGET_AVX512F void blake3_merkle_nodes_avx512_16x(const Digest256* children, Digest256* parents) noexcept {
+    __m512i raw_l[8], raw_r[8], L[8], R[8];
+    for (int k = 0; k < 8; ++k) {
+        const __m512i c0 = _mm512_loadu_si512(children[4 * k].data());      // [L_{2k}, R_{2k}]
+        const __m512i c1 = _mm512_loadu_si512(children[4 * k + 2].data());  // [L_{2k+1}, R_{2k+1}]
+        raw_l[k] = _mm512_shuffle_i64x2(c0, c1, 0x44);                      // [L_{2k}, L_{2k+1}]
+        raw_r[k] = _mm512_shuffle_i64x2(c0, c1, 0xEE);                      // [R_{2k}, R_{2k+1}]
     }
+    avx512_transpose_16x8_fwd(raw_l, L);
+    avx512_transpose_16x8_fwd(raw_r, R);
+    blake3_merkle_nodes_avx512_16x_core(L, R, parents);
+}
+
+ARCHZKP_TARGET_AVX512F void blake3_merkle_nodes_split_avx512_16x(const Digest256* left,
+                                                                 const Digest256* right,
+                                                                 Digest256* parents) noexcept {
+    __m512i raw_l[8], raw_r[8], L[8], R[8];
+    for (int k = 0; k < 8; ++k) {
+        raw_l[k] = _mm512_loadu_si512(left[2 * k].data());
+        raw_r[k] = _mm512_loadu_si512(right[2 * k].data());
+    }
+    avx512_transpose_16x8_fwd(raw_l, L);
+    avx512_transpose_16x8_fwd(raw_r, R);
+    blake3_merkle_nodes_avx512_16x_core(L, R, parents);
 }
 
 ARCHZKP_TARGET_AVX512F inline void load_v16_avx512(const uint64_t* row_major_codewords,
@@ -810,6 +1373,86 @@ ARCHZKP_TARGET_AVX512F void blake3_hash_salted_fp_columns_avx512_16x(const uint6
         }
     }
 }
+
+ARCHZKP_TARGET_AVX512F void transcript_squeeze_limbs_avx512_16x(const uint32_t base_cv[8],
+                                                                uint32_t blocks_compressed,
+                                                                const uint8_t rem_buf[64],
+                                                                size_t rem_len,
+                                                                uint64_t k_base,
+                                                                size_t n_valid,
+                                                                Fp* limbs_out) noexcept {
+    const uint32_t start_flag = (blocks_compressed == 0U) ? BLAKE3_FLAG_CHUNK_START : 0U;
+    __m512i cv_v[8];
+    for (int i = 0; i < 8; ++i) {
+        cv_v[i] = _mm512_set1_epi32(static_cast<int>(base_cv[i]));
+    }
+    const __m512i zero = _mm512_setzero_si512();
+    __m512i out_v[16];
+
+    if (rem_len <= 56) {
+        alignas(64) uint32_t m_arr[16][16];
+        for (int w = 0; w < 16; ++w) {
+            const uint32_t sw = load_u32_le(rem_buf + 4 * w);
+            for (int lane = 0; lane < 16; ++lane) m_arr[w][lane] = sw;
+        }
+        uint8_t tmp[64];
+        for (size_t lane = 0; lane < n_valid; ++lane) {
+            std::memcpy(tmp, rem_buf, 64);
+            store_u64_le(tmp + rem_len, k_base + static_cast<uint64_t>(lane));
+            const size_t w_lo = rem_len >> 2U;
+            const size_t w_hi = (rem_len + 7U) >> 2U;
+            for (size_t w = w_lo; w <= w_hi; ++w) {
+                m_arr[w][lane] = load_u32_le(tmp + 4 * w);
+            }
+        }
+        __m512i m[16];
+        for (int w = 0; w < 16; ++w) m[w] = _mm512_load_si512(m_arr[w]);
+        const __m512i blen = _mm512_set1_epi32(static_cast<int>(rem_len + 8));
+        const __m512i flg = _mm512_set1_epi32(
+            static_cast<int>(start_flag | BLAKE3_FLAG_CHUNK_END | BLAKE3_FLAG_ROOT));
+        blake3_compress_xof_avx512_16x(cv_v, m, zero, zero, blen, flg, out_v);
+    } else {
+        const size_t first_part = 64 - rem_len;
+        const size_t second_part = 8 - first_part;
+        alignas(64) uint32_t m0_arr[16][16];
+        alignas(64) uint32_t m1_arr[16][16] = {};
+        for (int w = 0; w < 16; ++w) {
+            const uint32_t sw = load_u32_le(rem_buf + 4 * w);
+            for (int lane = 0; lane < 16; ++lane) m0_arr[w][lane] = sw;
+        }
+        for (size_t lane = 0; lane < n_valid; ++lane) {
+            uint8_t b0[64];
+            uint8_t b1[64] = {};
+            std::memcpy(b0, rem_buf, rem_len);
+            uint8_t idx_le[8];
+            store_u64_le(idx_le, k_base + static_cast<uint64_t>(lane));
+            std::memcpy(b0 + rem_len, idx_le, first_part);
+            std::memcpy(b1, idx_le + first_part, second_part);
+            for (size_t w = (rem_len >> 2U); w < 16; ++w) m0_arr[w][lane] = load_u32_le(b0 + 4 * w);
+            m1_arr[0][lane] = load_u32_le(b1);
+            m1_arr[1][lane] = load_u32_le(b1 + 4);
+        }
+        __m512i m0[16], m1[16];
+        for (int w = 0; w < 16; ++w) {
+            m0[w] = _mm512_load_si512(m0_arr[w]);
+            m1[w] = _mm512_load_si512(m1_arr[w]);
+        }
+        blake3_compress_avx512_16x(cv_v, m0, 0ULL, 64U, start_flag);
+        const __m512i blen1 = _mm512_set1_epi32(static_cast<int>(second_part));
+        const __m512i flg1 = _mm512_set1_epi32(static_cast<int>(BLAKE3_FLAG_CHUNK_END | BLAKE3_FLAG_ROOT));
+        blake3_compress_xof_avx512_16x(cv_v, m1, zero, zero, blen1, flg1, out_v);
+    }
+
+    alignas(64) uint32_t words[16][16];
+    for (int w = 0; w < 16; ++w) {
+        _mm512_store_si512(words[w], out_v[w]);
+    }
+    for (size_t lane = 0; lane < n_valid; ++lane) {
+        uint32_t lw[16];
+        for (int w = 0; w < 16; ++w) lw[w] = words[w][lane];
+        limbs_out[lane] = reduce_512_u32_words_mod_p(lw);
+    }
+}
 #endif  // ARCHZKP_HAS_AVX512_IMPL
 
 inline int detect_cpu_simd_level() noexcept {
@@ -880,19 +1523,6 @@ inline bool check_top32_pow(uint32_t top32, uint32_t pow_bits) noexcept {
     if (pow_bits == 0U) return true;
     if (pow_bits >= 32U) return top32 == 0U;
     return (top32 >> (32U - pow_bits)) == 0U;
-}
-
-inline Fp reduce_512_u32_words_mod_p(const uint32_t words[16]) noexcept {
-    constexpr Fp eps = Fp::from_raw_unchecked(GOLDILOCKS_EPS);
-    auto w64 = [&](int k) noexcept -> uint64_t {
-        return static_cast<uint64_t>(words[2 * k]) |
-               (static_cast<uint64_t>(words[2 * k + 1]) << 32);
-    };
-    Fp acc = Fp(w64(7));
-    for (int k = 6; k >= 0; --k) {
-        acc = acc * eps + Fp(w64(k));
-    }
-    return acc;
 }
 
 uint64_t cpu_grind_pow(const Digest256& pow_seed, uint32_t pow_bits) {
@@ -1437,6 +2067,59 @@ Digest256 blake2b_merkle_node(const Digest256& left, const Digest256& right) {
     return blake3_merkle_node(left, right);
 }
 
+void blake3_merkle_nodes_batch(const Digest256* left,
+                               const Digest256* right,
+                               Digest256* out,
+                               size_t count) noexcept {
+    if (count == 0 || left == nullptr || right == nullptr || out == nullptr) {
+        return;
+    }
+    const int simd = detect_cpu_simd_level();
+    size_t i = 0;
+#if defined(ARCHZKP_HAS_AVX512_IMPL)
+    if (simd >= 2 && count >= 16) {
+        const size_t groups = count / 16;
+        if (count >= 1024) {
+#if defined(_OPENMP)
+            const int nt = std::min<int>(omp_get_max_threads(), 8);
+#pragma omp parallel for schedule(static) num_threads(nt)
+#endif
+            for (size_t g = 0; g < groups; ++g) {
+                blake3_merkle_nodes_split_avx512_16x(left + 16 * g, right + 16 * g, out + 16 * g);
+            }
+        } else {
+            for (size_t g = 0; g < groups; ++g) {
+                blake3_merkle_nodes_split_avx512_16x(left + 16 * g, right + 16 * g, out + 16 * g);
+            }
+        }
+        i = groups * 16;
+    }
+#endif
+#if defined(ARCHZKP_HAS_AVX2_IMPL)
+    if (simd >= 1 && (count - i) >= 8) {
+        const size_t groups = (count - i) / 8;
+        if (i == 0 && count >= 1024) {
+#if defined(_OPENMP)
+            const int nt = std::min<int>(omp_get_max_threads(), 8);
+#pragma omp parallel for schedule(static) num_threads(nt)
+#endif
+            for (size_t g = 0; g < groups; ++g) {
+                blake3_merkle_nodes_split_avx2_8x(left + 8 * g, right + 8 * g, out + 8 * g);
+            }
+        } else {
+            for (size_t g = 0; g < groups; ++g) {
+                blake3_merkle_nodes_split_avx2_8x(left + i + 8 * g, right + i + 8 * g, out + i + 8 * g);
+            }
+        }
+        i += groups * 8;
+    }
+#endif
+    (void)simd;
+    for (; i < count; ++i) {
+        out[i] = blake3_merkle_node(left[i], right[i]);
+    }
+}
+
 void build_merkle_tree_from_leaves(std::span<const Digest256> leaves,
                                    std::vector<Digest256>& tree_nodes_out,
                                    bool prefer_cuda) {
@@ -1798,10 +2481,22 @@ void PrfDeriver::fill_fp_blinders(uint32_t table_id, uint64_t row_idx, std::span
 // ============================================================================
 
 Transcript::Transcript(std::string_view domain_tag) {
+    static constexpr const char kInitTag[16] = "AZKP_FS_INIT_V2";
+    const size_t total = 1 + 15 + 8 + domain_tag.size();
+    if (total <= 256) {
+        uint8_t buf[256];
+        buf[0] = DOMAIN_TAG_TRANSCRIPT;
+        std::memcpy(buf + 1, kInitTag, 15);
+        store_u64_le(buf + 16, static_cast<uint64_t>(domain_tag.size()));
+        if (!domain_tag.empty()) {
+            std::memcpy(buf + 24, domain_tag.data(), domain_tag.size());
+        }
+        state_ = blake3_256_single_chunk(buf, total);
+        return;
+    }
     Blake3State st;
     st.init();
     st.update_u8(DOMAIN_TAG_TRANSCRIPT);
-    static constexpr const char kInitTag[16] = "AZKP_FS_INIT_V2";
     st.update(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(kInitTag), 15));
     st.update_u64_le(static_cast<uint64_t>(domain_tag.size()));
     st.update(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(domain_tag.data()), domain_tag.size()));
@@ -1809,6 +2504,29 @@ Transcript::Transcript(std::string_view domain_tag) {
 }
 
 void Transcript::absorb_tagged(uint8_t op_tag, std::string_view label, std::span<const uint8_t> payload) {
+    // Fast-path stack buffer (<= 256 B, single BLAKE3 chunk) eliminates 1,728 B Blake3State & 7 update() calls.
+    if (label.size() <= 128 && payload.size() <= 78) {
+        uint8_t buf[256];
+        size_t pos = 0;
+        buf[pos++] = DOMAIN_TAG_TRANSCRIPT;
+        std::memcpy(buf + pos, state_.data(), 32);
+        pos += 32;
+        buf[pos++] = op_tag;
+        store_u64_le(buf + pos, static_cast<uint64_t>(label.size()));
+        pos += 8;
+        if (!label.empty()) {
+            std::memcpy(buf + pos, label.data(), label.size());
+            pos += label.size();
+        }
+        store_u64_le(buf + pos, static_cast<uint64_t>(payload.size()));
+        pos += 8;
+        if (!payload.empty()) {
+            std::memcpy(buf + pos, payload.data(), payload.size());
+            pos += payload.size();
+        }
+        state_ = blake3_256_single_chunk(buf, pos);
+        return;
+    }
     Blake3State st;
     st.init();
     st.update_u8(DOMAIN_TAG_TRANSCRIPT);
@@ -1850,6 +2568,29 @@ void Transcript::absorb_ext(std::string_view label, ExtField value) {
 }
 
 void Transcript::absorb_fp_vec(std::string_view label, std::span<const Fp> values) {
+    if (label.size() <= 126 && values.size() <= 10) {
+        uint8_t buf[256];
+        size_t pos = 0;
+        buf[pos++] = DOMAIN_TAG_TRANSCRIPT;
+        std::memcpy(buf + pos, state_.data(), 32);
+        pos += 32;
+        buf[pos++] = OP_ABSORB_FP_VEC;
+        store_u64_le(buf + pos, static_cast<uint64_t>(label.size()));
+        pos += 8;
+        if (!label.empty()) {
+            std::memcpy(buf + pos, label.data(), label.size());
+            pos += label.size();
+        }
+        store_u64_le(buf + pos, static_cast<uint64_t>(values.size()));
+        pos += 8;
+        const size_t n = values.size();
+        for (size_t i = 0; i < n; ++i) {
+            store_u64_le(buf + pos, values[i].v);
+            pos += 8;
+        }
+        state_ = blake3_256_single_chunk(buf, pos);
+        return;
+    }
     Blake3State st;
     st.init();
     st.update_u8(DOMAIN_TAG_TRANSCRIPT);
@@ -1865,6 +2606,31 @@ void Transcript::absorb_fp_vec(std::string_view label, std::span<const Fp> value
 }
 
 void Transcript::absorb_ext_vec(std::string_view label, std::span<const ExtField> values) {
+    if (label.size() <= 62 && values.size() <= 6) {
+        uint8_t buf[256];
+        size_t pos = 0;
+        buf[pos++] = DOMAIN_TAG_TRANSCRIPT;
+        std::memcpy(buf + pos, state_.data(), 32);
+        pos += 32;
+        buf[pos++] = OP_ABSORB_EXT_VEC;
+        store_u64_le(buf + pos, static_cast<uint64_t>(label.size()));
+        pos += 8;
+        if (!label.empty()) {
+            std::memcpy(buf + pos, label.data(), label.size());
+            pos += label.size();
+        }
+        store_u64_le(buf + pos, static_cast<uint64_t>(values.size()));
+        pos += 8;
+        const size_t n = values.size();
+        for (size_t i = 0; i < n; ++i) {
+            store_u64_le(buf + pos, values[i].c0.v);
+            store_u64_le(buf + pos + 8, values[i].c1.v);
+            store_u64_le(buf + pos + 16, values[i].c2.v);
+            pos += 24;
+        }
+        state_ = blake3_256_single_chunk(buf, pos);
+        return;
+    }
     Blake3State st;
     st.init();
     st.update_u8(DOMAIN_TAG_TRANSCRIPT);
@@ -1882,6 +2648,29 @@ void Transcript::absorb_ext_vec(std::string_view label, std::span<const ExtField
 }
 
 Fp Transcript::squeeze_fp(std::string_view label) {
+    if (label.size() <= 974) {
+        uint8_t prefix[1024];
+        size_t pos = 0;
+        prefix[pos++] = DOMAIN_TAG_TRANSCRIPT;
+        std::memcpy(prefix + pos, state_.data(), 32);
+        pos += 32;
+        prefix[pos++] = OP_SQUEEZE_FP;
+        store_u64_le(prefix + pos, static_cast<uint64_t>(label.size()));
+        pos += 8;
+        if (!label.empty()) {
+            std::memcpy(prefix + pos, label.data(), label.size());
+            pos += label.size();
+        }
+        uint32_t base_cv[8];
+        uint32_t blocks_compressed = 0U;
+        uint8_t rem_buf[64];
+        size_t rem_len = 0;
+        transcript_compress_shared_prefix(prefix, pos, base_cv, blocks_compressed, rem_buf, rem_len);
+        const Fp val = transcript_finalize_xof_u64_scalar(base_cv, blocks_compressed, rem_buf, rem_len, 0ULL);
+        state_ = transcript_finalize_256_suffix_1(base_cv, blocks_compressed, rem_buf, rem_len, 0xFFU);
+        return val;
+    }
+
     Blake3State out_st;
     out_st.init();
     out_st.update_u8(DOMAIN_TAG_TRANSCRIPT);
@@ -1892,7 +2681,6 @@ Fp Transcript::squeeze_fp(std::string_view label) {
     out_st.update_u64_le(0ULL);
     const Digest512 raw = out_st.finalize_512();
 
-    // Ratchet state
     Blake3State nxt;
     nxt.init();
     nxt.update_u8(DOMAIN_TAG_TRANSCRIPT);
@@ -1907,6 +2695,39 @@ Fp Transcript::squeeze_fp(std::string_view label) {
 }
 
 ExtField Transcript::squeeze_ext(std::string_view label) {
+    if (label.size() <= 974) {
+        uint8_t prefix[1024];
+        size_t pos = 0;
+        prefix[pos++] = DOMAIN_TAG_TRANSCRIPT;
+        std::memcpy(prefix + pos, state_.data(), 32);
+        pos += 32;
+        prefix[pos++] = OP_SQUEEZE_EXT;
+        store_u64_le(prefix + pos, static_cast<uint64_t>(label.size()));
+        pos += 8;
+        if (!label.empty()) {
+            std::memcpy(prefix + pos, label.data(), label.size());
+            pos += label.size();
+        }
+        uint32_t base_cv[8];
+        uint32_t blocks_compressed = 0U;
+        uint8_t rem_buf[64];
+        size_t rem_len = 0;
+        transcript_compress_shared_prefix(prefix, pos, base_cv, blocks_compressed, rem_buf, rem_len);
+
+        Fp limbs[3];
+#if defined(ARCHZKP_HAS_AVX2_IMPL)
+        if (detect_cpu_simd_level() >= 1) {
+            transcript_squeeze_ext_avx2_4x(base_cv, blocks_compressed, rem_buf, rem_len, limbs, state_);
+            return ExtField(limbs[0], limbs[1], limbs[2]);
+        }
+#endif
+        for (uint64_t i = 0; i < 3ULL; ++i) {
+            limbs[i] = transcript_finalize_xof_u64_scalar(base_cv, blocks_compressed, rem_buf, rem_len, i);
+        }
+        state_ = transcript_finalize_256_suffix_1(base_cv, blocks_compressed, rem_buf, rem_len, 0xFFU);
+        return ExtField(limbs[0], limbs[1], limbs[2]);
+    }
+
     Fp limbs[3];
     for (uint64_t i = 0; i < 3; ++i) {
         Blake3State out_st;
@@ -1935,6 +2756,68 @@ ExtField Transcript::squeeze_ext(std::string_view label) {
 
 std::vector<ExtField> Transcript::squeeze_ext_vec(std::string_view label, size_t count) {
     std::vector<ExtField> out(count);
+    if (label.size() <= 966) {
+        uint8_t prefix[1024];
+        size_t pos = 0;
+        prefix[pos++] = DOMAIN_TAG_TRANSCRIPT;
+        std::memcpy(prefix + pos, state_.data(), 32);
+        pos += 32;
+        prefix[pos++] = OP_SQUEEZE_EXT_VEC;
+        store_u64_le(prefix + pos, static_cast<uint64_t>(label.size()));
+        pos += 8;
+        if (!label.empty()) {
+            std::memcpy(prefix + pos, label.data(), label.size());
+            pos += label.size();
+        }
+        store_u64_le(prefix + pos, static_cast<uint64_t>(count));
+        pos += 8;
+
+        uint32_t base_cv[8];
+        uint32_t blocks_compressed = 0U;
+        uint8_t rem_buf[64];
+        size_t rem_len = 0;
+        transcript_compress_shared_prefix(prefix, pos, base_cv, blocks_compressed, rem_buf, rem_len);
+
+        const size_t total_limbs = count * 3;
+        if (total_limbs > 0) {
+            std::vector<Fp> flat(total_limbs);
+            const int simd = detect_cpu_simd_level();
+            size_t k = 0;
+#if defined(ARCHZKP_HAS_AVX512_IMPL)
+            if (simd >= 2 && total_limbs >= 12) {
+                while (k < total_limbs) {
+                    const size_t batch = std::min<size_t>(16, total_limbs - k);
+                    if (batch < 6) break;
+                    transcript_squeeze_limbs_avx512_16x(
+                        base_cv, blocks_compressed, rem_buf, rem_len, static_cast<uint64_t>(k), batch, flat.data() + k);
+                    k += batch;
+                }
+            }
+#endif
+#if defined(ARCHZKP_HAS_AVX2_IMPL)
+            if (simd >= 1 && (total_limbs - k) >= 4) {
+                while (k < total_limbs) {
+                    const size_t batch = std::min<size_t>(8, total_limbs - k);
+                    if (batch < 3) break;
+                    transcript_squeeze_limbs_avx2_8x(
+                        base_cv, blocks_compressed, rem_buf, rem_len, static_cast<uint64_t>(k), batch, flat.data() + k);
+                    k += batch;
+                }
+            }
+#endif
+            (void)simd;
+            for (; k < total_limbs; ++k) {
+                flat[k] = transcript_finalize_xof_u64_scalar(
+                    base_cv, blocks_compressed, rem_buf, rem_len, static_cast<uint64_t>(k));
+            }
+            for (size_t i = 0; i < count; ++i) {
+                out[i] = ExtField(flat[3 * i], flat[3 * i + 1], flat[3 * i + 2]);
+            }
+        }
+        state_ = transcript_finalize_256_suffix_1(base_cv, blocks_compressed, rem_buf, rem_len, 0xFFU);
+        return out;
+    }
+
     for (size_t i = 0; i < count; ++i) {
         Fp limbs[3];
         for (uint64_t limb = 0; limb < 3; ++limb) {
@@ -1967,6 +2850,29 @@ std::vector<ExtField> Transcript::squeeze_ext_vec(std::string_view label, size_t
 }
 
 uint64_t Transcript::squeeze_u64(std::string_view label) {
+    if (label.size() <= 974) {
+        uint8_t prefix[1024];
+        size_t pos = 0;
+        prefix[pos++] = DOMAIN_TAG_TRANSCRIPT;
+        std::memcpy(prefix + pos, state_.data(), 32);
+        pos += 32;
+        prefix[pos++] = OP_SQUEEZE_U64;
+        store_u64_le(prefix + pos, static_cast<uint64_t>(label.size()));
+        pos += 8;
+        if (!label.empty()) {
+            std::memcpy(prefix + pos, label.data(), label.size());
+            pos += label.size();
+        }
+        uint32_t base_cv[8];
+        uint32_t blocks_compressed = 0U;
+        uint8_t rem_buf[64];
+        size_t rem_len = 0;
+        transcript_compress_shared_prefix(prefix, pos, base_cv, blocks_compressed, rem_buf, rem_len);
+        const Digest256 raw = transcript_finalize_256_u64_scalar(base_cv, blocks_compressed, rem_buf, rem_len, 0ULL);
+        state_ = transcript_finalize_256_suffix_1(base_cv, blocks_compressed, rem_buf, rem_len, 0xFFU);
+        return load_u64_le(raw.data());
+    }
+
     Blake3State out_st;
     out_st.init();
     out_st.update_u8(DOMAIN_TAG_TRANSCRIPT);
@@ -1992,7 +2898,36 @@ uint64_t Transcript::squeeze_u64(std::string_view label) {
 
 std::vector<uint64_t> Transcript::squeeze_distinct_indices(std::string_view label,
                                                            uint64_t n_code, uint32_t q) {
+    const bool use_fast = (label.size() <= 962);
+    uint32_t base_cv[8];
+    uint32_t blocks_compressed = 0U;
+    uint8_t rem_buf[64];
+    size_t rem_len = 0;
+    if (use_fast) {
+        uint8_t prefix[1024];
+        size_t pos = 0;
+        prefix[pos++] = DOMAIN_TAG_TRANSCRIPT;
+        std::memcpy(prefix + pos, state_.data(), 32);
+        pos += 32;
+        prefix[pos++] = OP_SQUEEZE_INDICES;
+        store_u64_le(prefix + pos, static_cast<uint64_t>(label.size()));
+        pos += 8;
+        if (!label.empty()) {
+            std::memcpy(prefix + pos, label.data(), label.size());
+            pos += label.size();
+        }
+        store_u64_le(prefix + pos, n_code);
+        pos += 8;
+        store_u32_le(prefix + pos, q);
+        pos += 4;
+        transcript_compress_shared_prefix(prefix, pos, base_cv, blocks_compressed, rem_buf, rem_len);
+    }
+
     if (q == 0) {
+        if (use_fast) {
+            state_ = transcript_finalize_256_suffix_1(base_cv, blocks_compressed, rem_buf, rem_len, 0xFFU);
+            return {};
+        }
         // Still ratchet state deterministically
         Blake3State nxt;
         nxt.init();
@@ -2025,17 +2960,22 @@ std::vector<uint64_t> Transcript::squeeze_distinct_indices(std::string_view labe
 
     uint64_t ctr = 0;
     while (result.size() < q) {
-        Blake3State st;
-        st.init();
-        st.update_u8(DOMAIN_TAG_TRANSCRIPT);
-        st.update(state_);
-        st.update_u8(OP_SQUEEZE_INDICES);
-        st.update_u64_le(static_cast<uint64_t>(label.size()));
-        st.update(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(label.data()), label.size()));
-        st.update_u64_le(n_code);
-        st.update_u32_le(q);
-        st.update_u64_le(ctr++);
-        const Digest256 block = st.finalize_256();
+        Digest256 block;
+        if (use_fast) {
+            block = transcript_finalize_256_u64_scalar(base_cv, blocks_compressed, rem_buf, rem_len, ctr++);
+        } else {
+            Blake3State st;
+            st.init();
+            st.update_u8(DOMAIN_TAG_TRANSCRIPT);
+            st.update(state_);
+            st.update_u8(OP_SQUEEZE_INDICES);
+            st.update_u64_le(static_cast<uint64_t>(label.size()));
+            st.update(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(label.data()), label.size()));
+            st.update_u64_le(n_code);
+            st.update_u32_le(q);
+            st.update_u64_le(ctr++);
+            block = st.finalize_256();
+        }
 
         for (int w = 0; w < 4 && result.size() < q; ++w) {
             const uint64_t u = load_u64_le(block.data() + 8 * w);
@@ -2055,22 +2995,43 @@ std::vector<uint64_t> Transcript::squeeze_distinct_indices(std::string_view labe
     }
 
     // Ratchet state
-    Blake3State nxt;
-    nxt.init();
-    nxt.update_u8(DOMAIN_TAG_TRANSCRIPT);
-    nxt.update(state_);
-    nxt.update_u8(OP_SQUEEZE_INDICES);
-    nxt.update_u64_le(static_cast<uint64_t>(label.size()));
-    nxt.update(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(label.data()), label.size()));
-    nxt.update_u64_le(n_code);
-    nxt.update_u32_le(q);
-    nxt.update_u8(0xFF);
-    state_ = nxt.finalize_256();
+    if (use_fast) {
+        state_ = transcript_finalize_256_suffix_1(base_cv, blocks_compressed, rem_buf, rem_len, 0xFFU);
+    } else {
+        Blake3State nxt;
+        nxt.init();
+        nxt.update_u8(DOMAIN_TAG_TRANSCRIPT);
+        nxt.update(state_);
+        nxt.update_u8(OP_SQUEEZE_INDICES);
+        nxt.update_u64_le(static_cast<uint64_t>(label.size()));
+        nxt.update(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(label.data()), label.size()));
+        nxt.update_u64_le(n_code);
+        nxt.update_u32_le(q);
+        nxt.update_u8(0xFF);
+        state_ = nxt.finalize_256();
+    }
 
     return result;
 }
 
 Digest256 Transcript::derive_pow_seed(std::string_view label, uint32_t pow_bits) const {
+    if (label.size() <= 210) {
+        uint8_t buf[256];
+        size_t pos = 0;
+        buf[pos++] = DOMAIN_TAG_TRANSCRIPT;
+        std::memcpy(buf + pos, state_.data(), 32);
+        pos += 32;
+        buf[pos++] = OP_POW_SEED;
+        store_u64_le(buf + pos, static_cast<uint64_t>(label.size()));
+        pos += 8;
+        if (!label.empty()) {
+            std::memcpy(buf + pos, label.data(), label.size());
+            pos += label.size();
+        }
+        store_u32_le(buf + pos, pow_bits);
+        pos += 4;
+        return blake3_256_single_chunk(buf, pos);
+    }
     Blake3State st;
     st.init();
     st.update_u8(DOMAIN_TAG_TRANSCRIPT);
@@ -2127,7 +3088,7 @@ bool Transcript::verify_pow(std::string_view label, uint32_t pow_bits, uint64_t 
     msg[0] = DOMAIN_TAG_POW_WORK;
     std::memcpy(msg + 1, pow_seed.data(), 32);
     store_u64_le(msg + 33, nonce);
-    const Digest256 digest = blake3_256(msg);
+    const Digest256 digest = blake3_256_single_chunk(msg, sizeof(msg));
     const bool ok = (count_leading_zero_bits(digest) >= pow_bits);
     if (ok) {
         absorb_pow_nonce(label, pow_bits, nonce);

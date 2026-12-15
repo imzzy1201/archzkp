@@ -2,7 +2,10 @@
 
 #include <algorithm>
 #include <array>
+#include <mutex>
+#include <new>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -13,6 +16,62 @@
 namespace archzkp {
 
 namespace {
+
+// Default-initializing allocator for scratch NTT buffers (zero single-threaded memset in resize()).
+template <typename T>
+struct NttDefaultInitAllocator : std::allocator<T> {
+    using value_type = T;
+    template <typename U>
+    struct rebind {
+        using other = NttDefaultInitAllocator<U>;
+    };
+    NttDefaultInitAllocator() noexcept = default;
+    template <typename U>
+    NttDefaultInitAllocator(const NttDefaultInitAllocator<U>&) noexcept {}
+
+    template <typename U>
+    void construct(U* ptr) noexcept(std::is_nothrow_default_constructible_v<U>) {
+        ::new (static_cast<void*>(ptr)) U;
+    }
+    template <typename U, typename... Args>
+    void construct(U* ptr, Args&&... args) {
+        ::new (static_cast<void*>(ptr)) U(std::forward<Args>(args)...);
+    }
+    template <typename U>
+    bool operator==(const NttDefaultInitAllocator<U>&) const noexcept { return true; }
+    template <typename U>
+    bool operator!=(const NttDefaultInitAllocator<U>&) const noexcept { return false; }
+};
+
+template <typename T>
+using NttUninitVector = std::vector<T, NttDefaultInitAllocator<T>>;
+
+// Cached 16-bit bit-reversal LUT (128 KiB, built once): O(1) bit_reverse for any log_n <= 32.
+struct BitRev16Table {
+    std::array<uint16_t, 65536> rev{};
+
+    BitRev16Table() {
+        rev[0] = 0;
+        for (uint32_t i = 1; i < 65536U; ++i) {
+            rev[i] = static_cast<uint16_t>((rev[i >> 1U] >> 1U) | ((i & 1U) << 15U));
+        }
+    }
+};
+
+const BitRev16Table& bitrev16_table() {
+    static const BitRev16Table tbl;
+    return tbl;
+}
+
+inline size_t bit_reverse_fast(size_t x, uint32_t log_n, const uint16_t* rev16) noexcept {
+    if (log_n <= 16U) {
+        return static_cast<size_t>(rev16[x] >> (16U - log_n));
+    }
+    const uint32_t u = static_cast<uint32_t>(x);
+    const uint32_t r32 = (static_cast<uint32_t>(rev16[u & 0xFFFFU]) << 16U) |
+                         static_cast<uint32_t>(rev16[u >> 16U]);
+    return static_cast<size_t>(r32 >> (32U - log_n));
+}
 
 // Precomputed table of primitive 2^k-th roots of unity (forward and inverse) for k = 0..32.
 struct RootTable {
@@ -36,6 +95,38 @@ const RootTable& root_table() {
     return tbl;
 }
 
+// Thread-safe lazily-cached twiddle arrays for stages 6..20 (up to N = 2^21; total <= 16 MiB).
+constexpr uint32_t kMaxCachedTwiddleStage = 20U;
+
+struct TwiddleCache {
+    std::array<std::once_flag, kMaxCachedTwiddleStage + 1U> fwd_once{};
+    std::array<std::once_flag, kMaxCachedTwiddleStage + 1U> inv_once{};
+    std::array<std::vector<Fp>, kMaxCachedTwiddleStage + 1U> fwd{};
+    std::array<std::vector<Fp>, kMaxCachedTwiddleStage + 1U> inv{};
+
+    const std::vector<Fp>& get(uint32_t stage, bool inverse) {
+        const auto& roots = root_table();
+        auto& flag = inverse ? inv_once[stage] : fwd_once[stage];
+        auto& vec = inverse ? inv[stage] : fwd[stage];
+        std::call_once(flag, [&]() {
+            const size_t half = 1ULL << stage;
+            const Fp w_step = inverse ? roots.inv[stage + 1U] : roots.fwd[stage + 1U];
+            vec.resize(half);
+            Fp w = Fp::one();
+            for (size_t j = 0; j < half; ++j) {
+                vec[j] = w;
+                w *= w_step;
+            }
+        });
+        return vec;
+    }
+};
+
+TwiddleCache& twiddle_cache() {
+    static TwiddleCache cache;
+    return cache;
+}
+
 inline Fp mul_scalar_pow2_mod192(Fp x, uint32_t exp192) noexcept {
     return x.mul_pow2_mod192(exp192);
 }
@@ -48,15 +139,6 @@ inline ExtField mul_scalar_pow2_mod192(const ExtField& x, uint32_t exp192) noexc
 
 inline Fp mul_by_fp(Fp x, Fp s) noexcept { return x * s; }
 inline ExtField mul_by_fp(const ExtField& x, Fp s) noexcept { return x * s; }
-
-inline size_t bit_reverse(size_t x, uint32_t log_n) noexcept {
-    size_t r = 0;
-    for (uint32_t i = 0; i < log_n; ++i) {
-        r = (r << 1U) | (x & 1ULL);
-        x >>= 1U;
-    }
-    return r;
-}
 
 // Compute bit-shift exponent in [0, 191] for bottom-6 stage twiddle omega_{2^(stage+1)}^j.
 // Since omega_64 = 2^39 (mod P) and omega_64^{-1} = 2^153 (mod P) with 2^192 == 1 (mod P):
@@ -81,9 +163,10 @@ void cpu_ntt_impl(std::span<T> data, bool inverse, bool allow_omp) {
         throw std::invalid_argument("ntt: length exceeds 2^32");
     }
 
-    // 1. In-place bit-reversal permutation
+    // 1. In-place bit-reversal permutation using O(1) cached 16-bit LUT
+    const uint16_t* rev16 = bitrev16_table().rev.data();
     for (size_t i = 0; i < n; ++i) {
-        const size_t j = bit_reverse(i, log_n);
+        const size_t j = bit_reverse_fast(i, log_n, rev16);
         if (i < j) {
             std::swap(data[i], data[j]);
         }
@@ -103,9 +186,10 @@ void cpu_ntt_impl(std::span<T> data, bool inverse, bool allow_omp) {
             exps[j] = shift_twiddle_exp192(stage, j, inverse);
         }
 
-        if (allow_omp && n >= 8192) {
+        if (allow_omp && n >= 32768) {
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static)
+            const int nt = (n < 262144ULL) ? std::min(omp_get_max_threads(), 8) : omp_get_max_threads();
+#pragma omp parallel for schedule(static) num_threads(nt)
 #endif
             for (size_t blk = 0; blk < num_blocks; ++blk) {
                 const size_t base = blk * len;
@@ -143,31 +227,40 @@ void cpu_ntt_impl(std::span<T> data, bool inverse, bool allow_omp) {
         }
     }
 
-    // 3. Remaining stages (len >= 128): standard Fp twiddles
-    std::vector<Fp> twiddles;
+    // 3. Remaining stages (len >= 128): cached Fp twiddles (up to stage 20) or on-the-fly for huge stages
+    std::vector<Fp> dyn_twiddles;
+    auto& tcache = twiddle_cache();
     for (uint32_t stage = 6U; stage < log_n; ++stage) {
         const size_t half = 1ULL << stage;
         const size_t len = half << 1U;
-        const Fp w_step = inverse ? roots.inv[stage + 1U] : roots.fwd[stage + 1U];
-
-        twiddles.resize(half);
-        Fp w = Fp::one();
-        for (size_t j = 0; j < half; ++j) {
-            twiddles[j] = w;
-            w *= w_step;
+        const Fp* tw = nullptr;
+        if (stage <= kMaxCachedTwiddleStage) {
+            tw = tcache.get(stage, inverse).data();
+        } else {
+            const Fp w_step = inverse ? roots.inv[stage + 1U] : roots.fwd[stage + 1U];
+            dyn_twiddles.resize(half);
+            Fp w = Fp::one();
+            for (size_t j = 0; j < half; ++j) {
+                dyn_twiddles[j] = w;
+                w *= w_step;
+            }
+            tw = dyn_twiddles.data();
         }
 
         const size_t num_blocks = n >> (stage + 1U);
-        if (allow_omp && n >= 8192) {
+        if (allow_omp && n >= 32768) {
+#if defined(_OPENMP)
+            const int nt = (n < 262144ULL) ? std::min(omp_get_max_threads(), 8) : omp_get_max_threads();
+#endif
             if (num_blocks >= 8) {
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(static) num_threads(nt)
 #endif
                 for (size_t blk = 0; blk < num_blocks; ++blk) {
                     const size_t base = blk * len;
                     for (size_t j = 0; j < half; ++j) {
                         const T u = data[base + j];
-                        const T v = mul_by_fp(data[base + j + half], twiddles[j]);
+                        const T v = mul_by_fp(data[base + j + half], tw[j]);
                         data[base + j] = u + v;
                         data[base + j + half] = u - v;
                     }
@@ -176,11 +269,11 @@ void cpu_ntt_impl(std::span<T> data, bool inverse, bool allow_omp) {
                 for (size_t blk = 0; blk < num_blocks; ++blk) {
                     const size_t base = blk * len;
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(static) num_threads(nt)
 #endif
                     for (size_t j = 0; j < half; ++j) {
                         const T u = data[base + j];
-                        const T v = mul_by_fp(data[base + j + half], twiddles[j]);
+                        const T v = mul_by_fp(data[base + j + half], tw[j]);
                         data[base + j] = u + v;
                         data[base + j + half] = u - v;
                     }
@@ -191,7 +284,7 @@ void cpu_ntt_impl(std::span<T> data, bool inverse, bool allow_omp) {
                 const size_t base = blk * len;
                 for (size_t j = 0; j < half; ++j) {
                     const T u = data[base + j];
-                    const T v = mul_by_fp(data[base + j + half], twiddles[j]);
+                    const T v = mul_by_fp(data[base + j + half], tw[j]);
                     data[base + j] = u + v;
                     data[base + j + half] = u - v;
                 }
@@ -202,9 +295,10 @@ void cpu_ntt_impl(std::span<T> data, bool inverse, bool allow_omp) {
     // 4. Inverse normalization by 1/N
     if (inverse) {
         const Fp inv_n = Fp(static_cast<uint64_t>(n)).inv();
-        if (allow_omp && n >= 8192) {
+        if (allow_omp && n >= 32768) {
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static)
+            const int nt = (n < 262144ULL) ? std::min(omp_get_max_threads(), 8) : omp_get_max_threads();
+#pragma omp parallel for schedule(static) num_threads(nt)
 #endif
             for (size_t i = 0; i < n; ++i) {
                 data[i] = mul_by_fp(data[i], inv_n);
@@ -270,10 +364,12 @@ void cpu_rs_encode_rows_impl(std::span<const T> coeffs_row_major,
 
     if (outer_parallel) {
 #if defined(_OPENMP)
-#pragma omp parallel
+        const int max_t = std::max(1, omp_get_max_threads());
+        const int n_threads = static_cast<int>(std::min<size_t>(static_cast<size_t>(max_t), total_jobs));
+#pragma omp parallel num_threads(n_threads)
 #endif
         {
-            std::vector<T> work(k_msg);
+            NttUninitVector<T> work(k_msg);
 #if defined(_OPENMP)
 #pragma omp for schedule(static)
 #endif
@@ -291,7 +387,7 @@ void cpu_rs_encode_rows_impl(std::span<const T> coeffs_row_major,
                         cur *= step;
                     }
                 }
-                cpu_ntt_impl<T>(work, /*inverse=*/false, /*allow_omp=*/false);
+                cpu_ntt_impl<T>(std::span<T>(work.data(), work.size()), /*inverse=*/false, /*allow_omp=*/false);
                 T* dst = codewords_row_major_out.data() + row * n_code;
                 for (size_t q = 0; q < k_msg; ++q) {
                     dst[q * rate_inv + c] = work[q];
@@ -299,7 +395,7 @@ void cpu_rs_encode_rows_impl(std::span<const T> coeffs_row_major,
             }
         }
     } else {
-        std::vector<T> work(k_msg);
+        NttUninitVector<T> work(k_msg);
         for (size_t row = 0; row < num_rows; ++row) {
             const T* src = coeffs_row_major.data() + row * k_msg;
             T* dst = codewords_row_major_out.data() + row * n_code;
@@ -314,7 +410,7 @@ void cpu_rs_encode_rows_impl(std::span<const T> coeffs_row_major,
                         cur *= step;
                     }
                 }
-                cpu_ntt_impl<T>(work, /*inverse=*/false, /*allow_omp=*/true);
+                cpu_ntt_impl<T>(std::span<T>(work.data(), work.size()), /*inverse=*/false, /*allow_omp=*/true);
                 for (size_t q = 0; q < k_msg; ++q) {
                     dst[q * rate_inv + c] = work[q];
                 }

@@ -12,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <span>
 #include <string>
 #include <type_traits>
 #include <unordered_map>
@@ -91,6 +92,22 @@ struct StaticModelBundle {
     std::vector<uint32_t> active_drawer;   // (S_cap,)
     std::vector<uint8_t>  W_packed;        // (R_cap * D * D * 3,) packed 3-byte signed LE (int20)
 
+    struct WPackedMmapBacking {
+        void* map_base = nullptr;
+        size_t map_len = 0;
+        const uint8_t* data_ptr = nullptr;
+        size_t data_len = 0;
+
+        ~WPackedMmapBacking() noexcept {
+#if defined(__linux__)
+            if (map_base != nullptr && map_len > 0) {
+                (void)::munmap(map_base, map_len);
+            }
+#endif
+        }
+    };
+    std::shared_ptr<WPackedMmapBacking> w_packed_mmap_;
+
     std::vector<uint32_t> is_real_emb;     // (B_emb_max,)
     std::vector<uint32_t> dst_emb;         // (B_emb_max,)
     std::vector<uint32_t> emb_base;        // (B_emb_max,)
@@ -141,8 +158,32 @@ struct StaticModelBundle {
     std::vector<uint32_t> q_scale;         // (B_attn,)
     std::vector<uint32_t> W_swa;           // (B_attn,)
 
-    // Stream-loads `.azkp_model` directly into member vectors (peak RAM = 1x W_packed)
-    static StaticModelBundle load_from_file(const std::string& path);
+    // Unified read-only view over W_packed (prefers in-memory W_packed vector, falls back to POSIX mmap backing)
+    std::span<const uint8_t> w_packed_span() const noexcept {
+        if (!W_packed.empty()) {
+            return {W_packed.data(), W_packed.size()};
+        }
+        if (w_packed_mmap_ && w_packed_mmap_->data_ptr != nullptr && w_packed_mmap_->data_len > 0) {
+            return {w_packed_mmap_->data_ptr, w_packed_mmap_->data_len};
+        }
+        return {};
+    }
+
+    size_t w_packed_bytes() const noexcept {
+        return w_packed_span().size();
+    }
+
+    bool w_packed_empty() const noexcept {
+        return w_packed_span().empty();
+    }
+
+    void release_w_packed() noexcept {
+        w_packed_mmap_.reset();
+        std::vector<uint8_t>{}.swap(W_packed);
+    }
+
+    // Stream-loads `.azkp_model` directly into member vectors (or POSIX read-only mmap when use_mmap == true on Linux)
+    static StaticModelBundle load_from_file(const std::string& path, bool use_mmap = false);
 
     // Validates all 44 tables, tokenizer digest match, and Phase-1 DAG/pivot/SSA invariants
     void validate(const TokenizerSpec& tok) const;
@@ -153,7 +194,7 @@ struct StaticModelBundle {
     int32_t w_at(uint32_t block_id, uint32_t r, uint32_t c) const noexcept {
         const size_t D = tier.D;
         const size_t idx = (static_cast<size_t>(block_id) * D * D + static_cast<size_t>(r) * D + c) * 3ULL;
-        return unpack_i24_3bytes(W_packed.data() + idx);
+        return unpack_i24_3bytes(w_packed_span().data() + idx);
     }
 };
 
@@ -364,7 +405,7 @@ public:
             }
             free_list_.push_back(Extent{cur_addr, cur_sz, sid});
 
-            // When all allocations are freed, retain up to kMaxRetainedBytes only in the primary slab (id 0)
+            // When all allocations are freed, retain up to kMaxRetainedBytes only in the primary slab (id 1)
             // and release all committed physical pages in secondary slabs via MADV_DONTNEED.
             // Execute MADV_DONTNEED while holding mu_ so no concurrent alloc() can reuse and write
             // into [keep_end, committed_end) before the kernel zeroes those pages (fixes MEDIUM #A1).
@@ -372,7 +413,7 @@ public:
                 for (auto& kv : slabs_) {
                     auto& slab = kv.second;
                     const uintptr_t keep_end =
-                        (kv.first == 0ULL)
+                        (kv.first == 1ULL)
                             ? (slab.usable_base + std::min<size_t>(kMaxRetainedBytes, slab.usable_size))
                             : slab.usable_base;
                     if (slab.committed_end > keep_end) {
@@ -528,11 +569,11 @@ struct BatchWitnessBus {
     std::vector<uint32_t> win;     // (T,)
 
     // Global Activation Bus X[S_cap, T, D]
-    std::vector<int32_t>  X;       // (S_cap * T * D,)
+    UninitVector<int32_t> X;       // (S_cap * T * D,)
 
     // Step 1: EmbedPool & Greedy
     std::vector<uint32_t> wid_emb;       // (B_emb_max * T,)
-    std::vector<int32_t>  Y_emb;         // (B_emb_max * T * D,)
+    UninitVector<int32_t> Y_emb;         // (B_emb_max * T * D,)
     UninitVector<int32_t> Z_logit;       // (T * V_pad,)
     std::vector<int32_t>  z_star;        // (T,)
     UninitVector<int64_t> delta_greedy;  // (T * V_pad,)
@@ -540,13 +581,13 @@ struct BatchWitnessBus {
     // Step 2: LinearPool (populated when has_aux_tables == true)
     UninitVector<int64_t> Acc_lin;  // (N_lin * T * D,)
     UninitVector<int32_t> Q_lin;    // (N_lin * T * D,)
-    std::vector<int32_t>  Res_lin;  // (N_lin * T * D,)
+    UninitVector<int32_t> Res_lin;  // (N_lin * T * D,)
     UninitVector<int64_t> Z_lin;    // (N_lin * T * D,)
     UninitVector<int32_t> Y_lin;    // (N_lin * T * D,)
 
     // Step 3A: PointwisePool - RMSNorm
-    std::vector<int32_t>  U_norm;      // (B_norm * T * D,)
-    std::vector<int32_t>  U_eff;       // (B_norm * T * D,)
+    UninitVector<int32_t> U_norm;      // (B_norm * T * D,)
+    UninitVector<int32_t> U_eff;       // (B_norm * T * D,)
     std::vector<uint64_t> sigma_part;  // (B_norm * T,)
     std::vector<uint64_t> Sigma_grp;   // (G_norm * T,)
     std::vector<uint64_t> sigma_grp;   // (G_norm * T,)
@@ -559,7 +600,7 @@ struct BatchWitnessBus {
     UninitVector<int32_t> Y_norm;      // (B_norm * T * D,)
 
     // Step 3B: PointwisePool - RoPE
-    std::vector<int32_t>   U_rope;   // (B_rope * T * D,)
+    UninitVector<int32_t>  U_rope;   // (B_rope * T * D,)
     UninitVector<uint32_t> q_rot;    // (B_rope * T * (D/2),)
     UninitVector<uint32_t> phi_rot;  // (B_rope * T * (D/2),)
     UninitVector<uint32_t> lo_rot;   // (B_rope * T * (D/2),)
@@ -576,9 +617,9 @@ struct BatchWitnessBus {
     UninitVector<int32_t> Y_swiglu;  // (B_swiglu * T * D,)
 
     // Step 4: AttentionPool
-    std::vector<int32_t>   Q_attn;    // (B_attn * T * D,)
-    std::vector<int32_t>   K_attn;    // (B_attn * T * D,)
-    std::vector<int32_t>   V_attn;    // (B_attn * T * D,)
+    UninitVector<int32_t>  Q_attn;    // (B_attn * T * D,)
+    UninitVector<int32_t>  K_attn;    // (B_attn * T * D,)
+    UninitVector<int32_t>  V_attn;    // (B_attn * T * D,)
     UninitVector<int32_t>  Q_hat;     // (B_attn * T * D,)
     UninitVector<uint32_t> M_win;     // (B_attn * T * T,)
     UninitVector<uint32_t> b_out;     // (B_attn * T * T,)
@@ -596,7 +637,7 @@ struct BatchWitnessBus {
     UninitVector<uint32_t> m_keep;    // (B_attn * T * T,)
     UninitVector<uint32_t> E_attn;    // (B_attn * T * T,)
     std::vector<int64_t>   Z_attn;    // (B_attn * T,)
-    std::vector<int64_t>   Acc_attn;  // (B_attn * T * D,)
+    UninitVector<int64_t>  Acc_attn;  // (B_attn * T * D,)
     std::vector<int32_t>   O_attn;    // (B_attn * T * D,)
     UninitVector<uint64_t> rem_attn;  // (B_attn * T * D,)
 };
@@ -645,7 +686,8 @@ public:
     GenerationResult generate_greedy(
         const std::vector<uint32_t>& prompt,
         uint32_t max_new_tokens,
-        CudaLinearKernelMode mode = CudaLinearKernelMode::PTX_IMMA_3X3);
+        CudaLinearKernelMode mode = CudaLinearKernelMode::PTX_IMMA_3X3,
+        bool return_checked_logits = true);
 
     // Constant-shape branchless full-container CUDA batch witness execution
     BatchWitnessBus run_batch_witness(
@@ -653,7 +695,8 @@ public:
         const std::vector<uint32_t>& response,
         uint32_t max_new_tokens,
         CudaLinearKernelMode mode = CudaLinearKernelMode::DENSE_SCALAR,
-        bool materialize_aux_tables = true);
+        bool materialize_aux_tables = true,
+        bool minimal_online_bus = false);
 
     // Standalone unit-test hook for verifying 3x3 mixed u8/s8 PTX IMMA matmul bit-exactness
     static void test_imma_gemm_exact(

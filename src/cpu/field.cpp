@@ -1,5 +1,6 @@
 #include "archzkp/field/field.hpp"
 
+#include <algorithm>
 #include <stdexcept>
 #include <vector>
 
@@ -8,6 +9,37 @@
 #endif
 
 namespace archzkp {
+
+namespace {
+
+// Build LSB-first eq table directly into caller-provided buffer (length 2^point.size()).
+inline void fill_eq_table_small(std::span<const ExtField> point, ExtField* out) noexcept {
+    out[0] = ExtField::one();
+    const size_t m = point.size();
+    for (size_t k = 0; k < m; ++k) {
+        const size_t half = 1ULL << k;
+        const ExtField rk = point[k];
+        const ExtField one_minus_rk = ExtField::one() - rk;
+        for (size_t j = 0; j < half; ++j) {
+            const ExtField v = out[j];
+            out[j] = v * one_minus_rk;
+            out[j + half] = v * rk;
+        }
+    }
+}
+
+#if defined(_OPENMP)
+inline int capped_omp_threads(size_t work_items, size_t small_cap_threshold = 262144ULL) noexcept {
+    const int max_t = omp_get_max_threads();
+    if (max_t <= 1) return 1;
+    if (work_items < small_cap_threshold) {
+        return std::min(max_t, 8);
+    }
+    return max_t;
+}
+#endif
+
+}  // namespace
 
 bool is_cuda_available() noexcept {
 #if defined(ARCHZKP_CUDA_ENABLED)
@@ -162,9 +194,10 @@ std::vector<ExtField> build_eq_table(std::span<const ExtField> point) {
         const size_t half = 1ULL << k;
         const ExtField rk = point[k];
         const ExtField one_minus_rk = ExtField::one() - rk;
-        if (half >= 4096) {
+        if (half >= 32768) {
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static)
+            const int nt = capped_omp_threads(half);
+#pragma omp parallel for schedule(static) num_threads(nt)
 #endif
             for (size_t j = 0; j < half; ++j) {
                 const ExtField v = table[j];
@@ -191,49 +224,73 @@ ExtField mle_eval_fp(std::span<const Fp> evals, std::span<const ExtField> point)
         return ExtField(evals[0]);
     }
 
-    // Round 0: fold LSB (bit 0) directly from Fp into half-size ExtField buffer
-    size_t half = evals.size() >> 1;
-    std::vector<ExtField> cur(half);
-    const ExtField r0 = point[0];
-    if (half >= 4096) {
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static)
-#endif
-        for (size_t j = 0; j < half; ++j) {
-            const Fp e0 = evals[2 * j];
-            const Fp diff = evals[2 * j + 1] - e0;
-            cur[j] = ExtField(e0) + (r0 * diff);
-        }
+    // 1-pass L1-resident Split-Eq evaluation:
+    //   evals[(hi << m_lo) | lo] weighted by eq_lo[lo] * eq_hi[hi]
+    // Zero ExtField heap allocations for m <= 20, 3x fewer multiplications (Fp * ExtField
+    // with 160-bit delayed reduction across the entire n_lo inner loop!).
+    const size_t m_lo = std::min<size_t>(m / 2, 10ULL);
+    const size_t m_hi = m - m_lo;
+    const size_t n_lo = 1ULL << m_lo;  // <= 1024 (24 KiB -> L1-resident)
+    const size_t n_hi = 1ULL << m_hi;
+
+    ExtField eq_lo[1024];
+    fill_eq_table_small(point.subspan(0, m_lo), eq_lo);
+
+    ExtField eq_hi_stack[1024];
+    std::vector<ExtField> eq_hi_heap;
+    const ExtField* eq_hi_ptr = eq_hi_stack;
+    if (m_hi <= 10) {
+        fill_eq_table_small(point.subspan(m_lo, m_hi), eq_hi_stack);
     } else {
-        for (size_t j = 0; j < half; ++j) {
-            const Fp e0 = evals[2 * j];
-            const Fp diff = evals[2 * j + 1] - e0;
-            cur[j] = ExtField(e0) + (r0 * diff);
-        }
+        eq_hi_heap = build_eq_table(point.subspan(m_lo, m_hi));
+        eq_hi_ptr = eq_hi_heap.data();
     }
 
-    for (size_t k = 1; k < m; ++k) {
-        const size_t next_half = half >> 1;
-        const ExtField rk = point[k];
-        if (next_half >= 4096) {
-            std::vector<ExtField> nxt(next_half);
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static)
-#endif
-            for (size_t j = 0; j < next_half; ++j) {
-                const ExtField e0 = cur[2 * j];
-                nxt[j] = e0 + rk * (cur[2 * j + 1] - e0);
+    const Fp* __restrict__ ev_ptr = evals.data();
+    auto eval_row_slice = [&](size_t hi_begin, size_t hi_end) noexcept -> ExtField {
+        ExtField sum = ExtField::zero();
+        for (size_t hi = hi_begin; hi < hi_end; ++hi) {
+            const Fp* __restrict__ row = ev_ptr + (hi << m_lo);
+            detail::WideAcc a0{}, a1{}, a2{};
+            for (size_t j = 0; j < n_lo; ++j) {
+                const uint64_t ev = row[j].v;
+                a0.add_mul(ev, eq_lo[j].c0.v);
+                a1.add_mul(ev, eq_lo[j].c1.v);
+                a2.add_mul(ev, eq_lo[j].c2.v);
             }
-            cur.swap(nxt);
-        } else {
-            for (size_t j = 0; j < next_half; ++j) {
-                const ExtField e0 = cur[2 * j];
-                cur[j] = e0 + rk * (cur[2 * j + 1] - e0);
-            }
+            const ExtField row_val(
+                Fp::from_raw_unchecked(a0.reduce_raw()),
+                Fp::from_raw_unchecked(a1.reduce_raw()),
+                Fp::from_raw_unchecked(a2.reduce_raw()));
+            sum += row_val * eq_hi_ptr[hi];
         }
-        half = next_half;
+        return sum;
+    };
+
+    const size_t n = evals.size();
+#if defined(_OPENMP)
+    if (n >= 65536ULL && n_hi >= 16ULL) {
+        const int nt = std::min<int>(capped_omp_threads(n, 1ULL << 20), static_cast<int>(n_hi));
+        if (nt > 1) {
+            std::vector<ExtField> partials(static_cast<size_t>(nt), ExtField::zero());
+#pragma omp parallel num_threads(nt)
+            {
+                const int tid = omp_get_thread_num();
+                const int nthreads = omp_get_num_threads();
+                const size_t b = (n_hi * static_cast<size_t>(tid)) / static_cast<size_t>(nthreads);
+                const size_t e = (n_hi * static_cast<size_t>(tid + 1)) / static_cast<size_t>(nthreads);
+                partials[static_cast<size_t>(tid)] = eval_row_slice(b, e);
+            }
+            ExtField total = ExtField::zero();
+            for (const ExtField& p : partials) {
+                total += p;
+            }
+            return total;
+        }
     }
-    return cur[0];
+#endif
+    (void)n;
+    return eval_row_slice(0, n_hi);
 }
 
 ExtField mle_eval_ext(std::span<const ExtField> evals, std::span<const ExtField> point) {
@@ -248,9 +305,10 @@ ExtField mle_eval_ext(std::span<const ExtField> evals, std::span<const ExtField>
     size_t half = evals.size() >> 1;
     std::vector<ExtField> cur(half);
     const ExtField r0 = point[0];
-    if (half >= 4096) {
+    if (half >= 32768) {
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static)
+        const int nt = capped_omp_threads(half);
+#pragma omp parallel for schedule(static) num_threads(nt)
 #endif
         for (size_t j = 0; j < half; ++j) {
             const ExtField e0 = evals[2 * j];
@@ -266,10 +324,11 @@ ExtField mle_eval_ext(std::span<const ExtField> evals, std::span<const ExtField>
     for (size_t k = 1; k < m; ++k) {
         const size_t next_half = half >> 1;
         const ExtField rk = point[k];
-        if (next_half >= 4096) {
+        if (next_half >= 32768) {
             std::vector<ExtField> nxt(next_half);
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static)
+            const int nt = capped_omp_threads(next_half);
+#pragma omp parallel for schedule(static) num_threads(nt)
 #endif
             for (size_t j = 0; j < next_half; ++j) {
                 const ExtField e0 = cur[2 * j];

@@ -8,6 +8,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(ARCHZKP_ENABLE_CUDA "Enable H100 CUDA (sm_90a) acceleration kernels" ON)
 option(ARCHZKP_BUILD_TESTS "Build CTest unit & end-to-end test binaries" ON)
+option(ARCHZKP_NATIVE_ARCH "Enable -march=native on host CPU" ON)
 
 # Auto-detect pre-staged course cluster CUDA 13.2 toolchain if nvcc is not already in PATH
 set(_CLUSTER_CUDA_ROOT "/mnt/oss/user/imzzy1201/flashprove-toolchain/cuda-13.2.86/nvidia/cu13")
@@ -89,16 +90,38 @@ if(ARCHZKP_CORE_SOURCES)
     if(ARCHZKP_HAS_CUDA)
         target_compile_definitions(archzkp_core PUBLIC ARCHZKP_CUDA_ENABLED=1)
         target_link_libraries(archzkp_core PUBLIC CUDA::cudart)
-        set_target_properties(archzkp_core PROPERTIES CUDA_SEPARABLE_COMPILATION ON)
+        set_target_properties(archzkp_core PROPERTIES CUDA_SEPARABLE_COMPILATION OFF)
     endif()
     if(OpenMP_CXX_FOUND)
         target_link_libraries(archzkp_core PUBLIC OpenMP::OpenMP_CXX)
     endif()
+    set(_ARCHZKP_CXX_PERF_FLAGS "")
+    set(_ARCHZKP_CUDA_XCOMP_FLAGS "")
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        if(ARCHZKP_NATIVE_ARCH)
+            list(APPEND _ARCHZKP_CXX_PERF_FLAGS -march=native -fno-math-errno)
+            list(APPEND _ARCHZKP_CUDA_XCOMP_FLAGS -march=native -fno-math-errno)
+        endif()
+        if(OpenMP_CXX_FOUND)
+            list(APPEND _ARCHZKP_CUDA_XCOMP_FLAGS -fopenmp)
+        endif()
         target_compile_options(archzkp_core PRIVATE
-            $<$<COMPILE_LANGUAGE:CXX>:-O3 -Wall -Wextra -Wno-unused-parameter>
-            $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr>
+            $<$<COMPILE_LANGUAGE:CXX>:-O3>
+            $<$<COMPILE_LANGUAGE:CXX>:-Wall>
+            $<$<COMPILE_LANGUAGE:CXX>:-Wextra>
+            $<$<COMPILE_LANGUAGE:CXX>:-Wno-unused-parameter>
+            $<$<COMPILE_LANGUAGE:CUDA>:-O3>
+            $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
         )
+        foreach(_f IN LISTS _ARCHZKP_CXX_PERF_FLAGS)
+            target_compile_options(archzkp_core PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${_f}>)
+        endforeach()
+        if(_ARCHZKP_CUDA_XCOMP_FLAGS)
+            string(JOIN "," _ARCHZKP_CUDA_XCOMP_STR ${_ARCHZKP_CUDA_XCOMP_FLAGS})
+            target_compile_options(archzkp_core PRIVATE
+                $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=${_ARCHZKP_CUDA_XCOMP_STR}>
+            )
+        endif()
     endif()
 else()
     add_library(archzkp_core INTERFACE)
@@ -118,7 +141,7 @@ foreach(_cli IN ITEMS archzkp_setup archzkp_link archzkp_prove archzkp_verify ar
         add_executable(${_cli} "src/cli/${_cli}.cpp")
         target_link_libraries(${_cli} PRIVATE archzkp_core)
         if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-            target_compile_options(${_cli} PRIVATE -O3 -Wall -Wextra)
+            target_compile_options(${_cli} PRIVATE -O3 -Wall -Wextra ${_ARCHZKP_CXX_PERF_FLAGS})
         endif()
     endif()
 endforeach()
@@ -132,7 +155,7 @@ if(ARCHZKP_BUILD_TESTS)
         add_executable(${_test_name} "${_test_src}")
         target_link_libraries(${_test_name} PRIVATE archzkp_core)
         if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-            target_compile_options(${_test_name} PRIVATE -O3 -Wall -Wextra)
+            target_compile_options(${_test_name} PRIVATE -O3 -Wall -Wextra ${_ARCHZKP_CXX_PERF_FLAGS})
         endif()
         add_test(NAME ${_test_name} COMMAND ${_test_name})
     endforeach()

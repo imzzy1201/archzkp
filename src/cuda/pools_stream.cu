@@ -278,6 +278,32 @@ __device__ __forceinline__ ExtField warp_reduce_sum_ext(ExtField v) noexcept {
     return v;
 }
 
+__device__ __forceinline__ ExtField warp_inclusive_scan_ext(ExtField v, uint32_t lane) noexcept {
+    constexpr unsigned kMask = 0xFFFFFFFFU;
+#pragma unroll
+    for (int offset = 1; offset < 32; offset <<= 1) {
+        const uint64_t r0 = __shfl_up_sync(kMask, v.c0.v, offset);
+        const uint64_t r1 = __shfl_up_sync(kMask, v.c1.v, offset);
+        const uint64_t r2 = __shfl_up_sync(kMask, v.c2.v, offset);
+        if (lane >= static_cast<uint32_t>(offset)) {
+            v += ExtField(Fp::from_raw_unchecked(r0),
+                          Fp::from_raw_unchecked(r1),
+                          Fp::from_raw_unchecked(r2));
+        }
+    }
+    return v;
+}
+
+__device__ __forceinline__ ExtField warp_broadcast_ext(ExtField v, int src_lane) noexcept {
+    constexpr unsigned kMask = 0xFFFFFFFFU;
+    const uint64_t r0 = __shfl_sync(kMask, v.c0.v, src_lane);
+    const uint64_t r1 = __shfl_sync(kMask, v.c1.v, src_lane);
+    const uint64_t r2 = __shfl_sync(kMask, v.c2.v, src_lane);
+    return ExtField(Fp::from_raw_unchecked(r0),
+                    Fp::from_raw_unchecked(r1),
+                    Fp::from_raw_unchecked(r2));
+}
+
 __device__ __forceinline__ ExtField block_reduce_sum_ext(ExtField v, ExtField* s_warp) noexcept {
     v = warp_reduce_sum_ext(v);
     const unsigned lane = threadIdx.x & 31U;
@@ -483,6 +509,7 @@ __global__ __launch_bounds__(256) void gather_and_dot_mm_bars_kernel(
 }
 
 // 1 block (256 threads) per t -> coalesced fold over chunk [b_off, b_off + b_cnt) x c for X_logit_t_fold (exact V_tok bound!).
+// accum_flag == 0 overwrites out_t[t]; accum_flag != 0 adds into out_t[t] (enables race-free 2-stream slot accumulators).
 __global__ __launch_bounds__(256) void auth_fold_x_logit_t_kernel(
     const int32_t* __restrict__ x_sub_chunk,
     uint32_t b_off,
@@ -492,7 +519,8 @@ __global__ __launch_bounds__(256) void auth_fold_x_logit_t_kernel(
     uint32_t V_tok,
     const ExtField* __restrict__ eq_bv,
     const ExtField* __restrict__ eq_lc,
-    ExtField* __restrict__ out_t) {
+    ExtField* __restrict__ out_t,
+    uint32_t accum_flag) {
     const uint32_t t = blockIdx.x;
     if (t >= T) return;
 
@@ -529,7 +557,7 @@ __global__ __launch_bounds__(256) void auth_fold_x_logit_t_kernel(
     }
     const ExtField total = block_reduce_sum_ext(acc, s_warp);
     if (tid == 0U) {
-        if (b_off == 0U) {
+        if (accum_flag == 0U) {
             out_t[t] = total;
         } else {
             out_t[t] += total;
@@ -612,8 +640,25 @@ __global__ __launch_bounds__(256) void reduce_block_sums_ext3_kernel(
     }
 }
 
-// ZC[18] Phase 1 Round 0 (int32 Q_hat & K_attn) prefix/suffix contraction kernel (0 B spills).
-__global__ __launch_bounds__(256) void attn_qk_tri_phase1_r0_eval_kernel(
+__device__ __forceinline__ ExtField dev_load_smem_loc(const uint64_t* s_loc, uint32_t slot, uint32_t tid) {
+    const uint32_t base = (slot * 3U) << 8U;
+    return ExtField(Fp::from_raw_unchecked(s_loc[base + (0U << 8U) + tid]),
+                    Fp::from_raw_unchecked(s_loc[base + (1U << 8U) + tid]),
+                    Fp::from_raw_unchecked(s_loc[base + (2U << 8U) + tid]));
+}
+
+__device__ __forceinline__ void dev_accum_smem_loc(uint64_t* s_loc, uint32_t slot, uint32_t tid, const ExtField& v) {
+    const uint32_t base = (slot * 3U) << 8U;
+    const Fp c0 = Fp::from_raw_unchecked(s_loc[base + (0U << 8U) + tid]) + v.c0;
+    const Fp c1 = Fp::from_raw_unchecked(s_loc[base + (1U << 8U) + tid]) + v.c1;
+    const Fp c2 = Fp::from_raw_unchecked(s_loc[base + (2U << 8U) + tid]) + v.c2;
+    s_loc[base + (0U << 8U) + tid] = c0.v;
+    s_loc[base + (1U << 8U) + tid] = c1.v;
+    s_loc[base + (2U << 8U) + tid] = c2.v;
+}
+
+// ZC[18] Phase 1 Round 0 (int32 Q_hat & K_attn) prefix/suffix contraction kernel (0 B spills on sm_90a).
+__global__ __launch_bounds__(256, 1) void attn_qk_tri_phase1_r0_eval_kernel(
     uint32_t H,
     uint32_t T,
     uint32_t Th,
@@ -626,13 +671,16 @@ __global__ __launch_bounds__(256) void attn_qk_tri_phase1_r0_eval_kernel(
     const ExtField* __restrict__ eq_b,
     ExtField* __restrict__ block_out) {
     __shared__ ExtField s_warp[8];
-    const size_t n_tasks = static_cast<size_t>(H) * half_D0;
-    const size_t gid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    __shared__ uint64_t s_loc[3U * 3U * 256U];
+    const uint32_t tid = threadIdx.x;
+#pragma unroll
+    for (uint32_t s = 0U; s < 9U; ++s) {
+        s_loc[(s << 8U) + tid] = 0ULL;
+    }
 
-    ExtField loc0 = ExtField::zero();
-    ExtField loc1 = ExtField::zero();
-    ExtField loc2 = ExtField::zero();
+    const size_t n_tasks = static_cast<size_t>(H) * half_D0;
+    const size_t gid = static_cast<size_t>(blockIdx.x) * blockDim.x + tid;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
 
     for (size_t ti = gid; ti < n_tasks; ti += stride) {
         const uint32_t h = static_cast<uint32_t>(ti / half_D0);
@@ -642,28 +690,25 @@ __global__ __launch_bounds__(256) void attn_qk_tri_phase1_r0_eval_kernel(
         const int32_t* qh_h = q_hat + static_cast<size_t>(h) * T * D;
         const int32_t* ka_h = k_attn + static_cast<size_t>(h) * T * D;
 
-        ExtField a0 = ExtField::zero();
-        ExtField a1 = ExtField::zero();
-        ExtField a2 = ExtField::zero();
-
         {
             ExtField plo0 = ExtField::zero();
             ExtField plo1 = ExtField::zero();
             for (uint32_t a = 0U; a < Th; ++a) {
-                const int32_t k0i = ka_h[static_cast<size_t>(a) * D + c0];
-                const int32_t k1i = ka_h[static_cast<size_t>(a) * D + c1];
-                const ExtField wb = eq_b[a];
-                if (k0i != 0) plo0 += wb * dev_fp_from_signed(static_cast<int64_t>(k0i));
-                if (k1i != 0) plo1 += wb * dev_fp_from_signed(static_cast<int64_t>(k1i));
-
-                const Fp ql0 = dev_fp_from_signed(static_cast<int64_t>(qh_h[static_cast<size_t>(a) * D + c0]));
-                const Fp ql1 = dev_fp_from_signed(static_cast<int64_t>(qh_h[static_cast<size_t>(a) * D + c1]));
-                const Fp ql2 = ql1 + (ql1 - ql0);
-                const ExtField plo2 = plo1 + (plo1 - plo0);
-                const ExtField wa = eq_a[a];
-                a0 += wa * (plo0 * ql0);
-                a1 += wa * (plo1 * ql1);
-                a2 += wa * (plo2 * ql2);
+                {
+                    const int32_t k0i = ka_h[static_cast<size_t>(a) * D + c0];
+                    const int32_t k1i = ka_h[static_cast<size_t>(a) * D + c1];
+                    const ExtField wb = eq_b[a];
+                    if (k0i != 0) plo0 += wb * dev_fp_from_signed(static_cast<int64_t>(k0i));
+                    if (k1i != 0) plo1 += wb * dev_fp_from_signed(static_cast<int64_t>(k1i));
+                }
+                {
+                    const Fp ql0 = dev_fp_from_signed(static_cast<int64_t>(qh_h[static_cast<size_t>(a) * D + c0]));
+                    const Fp ql1 = dev_fp_from_signed(static_cast<int64_t>(qh_h[static_cast<size_t>(a) * D + c1]));
+                    const ExtField wha = eq_h[h] * eq_a[a];
+                    dev_accum_smem_loc(s_loc, 0U, tid, wha * (plo0 * ql0));
+                    dev_accum_smem_loc(s_loc, 1U, tid, wha * (plo1 * ql1));
+                    dev_accum_smem_loc(s_loc, 2U, tid, wha * (((plo1 + plo1) - plo0) * ((ql1 + ql1) - ql0)));
+                }
             }
         }
         {
@@ -680,14 +725,14 @@ __global__ __launch_bounds__(256) void attn_qk_tri_phase1_r0_eval_kernel(
             for (int32_t a_s = static_cast<int32_t>(Th) - 1; a_s >= 0; --a_s) {
                 const uint32_t a = static_cast<uint32_t>(a_s);
                 const uint32_t a_rev = T - 1U - a;
-                const Fp qh0 = dev_fp_from_signed(static_cast<int64_t>(qh_h[static_cast<size_t>(a_rev) * D + c0]));
-                const Fp qh1 = dev_fp_from_signed(static_cast<int64_t>(qh_h[static_cast<size_t>(a_rev) * D + c1]));
-                const Fp qh2 = qh1 + (qh1 - qh0);
-                const ExtField suf2 = suf1 + (suf1 - suf0);
-                const ExtField wa = eq_a[a];
-                a0 += wa * (suf0 * qh0);
-                a1 += wa * (suf1 * qh1);
-                a2 += wa * (suf2 * qh2);
+                {
+                    const Fp qh0 = dev_fp_from_signed(static_cast<int64_t>(qh_h[static_cast<size_t>(a_rev) * D + c0]));
+                    const Fp qh1 = dev_fp_from_signed(static_cast<int64_t>(qh_h[static_cast<size_t>(a_rev) * D + c1]));
+                    const ExtField wha = eq_h[h] * eq_a[a];
+                    dev_accum_smem_loc(s_loc, 0U, tid, wha * (suf0 * qh0));
+                    dev_accum_smem_loc(s_loc, 1U, tid, wha * (suf1 * qh1));
+                    dev_accum_smem_loc(s_loc, 2U, tid, wha * (((suf1 + suf1) - suf0) * ((qh1 + qh1) - qh0)));
+                }
                 if (a > 0U) {
                     const int32_t k0i = ka_h[static_cast<size_t>(a_rev) * D + c0];
                     const int32_t k1i = ka_h[static_cast<size_t>(a_rev) * D + c1];
@@ -697,18 +742,149 @@ __global__ __launch_bounds__(256) void attn_qk_tri_phase1_r0_eval_kernel(
                 }
             }
         }
-        const ExtField wh = eq_h[h];
-        loc0 += wh * a0;
-        loc1 += wh * a1;
-        loc2 += wh * a2;
     }
 
-    const ExtField r0 = block_reduce_sum_ext(loc0, s_warp);
+    const ExtField r0 = block_reduce_sum_ext(dev_load_smem_loc(s_loc, 0U, tid), s_warp);
     __syncthreads();
-    const ExtField r1 = block_reduce_sum_ext(loc1, s_warp);
+    const ExtField r1 = block_reduce_sum_ext(dev_load_smem_loc(s_loc, 1U, tid), s_warp);
     __syncthreads();
-    const ExtField r2 = block_reduce_sum_ext(loc2, s_warp);
-    if (threadIdx.x == 0U) {
+    const ExtField r2 = block_reduce_sum_ext(dev_load_smem_loc(s_loc, 2U, tid), s_warp);
+    if (tid == 0U) {
+        block_out[3U * blockIdx.x + 0U] = r0;
+        block_out[3U * blockIdx.x + 1U] = r1;
+        block_out[3U * blockIdx.x + 2U] = r2;
+    }
+}
+
+// Warp-parallel ZC[18] Phase 1 Round 0: 1 warp (32 lanes) per (h, cp), parallelizing across Th = T/2
+// via warp-shuffle inclusive/exclusive scans so small H * half_D0 still saturates all H100 SMs (0 B spills on sm_90a).
+__global__ __launch_bounds__(256) void attn_qk_tri_phase1_r0_eval_warp_kernel(
+    uint32_t H,
+    uint32_t T,
+    uint32_t Th,
+    uint32_t D,
+    uint32_t half_D0,
+    const int32_t* __restrict__ q_hat,
+    const int32_t* __restrict__ k_attn,
+    const ExtField* __restrict__ eq_h,
+    const ExtField* __restrict__ eq_a,
+    const ExtField* __restrict__ eq_b,
+    ExtField* __restrict__ block_out) {
+    __shared__ ExtField s_warp[8];
+    __shared__ uint64_t s_loc[3U * 3U * 256U];
+    const uint32_t tid = threadIdx.x;
+#pragma unroll
+    for (uint32_t s = 0U; s < 9U; ++s) {
+        s_loc[(s << 8U) + tid] = 0ULL;
+    }
+
+    const size_t n_tasks = static_cast<size_t>(H) * half_D0;
+    const size_t warp_id = (static_cast<size_t>(blockIdx.x) * blockDim.x + tid) >> 5U;
+    const size_t total_warps = (static_cast<size_t>(gridDim.x) * blockDim.x) >> 5U;
+    const uint32_t lane = tid & 31U;
+
+    for (size_t ti = warp_id; ti < n_tasks; ti += total_warps) {
+        const uint32_t h = static_cast<uint32_t>(ti / half_D0);
+        const uint32_t cp = static_cast<uint32_t>(ti - static_cast<size_t>(h) * half_D0);
+        const uint32_t c0 = 2U * cp;
+        const uint32_t c1 = c0 + 1U;
+        const int32_t* qh_h = q_hat + static_cast<size_t>(h) * T * D;
+        const int32_t* ka_h = k_attn + static_cast<size_t>(h) * T * D;
+
+        // Lower half: a in [0, Th), plo(a) = sum_{j=0..a} eq_b[j] * K(h, j)
+        {
+            ExtField carry0 = ExtField::zero();
+            ExtField carry1 = ExtField::zero();
+            for (uint32_t t0 = 0U; t0 < Th; t0 += 32U) {
+                const uint32_t a = t0 + lane;
+                ExtField plo0 = ExtField::zero();
+                {
+                    ExtField v0 = ExtField::zero();
+                    if (a < Th) {
+                        const int32_t k0i = ka_h[static_cast<size_t>(a) * D + c0];
+                        if (k0i != 0) v0 = eq_b[a] * dev_fp_from_signed(static_cast<int64_t>(k0i));
+                    }
+                    plo0 = carry0 + warp_inclusive_scan_ext(v0, lane);
+                    carry0 = warp_broadcast_ext(plo0, 31);
+                }
+                ExtField plo1 = ExtField::zero();
+                {
+                    ExtField v1 = ExtField::zero();
+                    if (a < Th) {
+                        const int32_t k1i = ka_h[static_cast<size_t>(a) * D + c1];
+                        if (k1i != 0) v1 = eq_b[a] * dev_fp_from_signed(static_cast<int64_t>(k1i));
+                    }
+                    plo1 = carry1 + warp_inclusive_scan_ext(v1, lane);
+                    carry1 = warp_broadcast_ext(plo1, 31);
+                }
+                if (a < Th) {
+                    const Fp ql0 = dev_fp_from_signed(static_cast<int64_t>(qh_h[static_cast<size_t>(a) * D + c0]));
+                    const Fp ql1 = dev_fp_from_signed(static_cast<int64_t>(qh_h[static_cast<size_t>(a) * D + c1]));
+                    const ExtField wha = eq_h[h] * eq_a[a];
+                    dev_accum_smem_loc(s_loc, 0U, tid, wha * (plo0 * ql0));
+                    dev_accum_smem_loc(s_loc, 1U, tid, wha * (plo1 * ql1));
+                    dev_accum_smem_loc(s_loc, 2U, tid, wha * (((plo1 + plo1) - plo0) * ((ql1 + ql1) - ql0)));
+                }
+            }
+        }
+        // Upper half: a = Th-1..0 (i = 0..Th-1), suf(a) = sum_{b=a+1..T-1} eq_b[b] * K(h, T-1-b)
+        {
+            ExtField base0 = ExtField::zero();
+            ExtField base1 = ExtField::zero();
+            for (uint32_t b = Th + lane; b < T; b += 32U) {
+                const uint32_t b_rev = T - 1U - b;
+                const ExtField wb = eq_b[b];
+                const int32_t k0i = ka_h[static_cast<size_t>(b_rev) * D + c0];
+                const int32_t k1i = ka_h[static_cast<size_t>(b_rev) * D + c1];
+                if (k0i != 0) base0 += wb * dev_fp_from_signed(static_cast<int64_t>(k0i));
+                if (k1i != 0) base1 += wb * dev_fp_from_signed(static_cast<int64_t>(k1i));
+            }
+            ExtField carry0 = warp_broadcast_ext(warp_reduce_sum_ext(base0), 0);
+            ExtField carry1 = warp_broadcast_ext(warp_reduce_sum_ext(base1), 0);
+            for (uint32_t i0 = 0U; i0 < Th; i0 += 32U) {
+                const uint32_t i = i0 + lane;
+                const uint32_t a = (i < Th) ? (Th - 1U - i) : 0U;
+                const uint32_t a_rev = (i < Th) ? (T - 1U - a) : 0U;
+                ExtField suf0 = ExtField::zero();
+                {
+                    ExtField u0 = ExtField::zero();
+                    if (i < Th) {
+                        const int32_t k0i = ka_h[static_cast<size_t>(a_rev) * D + c0];
+                        if (k0i != 0) u0 = eq_b[a] * dev_fp_from_signed(static_cast<int64_t>(k0i));
+                    }
+                    const ExtField s0 = warp_inclusive_scan_ext(u0, lane);
+                    suf0 = carry0 + (s0 - u0);
+                    carry0 += warp_broadcast_ext(s0, 31);
+                }
+                ExtField suf1 = ExtField::zero();
+                {
+                    ExtField u1 = ExtField::zero();
+                    if (i < Th) {
+                        const int32_t k1i = ka_h[static_cast<size_t>(a_rev) * D + c1];
+                        if (k1i != 0) u1 = eq_b[a] * dev_fp_from_signed(static_cast<int64_t>(k1i));
+                    }
+                    const ExtField s1 = warp_inclusive_scan_ext(u1, lane);
+                    suf1 = carry1 + (s1 - u1);
+                    carry1 += warp_broadcast_ext(s1, 31);
+                }
+                if (i < Th) {
+                    const Fp qh0 = dev_fp_from_signed(static_cast<int64_t>(qh_h[static_cast<size_t>(a_rev) * D + c0]));
+                    const Fp qh1 = dev_fp_from_signed(static_cast<int64_t>(qh_h[static_cast<size_t>(a_rev) * D + c1]));
+                    const ExtField wha = eq_h[h] * eq_a[a];
+                    dev_accum_smem_loc(s_loc, 0U, tid, wha * (suf0 * qh0));
+                    dev_accum_smem_loc(s_loc, 1U, tid, wha * (suf1 * qh1));
+                    dev_accum_smem_loc(s_loc, 2U, tid, wha * (((suf1 + suf1) - suf0) * ((qh1 + qh1) - qh0)));
+                }
+            }
+        }
+    }
+
+    const ExtField r0 = block_reduce_sum_ext(dev_load_smem_loc(s_loc, 0U, tid), s_warp);
+    __syncthreads();
+    const ExtField r1 = block_reduce_sum_ext(dev_load_smem_loc(s_loc, 1U, tid), s_warp);
+    __syncthreads();
+    const ExtField r2 = block_reduce_sum_ext(dev_load_smem_loc(s_loc, 2U, tid), s_warp);
+    if (tid == 0U) {
         block_out[3U * blockIdx.x + 0U] = r0;
         block_out[3U * blockIdx.x + 1U] = r1;
         block_out[3U * blockIdx.x + 2U] = r2;
@@ -870,16 +1046,165 @@ __global__ __launch_bounds__(256) void attn_qk_tri_phase1_ext_eval_kernel(
     }
 }
 
-__global__ __launch_bounds__(256) void attn_qk_tri_phase1_ext_fold_kernel(
-    size_t total_out,
+// Warp-parallel ZC[18] Phase 1 Rounds r >= 1: 1 warp (32 lanes) per (h, cp), parallelizing across Th = T/2
+// so later rounds (small H * next_D) saturate all H100 SMs with 0 B spills.
+__global__ __launch_bounds__(256) void attn_qk_tri_phase1_ext_eval_warp_kernel(
+    uint32_t H,
+    uint32_t T,
+    uint32_t Th,
+    uint32_t cur_D,
+    uint32_t next_D,
+    const ExtField* __restrict__ qlo,
+    const ExtField* __restrict__ qhi,
+    const ExtField* __restrict__ k_cur,
+    const ExtField* __restrict__ krev,
+    const ExtField* __restrict__ eq_h,
+    const ExtField* __restrict__ eq_a,
+    const ExtField* __restrict__ eq_b,
+    ExtField* __restrict__ block_out) {
+    __shared__ ExtField s_warp[8];
+    const size_t n_tasks = static_cast<size_t>(H) * next_D;
+    const size_t warp_id = (static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5U;
+    const size_t total_warps = (static_cast<size_t>(gridDim.x) * blockDim.x) >> 5U;
+    const uint32_t lane = threadIdx.x & 31U;
+
+    ExtField loc0 = ExtField::zero();
+    ExtField loc1 = ExtField::zero();
+    ExtField loc2 = ExtField::zero();
+
+    for (size_t ti = warp_id; ti < n_tasks; ti += total_warps) {
+        const uint32_t h = static_cast<uint32_t>(ti / next_D);
+        const uint32_t cp = static_cast<uint32_t>(ti - static_cast<size_t>(h) * next_D);
+        const uint32_t c0 = 2U * cp;
+        const uint32_t c1 = c0 + 1U;
+        const ExtField* ql_h = qlo + static_cast<size_t>(h) * Th * cur_D;
+        const ExtField* qh_h = qhi + static_cast<size_t>(h) * Th * cur_D;
+        const ExtField* k_h = k_cur + static_cast<size_t>(h) * T * cur_D;
+        const ExtField* kr_h = krev + static_cast<size_t>(h) * T * cur_D;
+
+        // Lower half: inclusive scan along a = 0..Th-1
+        {
+            ExtField carry0 = ExtField::zero();
+            ExtField carry1 = ExtField::zero();
+            for (uint32_t t0 = 0U; t0 < Th; t0 += 32U) {
+                const uint32_t a = t0 + lane;
+                ExtField plo0 = ExtField::zero();
+                {
+                    ExtField v0 = ExtField::zero();
+                    if (a < Th) {
+                        v0 = eq_b[a] * k_h[static_cast<size_t>(a) * cur_D + c0];
+                    }
+                    plo0 = carry0 + warp_inclusive_scan_ext(v0, lane);
+                    carry0 = warp_broadcast_ext(plo0, 31);
+                }
+                ExtField plo1 = ExtField::zero();
+                {
+                    ExtField v1 = ExtField::zero();
+                    if (a < Th) {
+                        v1 = eq_b[a] * k_h[static_cast<size_t>(a) * cur_D + c1];
+                    }
+                    plo1 = carry1 + warp_inclusive_scan_ext(v1, lane);
+                    carry1 = warp_broadcast_ext(plo1, 31);
+                }
+                if (a < Th) {
+                    const ExtField wha = eq_h[h] * eq_a[a];
+                    const ExtField ql0 = ql_h[static_cast<size_t>(a) * cur_D + c0];
+                    const ExtField ql1 = ql_h[static_cast<size_t>(a) * cur_D + c1];
+                    loc0 += wha * (plo0 * ql0);
+                    loc1 += wha * (plo1 * ql1);
+                    loc2 += wha * ((plo1 + (plo1 - plo0)) * (ql1 + (ql1 - ql0)));
+                }
+            }
+        }
+        // Upper half: base sum over [Th, T) + exclusive suffix scan along a = Th-1..0
+        {
+            ExtField base0 = ExtField::zero();
+            ExtField base1 = ExtField::zero();
+            for (uint32_t b = Th + lane; b < T; b += 32U) {
+                const ExtField wb = eq_b[b];
+                base0 += wb * kr_h[static_cast<size_t>(b) * cur_D + c0];
+                base1 += wb * kr_h[static_cast<size_t>(b) * cur_D + c1];
+            }
+            ExtField carry0 = warp_broadcast_ext(warp_reduce_sum_ext(base0), 0);
+            ExtField carry1 = warp_broadcast_ext(warp_reduce_sum_ext(base1), 0);
+            for (uint32_t i0 = 0U; i0 < Th; i0 += 32U) {
+                const uint32_t i = i0 + lane;
+                const uint32_t a = (i < Th) ? (Th - 1U - i) : 0U;
+                ExtField suf0 = ExtField::zero();
+                {
+                    ExtField u0 = ExtField::zero();
+                    if (i < Th) {
+                        u0 = eq_b[a] * kr_h[static_cast<size_t>(a) * cur_D + c0];
+                    }
+                    const ExtField s0 = warp_inclusive_scan_ext(u0, lane);
+                    suf0 = carry0 + (s0 - u0);
+                    carry0 += warp_broadcast_ext(s0, 31);
+                }
+                ExtField suf1 = ExtField::zero();
+                {
+                    ExtField u1 = ExtField::zero();
+                    if (i < Th) {
+                        u1 = eq_b[a] * kr_h[static_cast<size_t>(a) * cur_D + c1];
+                    }
+                    const ExtField s1 = warp_inclusive_scan_ext(u1, lane);
+                    suf1 = carry1 + (s1 - u1);
+                    carry1 += warp_broadcast_ext(s1, 31);
+                }
+                if (i < Th) {
+                    const ExtField wha = eq_h[h] * eq_a[a];
+                    const ExtField qh0 = qh_h[static_cast<size_t>(a) * cur_D + c0];
+                    const ExtField qh1 = qh_h[static_cast<size_t>(a) * cur_D + c1];
+                    loc0 += wha * (suf0 * qh0);
+                    loc1 += wha * (suf1 * qh1);
+                    loc2 += wha * ((suf1 + (suf1 - suf0)) * (qh1 + (qh1 - qh0)));
+                }
+            }
+        }
+    }
+
+    const ExtField r0 = block_reduce_sum_ext(loc0, s_warp);
+    __syncthreads();
+    const ExtField r1 = block_reduce_sum_ext(loc1, s_warp);
+    __syncthreads();
+    const ExtField r2 = block_reduce_sum_ext(loc2, s_warp);
+    if (threadIdx.x == 0U) {
+        block_out[3U * blockIdx.x + 0U] = r0;
+        block_out[3U * blockIdx.x + 1U] = r1;
+        block_out[3U * blockIdx.x + 2U] = r2;
+    }
+}
+
+// Fused 4-array round fold for ZC[18] Phase 1 (k_out_n == 2 * q_out_n).
+__global__ __launch_bounds__(256) void attn_qk_tri_phase1_ext_fold4_kernel(
+    size_t q_out_n,
+    size_t k_out_n,
     ExtField gr,
-    const ExtField* __restrict__ src,
-    ExtField* __restrict__ dst) {
+    const ExtField* __restrict__ src_qlo,
+    ExtField* __restrict__ dst_qlo,
+    const ExtField* __restrict__ src_qhi,
+    ExtField* __restrict__ dst_qhi,
+    const ExtField* __restrict__ src_kcur,
+    ExtField* __restrict__ dst_kcur,
+    const ExtField* __restrict__ src_krev,
+    ExtField* __restrict__ dst_krev) {
     const size_t gid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
-    for (size_t i = gid; i < total_out; i += stride) {
-        const ExtField v0 = src[2ULL * i];
-        dst[i] = v0 + gr * (src[2ULL * i + 1ULL] - v0);
+    for (size_t i = gid; i < k_out_n; i += stride) {
+        const size_t j = 2ULL * i;
+        {
+            const ExtField kc0 = src_kcur[j];
+            dst_kcur[i] = kc0 + gr * (src_kcur[j + 1ULL] - kc0);
+        }
+        {
+            const ExtField kr0 = src_krev[j];
+            dst_krev[i] = kr0 + gr * (src_krev[j + 1ULL] - kr0);
+        }
+        if (i < q_out_n) {
+            const ExtField ql0 = src_qlo[j];
+            dst_qlo[i] = ql0 + gr * (src_qlo[j + 1ULL] - ql0);
+            const ExtField qh0 = src_qhi[j];
+            dst_qhi[i] = qh0 + gr * (src_qhi[j + 1ULL] - qh0);
+        }
     }
 }
 
@@ -1806,6 +2131,7 @@ void cuda_auth_fold_w_packed_1axis(std::span<const uint8_t> w_packed,
 
     auto& ctx = pools_ctx();
     ctx.ensure_streams();
+    DeviceBuf<uint8_t> overflow;
     PoolsStreamSyncGuard guard{ctx};
 
     const size_t out_per_r = static_cast<size_t>(D) * sizeof(ExtField);
@@ -1824,7 +2150,6 @@ void cuda_auth_fold_w_packed_1axis(std::span<const uint8_t> w_packed,
 
     const size_t need_dev = align256(static_cast<size_t>(D) * sizeof(ExtField)) +
                             2ULL * (align256(chunk_in_b) + align256(chunk_out_b));
-    DeviceBuf<uint8_t> overflow;
     BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow), 0ULL};
     ExtField* d_eqc = ba.take<ExtField>(D);
     uint8_t* d_w[2] = {ba.take<uint8_t>(chunk_in_b), ba.take<uint8_t>(chunk_in_b)};
@@ -1907,6 +2232,7 @@ void cuda_auth_fold_w_packed_dual_1axis(std::span<const uint8_t> w_packed,
 
     auto& ctx = pools_ctx();
     ctx.ensure_streams();
+    DeviceBuf<uint8_t> overflow;
     PoolsStreamSyncGuard guard{ctx};
 
     ExtField* d_w_bar_retained = nullptr;
@@ -1949,7 +2275,6 @@ void cuda_auth_fold_w_packed_dual_1axis(std::span<const uint8_t> w_packed,
     const size_t need_dev = 2ULL * align256(static_cast<size_t>(D) * sizeof(ExtField)) +
                             2ULL * (align256(chunk_in_b) + align256(chunk_out_b) +
                                     (d_w_bar_retained == nullptr ? align256(chunk_out_b) : 0ULL));
-    DeviceBuf<uint8_t> overflow;
     BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow), 0ULL};
     ExtField* d_eq_emb = ba.take<ExtField>(D);
     ExtField* d_eq_mm = ba.take<ExtField>(D);
@@ -2046,6 +2371,7 @@ void cuda_auth_fold_w_dev_fp_dual_1axis(const Fp* d_st_w,
 
     auto& ctx = pools_ctx();
     ctx.ensure_streams();
+    DeviceBuf<uint8_t> overflow;
     PoolsStreamSyncGuard guard{ctx};
 
     ExtField* d_w_bar_retained = nullptr;
@@ -2084,7 +2410,6 @@ void cuda_auth_fold_w_dev_fp_dual_1axis(const Fp* d_st_w,
     const size_t need_dev = 2ULL * align256(static_cast<size_t>(D) * sizeof(ExtField)) +
                             2ULL * (align256(chunk_out_b) +
                                     (d_w_bar_retained == nullptr ? align256(chunk_out_b) : 0ULL));
-    DeviceBuf<uint8_t> overflow;
     BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow), 0ULL};
     ExtField* d_eq_emb = ba.take<ExtField>(D);
     ExtField* d_eq_mm = ba.take<ExtField>(D);
@@ -2174,6 +2499,7 @@ void cuda_auth_fold_w_host_fp_dual_1axis(std::span<const Fp> w_fp,
 
     auto& ctx = pools_ctx();
     ctx.ensure_streams();
+    DeviceBuf<uint8_t> overflow;
     PoolsStreamSyncGuard guard{ctx};
 
     ExtField* d_w_bar_retained = nullptr;
@@ -2219,7 +2545,6 @@ void cuda_auth_fold_w_host_fp_dual_1axis(std::span<const Fp> w_fp,
     const size_t need_dev = 2ULL * align256(static_cast<size_t>(D) * sizeof(ExtField)) +
                             2ULL * (align256(chunk_in_b) + align256(chunk_out_b) +
                                     (d_w_bar_retained == nullptr ? align256(chunk_out_b) : 0ULL));
-    DeviceBuf<uint8_t> overflow;
     BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow), 0ULL};
     ExtField* d_eq_emb = ba.take<ExtField>(D);
     ExtField* d_eq_mm = ba.take<ExtField>(D);
@@ -2323,13 +2648,30 @@ void cuda_gather_and_dot_mm_bars(std::span<const ExtField> x_bar,
 
     auto& ctx = pools_ctx();
     ctx.ensure_streams();
+    DeviceBuf<uint8_t> overflow;
     PoolsStreamSyncGuard guard{ctx};
 
-    const size_t need_dev = align256(x_bar.size() * sizeof(ExtField)) +
-                            align256(w_bar.size() * sizeof(ExtField)) +
-                            2ULL * align256(static_cast<size_t>(I_mm) * sizeof(uint32_t)) +
-                            align256(static_cast<size_t>(I_mm) * sizeof(ExtField));
-    DeviceBuf<uint8_t> overflow;
+    const size_t xb_bytes = x_bar.size() * sizeof(ExtField);
+    const size_t wb_bytes = w_bar.size() * sizeof(ExtField);
+    const size_t idx_bytes = static_cast<size_t>(I_mm) * sizeof(uint32_t);
+    const size_t out_bytes = static_cast<size_t>(I_mm) * sizeof(ExtField);
+
+    constexpr size_t kStageChunk = 16ULL * 1024ULL * 1024ULL;
+    const size_t max_in_bytes = std::max<size_t>(std::max<size_t>(xb_bytes, wb_bytes), idx_bytes);
+    const size_t pin_in_need = std::min<size_t>(max_in_bytes, kStageChunk);
+    const bool use_pin_in = (pin_in_need > 0ULL && pin_in_need <= PoolsGpuContext::kMaxPinInBytes);
+    const bool use_pin_out = (out_bytes <= PoolsGpuContext::kMaxPinOutBytes);
+    if (use_pin_in) {
+        ctx.ensure_pin_in(pin_in_need);
+    }
+    if (use_pin_out) {
+        ctx.ensure_pin_out0(out_bytes);
+    }
+
+    const size_t need_dev = align256(xb_bytes) +
+                            align256(wb_bytes) +
+                            2ULL * align256(idx_bytes) +
+                            align256(out_bytes);
     BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow), 0ULL};
     ExtField* d_xb = ba.take<ExtField>(x_bar.size());
     ExtField* d_wb = ba.take<ExtField>(w_bar.size());
@@ -2337,14 +2679,42 @@ void cuda_gather_and_dot_mm_bars(std::span<const ExtField> x_bar,
     uint32_t* d_wid = ba.take<uint32_t>(I_mm);
     ExtField* d_out = ba.take<ExtField>(I_mm);
 
-    check_cuda(cudaMemcpyAsync(d_xb, x_bar.data(), x_bar.size() * sizeof(ExtField),
-                               cudaMemcpyHostToDevice, ctx.streams[0]), "mm_dot/H2D x_bar");
-    check_cuda(cudaMemcpyAsync(d_wb, w_bar.data(), w_bar.size() * sizeof(ExtField),
-                               cudaMemcpyHostToDevice, ctx.streams[0]), "mm_dot/H2D w_bar");
-    check_cuda(cudaMemcpyAsync(d_sx, src_x.data(), static_cast<size_t>(I_mm) * sizeof(uint32_t),
-                               cudaMemcpyHostToDevice, ctx.streams[0]), "mm_dot/H2D src_x");
-    check_cuda(cudaMemcpyAsync(d_wid, wid.data(), static_cast<size_t>(I_mm) * sizeof(uint32_t),
-                               cudaMemcpyHostToDevice, ctx.streams[0]), "mm_dot/H2D wid");
+    bool pending[2] = {false, false};
+    int slot = 0;
+    auto enqueue_h2d = [&](void* d_dst, const void* h_src, size_t nbytes, const char* tag) {
+        if (nbytes == 0ULL) return;
+        auto* dst_b = static_cast<uint8_t*>(d_dst);
+        const auto* src_b = static_cast<const uint8_t*>(h_src);
+        if (!use_pin_in) {
+            check_cuda(cudaMemcpyAsync(dst_b, src_b, nbytes, cudaMemcpyHostToDevice, ctx.streams[slot]), tag);
+            check_cuda(cudaEventRecord(ctx.done_ev[slot], ctx.streams[slot]), tag);
+            pending[slot] = true;
+            slot ^= 1;
+            return;
+        }
+        for (size_t off = 0ULL; off < nbytes; off += kStageChunk) {
+            if (pending[slot]) {
+                check_cuda(cudaEventSynchronize(ctx.done_ev[slot]), tag);
+                pending[slot] = false;
+            }
+            const size_t cnt = std::min<size_t>(kStageChunk, nbytes - off);
+            parallel_host_memcpy_omp(ctx.h_pin_in[slot], src_b + off, cnt);
+            check_cuda(cudaMemcpyAsync(dst_b + off, ctx.h_pin_in[slot], cnt,
+                                       cudaMemcpyHostToDevice, ctx.streams[slot]), tag);
+            check_cuda(cudaEventRecord(ctx.done_ev[slot], ctx.streams[slot]), tag);
+            pending[slot] = true;
+            slot ^= 1;
+        }
+    };
+
+    enqueue_h2d(d_xb, x_bar.data(), xb_bytes, "mm_dot/H2D x_bar");
+    enqueue_h2d(d_wb, w_bar.data(), wb_bytes, "mm_dot/H2D w_bar");
+    enqueue_h2d(d_sx, src_x.data(), idx_bytes, "mm_dot/H2D src_x");
+    enqueue_h2d(d_wid, wid.data(), idx_bytes, "mm_dot/H2D wid");
+
+    if (pending[1]) {
+        check_cuda(cudaStreamWaitEvent(ctx.streams[0], ctx.done_ev[1], 0), "mm_dot/wait1");
+    }
 
     constexpr unsigned kBlock = 256U;
     constexpr unsigned kWarpsPerBlock = kBlock / 32U;
@@ -2352,9 +2722,19 @@ void cuda_gather_and_dot_mm_bars(std::span<const ExtField> x_bar,
     gather_and_dot_mm_bars_kernel<<<grid, kBlock, 0, ctx.streams[0]>>>(
         d_xb, d_wb, d_sx, d_wid, I_mm, D, d_out);
     check_cuda(cudaGetLastError(), "mm_dot/launch");
-    check_cuda(cudaMemcpyAsync(out_p_mm.data(), d_out, static_cast<size_t>(I_mm) * sizeof(ExtField),
-                               cudaMemcpyDeviceToHost, ctx.streams[0]), "mm_dot/D2H out");
-    check_cuda(cudaStreamSynchronize(ctx.streams[0]), "mm_dot/sync");
+    if (use_pin_out) {
+        check_cuda(cudaMemcpyAsync(ctx.h_pin_out0[0], d_out, out_bytes,
+                                   cudaMemcpyDeviceToHost, ctx.streams[0]), "mm_dot/D2H out");
+        check_cuda(cudaStreamSynchronize(ctx.streams[0]), "mm_dot/sync");
+        parallel_host_memcpy_omp(out_p_mm.data(), ctx.h_pin_out0[0], out_bytes);
+    } else {
+        check_cuda(cudaMemcpyAsync(out_p_mm.data(), d_out, out_bytes,
+                                   cudaMemcpyDeviceToHost, ctx.streams[0]), "mm_dot/D2H out");
+        check_cuda(cudaStreamSynchronize(ctx.streams[0]), "mm_dot/sync");
+    }
+    if (pending[1]) {
+        check_cuda(cudaEventSynchronize(ctx.done_ev[1]), "mm_dot/sync1");
+    }
     guard.active = false;
 }
 
@@ -2371,6 +2751,7 @@ void cuda_auth_fold_w_packed_2axis(std::span<const uint8_t> w_packed,
 
     auto& ctx = pools_ctx();
     ctx.ensure_streams();
+    DeviceBuf<uint8_t> overflow;
     PoolsStreamSyncGuard guard{ctx};
 
     const uint32_t r_lim_in = static_cast<uint32_t>(std::max<size_t>(1ULL, PoolsGpuContext::kMaxPinInBytes / block_bytes));
@@ -2387,7 +2768,6 @@ void cuda_auth_fold_w_packed_2axis(std::span<const uint8_t> w_packed,
 
     const size_t need_dev = 2ULL * align256(static_cast<size_t>(D) * sizeof(ExtField)) +
                             2ULL * (align256(chunk_in_b) + align256(chunk_out_b));
-    DeviceBuf<uint8_t> overflow;
     BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow), 0ULL};
     ExtField* d_eqk = ba.take<ExtField>(D);
     ExtField* d_eqc = ba.take<ExtField>(D);
@@ -2466,6 +2846,7 @@ static void run_auth_fold_int_bc(std::span<const IntT> src_abc,
 
     auto& ctx = pools_ctx();
     ctx.ensure_streams();
+    DeviceBuf<uint8_t> overflow;
     PoolsStreamSyncGuard guard{ctx};
 
     const size_t slice_bytes = bc * sizeof(IntT);
@@ -2484,7 +2865,6 @@ static void run_auth_fold_int_bc(std::span<const IntT> src_abc,
     const size_t need_dev = align256(static_cast<size_t>(B) * sizeof(ExtField)) +
                             align256(static_cast<size_t>(C) * sizeof(ExtField)) +
                             2ULL * (align256(chunk_in_b) + align256(chunk_out_b));
-    DeviceBuf<uint8_t> overflow;
     BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow), 0ULL};
     ExtField* d_eqb = ba.take<ExtField>(B);
     ExtField* d_eqc = ba.take<ExtField>(C);
@@ -2582,13 +2962,13 @@ void cuda_auth_fold_dev_fp_bc(const Fp* d_src_abc,
 
     auto& ctx = pools_ctx();
     ctx.ensure_streams();
+    DeviceBuf<uint8_t> overflow;
     PoolsStreamSyncGuard guard{ctx};
 
     const size_t out_b = static_cast<size_t>(A) * sizeof(ExtField);
     const size_t need_dev = align256(static_cast<size_t>(B) * sizeof(ExtField)) +
                             align256(static_cast<size_t>(C) * sizeof(ExtField)) +
                             align256(out_b);
-    DeviceBuf<uint8_t> overflow;
     BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow), 0ULL};
     ExtField* d_eqb = ba.take<ExtField>(B);
     ExtField* d_eqc = ba.take<ExtField>(C);
@@ -2622,6 +3002,7 @@ void cuda_auth_fold_x_bar_dev_fp_b(const Fp* d_x_fp,
 
     auto& ctx = pools_ctx();
     ctx.ensure_streams();
+    DeviceBuf<uint8_t> overflow;
     PoolsStreamSyncGuard guard{ctx};
 
     ExtField* d_x_bar_retained = nullptr;
@@ -2656,7 +3037,6 @@ void cuda_auth_fold_x_bar_dev_fp_b(const Fp* d_x_fp,
 
     const size_t need_dev = align256(static_cast<size_t>(T) * sizeof(ExtField)) +
                             2ULL * (d_x_bar_retained == nullptr ? align256(chunk_out_b) : 0ULL);
-    DeviceBuf<uint8_t> overflow;
     BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow), 0ULL};
     ExtField* d_eqb = ba.take<ExtField>(T);
     ExtField* d_out[2] = {
@@ -2730,6 +3110,7 @@ void cuda_auth_fold_x_bar_b(std::span<const int32_t> x_src,
 
     auto& ctx = pools_ctx();
     ctx.ensure_streams();
+    DeviceBuf<uint8_t> overflow;
     PoolsStreamSyncGuard guard{ctx};
 
     ExtField* d_x_bar_retained = nullptr;
@@ -2768,7 +3149,6 @@ void cuda_auth_fold_x_bar_b(std::span<const int32_t> x_src,
 
     const size_t need_dev = align256(static_cast<size_t>(T) * sizeof(ExtField)) +
                             2ULL * (align256(chunk_in_b) + (d_x_bar_retained == nullptr ? align256(chunk_out_b) : 0ULL));
-    DeviceBuf<uint8_t> overflow;
     BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow), 0ULL};
     ExtField* d_eqb = ba.take<ExtField>(T);
     int32_t* d_src[2] = {ba.take<int32_t>(static_cast<size_t>(a_alloc) * bc),
@@ -2862,6 +3242,7 @@ static void run_auth_fold_int_c(std::span<const IntT> src_abc,
 
     auto& ctx = pools_ctx();
     ctx.ensure_streams();
+    DeviceBuf<uint8_t> overflow;
     PoolsStreamSyncGuard guard{ctx};
 
     const size_t row_bytes = static_cast<size_t>(C) * sizeof(IntT);
@@ -2879,7 +3260,6 @@ static void run_auth_fold_int_c(std::span<const IntT> src_abc,
 
     const size_t need_dev = align256(static_cast<size_t>(C) * sizeof(ExtField)) +
                             2ULL * (align256(chunk_in_b) + align256(chunk_out_b));
-    DeviceBuf<uint8_t> overflow;
     BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow), 0ULL};
     ExtField* d_eqc = ba.take<ExtField>(C);
     IntT* d_src[2] = {ba.take<IntT>(ab_alloc * C), ba.take<IntT>(ab_alloc * C)};
@@ -2970,6 +3350,7 @@ void cuda_auth_fold_ext_b(std::span<const ExtField> src_ab,
 
     auto& ctx = pools_ctx();
     ctx.ensure_streams();
+    DeviceBuf<uint8_t> overflow;
     PoolsStreamSyncGuard guard{ctx};
 
     const size_t row_bytes = static_cast<size_t>(B) * sizeof(ExtField);
@@ -2987,7 +3368,6 @@ void cuda_auth_fold_ext_b(std::span<const ExtField> src_ab,
 
     const size_t need_dev = align256(static_cast<size_t>(B) * sizeof(ExtField)) +
                             2ULL * (align256(chunk_in_b) + align256(chunk_out_b));
-    DeviceBuf<uint8_t> overflow;
     BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow), 0ULL};
     ExtField* d_eqb = ba.take<ExtField>(B);
     ExtField* d_src[2] = {ba.take<ExtField>(static_cast<size_t>(a_alloc) * B),
@@ -3065,11 +3445,11 @@ bool cuda_compute_lin_p_mm_from_cache(const GpuLinBarCache& cache,
 
     auto& ctx = pools_ctx();
     ctx.ensure_streams();
+    DeviceBuf<uint8_t> overflow;
     PoolsStreamSyncGuard guard{ctx};
 
     const size_t need_dev = 2ULL * align256(static_cast<size_t>(I_mm) * sizeof(uint32_t)) +
                             align256(static_cast<size_t>(I_mm) * sizeof(ExtField));
-    DeviceBuf<uint8_t> overflow;
     BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow), 0ULL};
     uint32_t* d_sx = ba.take<uint32_t>(I_mm);
     uint32_t* d_wid = ba.take<uint32_t>(I_mm);
@@ -3105,11 +3485,11 @@ bool cuda_fold_x_tilde_from_cache(const GpuLinBarCache& cache,
 
     auto& ctx = pools_ctx();
     ctx.ensure_streams();
+    DeviceBuf<uint8_t> overflow;
     PoolsStreamSyncGuard guard{ctx};
 
     const size_t need_dev = align256(static_cast<size_t>(D) * sizeof(ExtField)) +
                             align256(static_cast<size_t>(S_cap) * sizeof(ExtField));
-    DeviceBuf<uint8_t> overflow;
     BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow), 0ULL};
     ExtField* d_eqk = ba.take<ExtField>(D);
     ExtField* d_out = ba.take<ExtField>(S_cap);
@@ -3141,11 +3521,11 @@ bool cuda_fold_wb_tilde_from_cache(const GpuLinBarCache& cache,
 
     auto& ctx = pools_ctx();
     ctx.ensure_streams();
+    DeviceBuf<uint8_t> overflow;
     PoolsStreamSyncGuard guard{ctx};
 
     const size_t need_dev = align256(static_cast<size_t>(D) * sizeof(ExtField)) +
                             align256(static_cast<size_t>(R_cap) * sizeof(ExtField));
-    DeviceBuf<uint8_t> overflow;
     BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow), 0ULL};
     ExtField* d_eqk = ba.take<ExtField>(D);
     ExtField* d_out = ba.take<ExtField>(R_cap);
@@ -3187,9 +3567,9 @@ bool cuda_auth_fold_x_logit_t_dev_fp(const Fp* d_x_sub,
     }
 
     ctx.ensure_streams();
+    DeviceBuf<uint8_t> overflow;
     PoolsStreamSyncGuard guard{ctx};
 
-    DeviceBuf<uint8_t> overflow;
     BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow), 0ULL};
     ExtField* d_eqbv = ba.take<ExtField>(B_V);
     ExtField* d_eqlc = ba.take<ExtField>(D);
@@ -3221,12 +3601,13 @@ bool cuda_auth_fold_x_logit_t(std::span<const int32_t> x_sub_btd,
     ARCHZKP_CHECK(x_sub_btd.size() == total);
     ARCHZKP_CHECK(eq_bv.size() == B_V && eq_lc.size() == D && out_t.size() == T);
 
+    const uint32_t num_slots = (B_V >= 2U) ? 2U : 1U;
     const size_t meta_bytes = align256(static_cast<size_t>(B_V) * sizeof(ExtField)) +
                               align256(static_cast<size_t>(D) * sizeof(ExtField)) +
-                              align256(static_cast<size_t>(T) * sizeof(ExtField));
+                              static_cast<size_t>(num_slots) * align256(static_cast<size_t>(T) * sizeof(ExtField));
     const size_t one_b_elems = static_cast<size_t>(T) * D;
     const size_t one_b_bytes = one_b_elems * sizeof(int32_t);
-    const size_t min_need = meta_bytes + align256(one_b_bytes);
+    const size_t min_need = meta_bytes + static_cast<size_t>(num_slots) * align256(one_b_bytes);
 
     auto& ctx = pools_ctx();
     const size_t eff_free = cuda_pools_free_vram_bytes() +
@@ -3235,54 +3616,102 @@ bool cuda_auth_fold_x_logit_t(std::span<const int32_t> x_sub_btd,
         return false;
     }
 
-    const size_t avail_for_x = eff_free - meta_bytes - (256ULL << 20);
-    const size_t retain_for_x =
+    const size_t avail_per_slot = (eff_free - meta_bytes - (256ULL << 20)) / static_cast<size_t>(num_slots);
+    const size_t retain_per_slot =
         (PoolsGpuContext::kMaxRetainScratchBytes > meta_bytes)
-            ? (PoolsGpuContext::kMaxRetainScratchBytes - meta_bytes)
+            ? ((PoolsGpuContext::kMaxRetainScratchBytes - meta_bytes) / static_cast<size_t>(num_slots))
             : align256(one_b_bytes);
-    const size_t chunk_x_budget = std::min<size_t>(avail_for_x, std::max<size_t>(align256(one_b_bytes), retain_for_x));
+    const size_t total_x_bytes = static_cast<size_t>(B_V) * one_b_bytes;
+    constexpr size_t kPipeTargetChunk = 16ULL * 1024ULL * 1024ULL;
+    const size_t soft_cap = (num_slots == 2U && total_x_bytes > (4ULL << 20))
+                                ? std::min<size_t>(PoolsGpuContext::kMaxPinInBytes, kPipeTargetChunk)
+                                : PoolsGpuContext::kMaxPinInBytes;
+    const size_t slot_budget = std::min<size_t>(
+        avail_per_slot,
+        std::max<size_t>(align256(one_b_bytes), std::min<size_t>(retain_per_slot, soft_cap)));
     const uint32_t b_chunk = static_cast<uint32_t>(
-        std::clamp<size_t>(chunk_x_budget / one_b_bytes, 1ULL, static_cast<size_t>(B_V)));
+        std::clamp<size_t>(slot_budget / one_b_bytes, 1ULL, static_cast<size_t>(B_V)));
+    const uint32_t eff_slots = (B_V > b_chunk) ? num_slots : 1U;
     const size_t chunk_elems = static_cast<size_t>(b_chunk) * one_b_elems;
-    const size_t need_dev = meta_bytes + align256(chunk_elems * sizeof(int32_t));
+    const size_t chunk_bytes = chunk_elems * sizeof(int32_t);
+    const bool use_pinned = (chunk_bytes <= PoolsGpuContext::kMaxPinInBytes);
+    const size_t eff_meta_bytes = align256(static_cast<size_t>(B_V) * sizeof(ExtField)) +
+                                  align256(static_cast<size_t>(D) * sizeof(ExtField)) +
+                                  static_cast<size_t>(eff_slots) * align256(static_cast<size_t>(T) * sizeof(ExtField));
+    const size_t need_dev = eff_meta_bytes + static_cast<size_t>(eff_slots) * align256(chunk_bytes);
 
     ctx.ensure_streams();
-    PoolsStreamSyncGuard guard{ctx};
-
     DeviceBuf<uint8_t> overflow;
+    std::vector<ExtField> out1;
+    PoolsStreamSyncGuard guard{ctx};
+    if (use_pinned) {
+        ctx.ensure_pin_in(chunk_bytes);
+    }
+
     BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow), 0ULL};
-    int32_t* d_x = ba.take<int32_t>(chunk_elems);
+    int32_t* d_x[2] = {ba.take<int32_t>(chunk_elems),
+                       (eff_slots == 2U) ? ba.take<int32_t>(chunk_elems) : nullptr};
     ExtField* d_eqbv = ba.take<ExtField>(B_V);
     ExtField* d_eqlc = ba.take<ExtField>(D);
-    ExtField* d_out = ba.take<ExtField>(T);
+    ExtField* d_out_slot[2] = {ba.take<ExtField>(T),
+                               (eff_slots == 2U) ? ba.take<ExtField>(T) : nullptr};
 
     check_cuda(cudaMemcpyAsync(d_eqbv, eq_bv.data(), static_cast<size_t>(B_V) * sizeof(ExtField),
                                cudaMemcpyHostToDevice, ctx.streams[0]), "xlog/H2D bv");
     check_cuda(cudaMemcpyAsync(d_eqlc, eq_lc.data(), static_cast<size_t>(D) * sizeof(ExtField),
                                cudaMemcpyHostToDevice, ctx.streams[0]), "xlog/H2D lc");
+    if (eff_slots == 2U) {
+        check_cuda(cudaEventRecord(ctx.done_ev[0], ctx.streams[0]), "xlog/evEq");
+        check_cuda(cudaStreamWaitEvent(ctx.streams[1], ctx.done_ev[0], 0), "xlog/waitEq");
+    }
 
+    bool used_slot[2] = {false, false};
+    bool pending[2] = {false, false};
+    int slot = 0;
     for (uint32_t b_off = 0U; b_off < B_V; b_off += b_chunk) {
+        if (pending[slot]) {
+            check_cuda(cudaEventSynchronize(ctx.done_ev[slot]), "xlog/evSync");
+            pending[slot] = false;
+        }
         const uint32_t b_cnt = std::min<uint32_t>(b_chunk, B_V - b_off);
         const size_t cur_bytes = static_cast<size_t>(b_cnt) * one_b_bytes;
         const int32_t* h_src = x_sub_btd.data() + static_cast<size_t>(b_off) * one_b_elems;
-        if (cur_bytes <= PoolsGpuContext::kMaxPinInBytes) {
-            if (b_off > 0U) {
-                check_cuda(cudaStreamSynchronize(ctx.streams[0]), "xlog/sync chunk");
-            }
-            ctx.ensure_pin_in(cur_bytes);
-            parallel_host_memcpy_omp(ctx.h_pin_in[0], h_src, cur_bytes);
-            check_cuda(cudaMemcpyAsync(d_x, ctx.h_pin_in[0], cur_bytes, cudaMemcpyHostToDevice, ctx.streams[0]), "xlog/H2D x");
+        if (use_pinned) {
+            parallel_host_memcpy_omp(ctx.h_pin_in[slot], h_src, cur_bytes);
+            check_cuda(cudaMemcpyAsync(d_x[slot], ctx.h_pin_in[slot], cur_bytes,
+                                       cudaMemcpyHostToDevice, ctx.streams[slot]), "xlog/H2D x");
         } else {
-            check_cuda(cudaMemcpyAsync(d_x, h_src, cur_bytes, cudaMemcpyHostToDevice, ctx.streams[0]), "xlog/H2D x");
+            check_cuda(cudaMemcpyAsync(d_x[slot], h_src, cur_bytes,
+                                       cudaMemcpyHostToDevice, ctx.streams[slot]), "xlog/H2D x");
         }
-        auth_fold_x_logit_t_kernel<<<T, 256U, 0, ctx.streams[0]>>>(
-            d_x, b_off, b_cnt, T, D, V_tok, d_eqbv, d_eqlc, d_out);
+        auth_fold_x_logit_t_kernel<<<T, 256U, 0, ctx.streams[slot]>>>(
+            d_x[slot], b_off, b_cnt, T, D, V_tok, d_eqbv, d_eqlc, d_out_slot[slot],
+            used_slot[slot] ? 1U : 0U);
         check_cuda(cudaGetLastError(), "xlog/launch");
+        check_cuda(cudaEventRecord(ctx.done_ev[slot], ctx.streams[slot]), "xlog/evRec");
+        used_slot[slot] = true;
+        pending[slot] = true;
+        if (eff_slots == 2U) {
+            slot ^= 1;
+        }
     }
 
-    check_cuda(cudaMemcpyAsync(out_t.data(), d_out, static_cast<size_t>(T) * sizeof(ExtField),
-                               cudaMemcpyDeviceToHost, ctx.streams[0]), "xlog/D2H");
-    check_cuda(cudaStreamSynchronize(ctx.streams[0]), "xlog/sync");
+    if (!used_slot[1]) {
+        check_cuda(cudaMemcpyAsync(out_t.data(), d_out_slot[0], static_cast<size_t>(T) * sizeof(ExtField),
+                                   cudaMemcpyDeviceToHost, ctx.streams[0]), "xlog/D2H");
+        check_cuda(cudaStreamSynchronize(ctx.streams[0]), "xlog/sync");
+    } else {
+        out1.resize(T);
+        check_cuda(cudaMemcpyAsync(out_t.data(), d_out_slot[0], static_cast<size_t>(T) * sizeof(ExtField),
+                                   cudaMemcpyDeviceToHost, ctx.streams[0]), "xlog/D2H0");
+        check_cuda(cudaMemcpyAsync(out1.data(), d_out_slot[1], static_cast<size_t>(T) * sizeof(ExtField),
+                                   cudaMemcpyDeviceToHost, ctx.streams[1]), "xlog/D2H1");
+        check_cuda(cudaStreamSynchronize(ctx.streams[0]), "xlog/sync0");
+        check_cuda(cudaStreamSynchronize(ctx.streams[1]), "xlog/sync1");
+        for (uint32_t t = 0U; t < T; ++t) {
+            out_t[t] += out1[t];
+        }
+    }
     guard.active = false;
     return true;
 }
@@ -3334,10 +3763,10 @@ bool cuda_attn_qk_tri_phase1(uint32_t H,
     }
 
     ctx.ensure_streams();
+    DeviceBuf<uint8_t> overflow;
     PoolsStreamSyncGuard guard{ctx};
     cudaStream_t st = ctx.streams[0];
 
-    DeviceBuf<uint8_t> overflow;
     BumpAlloc ba{ctx.acquire_scratch(need_bytes, overflow), 0ULL};
     int32_t* d_qh = ba.take<int32_t>(htd);
     int32_t* d_ka = ba.take<int32_t>(htd);
@@ -3375,9 +3804,22 @@ bool cuda_attn_qk_tri_phase1(uint32_t H,
     // Round 0
     {
         const size_t n_tasks0 = static_cast<size_t>(H) * half_D0;
-        const unsigned nb = static_cast<unsigned>(std::min<size_t>(kMaxBlocks, (n_tasks0 + 255ULL) / 256ULL));
-        attn_qk_tri_phase1_r0_eval_kernel<<<nb, 256U, 0, st>>>(
-            H, T, Th, D, half_D0, d_qh, d_ka, d_eqh, d_eqa, d_eqb, d_bout);
+        unsigned nb = 1U;
+        if (Th >= 4U && n_tasks0 < 32768ULL) {
+            const unsigned block_thr = (n_tasks0 <= 256ULL)
+                                           ? 32U
+                                           : ((n_tasks0 <= 512ULL) ? 64U
+                                                                   : ((n_tasks0 <= 1024ULL) ? 128U : 256U));
+            const unsigned warps_per_blk = block_thr >> 5U;
+            nb = static_cast<unsigned>(
+                std::min<size_t>(kMaxBlocks, (n_tasks0 + warps_per_blk - 1ULL) / warps_per_blk));
+            attn_qk_tri_phase1_r0_eval_warp_kernel<<<nb, block_thr, 0, st>>>(
+                H, T, Th, D, half_D0, d_qh, d_ka, d_eqh, d_eqa, d_eqb, d_bout);
+        } else {
+            nb = static_cast<unsigned>(std::min<size_t>(kMaxBlocks, (n_tasks0 + 255ULL) / 256ULL));
+            attn_qk_tri_phase1_r0_eval_kernel<<<nb, 256U, 0, st>>>(
+                H, T, Th, D, half_D0, d_qh, d_ka, d_eqh, d_eqa, d_eqb, d_bout);
+        }
         check_cuda(cudaGetLastError(), "zc18/r0_eval");
         reduce_block_sums_ext3_kernel<<<1U, 256U, 0, st>>>(d_bout, nb, d_out3);
         check_cuda(cudaGetLastError(), "zc18/r0_red");
@@ -3410,9 +3852,22 @@ bool cuda_attn_qk_tri_phase1(uint32_t H,
     for (uint32_t r = 1U; r < l_D; ++r) {
         const uint32_t next_D = cur_D >> 1U;
         const size_t n_tasks = static_cast<size_t>(H) * next_D;
-        const unsigned nb = static_cast<unsigned>(std::min<size_t>(kMaxBlocks, (n_tasks + 255ULL) / 256ULL));
-        attn_qk_tri_phase1_ext_eval_kernel<<<nb, 256U, 0, st>>>(
-            H, T, Th, cur_D, next_D, cur_qlo, cur_qhi, cur_kcur, cur_krev, d_eqh, d_eqa, d_eqb, d_bout);
+        unsigned nb = 1U;
+        if (Th >= 4U && n_tasks < 32768ULL) {
+            const unsigned block_thr = (n_tasks <= 256ULL)
+                                           ? 32U
+                                           : ((n_tasks <= 512ULL) ? 64U
+                                                                  : ((n_tasks <= 1024ULL) ? 128U : 256U));
+            const unsigned warps_per_blk = block_thr >> 5U;
+            nb = static_cast<unsigned>(
+                std::min<size_t>(kMaxBlocks, (n_tasks + warps_per_blk - 1ULL) / warps_per_blk));
+            attn_qk_tri_phase1_ext_eval_warp_kernel<<<nb, block_thr, 0, st>>>(
+                H, T, Th, cur_D, next_D, cur_qlo, cur_qhi, cur_kcur, cur_krev, d_eqh, d_eqa, d_eqb, d_bout);
+        } else {
+            nb = static_cast<unsigned>(std::min<size_t>(kMaxBlocks, (n_tasks + 255ULL) / 256ULL));
+            attn_qk_tri_phase1_ext_eval_kernel<<<nb, 256U, 0, st>>>(
+                H, T, Th, cur_D, next_D, cur_qlo, cur_qhi, cur_kcur, cur_krev, d_eqh, d_eqa, d_eqb, d_bout);
+        }
         check_cuda(cudaGetLastError(), "zc18/ext_eval");
         reduce_block_sums_ext3_kernel<<<1U, 256U, 0, st>>>(d_bout, nb, d_out3);
         check_cuda(cudaGetLastError(), "zc18/ext_red");
@@ -3426,13 +3881,12 @@ bool cuda_attn_qk_tri_phase1(uint32_t H,
 
         const size_t q_out_n = static_cast<size_t>(H) * Th * next_D;
         const size_t k_out_n = static_cast<size_t>(H) * T * next_D;
-        const unsigned qb = static_cast<unsigned>(std::min<size_t>((q_out_n + 255ULL) / 256ULL, 65535ULL));
         const unsigned kb = static_cast<unsigned>(std::min<size_t>((k_out_n + 255ULL) / 256ULL, 65535ULL));
-        attn_qk_tri_phase1_ext_fold_kernel<<<qb, 256U, 0, st>>>(q_out_n, gr, cur_qlo, nxt_qlo);
-        attn_qk_tri_phase1_ext_fold_kernel<<<qb, 256U, 0, st>>>(q_out_n, gr, cur_qhi, nxt_qhi);
-        attn_qk_tri_phase1_ext_fold_kernel<<<kb, 256U, 0, st>>>(k_out_n, gr, cur_kcur, nxt_kcur);
-        attn_qk_tri_phase1_ext_fold_kernel<<<kb, 256U, 0, st>>>(k_out_n, gr, cur_krev, nxt_krev);
-        check_cuda(cudaGetLastError(), "zc18/ext_fold");
+        attn_qk_tri_phase1_ext_fold4_kernel<<<kb, 256U, 0, st>>>(
+            q_out_n, k_out_n, gr,
+            cur_qlo, nxt_qlo, cur_qhi, nxt_qhi,
+            cur_kcur, nxt_kcur, cur_krev, nxt_krev);
+        check_cuda(cudaGetLastError(), "zc18/ext_fold4");
 
         std::swap(cur_qlo, nxt_qlo);
         std::swap(cur_qhi, nxt_qhi);
