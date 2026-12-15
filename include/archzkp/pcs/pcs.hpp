@@ -11,8 +11,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <memory>
 #include <new>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -296,6 +298,48 @@ struct MasterTreeCommitment {
     std::vector<ExtField> static_ood_evals{};
 };
 
+// Sorted, non-overlapping segments in an m_rows x k_data row-major matrix.
+// Segments can cross row boundaries. Gaps are implicit zeros. Typed codecs use
+// native byte order. Packed int20 uses the model's three-byte signed LE encoding.
+class CompactFpRowSource {
+public:
+    enum class Codec : uint8_t {
+        FP64, U8, U16, U32, I32_MOD_P, PACKED_INT20_SIGNED,
+        PACKED_INT20_BIAS_LO16, PACKED_INT20_BIAS_HI4, IMPLICIT_ZERO,
+    };
+
+    struct Segment {
+        size_t offset = 0;
+        size_t count = 0;
+        Codec codec = Codec::IMPLICIT_ZERO;
+        std::span<const uint8_t> bytes;
+    };
+
+    // The backing must outlive the source. Pass owners when the source should
+    // retain that backing. The optional legacy view exposes only FP64 ranges.
+    CompactFpRowSource(size_t m_rows, size_t k_data, std::vector<Segment> segments,
+                       std::vector<std::shared_ptr<const void>> owners = {},
+                       std::span<const Fp> legacy_fp_view = {});
+
+    size_t m_rows() const noexcept { return m_rows_; }
+    size_t k_data() const noexcept { return k_data_; }
+    std::span<const Fp> legacy_fp_view() const noexcept { return legacy_fp_view_; }
+    static size_t bytes_per_element(Codec codec);
+
+    std::span<const Segment> segments_in_range(size_t offset, size_t count) const;
+    std::span<const Fp> dense_span(size_t offset, size_t count) const;
+    void read_fp(size_t offset, std::span<Fp> out) const;
+
+private:
+    size_t m_rows_;
+    size_t k_data_;
+    std::vector<Segment> segments_;
+    std::vector<std::shared_ptr<const void>> owners_;
+    std::span<const Fp> legacy_fp_view_;
+};
+
+struct ModelVaultHeader;
+
 namespace detail {
 
 struct HostMerkleTiles {
@@ -305,6 +349,8 @@ struct HostMerkleTiles {
     AlignedDigestBuffer leaves;
     std::vector<Digest256> upper_nodes;  // 1-indexed heap with one leaf per tile
 };
+
+struct StaticMerkleCache;
 
 }  // namespace detail
 
@@ -320,6 +366,27 @@ public:
                                      const Seed256& prf_seed,
                                      std::span<const std::span<const Fp>> table_datas,
                                      bool prefer_cuda = true);
+
+    static JointMasterTree commit_fp_compact(const JointMatrixLayout& layout,
+                                             const Seed256& prf_seed,
+                                             std::shared_ptr<const CompactFpRowSource> source,
+                                             bool prefer_cuda = true);
+
+    static std::pair<JointMasterTree, JointMasterTree> commit_fp_compact_pair(
+        const JointMatrixLayout& layout0, const Seed256& prf_seed0,
+        const JointMatrixLayout& layout1, const Seed256& prf_seed1,
+        std::shared_ptr<const CompactFpRowSource> source, bool prefer_cuda = true);
+
+    // Optional local cache for static Fp trees. The digest callback is evaluated
+    // only when the cache file and its authenticated metadata are usable.
+    static std::optional<JointMasterTree> load_static_merkle_cache(
+        const std::string& vault_dir, const ModelVaultHeader& vault_header, bool is_replica,
+        const JointMatrixLayout& layout, const Digest256& expected_root,
+        std::span<const ExtField> expected_ood, std::shared_ptr<const CompactFpRowSource> source,
+        const std::function<Digest256()>& model_digest, bool prefer_cuda = true);
+
+    bool save_static_merkle_cache(const std::string& vault_dir, const ModelVaultHeader& vault_header,
+                                  bool is_replica, const std::function<Digest256()>& model_digest) const;
 
     // Zero-copy move-in commit overloads for caller-packed m_rows * k_data matrices
     // (eliminates duplicate 13-17 GiB host buffers and single-threaded memcpy!).
@@ -380,8 +447,13 @@ public:
 
     std::vector<Digest256> cap_layer(uint32_t requested_cap_depth) const;
 
-    // Access packed data slice (row-major: m_rows x k_data; always populated).
+    bool has_compact_source() const noexcept { return compact_source_ != nullptr; }
+    const CompactFpRowSource* compact_source() const noexcept { return compact_source_.get(); }
+
+    // Dense trees expose the full row-major matrix. On compact trees this is
+    // a legacy view for FP64 table slices only, or empty when no view was supplied.
     std::span<const Fp> data_fp() const noexcept {
+        if (compact_source_) return compact_source_->legacy_fp_view();
         if (data_fp_aligned_) return data_fp_aligned_->span();
         return data_fp_;
     }
@@ -410,10 +482,7 @@ public:
     std::span<const ExtField> coeffs_ext() const noexcept { return coeffs_ext_; }
     std::span<const ExtField> periodic_mask_coeffs() const noexcept { return periodic_mask_coeffs_; }
     // The full host heap is available only for trees stored in that form.
-    std::span<const Digest256> tree_nodes() const noexcept {
-        if (tree_nodes_aligned_) return tree_nodes_aligned_->span();
-        return tree_nodes_;
-    }
+    std::span<const Digest256> tree_nodes() const noexcept;
 
     // Materialize a single full row [0..k_msg) (data + deterministic PRF blinding tail + zero pad).
     void materialize_row_fp(uint64_t row_idx, std::span<Fp> out_k_msg) const;
@@ -444,15 +513,30 @@ public:
                                        CapMerkleOpening& merkle_out,
                                        std::vector<ExtField>& periodic_mask_out) const;
 
+    void open_merkle_and_periodic_only(std::span<const uint64_t> col_indices,
+                                       uint32_t requested_cap_depth,
+                                       CapMerkleOpening& merkle_out,
+                                       std::vector<ExtField>& periodic_mask_out,
+                                       std::span<const Fp> opened_fp) const;
+
     // Compute row-weighted combination u = w_row^T * A (length k_msg).
     std::vector<ExtField> combine_rows(std::span<const ExtField> w_row, bool prefer_cuda = true) const;
 
 private:
+    static std::pair<JointMasterTree, JointMasterTree> commit_fp_dual_impl(
+        const JointMatrixLayout& layout0, const Seed256& prf_seed0,
+        const JointMatrixLayout& layout1, const Seed256& prf_seed1,
+        std::shared_ptr<AlignedFpBuffer> shared_data,
+        std::shared_ptr<const CompactFpRowSource> compact_source, bool prefer_cuda);
+
     void finish_commit_fp();
     void finish_commit_ext();
     CapMerkleOpening extract_merkle_opening(std::span<const uint64_t> col_indices,
                                            std::span<const Salt128> salts,
                                            uint32_t requested_cap_depth) const;
+    CapMerkleOpening checked_merkle_opening(std::span<const uint64_t> col_indices,
+                                           std::span<const Salt128> salts, uint32_t cap_depth,
+                                           std::span<const Digest256> computed_leaves) const;
 
     JointMatrixLayout layout_{};
     Seed256 prf_seed_{};
@@ -460,6 +544,7 @@ private:
     std::vector<ExtField> static_ood_evals_;  // Length m_rows iff layout_.has_static_ood_anchor
     bool prefer_cuda_ = true;
 
+    std::shared_ptr<const CompactFpRowSource> compact_source_;
     std::vector<Fp> data_fp_;                          // m_rows * k_data if !is_ext (or empty if data_fp_aligned_ used)
     std::shared_ptr<AlignedFpBuffer> data_fp_aligned_; // THP-aligned zero-copy storage for large Fp trees
     std::vector<ExtField> data_ext_;                   // m_rows * k_data if is_ext (or empty if data_ext_aligned_ used)
@@ -475,6 +560,7 @@ private:
 
     std::vector<Digest256> tree_nodes_;                  // 2 * n_code 1-indexed binary Merkle heap
     std::shared_ptr<AlignedDigestBuffer> tree_nodes_aligned_;  // THP-aligned zero-fault storage for huge host heaps
+    std::shared_ptr<detail::StaticMerkleCache> static_merkle_cache_;
 #if defined(ARCHZKP_CUDA_ENABLED)
     std::shared_ptr<void> gpu_tree_nodes_;    // Optional 2 * n_code GPU-resident Merkle heap (zero host RSS!)
     std::shared_ptr<void> gpu_data_;          // Optional m_rows * k_data HBM3-resident packed matrix!
@@ -884,6 +970,17 @@ void cuda_open_columns_fp(const Seed256& prf_seed,
                           std::span<Fp> fp_cols_out,
                           const Fp* d_data_opt = nullptr);
 
+void cuda_open_columns_fp(const Seed256& prf_seed,
+                          uint32_t tree_id,
+                          std::span<const Fp> data_fp_row_major,
+                          uint64_t m_rows,
+                          uint64_t k_data,
+                          uint64_t b_tail,
+                          std::span<const Fp> eval_xs,
+                          std::span<Fp> fp_cols_out,
+                          const Fp* d_data_opt,
+                          const CompactFpRowSource* compact_source);
+
 void cuda_open_columns_ext(const Seed256& prf_seed,
                            uint32_t tree_id,
                            std::span<const ExtField> data_ext_row_major,
@@ -906,6 +1003,17 @@ void cuda_eval_rows_fp_at_ext(const Seed256& prf_seed,
                               std::span<ExtField> out_evals,
                               const Fp* d_data_opt = nullptr);
 
+void cuda_eval_rows_fp_at_ext(const Seed256& prf_seed,
+                              uint32_t tree_id,
+                              std::span<const Fp> data_fp_row_major,
+                              uint64_t m_rows,
+                              uint64_t k_data,
+                              uint64_t b_tail,
+                              ExtField z,
+                              std::span<ExtField> out_evals,
+                              const Fp* d_data_opt,
+                              const CompactFpRowSource* compact_source);
+
 void cuda_eval_rows_ext_at_ext(const Seed256& prf_seed,
                                uint32_t tree_id,
                                std::span<const ExtField> data_ext_row_major,
@@ -927,6 +1035,18 @@ void cuda_combine_rows_with_blinders_fp(const Seed256& prf_seed,
                                         std::span<const ExtField> w_row,
                                         std::span<ExtField> out_row,
                                         const Fp* d_data_opt = nullptr);
+
+void cuda_combine_rows_with_blinders_fp(const Seed256& prf_seed,
+                                        uint32_t tree_id,
+                                        std::span<const Fp> data_fp_row_major,
+                                        uint64_t m_rows,
+                                        uint64_t k_data,
+                                        uint64_t b_tail,
+                                        uint64_t k_msg,
+                                        std::span<const ExtField> w_row,
+                                        std::span<ExtField> out_row,
+                                        const Fp* d_data_opt,
+                                        const CompactFpRowSource* compact_source);
 
 void cuda_combine_rows_with_blinders_ext(const Seed256& prf_seed,
                                          uint32_t tree_id,
@@ -968,6 +1088,13 @@ void cuda_matrix_row_dots_batch_fp(std::span<const Fp> data_row_major,
                                    size_t row_stride,
                                    std::span<const RowDotQuery> queries,
                                    const Fp* d_data_opt = nullptr);
+
+void cuda_matrix_row_dots_batch_fp(std::span<const Fp> data_row_major,
+                                   size_t m_rows,
+                                   size_t row_stride,
+                                   std::span<const RowDotQuery> queries,
+                                   const Fp* d_data_opt,
+                                   const CompactFpRowSource* compact_source);
 
 void cuda_matrix_row_dots_batch_ext(std::span<const ExtField> data_row_major,
                                     size_t m_rows,
@@ -1054,6 +1181,8 @@ std::vector<Digest256> cuda_extract_cap_layer_from_gpu_tree(const void* d_tree_n
                                                             uint64_t n_code,
                                                             uint32_t requested_cap_depth);
 
+void cuda_copy_merkle_nodes(const void* d_tree_nodes, size_t offset, std::span<Digest256> nodes);
+
 CapMerkleOpening cuda_extract_cap_merkle_opening_from_gpu_tree(const void* d_tree_nodes,
                                                                uint64_t n_code,
                                                                uint32_t requested_cap_depth,
@@ -1074,6 +1203,18 @@ bool cuda_commit_master_tree_fp(const JointMatrixLayout& layout,
                                 GpuCommitResult& result_out,
                                 bool allow_gpu_resident_data = true,
                                 const Fp* existing_d_data_opt = nullptr);
+
+bool cuda_commit_master_tree_fp(const JointMatrixLayout& layout,
+                                const Seed256& prf_seed,
+                                std::span<const Fp> data_fp_row_major,
+                                std::span<const ExtField> periodic_mask_cw,
+                                std::span<Fp> coeffs_out_optional,
+                                std::span<Fp> cw_out_optional,
+                                bool allow_gpu_resident_tree,
+                                GpuCommitResult& result_out,
+                                bool allow_gpu_resident_data,
+                                const Fp* existing_d_data_opt,
+                                const CompactFpRowSource* compact_source);
 
 bool cuda_commit_master_tree_ext(const JointMatrixLayout& layout,
                                  const Seed256& prf_seed,
@@ -1099,6 +1240,13 @@ bool cuda_commit_master_tree_dual_fp(const JointMatrixLayout& layout0,
                                      bool allow_gpu_resident_data = true,
                                      const Fp* existing_d_data_opt = nullptr);
 
+bool cuda_commit_master_tree_dual_fp(const JointMatrixLayout& layout0, const Seed256& prf_seed0,
+                                     const JointMatrixLayout& layout1, const Seed256& prf_seed1,
+                                     std::span<const Fp> data_fp_row_major, bool allow_gpu_resident_tree,
+                                     GpuCommitResult& result0_out, GpuCommitResult& result1_out,
+                                     bool allow_gpu_resident_data, const Fp* existing_d_data_opt,
+                                     const CompactFpRowSource* compact_source);
+
 // Fused dual-tree static OOD evaluation for two Fp trees sharing identical `data_fp_row_major` (1 PCIe sweep!).
 void cuda_eval_rows_fp_at_ext_dual(const Seed256& prf_seed0,
                                    uint32_t tree_id0,
@@ -1115,6 +1263,13 @@ void cuda_eval_rows_fp_at_ext_dual(const Seed256& prf_seed0,
                                    uint64_t k_data,
                                    const Fp* d_data_opt = nullptr);
 
+void cuda_eval_rows_fp_at_ext_dual(const Seed256& prf_seed0, uint32_t tree_id0, uint64_t b_tail0,
+                                   ExtField z0, std::span<ExtField> out_evals0,
+                                   const Seed256& prf_seed1, uint32_t tree_id1, uint64_t b_tail1,
+                                   ExtField z1, std::span<ExtField> out_evals1,
+                                   std::span<const Fp> data_fp_row_major, uint64_t m_rows, uint64_t k_data,
+                                   const Fp* d_data_opt, const CompactFpRowSource* compact_source);
+
 // Fused dual-tree column opening for two Fp trees sharing identical `data_fp_row_major` (1 PCIe sweep!).
 void cuda_open_columns_fp_dual(const Seed256& prf_seed0,
                                uint32_t tree_id0,
@@ -1130,6 +1285,22 @@ void cuda_open_columns_fp_dual(const Seed256& prf_seed0,
                                uint64_t m_rows,
                                uint64_t k_data,
                                const Fp* d_data_opt = nullptr);
+
+void cuda_open_columns_fp_dual(const Seed256& prf_seed0,
+                               uint32_t tree_id0,
+                               uint64_t b_tail0,
+                               std::span<const Fp> eval_xs0,
+                               std::span<Fp> fp_cols_out0,
+                               const Seed256& prf_seed1,
+                               uint32_t tree_id1,
+                               uint64_t b_tail1,
+                               std::span<const Fp> eval_xs1,
+                               std::span<Fp> fp_cols_out1,
+                               std::span<const Fp> data_fp_row_major,
+                               uint64_t m_rows,
+                               uint64_t k_data,
+                               const Fp* d_data_opt,
+                               const CompactFpRowSource* compact_source);
 
 // Zero-bounce in-VRAM AuxExtTree commit (accepts host h_coeffs OR device d_coeffs_opt).
 bool cuda_commit_aux_tree_ext(uint32_t tree_tag,
@@ -1179,6 +1350,13 @@ void cuda_matrix_row_dots_tensor_batch_fp(std::span<const Fp> data_row_major,
                                           std::span<const TensorDotQuery> queries,
                                           const Fp* d_data_opt = nullptr);
 
+void cuda_matrix_row_dots_tensor_batch_fp(std::span<const Fp> data_row_major,
+                                          size_t m_rows,
+                                          size_t row_stride,
+                                          std::span<const TensorDotQuery> queries,
+                                          const Fp* d_data_opt,
+                                          const CompactFpRowSource* compact_source);
+
 void cuda_matrix_row_dots_tensor_batch_ext(std::span<const ExtField> data_row_major,
                                            size_t m_rows,
                                            size_t row_stride,
@@ -1225,6 +1403,17 @@ public:
                         ExtField lambda_init,
                         const Fp* d_data_opt = nullptr);
 
+    ExtField form_u0_fp(const Seed256& tree_prf_seed,
+                        uint32_t tree_id,
+                        std::span<const Fp> data_fp_row_major,
+                        uint64_t m_rows,
+                        uint64_t k_data,
+                        uint64_t b_tail,
+                        std::span<const ExtField> w_row,
+                        ExtField lambda_init,
+                        const Fp* d_data_opt,
+                        const CompactFpRowSource* compact_source);
+
     ExtField form_u0_ext(const Seed256& tree_prf_seed,
                          uint32_t tree_id,
                          std::span<const ExtField> data_ext_row_major,
@@ -1253,6 +1442,24 @@ public:
         uint64_t k_data,
         ExtField lambda_init,
         const Fp* d_data_opt = nullptr);
+
+    static std::pair<ExtField, ExtField> form_u0_fp_pair(
+        CudaCodeSwitchWorkspace& ws0,
+        const Seed256& prf_seed0,
+        uint32_t tree_id0,
+        uint64_t b_tail0,
+        std::span<const ExtField> w_row0,
+        CudaCodeSwitchWorkspace& ws1,
+        const Seed256& prf_seed1,
+        uint32_t tree_id1,
+        uint64_t b_tail1,
+        std::span<const ExtField> w_row1,
+        std::span<const Fp> data_fp_row_major,
+        uint64_t m_rows,
+        uint64_t k_data,
+        ExtField lambda_init,
+        const Fp* d_data_opt,
+        const CompactFpRowSource* compact_source);
 
     // Masked & Static OOD Pinning (II.1, --regime=johnson) directly in HBM3:
     //   eval_b0_ood(z_static): evaluates B_{0,t}(z_static) = sum_c d_b0_[c] * z_static^c on GPU (Step 2).

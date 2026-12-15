@@ -2,19 +2,18 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cerrno>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <new>
+#include <type_traits>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
-
-#if defined(__GLIBC__)
-#include <malloc.h>
-#endif
 
 #if defined(_OPENMP)
 #include <omp.h>
@@ -27,6 +26,7 @@
 #if !defined(_WIN32)
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #else
@@ -185,12 +185,6 @@ inline Seed256 derive_sub_seed(const Seed256& base, std::string_view tag) {
         base, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(tag.data()), tag.size()));
 }
 
-inline void trim_host_heap() noexcept {
-#if defined(__GLIBC__)
-    (void)::malloc_trim(0);
-#endif
-}
-
 void zero_fp_range(Fp* base_ptr, size_t from, size_t to) {
     if (to <= from) return;
     const size_t bytes = (to - from) * sizeof(Fp);
@@ -209,27 +203,6 @@ void zero_fp_range(Fp* base_ptr, size_t from, size_t to) {
     }
 #endif
     std::memset(dst, 0, bytes);
-}
-
-void copy_fp_parallel(Fp* dst_ptr, const Fp* src_ptr, size_t count) {
-    if (count == 0ULL) return;
-    const size_t bytes = count * sizeof(Fp);
-    auto* dst = reinterpret_cast<uint8_t*>(dst_ptr);
-    const auto* src = reinterpret_cast<const uint8_t*>(src_ptr);
-#if defined(_OPENMP)
-    if (bytes >= (1ULL << 20)) {
-        constexpr size_t kChunk = 2ULL << 20;
-        const size_t nchunks = (bytes + kChunk - 1ULL) / kChunk;
-#pragma omp parallel for schedule(static)
-        for (int64_t ci = 0; ci < static_cast<int64_t>(nchunks); ++ci) {
-            const size_t off = static_cast<size_t>(ci) * kChunk;
-            const size_t len = std::min(kChunk, bytes - off);
-            std::memcpy(dst + off, src + off, len);
-        }
-        return;
-    }
-#endif
-    std::memcpy(dst, src, bytes);
 }
 
 // ============================================================================
@@ -1643,152 +1616,230 @@ std::vector<StructuralLogUpSpec> build_setup_structural_logups(const TierConfig&
 // Prover-Side Direct Packed Matrix Builders (Zero Duplicate Buffers!)
 // ============================================================================
 
-AlignedFpBuffer pack_static_master_buffer(const StaticModelBundle& model,
-                                          const JointMatrixLayout& layout) {
-    const auto schema = build_static_table_schema(model.tier);
-    ARCHZKP_CHECK(schema.size() == NUM_STATIC_TABLES);
-    ARCHZKP_CHECK(!layout.is_ext);
-    ARCHZKP_CHECK(layout.tables.size() == NUM_STATIC_TABLES);
+template <typename Visitor>
+void visit_static_model_tables(const StaticModelBundle& model, Visitor&& visit) {
+    visit(ST_ACTIVE_DRAWER, model.active_drawer);
+    visit(ST_W, model.w_packed_span());
+    visit(ST_IS_REAL_EMB, model.is_real_emb);
+    visit(ST_DST_EMB, model.dst_emb);
+    visit(ST_EMB_BASE, model.emb_base);
+    visit(ST_IS_REAL_MM, model.is_real_mm);
+    visit(ST_SRC_X, model.src_X);
+    visit(ST_ACC_SLOT, model.acc_slot);
+    visit(ST_WID, model.wid);
+    visit(ST_IS_REAL_LIN, model.is_real_lin);
+    visit(ST_DST_LIN, model.dst_lin);
+    visit(ST_RES_EN, model.res_en);
+    visit(ST_SRC_RES, model.src_res);
+    visit(ST_FANIN_LIN, model.fanin_lin);
+    visit(ST_BETA, model.beta);
+    visit(ST_IS_REAL_NORM, model.is_real_norm);
+    visit(ST_SRC_NORM, model.src_norm);
+    visit(ST_DST_NORM, model.dst_norm);
+    visit(ST_GRP_ID, model.grp_id);
+    visit(ST_VALID_NORM_COL, model.valid_norm_col);
+    visit(ST_GAMMA, model.gamma);
+    visit(ST_B_GRP, model.b_grp);
+    visit(ST_PIVOT_NORM, model.pivot_norm);
+    visit(ST_COUNT_NORM, model.count_norm);
+    visit(ST_EFF_DIM, model.eff_dim);
+    visit(ST_M_DIM, model.m_dim);
+    visit(ST_EPS_SCALED, model.eps_scaled);
+    visit(ST_NUM_SCALE, model.num_scale);
+    visit(ST_IS_REAL_ROPE, model.is_real_rope);
+    visit(ST_SRC_ROPE, model.src_rope);
+    visit(ST_DST_ROPE, model.dst_rope);
+    visit(ST_ROPE_AMP, model.rope_amp);
+    visit(ST_OMEGA, model.Omega);
+    visit(ST_IS_REAL_SWIGLU, model.is_real_swiglu);
+    visit(ST_SRC_GATE, model.src_gate);
+    visit(ST_SRC_UP, model.src_up);
+    visit(ST_DST_SWIGLU, model.dst_swiglu);
+    visit(ST_IS_REAL_ATTN, model.is_real_attn);
+    visit(ST_SRC_Q, model.src_Q);
+    visit(ST_SRC_K, model.src_K);
+    visit(ST_SRC_V, model.src_V);
+    visit(ST_DST_O, model.dst_O);
+    visit(ST_Q_SCALE, model.q_scale);
+    visit(ST_W_SWA, model.W_swa);
+}
 
-    const size_t k_data = static_cast<size_t>(layout.k_data);
-    const size_t total_elems = static_cast<size_t>(layout.m_rows) * k_data;
-    AlignedFpBuffer packed_fp(total_elems, /*zero_init_parallel=*/false);
-    Fp* base_ptr = packed_fp.data();
+Digest256 canonical_static_model_digest(const StaticModelBundle& model) {
+    // The private cache digest covers the canonical .azkp_model header and table
+    // encodings in schema order. The packed W payload is represented by ordered,
+    // fixed-size BLAKE3 shard digests so hashing can use all host workers.
+    BinaryWriter header;
+    header.write_fixed_magic("AZKPMDL1");
+    header.write_string(model.protocol_version);
+    header.write_string(model.tier.tier_id);
+    header.write_bytes(model.tokenizer_digest);
 
-    // Zero all regions outside ST_W in parallel (avoids touching the 64 GiB ST_W region twice!).
-    const auto& ew = layout.tables[ST_W];
-    const size_t w_begin = static_cast<size_t>(ew.row_start) * k_data + static_cast<size_t>(ew.col_start);
-    const size_t w_end = w_begin + static_cast<size_t>(ew.num_elems);
-    ARCHZKP_CHECK(w_end <= total_elems);
-    zero_fp_range(base_ptr, 0ULL, w_begin);
-    zero_fp_range(base_ptr, w_end, total_elems);
-
-    auto table_dst = [&](StaticTableIdx idx) -> Fp* {
-        const auto& e = layout.tables[idx];
-        ARCHZKP_CHECK(e.num_elems == schema[idx].num_elems);
-        const size_t off = static_cast<size_t>(e.row_start) * k_data + static_cast<size_t>(e.col_start);
-        ARCHZKP_CHECK(off + static_cast<size_t>(e.num_elems) <= total_elems);
-        return base_ptr + off;
-    };
-
-    auto copy_u32 = [&](StaticTableIdx idx, const std::vector<uint32_t>& src) {
-        ARCHZKP_CHECK(src.size() == schema[idx].num_elems);
-        Fp* dst = table_dst(idx);
+    constexpr std::string_view tag = "AZKP_STATIC_PACKED_MODEL_V1";
+    Blake3State hash;
+    hash.init();
+    hash.update({reinterpret_cast<const uint8_t*>(tag.data()), tag.size()});
+    hash.update(header.data());
+    visit_static_model_tables(model, [&](StaticTableIdx, const auto& table) {
+        using T = std::remove_cv_t<typename std::decay_t<decltype(table)>::value_type>;
+        if constexpr (std::is_same_v<T, uint8_t>) {
+            constexpr size_t kShardBytes = 2ULL << 20;
+            hash.update_u8(AZKP_ELEM_I24_PACKED3);
+            hash.update_u64_le(table.size() / 3ULL);
+            const size_t count = (table.size() + kShardBytes - 1) / kShardBytes;
+            std::vector<Digest256> shards(count);
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (src.size() >= 16384)
+#pragma omp parallel for schedule(static) if (count > 1)
 #endif
-        for (int64_t i = 0; i < static_cast<int64_t>(src.size()); ++i) {
-            dst[static_cast<size_t>(i)] = Fp::from_raw_unchecked(static_cast<uint64_t>(src[static_cast<size_t>(i)]));
-        }
-    };
-    auto copy_i32 = [&](StaticTableIdx idx, const std::vector<int32_t>& src) {
-        ARCHZKP_CHECK(src.size() == schema[idx].num_elems);
-        Fp* dst = table_dst(idx);
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (src.size() >= 16384)
-#endif
-        for (int64_t i = 0; i < static_cast<int64_t>(src.size()); ++i) {
-            dst[static_cast<size_t>(i)] = Fp::from_signed(static_cast<int64_t>(src[static_cast<size_t>(i)]));
-        }
-    };
-    auto copy_u64 = [&](StaticTableIdx idx, const std::vector<uint64_t>& src) {
-        ARCHZKP_CHECK(src.size() == schema[idx].num_elems);
-        Fp* dst = table_dst(idx);
-        bool u64_ok = true;
-#if defined(_OPENMP)
-#pragma omp parallel for reduction(&& : u64_ok) schedule(static) if (src.size() >= 16384)
-#endif
-        for (int64_t i = 0; i < static_cast<int64_t>(src.size()); ++i) {
-            const uint64_t v = src[static_cast<size_t>(i)];
-            if (v >= GOLDILOCKS_P) {
-                u64_ok = false;
+            for (int64_t i = 0; i < static_cast<int64_t>(count); ++i) {
+                const size_t shard = static_cast<size_t>(i);
+                const size_t offset = shard * kShardBytes;
+                shards[shard] = blake3_256(table.subspan(offset, std::min(kShardBytes, table.size() - offset)));
+            }
+            for (const auto& shard : shards) hash.update(shard);
+        } else {
+            constexpr uint8_t codec = std::is_same_v<T, uint32_t> ? AZKP_ELEM_U32_LE
+                                      : std::is_same_v<T, int32_t> ? AZKP_ELEM_I32_LE
+                                                                  : AZKP_ELEM_U64_LE;
+            hash.update_u8(codec);
+            hash.update_u64_le(table.size());
+            if constexpr (std::endian::native == std::endian::little) {
+                hash.update({reinterpret_cast<const uint8_t*>(table.data()), table.size() * sizeof(T)});
             } else {
-                dst[static_cast<size_t>(i)] = Fp::from_raw_unchecked(v);
+                for (T v : table) {
+                    if constexpr (sizeof(T) == 4) hash.update_u32_le(static_cast<uint32_t>(v));
+                    else hash.update_u64_le(v);
+                }
             }
         }
-        ARCHZKP_CHECK(u64_ok);
-    };
+    });
+    return hash.finalize_256();
+}
 
-    copy_u32(ST_ACTIVE_DRAWER, model.active_drawer);
-
-    // Table 1: W [R_cap, D, D] unpacked from 3-byte signed LE directly into packed_fp (zero intermediate buffer!)
-    {
-        const uint64_t n_w = schema[ST_W].num_elems;
-        const auto w_packed = model.w_packed_span();
-        ARCHZKP_CHECK(w_packed.size() == static_cast<size_t>(n_w) * 3ULL);
-        Fp* dst = base_ptr + w_begin;
-        const uint8_t* src = w_packed.data();
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (n_w >= 8192)
+// Keep the original offsets for the dense static slices used by IOP. The
+// coefficient range occupied by packed W needs address space only.
+class StaticFpSlices {
+public:
+    explicit StaticFpSlices(size_t count) {
+        ARCHZKP_CHECK(count <= SIZE_MAX / sizeof(Fp));
+        const size_t bytes = count * sizeof(Fp);
+#if defined(_WIN32)
+        SYSTEM_INFO info{};
+        ::GetSystemInfo(&info);
+        page_ = info.dwPageSize;
+#else
+        const long page = ::sysconf(_SC_PAGESIZE);
+        if (page <= 0) throw std::runtime_error("StaticFpSlices: cannot determine the page size");
+        page_ = static_cast<size_t>(page);
 #endif
-        for (int64_t i = 0; i < static_cast<int64_t>(n_w); ++i) {
-            const int32_t wv = unpack_i24_3bytes(src + static_cast<size_t>(i) * 3ULL);
-            dst[static_cast<size_t>(i)] = Fp::from_signed(static_cast<int64_t>(wv));
-        }
+        ARCHZKP_CHECK(bytes <= SIZE_MAX - page_);
+        bytes_ = ((bytes + page_ - 1) / page_) * page_;
+#if defined(_WIN32)
+        base_ = static_cast<uint8_t*>(::VirtualAlloc(nullptr, bytes_, MEM_RESERVE, PAGE_NOACCESS));
+        if (base_ == nullptr) throw std::bad_alloc();
+#else
+        void* base = ::mmap(nullptr, bytes_, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (base == MAP_FAILED) throw std::bad_alloc();
+        base_ = static_cast<uint8_t*>(base);
+#endif
     }
 
-    copy_u32(ST_IS_REAL_EMB, model.is_real_emb);
-    copy_u32(ST_DST_EMB, model.dst_emb);
-    copy_u32(ST_EMB_BASE, model.emb_base);
+    ~StaticFpSlices() {
+#if defined(_WIN32)
+        (void)::VirtualFree(base_, 0, MEM_RELEASE);
+#else
+        (void)::munmap(base_, bytes_);
+#endif
+    }
 
-    copy_u32(ST_IS_REAL_MM, model.is_real_mm);
-    copy_u32(ST_SRC_X, model.src_X);
-    copy_u32(ST_ACC_SLOT, model.acc_slot);
-    copy_u32(ST_WID, model.wid);
+    StaticFpSlices(const StaticFpSlices&) = delete;
+    StaticFpSlices& operator=(const StaticFpSlices&) = delete;
 
-    copy_u32(ST_IS_REAL_LIN, model.is_real_lin);
-    copy_u32(ST_DST_LIN, model.dst_lin);
-    copy_u32(ST_RES_EN, model.res_en);
-    copy_u32(ST_SRC_RES, model.src_res);
-    copy_u32(ST_FANIN_LIN, model.fanin_lin);
-    copy_i32(ST_BETA, model.beta);
+    Fp* data() const noexcept { return reinterpret_cast<Fp*>(base_); }
 
-    copy_u32(ST_IS_REAL_NORM, model.is_real_norm);
-    copy_u32(ST_SRC_NORM, model.src_norm);
-    copy_u32(ST_DST_NORM, model.dst_norm);
-    copy_u32(ST_GRP_ID, model.grp_id);
-    copy_u32(ST_VALID_NORM_COL, model.valid_norm_col);
-    copy_i32(ST_GAMMA, model.gamma);
+    Fp* enable(size_t offset, size_t count) {
+        const size_t begin = (offset * sizeof(Fp) / page_) * page_;
+        const size_t end = (((offset + count) * sizeof(Fp) + page_ - 1) / page_) * page_;
+#if defined(_WIN32)
+        if (::VirtualAlloc(base_ + begin, end - begin, MEM_COMMIT, PAGE_READWRITE) == nullptr) {
+            throw std::bad_alloc();
+        }
+#else
+        if (::mprotect(base_ + begin, end - begin, PROT_READ | PROT_WRITE) != 0) throw std::bad_alloc();
+#endif
+        return data() + offset;
+    }
 
-    copy_u32(ST_B_GRP, model.b_grp);
-    copy_u32(ST_PIVOT_NORM, model.pivot_norm);
-    copy_u32(ST_COUNT_NORM, model.count_norm);
-    copy_u32(ST_EFF_DIM, model.eff_dim);
-    copy_u32(ST_M_DIM, model.m_dim);
-    copy_u64(ST_EPS_SCALED, model.eps_scaled);
-    copy_u64(ST_NUM_SCALE, model.num_scale);
+private:
+    uint8_t* base_ = nullptr;
+    size_t bytes_ = 0;
+    size_t page_ = 0;
+};
 
-    copy_u32(ST_IS_REAL_ROPE, model.is_real_rope);
-    copy_u32(ST_SRC_ROPE, model.src_rope);
-    copy_u32(ST_DST_ROPE, model.dst_rope);
-    copy_u32(ST_ROPE_AMP, model.rope_amp);
-    copy_u32(ST_OMEGA, model.Omega);
+std::shared_ptr<const CompactFpRowSource> make_static_row_source(const StaticModelBundle& model,
+                                                                const JointMatrixLayout& layout,
+                                                                bool retain_packed_weights) {
+    using Codec = CompactFpRowSource::Codec;
+    const auto schema = build_static_table_schema(model.tier);
+    ARCHZKP_CHECK(!layout.is_ext && schema.size() == NUM_STATIC_TABLES && layout.tables.size() == NUM_STATIC_TABLES);
+    const size_t k_data = static_cast<size_t>(layout.k_data);
+    ARCHZKP_CHECK(k_data != 0 && layout.m_rows <= SIZE_MAX / k_data);
+    const size_t count = static_cast<size_t>(layout.m_rows) * k_data;
+    auto dense = std::make_shared<StaticFpSlices>(count);
+    std::vector<std::shared_ptr<const void>> owners{dense};
+    std::vector<CompactFpRowSource::Segment> segments;
+    segments.reserve(NUM_STATIC_TABLES);
 
-    copy_u32(ST_IS_REAL_SWIGLU, model.is_real_swiglu);
-    copy_u32(ST_SRC_GATE, model.src_gate);
-    copy_u32(ST_SRC_UP, model.src_up);
-    copy_u32(ST_DST_SWIGLU, model.dst_swiglu);
-
-    copy_u32(ST_IS_REAL_ATTN, model.is_real_attn);
-    copy_u32(ST_SRC_Q, model.src_Q);
-    copy_u32(ST_SRC_K, model.src_K);
-    copy_u32(ST_SRC_V, model.src_V);
-    copy_u32(ST_DST_O, model.dst_O);
-    copy_u32(ST_Q_SCALE, model.q_scale);
-    copy_u32(ST_W_SWA, model.W_swa);
-
-    return packed_fp;
+    visit_static_model_tables(model, [&](StaticTableIdx idx, const auto& table) {
+        using T = std::remove_cv_t<typename std::decay_t<decltype(table)>::value_type>;
+        const auto& entry = layout.tables[idx];
+        ARCHZKP_CHECK(entry.num_elems == schema[idx].num_elems);
+        const size_t offset = static_cast<size_t>(entry.row_start) * k_data + static_cast<size_t>(entry.col_start);
+        const size_t size = static_cast<size_t>(entry.num_elems);
+        ARCHZKP_CHECK(offset <= count && size <= count - offset);
+        if constexpr (std::is_same_v<T, uint8_t>) {
+            ARCHZKP_CHECK(size <= SIZE_MAX / 3 && table.size() == size * 3);
+            std::span<const uint8_t> packed = table;
+            if (model.W_packed.empty()) {
+                owners.push_back(model.w_packed_mmap_);
+            } else if (retain_packed_weights) {
+                auto held = std::make_shared<const std::vector<uint8_t>>(table.begin(), table.end());
+                packed = *held;
+                owners.push_back(std::move(held));
+            }
+            segments.push_back({offset, size, Codec::PACKED_INT20_SIGNED, packed});
+        } else {
+            ARCHZKP_CHECK(table.size() == size);
+            Fp* dst = dense->enable(offset, size);
+            bool canonical = true;
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) reduction(&& : canonical) if (size >= 16384)
+#endif
+            for (int64_t i = 0; i < static_cast<int64_t>(size); ++i) {
+                const auto v = table[static_cast<size_t>(i)];
+                if constexpr (std::is_same_v<T, int32_t>) {
+                    dst[i] = Fp::from_signed(v);
+                } else {
+                    if constexpr (std::is_same_v<T, uint64_t>) canonical = canonical && v < GOLDILOCKS_P;
+                    dst[i] = Fp::from_raw_unchecked(v);
+                }
+            }
+            ARCHZKP_CHECK(canonical);
+            segments.push_back({offset, size, Codec::FP64, {reinterpret_cast<const uint8_t*>(dst), size * sizeof(Fp)}});
+        }
+    });
+    std::sort(segments.begin(), segments.end(), [](const auto& a, const auto& b) {
+        return a.offset < b.offset;
+    });
+    return std::make_shared<const CompactFpRowSource>(layout.m_rows, k_data, std::move(segments),
+                                                     std::move(owners), std::span<const Fp>(dense->data(), count));
 }
 
 // Pack all 41 Setup Auxiliary Witness tables directly into a single THP-aligned
 // AlignedFpBuffer (eliminating the duplicate 128 GiB aux_tables allocation on 8B)
 // with fused OpenMP thread-local T_u16 histogram accumulation during W unpacking.
-// If `w_fp_override` is non-empty, reads ST_W Fp elements from it (used by
-// prove_setup_consuming after model.W_packed has already been released!).
 AlignedFpBuffer pack_setup_aux_buffer(const StaticModelBundle& m,
                                       const TokenizerSpec& tok,
-                                      const JointMatrixLayout& aux_layout,
-                                      std::span<const Fp> w_fp_override = {}) {
+                                      const JointMatrixLayout& aux_layout) {
     const auto& t = m.tier;
     const uint32_t D = t.D;
     ARCHZKP_CHECK(!aux_layout.is_ext);
@@ -1857,19 +1908,12 @@ AlignedFpBuffer pack_setup_aux_buffer(const StaticModelBundle& m,
     const size_t n_w = static_cast<size_t>(t.R_cap) * D * D;
     auto w_lo = aux_dst(AUX_W_LO, n_w);
     auto w_hi = aux_dst(AUX_W_HI, n_w);
-    const bool use_fp_src = !w_fp_override.empty();
-    const auto w_packed = use_fp_src ? std::span<const uint8_t>{} : m.w_packed_span();
-    if (use_fp_src) {
-        ARCHZKP_CHECK(w_fp_override.size() == n_w);
-    } else {
-        ARCHZKP_CHECK(w_packed.size() == n_w * 3ULL);
-    }
+    const auto w_packed = m.w_packed_span();
+    ARCHZKP_CHECK(w_packed.size() == n_w * 3ULL);
 
     Fp* w_lo_ptr = w_lo.data();
     Fp* w_hi_ptr = w_hi.data();
-    const Fp* w_fp_ptr = use_fp_src ? w_fp_override.data() : nullptr;
-    const uint8_t* w_pack_ptr = use_fp_src ? nullptr : w_packed.data();
-    const Fp kShift19 = Fp::from_raw_unchecked(1ULL << 19);
+    const uint8_t* w_pack_ptr = w_packed.data();
     bool w_range_ok = true;
     bool w_hist_fused = false;
 
@@ -1912,22 +1956,13 @@ AlignedFpBuffer pack_setup_aux_buffer(const StaticModelBundle& m,
                 since_flush = 0ULL;
             };
             auto step_scalar = [&](size_t ui) {
-                uint64_t u = 0ULL;
-                if (use_fp_src) {
-                    u = (w_fp_ptr[ui] + kShift19).v;
-                    if (u >= (1ULL << 20)) {
-                        local_ok = false;
-                        return;
-                    }
-                } else {
-                    const int32_t wv = unpack_i24_3bytes(w_pack_ptr + ui * 3ULL);
-                    const int64_t shifted = static_cast<int64_t>(wv) + (1LL << 19);
-                    if (shifted < 0 || shifted >= (1LL << 20)) {
-                        local_ok = false;
-                        return;
-                    }
-                    u = static_cast<uint64_t>(shifted);
+                const int32_t wv = unpack_i24_3bytes(w_pack_ptr + ui * 3ULL);
+                const int64_t shifted = static_cast<int64_t>(wv) + (1LL << 19);
+                if (shifted < 0 || shifted >= (1LL << 20)) {
+                    local_ok = false;
+                    return;
                 }
+                const uint64_t u = static_cast<uint64_t>(shifted);
                 const uint64_t lo = u & 0xFFFFULL;
                 const uint64_t hi = u >> 16U;
                 w_lo_ptr[ui] = Fp::from_raw_unchecked(lo);
@@ -1949,59 +1984,31 @@ AlignedFpBuffer pack_setup_aux_buffer(const StaticModelBundle& m,
                 }
                 alignas(64) Fp lo_blk[8];
                 alignas(64) Fp hi_blk[8];
-                if (use_fp_src) {
-                    for (; ui + 8ULL <= t_end; ui += 8ULL) {
-                        for (size_t k = 0; k < 8ULL; ++k) {
-                            const uint64_t u = (w_fp_ptr[ui + k] + kShift19).v;
-                            if (u >= (1ULL << 20)) {
-                                local_ok = false;
-                                lo_blk[k] = Fp::zero();
-                                hi_blk[k] = Fp::zero();
-                            } else {
-                                const uint64_t lo = u & 0xFFFFULL;
-                                const uint64_t hi = u >> 16U;
-                                lo_blk[k] = Fp::from_raw_unchecked(lo);
-                                hi_blk[k] = Fp::from_raw_unchecked(hi);
-                                local_lo32[static_cast<size_t>(lo)] += 1U;
-                                local_hi[static_cast<size_t>(hi)] += 1ULL;
-                            }
-                        }
-                        const __m512i v_lo = _mm512_load_si512(reinterpret_cast<const __m512i*>(lo_blk));
-                        const __m512i v_hi = _mm512_load_si512(reinterpret_cast<const __m512i*>(hi_blk));
-                        _mm512_stream_si512(reinterpret_cast<__m512i*>(w_lo_ptr + ui), v_lo);
-                        _mm512_stream_si512(reinterpret_cast<__m512i*>(w_hi_ptr + ui), v_hi);
-                        since_flush += 8ULL;
-                        if (since_flush >= kHistFlushInterval) {
-                            flush_lo32();
+                for (; ui + 8ULL <= t_end; ui += 8ULL) {
+                    for (size_t k = 0; k < 8ULL; ++k) {
+                        const int32_t wv = unpack_i24_3bytes(w_pack_ptr + (ui + k) * 3ULL);
+                        const int64_t shifted = static_cast<int64_t>(wv) + (1LL << 19);
+                        if (shifted < 0 || shifted >= (1LL << 20)) {
+                            local_ok = false;
+                            lo_blk[k] = Fp::zero();
+                            hi_blk[k] = Fp::zero();
+                        } else {
+                            const uint64_t u = static_cast<uint64_t>(shifted);
+                            const uint64_t lo = u & 0xFFFFULL;
+                            const uint64_t hi = u >> 16U;
+                            lo_blk[k] = Fp::from_raw_unchecked(lo);
+                            hi_blk[k] = Fp::from_raw_unchecked(hi);
+                            local_lo32[static_cast<size_t>(lo)] += 1U;
+                            local_hi[static_cast<size_t>(hi)] += 1ULL;
                         }
                     }
-                } else {
-                    for (; ui + 8ULL <= t_end; ui += 8ULL) {
-                        for (size_t k = 0; k < 8ULL; ++k) {
-                            const int32_t wv = unpack_i24_3bytes(w_pack_ptr + (ui + k) * 3ULL);
-                            const int64_t shifted = static_cast<int64_t>(wv) + (1LL << 19);
-                            if (shifted < 0 || shifted >= (1LL << 20)) {
-                                local_ok = false;
-                                lo_blk[k] = Fp::zero();
-                                hi_blk[k] = Fp::zero();
-                            } else {
-                                const uint64_t u = static_cast<uint64_t>(shifted);
-                                const uint64_t lo = u & 0xFFFFULL;
-                                const uint64_t hi = u >> 16U;
-                                lo_blk[k] = Fp::from_raw_unchecked(lo);
-                                hi_blk[k] = Fp::from_raw_unchecked(hi);
-                                local_lo32[static_cast<size_t>(lo)] += 1U;
-                                local_hi[static_cast<size_t>(hi)] += 1ULL;
-                            }
-                        }
-                        const __m512i v_lo = _mm512_load_si512(reinterpret_cast<const __m512i*>(lo_blk));
-                        const __m512i v_hi = _mm512_load_si512(reinterpret_cast<const __m512i*>(hi_blk));
-                        _mm512_stream_si512(reinterpret_cast<__m512i*>(w_lo_ptr + ui), v_lo);
-                        _mm512_stream_si512(reinterpret_cast<__m512i*>(w_hi_ptr + ui), v_hi);
-                        since_flush += 8ULL;
-                        if (since_flush >= kHistFlushInterval) {
-                            flush_lo32();
-                        }
+                    const __m512i v_lo = _mm512_load_si512(reinterpret_cast<const __m512i*>(lo_blk));
+                    const __m512i v_hi = _mm512_load_si512(reinterpret_cast<const __m512i*>(hi_blk));
+                    _mm512_stream_si512(reinterpret_cast<__m512i*>(w_lo_ptr + ui), v_lo);
+                    _mm512_stream_si512(reinterpret_cast<__m512i*>(w_hi_ptr + ui), v_hi);
+                    since_flush += 8ULL;
+                    if (since_flush >= kHistFlushInterval) {
+                        flush_lo32();
                     }
                 }
                 while (ui < t_end) {
@@ -2035,67 +2042,36 @@ AlignedFpBuffer pack_setup_aux_buffer(const StaticModelBundle& m,
             }
         }
     } else {
-        if (use_fp_src) {
 #pragma omp parallel for reduction(&& : w_range_ok) schedule(static) if (n_w >= 8192)
-            for (int64_t i = 0; i < static_cast<int64_t>(n_w); ++i) {
-                const size_t ui = static_cast<size_t>(i);
-                const uint64_t u = (w_fp_ptr[ui] + kShift19).v;
-                if (u >= (1ULL << 20)) {
-                    w_range_ok = false;
-                } else {
-                    w_lo_ptr[ui] = Fp::from_raw_unchecked(u & 0xFFFFULL);
-                    w_hi_ptr[ui] = Fp::from_raw_unchecked(u >> 16U);
-                }
-            }
-        } else {
-#pragma omp parallel for reduction(&& : w_range_ok) schedule(static) if (n_w >= 8192)
-            for (int64_t i = 0; i < static_cast<int64_t>(n_w); ++i) {
-                const size_t ui = static_cast<size_t>(i);
-                const int32_t wv = unpack_i24_3bytes(w_pack_ptr + ui * 3ULL);
-                const int64_t shifted = static_cast<int64_t>(wv) + (1LL << 19);
-                if (shifted < 0 || shifted >= (1LL << 20)) {
-                    w_range_ok = false;
-                } else {
-                    const uint64_t u = static_cast<uint64_t>(shifted);
-                    w_lo_ptr[ui] = Fp::from_raw_unchecked(u & 0xFFFFULL);
-                    w_hi_ptr[ui] = Fp::from_raw_unchecked(u >> 16U);
-                }
-            }
-        }
-    }
-#else
-    w_hist_fused = true;
-    if (use_fp_src) {
-        for (size_t ui = 0; ui < n_w; ++ui) {
-            const uint64_t u = (w_fp_ptr[ui] + kShift19).v;
-            if (u >= (1ULL << 20)) {
-                w_range_ok = false;
-            } else {
-                const uint64_t lo = u & 0xFFFFULL;
-                const uint64_t hi = u >> 16U;
-                w_lo_ptr[ui] = Fp::from_raw_unchecked(lo);
-                w_hi_ptr[ui] = Fp::from_raw_unchecked(hi);
-                u16_counts[static_cast<size_t>(lo)] += 1ULL;
-                u16_counts[static_cast<size_t>(hi)] += 1ULL;
-                u16_counts[static_cast<size_t>(hi * 4096ULL)] += 1ULL;
-            }
-        }
-    } else {
-        for (size_t ui = 0; ui < n_w; ++ui) {
+        for (int64_t i = 0; i < static_cast<int64_t>(n_w); ++i) {
+            const size_t ui = static_cast<size_t>(i);
             const int32_t wv = unpack_i24_3bytes(w_pack_ptr + ui * 3ULL);
             const int64_t shifted = static_cast<int64_t>(wv) + (1LL << 19);
             if (shifted < 0 || shifted >= (1LL << 20)) {
                 w_range_ok = false;
             } else {
                 const uint64_t u = static_cast<uint64_t>(shifted);
-                const uint64_t lo = u & 0xFFFFULL;
-                const uint64_t hi = u >> 16U;
-                w_lo_ptr[ui] = Fp::from_raw_unchecked(lo);
-                w_hi_ptr[ui] = Fp::from_raw_unchecked(hi);
-                u16_counts[static_cast<size_t>(lo)] += 1ULL;
-                u16_counts[static_cast<size_t>(hi)] += 1ULL;
-                u16_counts[static_cast<size_t>(hi * 4096ULL)] += 1ULL;
+                w_lo_ptr[ui] = Fp::from_raw_unchecked(u & 0xFFFFULL);
+                w_hi_ptr[ui] = Fp::from_raw_unchecked(u >> 16U);
             }
+        }
+    }
+#else
+    w_hist_fused = true;
+    for (size_t ui = 0; ui < n_w; ++ui) {
+        const int32_t wv = unpack_i24_3bytes(w_pack_ptr + ui * 3ULL);
+        const int64_t shifted = static_cast<int64_t>(wv) + (1LL << 19);
+        if (shifted < 0 || shifted >= (1LL << 20)) {
+            w_range_ok = false;
+        } else {
+            const uint64_t u = static_cast<uint64_t>(shifted);
+            const uint64_t lo = u & 0xFFFFULL;
+            const uint64_t hi = u >> 16U;
+            w_lo_ptr[ui] = Fp::from_raw_unchecked(lo);
+            w_hi_ptr[ui] = Fp::from_raw_unchecked(hi);
+            u16_counts[static_cast<size_t>(lo)] += 1ULL;
+            u16_counts[static_cast<size_t>(hi)] += 1ULL;
+            u16_counts[static_cast<size_t>(hi * 4096ULL)] += 1ULL;
         }
     }
 #endif
@@ -2503,9 +2479,8 @@ JointMasterTree pack_and_commit_setup_aux_tree(const StaticModelBundle& m,
                                                const TokenizerSpec& tok,
                                                const JointMatrixLayout& aux_layout,
                                                const Seed256& aux_prf_seed,
-                                               bool prefer_cuda,
-                                               std::span<const Fp> w_fp_override = {}) {
-    AlignedFpBuffer packed_aux = pack_setup_aux_buffer(m, tok, aux_layout, w_fp_override);
+                                               bool prefer_cuda) {
+    AlignedFpBuffer packed_aux = pack_setup_aux_buffer(m, tok, aux_layout);
     return JointMasterTree::commit_fp_owned(aux_layout, aux_prf_seed, std::move(packed_aux), prefer_cuda);
 }
 
@@ -2862,8 +2837,23 @@ JointMasterTree commit_static_master_tree(const StaticModelBundle& model,
                                           const RegimeParams& regime,
                                           bool prefer_cuda) {
     const auto layout = build_static_master_layout(model.tier, max_openings, regime);
-    AlignedFpBuffer packed_fp = pack_static_master_buffer(model, layout);
-    return JointMasterTree::commit_fp_owned(layout, prf_seed, std::move(packed_fp), prefer_cuda);
+    return JointMasterTree::commit_fp_compact(
+        layout, prf_seed, make_static_row_source(model, layout, /*retain_packed_weights=*/true), prefer_cuda);
+}
+
+JointMasterTree load_or_commit_static_master_tree(const StaticModelBundle& model,
+                                                 const PublicStaticCommitment& commitment,
+                                                 const ModelVaultHeader& vault_header,
+                                                 const std::string& vault_dir,
+                                                 const RegimeParams& regime,
+                                                 bool prefer_cuda) {
+    const auto layout = build_static_master_layout(model.tier, commitment.max_openings, regime);
+    auto source = make_static_row_source(model, layout, /*retain_packed_weights=*/false);
+    auto cached = JointMasterTree::load_static_merkle_cache(
+        vault_dir, vault_header, commitment.is_replica, layout, commitment.static_master_root,
+        commitment.static_ood_evals, source, [&] { return canonical_static_model_digest(model); }, prefer_cuda);
+    if (cached) return std::move(*cached);
+    return JointMasterTree::commit_fp_compact(layout, vault_header.prf_seed, std::move(source), prefer_cuda);
 }
 
 size_t PublicStaticCommitment::exact_wire_bytes(const TierConfig& tier, SecurityRegime regime) {
@@ -3203,9 +3193,8 @@ inline ExtField squeeze_ext_nonzero_sl(Transcript& tr, std::string_view label) {
 // Fast 1-pass exact vanishing check + endpoint MLE evaluation for degree-1 linear identity
 // `su/pw_W`: (W + 2^19) - W_lo - 2^16 * W_hi == 0 over [R_cap, D, D].
 // Produces BIT-EXACT ZeroCheckProof, Transcript state, mask allocations, and PCS LinearForms
-// matching prove_gruen_zerocheck. If ANY element fails the vanishing check (e.g. tampered negative test)
-// or any precondition is unmet, leaves `tr` and `pcs` completely untouched and returns false so the
-// caller transparently falls back to prove_gruen_zerocheck.
+// matching prove_gruen_zerocheck. On a failed vanishing check or unmet
+// precondition, returns false before updating the transcript or PCS session.
 bool try_prove_setup_pw_W_fast(const TierConfig& tier,
                                const SetupPwGroupSpec& spec,
                                ProverPcsSession& pcs,
@@ -3227,7 +3216,8 @@ bool try_prove_setup_pw_W_fast(const TierConfig& tier,
         return false;
     }
 
-    std::array<std::span<const Fp>, 3> col_spans{};
+    std::array<std::span<const Fp>, 2> limb_spans{};
+    std::span<const uint8_t> packed_w;
     for (size_t c = 0; c < 3ULL; ++c) {
         const auto& col = spec.priv_cols[c];
         if (col.is_virtual || col.is_single_elem || col.tree_idx >= pcs.num_trees()) {
@@ -3254,11 +3244,21 @@ bool try_prove_setup_pw_W_fast(const TierConfig& tier,
         }
         const size_t off = static_cast<size_t>(tb.row_start) * static_cast<size_t>(lay.k_data) +
                            static_cast<size_t>(tb.col_start);
+        if (c == 0) {
+            if (!tree.has_compact_source()) return false;
+            const auto segments = tree.compact_source()->segments_in_range(off, static_cast<size_t>(n));
+            if (segments.size() != 1 || segments[0].offset != off || segments[0].count != n ||
+                segments[0].codec != CompactFpRowSource::Codec::PACKED_INT20_SIGNED) {
+                return false;
+            }
+            packed_w = segments[0].bytes;
+            continue;
+        }
         const auto dfp = tree.data_fp();
         if (off + static_cast<size_t>(n) > dfp.size()) {
             return false;
         }
-        col_spans[c] = dfp.subspan(off, static_cast<size_t>(n));
+        limb_spans[c - 1] = dfp.subspan(off, static_cast<size_t>(n));
     }
 
     const size_t u_slots_cnt = static_cast<size_t>(ell) + 2ULL;  // ZkHidingPoly::total_slots(ell, 1, 1)
@@ -3349,9 +3349,9 @@ bool try_prove_setup_pw_W_fast(const TierConfig& tier,
     const auto eq_mid = build_eq_table(std::span<const ExtField>(gammas.data() + ell_lo, ell_mid));
     const auto eq_hi = build_eq_table(std::span<const ExtField>(gammas.data() + ell_lo + ell_mid, ell_hi));
 
-    const Fp* w_ptr = col_spans[0].data();
-    const Fp* wlo_ptr = col_spans[1].data();
-    const Fp* whi_ptr = col_spans[2].data();
+    const auto* w_ptr = packed_w.data();
+    const Fp* wlo_ptr = limb_spans[0].data();
+    const Fp* whi_ptr = limb_spans[1].data();
     const Fp k2_19 = Fp::from_raw_unchecked(1ULL << 19);
     const Fp k2_16 = Fp::from_raw_unchecked(1ULL << 16);
 
@@ -3380,7 +3380,7 @@ bool try_prove_setup_pw_W_fast(const TierConfig& tier,
             detail::WideAcc hi0{}, hi1{}, hi2{};
             for (size_t lo = 0; lo < n_lo; ++lo) {
                 const size_t idx = base + lo;
-                const Fp wv = w_ptr[idx];
+                const Fp wv = Fp::from_signed(unpack_i24_3bytes(w_ptr + 3 * idx));
                 const Fp lov = wlo_ptr[idx];
                 const Fp hiv = whi_ptr[idx];
                 if (((wv + k2_19) - lov - k2_16 * hiv).v != 0ULL) {
@@ -3481,8 +3481,7 @@ bool try_prove_setup_pw_W_fast(const TierConfig& tier,
     return true;
 }
 
-SetupResult prove_setup_impl(StaticModelBundle* mutable_model_opt,
-                             const StaticModelBundle& model,
+SetupResult prove_setup_impl(const StaticModelBundle& model,
                              const TokenizerSpec& tok,
                              const std::string& master_vault_dir,
                              uint64_t max_replica_links,
@@ -3533,18 +3532,9 @@ SetupResult prove_setup_impl(StaticModelBundle* mutable_model_opt,
     }
 
     const auto master_layout = build_static_master_layout(tier, master_max_openings, regime);
-    AlignedFpBuffer packed_master = pack_static_master_buffer(model, master_layout);
-    if (mutable_model_opt != nullptr) {
-        // Immediately release 24 GiB W_packed (8B) BEFORE committing master_tree and BEFORE allocating
-        // the 128.1 GiB aux_tree buffer, keeping 8B Setup Peak Host RAM at 64 + 128 = 192 GiB < 200 GiB!
-        const size_t w_bytes = mutable_model_opt->w_packed_bytes();
-        mutable_model_opt->release_w_packed();
-        if (w_bytes >= (1ULL << 24)) {
-            trim_host_heap();
-        }
-    }
-    const JointMasterTree master_tree = JointMasterTree::commit_fp_owned(
-        master_layout, eff_master_seed, std::move(packed_master), prefer_cuda);
+    const JointMasterTree master_tree = JointMasterTree::commit_fp_compact(
+        master_layout, eff_master_seed, make_static_row_source(model, master_layout, /*retain_packed_weights=*/false),
+        prefer_cuda);
 
     PublicStaticCommitment master_cm;
     master_cm.protocol_version = PROTOCOL_VERSION;
@@ -3576,21 +3566,7 @@ SetupResult prove_setup_impl(StaticModelBundle* mutable_model_opt,
     }
     const Seed256 aux_prf_seed = derive_sub_seed(eff_setup_session_seed, "AZKP_SETUP_AUX_TREE");
 
-    JointMasterTree aux_tree;
-    if (mutable_model_opt != nullptr) {
-        // Unpack AUX_W_LO / AUX_W_HI directly from master_tree.data_fp() (ST_W) since W_packed is already 0 B!
-        const auto& ew = master_tree.layout().tables[ST_W];
-        const size_t w_off = static_cast<size_t>(ew.row_start) * static_cast<size_t>(master_tree.layout().k_data) +
-                             static_cast<size_t>(ew.col_start);
-        const std::span<const Fp> master_w_span =
-            master_tree.data_fp().subspan(w_off, static_cast<size_t>(ew.num_elems));
-        AlignedFpBuffer packed_aux = pack_setup_aux_buffer(model, tok, aux_layout, master_w_span);
-        // Release remaining static metadata vectors before aux_tree commit & IOP/PCS.
-        *mutable_model_opt = StaticModelBundle{};
-        aux_tree = JointMasterTree::commit_fp_owned(aux_layout, aux_prf_seed, std::move(packed_aux), prefer_cuda);
-    } else {
-        aux_tree = pack_and_commit_setup_aux_tree(model, tok, aux_layout, aux_prf_seed, prefer_cuda);
-    }
+    const JointMasterTree aux_tree = pack_and_commit_setup_aux_tree(model, tok, aux_layout, aux_prf_seed, prefer_cuda);
 
     // Transcript & Joint BAT-sigma PCS Session across [master_tree (0), aux_tree (1)]
     Transcript tr(DOMAIN_SETUP_TRANSCRIPT);
@@ -3613,9 +3589,6 @@ SetupResult prove_setup_impl(StaticModelBundle* mutable_model_opt,
     cuda::ScopedGpuTreeDataCache gpu_tree_cache;
     if (prefer_cuda && is_cuda_available()) {
         setup_gpu_scratch_guard.active = true;
-        if (master_tree.device_data_fp() != nullptr) {
-            gpu_tree_cache.register_external_fp(master_tree.data_fp(), master_tree.device_data_fp());
-        }
         if (aux_tree.device_data_fp() != nullptr) {
             gpu_tree_cache.register_external_fp(aux_tree.data_fp(), aux_tree.device_data_fp());
         }
@@ -3644,7 +3617,10 @@ SetupResult prove_setup_impl(StaticModelBundle* mutable_model_opt,
         const ExtField eta = (spec.num_rels > 1U)
                                  ? tr.squeeze_ext("su/pw_eta_" + std::to_string(g))
                                  : ExtField::one();
-        if (g == 1ULL && try_prove_setup_pw_W_fast(tier, spec, pcs, tr, proof.pw_proofs[g])) {
+        if (g == 1ULL) {
+            if (!try_prove_setup_pw_W_fast(tier, spec, pcs, tr, proof.pw_proofs[g])) {
+                throw std::runtime_error("prove_setup: unable to prove packed weight limb identity");
+            }
             continue;
         }
         const auto poly = make_pw_group_poly(g, tier, tok, eta);
@@ -3696,6 +3672,8 @@ SetupResult prove_setup_impl(StaticModelBundle* mutable_model_opt,
     vhdr.root = master_tree.root();
     vhdr.cap_nodes = master_tree.cap_layer(cap_depth);
     ModelVault(master_vault_dir).create(vhdr);
+    (void)master_tree.save_static_merkle_cache(
+        master_vault_dir, vhdr, /*is_replica=*/false, [&] { return canonical_static_model_digest(model); });
 
     SetupResult res;
     res.master_digest = master_cm.commitment_digest();
@@ -3714,7 +3692,7 @@ SetupResult prove_setup(const StaticModelBundle& model,
                         const Seed256& master_prf_seed,
                         const Seed256& session_seed,
                         bool prefer_cuda) {
-    return prove_setup_impl(nullptr, model, tok, master_vault_dir, max_replica_links,
+    return prove_setup_impl(model, tok, master_vault_dir, max_replica_links,
                             regime, master_prf_seed, session_seed, prefer_cuda);
 }
 
@@ -3726,8 +3704,10 @@ SetupResult prove_setup_consuming(StaticModelBundle&& model,
                                   const Seed256& master_prf_seed,
                                   const Seed256& session_seed,
                                   bool prefer_cuda) {
-    return prove_setup_impl(&model, model, tok, master_vault_dir, max_replica_links,
-                            regime, master_prf_seed, session_seed, prefer_cuda);
+    auto result = prove_setup_impl(model, tok, master_vault_dir, max_replica_links,
+                                   regime, master_prf_seed, session_seed, prefer_cuda);
+    model = StaticModelBundle{};
+    return result;
 }
 
 Digest256 verify_setup(const PublicStaticCommitment& master_cm,
@@ -3872,8 +3852,7 @@ ReplicaLinkProof ReplicaLinkProof::load_from_file(const std::string& path,
 
 namespace {
 
-ReplicaLinkResult prove_replica_link_impl(StaticModelBundle* mutable_model_opt,
-                                          const StaticModelBundle& model,
+ReplicaLinkResult prove_replica_link_impl(const StaticModelBundle& model,
                                           const PublicStaticCommitment& master_cm,
                                           const std::string& master_vault_dir,
                                           const std::string& replica_vault_dir,
@@ -3956,23 +3935,27 @@ ReplicaLinkResult prove_replica_link_impl(StaticModelBundle* mutable_model_opt,
         }
     }
 
-    // M-1: Reconstruct sealed master tree & verify exact Merkle root match BEFORE burning any master quota.
-    // On matching (m_rows, k_data, k_msg, rate_inv) layouts, speculatively fuse master_tree + replica_tree
-    // commit over the single packed_master buffer (1 PCIe upload instead of 2 on 8B Link!) using
-    // tentative_link_index = master_hdr.used_queries, and re-commit ONLY replica_tree if a concurrent
-    // writer advanced master_link_index before consume_query_quota().
+    // Both layouts pack the same data, even when their blinding tails differ.
     const auto master_layout_req = build_static_master_layout(tier, master_cm.max_openings, regime);
-    AlignedFpBuffer packed_master = pack_static_master_buffer(model, master_layout_req);
-    if (mutable_model_opt != nullptr) {
-        // Immediately release 24 GiB W_packed (8B) & metadata right after unpacking master_tree;
-        // replica_tree shares master_tree's AlignedFpBuffer (and HBM3 gpu_data_ when resident)!
-        const size_t w_bytes = mutable_model_opt->w_packed_bytes();
-        mutable_model_opt->release_w_packed();
-        *mutable_model_opt = StaticModelBundle{};
-        if (w_bytes >= (1ULL << 24)) {
-            trim_host_heap();
-        }
+    ARCHZKP_CHECK(master_layout_req.m_rows == rep_layout.m_rows &&
+                  master_layout_req.k_data == rep_layout.k_data &&
+                  master_layout_req.tables.size() == NUM_STATIC_TABLES &&
+                  rep_layout.tables.size() == NUM_STATIC_TABLES);
+    for (size_t ti = 0; ti < NUM_STATIC_TABLES; ++ti) {
+        ARCHZKP_CHECK(master_layout_req.tables[ti].row_start == rep_layout.tables[ti].row_start &&
+                      master_layout_req.tables[ti].col_start == rep_layout.tables[ti].col_start &&
+                      master_layout_req.tables[ti].num_elems == rep_layout.tables[ti].num_elems);
     }
+    const auto source = make_static_row_source(model, master_layout_req, /*retain_packed_weights=*/false);
+    std::optional<Digest256> packed_model_digest;
+    const auto model_digest = [&]() -> Digest256 {
+        if (!packed_model_digest) packed_model_digest = canonical_static_model_digest(model);
+        return *packed_model_digest;
+    };
+
+    auto cached_master = JointMasterTree::load_static_merkle_cache(
+        master_vault_dir, master_hdr, /*is_replica=*/false, master_layout_req, master_cm.static_master_root,
+        master_cm.static_ood_evals, source, model_digest, prefer_cuda);
 
     const Seed256 os_entropy = generate_csprng_seed();
     const auto derive_eff_replica_seed = [&](uint64_t link_idx) -> Seed256 {
@@ -3991,32 +3974,23 @@ ReplicaLinkResult prove_replica_link_impl(StaticModelBundle* mutable_model_opt,
 
     const uint64_t tentative_link_index = master_hdr.used_queries;
     const Seed256 tentative_replica_seed = derive_eff_replica_seed(tentative_link_index);
-    const bool can_dual_commit =
-        !master_layout_req.is_ext && !rep_layout.is_ext &&
-        !master_layout_req.has_periodic_mask && !rep_layout.has_periodic_mask &&
-        master_layout_req.m_rows == rep_layout.m_rows &&
-        master_layout_req.k_data == rep_layout.k_data &&
+    const bool has_speculative_replica =
         master_layout_req.k_msg == rep_layout.k_msg &&
-        master_layout_req.rate_inv == rep_layout.rate_inv &&
-        master_layout_req.n_code == rep_layout.n_code &&
+        master_layout_req.rate_inv == rep_layout.rate_inv && master_layout_req.n_code == rep_layout.n_code &&
         !ct_eq_32_sl(tentative_replica_seed, master_hdr.prf_seed);
-
     JointMasterTree master_tree;
     JointMasterTree replica_tree;
-    bool has_speculative_replica = false;
-    if (can_dual_commit) {
-        auto pair_trees = JointMasterTree::commit_fp_dual_pair(
-            master_layout_req, master_hdr.prf_seed,
-            rep_layout, tentative_replica_seed,
-            std::move(packed_master), prefer_cuda);
-        master_tree = std::move(pair_trees.first);
-        replica_tree = std::move(pair_trees.second);
-        has_speculative_replica = true;
+    if (cached_master) {
+        master_tree = std::move(*cached_master);
+    } else if (has_speculative_replica) {
+        auto pair = JointMasterTree::commit_fp_compact_pair(
+            master_layout_req, master_hdr.prf_seed, rep_layout, tentative_replica_seed, source, prefer_cuda);
+        master_tree = std::move(pair.first);
+        replica_tree = std::move(pair.second);
     } else {
-        master_tree = JointMasterTree::commit_fp_owned(
-            master_layout_req, master_hdr.prf_seed, std::move(packed_master), prefer_cuda);
+        master_tree = JointMasterTree::commit_fp_compact(master_layout_req, master_hdr.prf_seed, source, prefer_cuda);
     }
-
+    // Authenticate the sealed master before consuming quota.
     if (!ct_eq_32_sl(master_tree.root(), master_cm.static_master_root)) {
         throw std::runtime_error(
             "prove_replica_link: reconstructed master tree root does not match sealed master C_{M,0} root "
@@ -4025,6 +3999,9 @@ ReplicaLinkResult prove_replica_link_impl(StaticModelBundle* mutable_model_opt,
     if (master_tree.static_ood_evals() != master_cm.static_ood_evals) {
         throw std::runtime_error(
             "prove_replica_link: reconstructed master tree static_ood_evals mismatch with master_cm");
+    }
+    if (cached_master && has_speculative_replica) {
+        replica_tree = JointMasterTree::commit_fp_compact(rep_layout, tentative_replica_seed, source, prefer_cuda);
     }
 
     // Exclusively reserve replica_vault_dir via a dedicated .vault_init.lock (separate from .vault.lock
@@ -4055,35 +4032,10 @@ ReplicaLinkResult prove_replica_link_impl(StaticModelBundle* mutable_model_opt,
             "prove_replica_link: hedged eff_replica_seed collided with master prf_seed");
     }
 
-    // Commit fresh re-blinded replica C_{M,j} with max_openings = replica_max_queries + 1
-    // (1 link opening + replica_max_queries online inferences) by sharing master_tree's THP-aligned
-    // AlignedFpBuffer (and HBM3 gpu_data_ when resident) — 0 B duplicate host RSS & 0 B extra H2D!
-    const auto& master_layout = master_tree.layout();
-    const auto master_data = master_tree.data_fp();
-    const size_t rep_total_elems = static_cast<size_t>(rep_layout.m_rows) * static_cast<size_t>(rep_layout.k_data);
-    ARCHZKP_CHECK(master_layout.m_rows == rep_layout.m_rows &&
-                  master_layout.k_data == rep_layout.k_data &&
-                  master_layout.tables.size() == NUM_STATIC_TABLES &&
-                  rep_layout.tables.size() == NUM_STATIC_TABLES &&
-                  master_data.size() == rep_total_elems);
-    for (size_t ti = 0; ti < NUM_STATIC_TABLES; ++ti) {
-        ARCHZKP_CHECK(master_layout.tables[ti].row_start == rep_layout.tables[ti].row_start &&
-                      master_layout.tables[ti].col_start == rep_layout.tables[ti].col_start &&
-                      master_layout.tables[ti].num_elems == rep_layout.tables[ti].num_elems);
-    }
     if (!has_speculative_replica || master_link_index != tentative_link_index) {
-        // Release any stale speculative replica Merkle heap before allocating the fresh one.
+        // The reservation can advance while the speculative commit is running.
         replica_tree = JointMasterTree{};
-        replica_tree =
-            (master_tree.data_fp_shared() != nullptr)
-                ? JointMasterTree::commit_fp_shared(
-                      rep_layout, eff_replica_seed, master_tree.data_fp_shared(),
-                      master_tree.gpu_data_shared(), prefer_cuda)
-                : [&]() {
-                      AlignedFpBuffer rep_buf(rep_total_elems, /*zero_init_parallel=*/false);
-                      copy_fp_parallel(rep_buf.data(), master_data.data(), rep_total_elems);
-                      return JointMasterTree::commit_fp_owned(rep_layout, eff_replica_seed, std::move(rep_buf), prefer_cuda);
-                  }();
+        replica_tree = JointMasterTree::commit_fp_compact(rep_layout, eff_replica_seed, source, prefer_cuda);
     }
     if (ct_eq_32_sl(replica_tree.root(), master_cm.static_master_root)) {
         throw std::runtime_error(
@@ -4137,7 +4089,7 @@ ReplicaLinkResult prove_replica_link_impl(StaticModelBundle* mutable_model_opt,
 
     // Prove eval(master_tree, t, r_t) - eval(replica_tree, t, r_t) == 0 for ALL 44 static tables t in [0..43]
     for (uint32_t tbl = 0; tbl < NUM_STATIC_TABLES; ++tbl) {
-        const auto r_t = tr.squeeze_ext_vec("link/r_" + std::to_string(tbl), master_layout.tables[tbl].log2_elems);
+        const auto r_t = tr.squeeze_ext_vec("link/r_" + std::to_string(tbl), master_layout_req.tables[tbl].log2_elems);
         LinearForm eq_claim;
         eq_claim.add_table_eval(0U, tbl, r_t, ExtField::one());
         eq_claim.add_table_eval(1U, tbl, r_t, -ExtField::one());
@@ -4161,6 +4113,7 @@ ReplicaLinkResult prove_replica_link_impl(StaticModelBundle* mutable_model_opt,
     rvhdr.root = replica_tree.root();
     rvhdr.cap_nodes = replica_tree.cap_layer(cap_depth);
     ModelVault(replica_vault_dir).create(rvhdr);
+    (void)replica_tree.save_static_merkle_cache(replica_vault_dir, rvhdr, /*is_replica=*/true, model_digest);
 
     ReplicaLinkResult res;
     res.replica_digest = replica_cm.commitment_digest();
@@ -4181,7 +4134,7 @@ ReplicaLinkResult prove_replica_link(const StaticModelBundle& model,
                                      const Seed256& replica_prf_seed,
                                      const Seed256& session_seed,
                                      bool prefer_cuda) {
-    return prove_replica_link_impl(nullptr, model, master_cm, master_vault_dir, replica_vault_dir,
+    return prove_replica_link_impl(model, master_cm, master_vault_dir, replica_vault_dir,
                                    replica_max_queries, regime, replica_prf_seed, session_seed, prefer_cuda);
 }
 
@@ -4194,8 +4147,10 @@ ReplicaLinkResult prove_replica_link_consuming(StaticModelBundle&& model,
                                                const Seed256& replica_prf_seed,
                                                const Seed256& session_seed,
                                                bool prefer_cuda) {
-    return prove_replica_link_impl(&model, model, master_cm, master_vault_dir, replica_vault_dir,
-                                   replica_max_queries, regime, replica_prf_seed, session_seed, prefer_cuda);
+    auto result = prove_replica_link_impl(model, master_cm, master_vault_dir, replica_vault_dir,
+                                          replica_max_queries, regime, replica_prf_seed, session_seed, prefer_cuda);
+    model = StaticModelBundle{};
+    return result;
 }
 
 Digest256 verify_replica_link(const Digest256& verified_master_digest,

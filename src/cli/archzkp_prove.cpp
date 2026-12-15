@@ -19,10 +19,6 @@
 #include <cwctype>
 #endif
 
-#if defined(__GLIBC__)
-#include <malloc.h>
-#endif
-
 namespace {
 
 void print_usage(const char* prog) {
@@ -330,7 +326,7 @@ int main(int argc, char** argv) {
         }
 
         const auto tok = archzkp::TokenizerSpec::load_from_file(tok_path);
-        auto model = archzkp::StaticModelBundle::load_from_file(model_path, /*use_mmap=*/true);
+        const auto model = archzkp::StaticModelBundle::load_from_file(model_path, /*use_mmap=*/true);
         const auto replica_cm = archzkp::PublicStaticCommitment::load_from_file(replica_cm_path);
         const auto prompt = parse_id_list(prompt_csv, "--prompt-ids");
 
@@ -458,32 +454,13 @@ int main(int argc, char** argv) {
             }
         }
 
-        // 3. Reconstruct Tree 0 and authenticate BOTH root and static_ood_evals strictly BEFORE quota consumption!
-        const auto static_tree = archzkp::commit_static_master_tree(
-            model, vhdr.prf_seed, replica_cm.max_openings, regime, prefer_cuda);
-        if (!archzkp::constant_time_digest_eq(static_tree.root(), replica_cm.static_master_root)) {
-            throw std::runtime_error(
-                "archzkp_prove: reconstructed static tree root does not match replica_cm.static_master_root "
-                "(check model file and --fast-test / q_pcs regime parameters)");
-        }
-        if (static_tree.static_ood_evals() != replica_cm.static_ood_evals) {
-            throw std::runtime_error(
-                "archzkp_prove: reconstructed static tree static_ood_evals mismatch with replica_cm");
-        }
-
-        // 4. Immediately release model W_packed (-24 GiB Host RAM / mmap on 8B!) now that VM & Tree 0 are complete.
-        model.release_w_packed();
-#if defined(__GLIBC__)
-        (void)malloc_trim(0);
-#endif
-
         if (!has_nonce) client_nonce = archzkp::generate_csprng_seed();
         if (!has_seed) online_seed = archzkp::generate_csprng_seed();
         if (!has_session_seed) session_seed = archzkp::generate_csprng_seed();
 
         const auto res = archzkp::prove_inference(
             model, tok, replica_cm, replica_vault_dir, prompt, response, max_new_tokens,
-            client_nonce, regime, online_seed, session_seed, prefer_cuda, &static_tree, &bus, &bus);
+            client_nonce, regime, online_seed, session_seed, prefer_cuda, nullptr, &bus, &bus);
         const double eff_vm_ms = (res.vm_witness_ms > 0.0) ? res.vm_witness_ms : vm_witness_ms_cli;
 
         res.proof.save_to_file(out_proof_path);

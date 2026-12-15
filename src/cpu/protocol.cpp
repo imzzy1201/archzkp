@@ -488,8 +488,8 @@ ProveInferenceResult prove_inference(const StaticModelBundle& model,
     JointMasterTree owned_static_tree;
     const JointMasterTree* static_tree_ptr = cached_static_tree;
     if (static_tree_ptr == nullptr) {
-        owned_static_tree = commit_static_master_tree(
-            model, vhdr.prf_seed, replica_cm.max_openings, regime, prefer_cuda);
+        owned_static_tree = load_or_commit_static_master_tree(
+            model, replica_cm, vhdr, replica_vault_dir, regime, prefer_cuda);
         static_tree_ptr = &owned_static_tree;
     }
     if (!constant_time_digest_eq(static_tree_ptr->root(), replica_cm.static_master_root)) {
@@ -500,6 +500,10 @@ ProveInferenceResult prove_inference(const StaticModelBundle& model,
     if (static_tree_ptr->static_ood_evals() != replica_cm.static_ood_evals) {
         throw std::runtime_error(
             "prove_inference: reconstructed/cached static tree static_ood_evals mismatch with replica_cm");
+    }
+
+    if (static_tree_ptr->has_compact_source() && model.w_packed_empty()) {
+        throw std::invalid_argument("prove_inference: compact static tree requires the packed model weights");
     }
 
     // 4. Compute exact full BatchWitnessBus (GPU or CPU) if not supplied

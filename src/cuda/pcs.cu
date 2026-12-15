@@ -1,4 +1,5 @@
 #include "archzkp/pcs/pcs.hpp"
+#include "archzkp/vm/vm.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -157,6 +158,142 @@ void h2d_fast_stream(void* d_dst, const void* h_src, size_t bytes, cudaStream_t 
 void h2d_fast(void* d_dst, const void* h_src, size_t bytes, const char* what) {
     h2d_fast_stream(d_dst, h_src, bytes, nullptr, what);
 }
+
+using FpCodec = CompactFpRowSource::Codec;
+
+__device__ __forceinline__ uint64_t compact_i32_to_fp(int32_t value) {
+    const int64_t wide = value;
+    return wide < 0 ? GOLDILOCKS_P - static_cast<uint64_t>(-wide) : static_cast<uint64_t>(wide);
+}
+
+template <FpCodec codec>
+__global__ void unpack_compact_fp_kernel(const uint8_t* bytes, uint32_t count, Fp* out) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    if constexpr (codec == FpCodec::U8) {
+        out[i].v = bytes[i];
+    } else if constexpr (codec == FpCodec::U16) {
+        out[i].v = reinterpret_cast<const uint16_t*>(bytes)[i];
+    } else if constexpr (codec == FpCodec::U32) {
+        out[i].v = reinterpret_cast<const uint32_t*>(bytes)[i];
+    } else if constexpr (codec == FpCodec::I32_MOD_P) {
+        out[i].v = compact_i32_to_fp(reinterpret_cast<const int32_t*>(bytes)[i]);
+    } else {
+        const int32_t w = unpack_i24_3bytes(bytes + 3U * i);
+        if constexpr (codec == FpCodec::PACKED_INT20_SIGNED) {
+            out[i].v = compact_i32_to_fp(w);
+        } else {
+            const auto bias = static_cast<uint32_t>(w + (1 << 19));
+            if constexpr (codec == FpCodec::PACKED_INT20_BIAS_LO16) {
+                out[i].v = bias & 0xffffU;
+            } else {
+                out[i].v = bias >> 16;
+            }
+        }
+    }
+}
+
+template <FpCodec codec>
+void launch_unpack_compact_fp(const uint8_t* bytes, uint32_t count, Fp* out, cudaStream_t stream) {
+    unpack_compact_fp_kernel<codec><<<(count + 255U) / 256U, 256, 0, stream>>>(bytes, count, out);
+}
+
+// The caller orders copies and consumers with its existing stream events.
+// Each instance uses a single stream for encoded staging throughout a sweep.
+template <typename T>
+class RowTileUpload {
+public:
+    RowTileUpload(std::span<const T> dense, size_t rows, size_t stride,
+                  const CompactFpRowSource* compact)
+        : dense_(dense), stride_(stride), compact_(compact) {
+        if (compact_) {
+            ARCHZKP_CHECK((std::is_same_v<T, Fp>) && compact_->m_rows() == rows &&
+                          compact_->k_data() == stride);
+        } else {
+            ARCHZKP_CHECK(dense_.size() == rows * stride);
+        }
+    }
+
+    void copy(T* dst, size_t first_row, size_t rows, cudaStream_t stream, const char* what) {
+        const size_t first = first_row * stride_;
+        const size_t count = rows * stride_;
+        if (count == 0) return;
+        if constexpr (std::is_same_v<T, Fp>) {
+            if (compact_) {
+                copy_compact(dst, first, count, stream, what);
+                return;
+            }
+        }
+        h2d_fast_stream(dst, dense_.data() + first, count * sizeof(T), stream, what);
+    }
+
+    void release_scratch() noexcept { encoded_.reset(); }
+
+private:
+    void copy_compact(Fp* dst, size_t first, size_t count, cudaStream_t stream, const char* what) {
+        size_t filled = 0;
+        for (const auto& segment : compact_->segments_in_range(first, count)) {
+            const size_t offset = std::max(first, segment.offset);
+            const size_t len = std::min(first + count, segment.offset + segment.count) - offset;
+            const size_t dst_off = offset - first;
+            if (filled < dst_off) {
+                check_cuda(cudaMemsetAsync(dst + filled, 0, (dst_off - filled) * sizeof(Fp), stream), what);
+            }
+            const size_t width = CompactFpRowSource::bytes_per_element(segment.codec);
+            if (segment.codec == FpCodec::IMPLICIT_ZERO) {
+                check_cuda(cudaMemsetAsync(dst + dst_off, 0, len * sizeof(Fp), stream), what);
+            } else {
+                const auto* src = segment.bytes.data() + (offset - segment.offset) * width;
+                if (segment.codec == FpCodec::FP64) {
+                    h2d_fast_stream(dst + dst_off, src, len * sizeof(Fp), stream, what);
+                } else {
+                    decode(dst + dst_off, src, len, width, segment.codec, stream, what);
+                }
+            }
+            filled = dst_off + len;
+        }
+        if (filled < count) {
+            check_cuda(cudaMemsetAsync(dst + filled, 0, (count - filled) * sizeof(Fp), stream), what);
+        }
+    }
+
+    void decode(Fp* dst, const uint8_t* src, size_t count, size_t width, FpCodec codec,
+                cudaStream_t stream, const char* what) {
+        if (encoded_.get() == nullptr) {
+            constexpr size_t kSlotElems = PinnedStagingPool::kSlotBytes / 4;
+            encoded_bytes_ = std::min(kSlotElems, compact_->m_rows() * stride_) * 4;
+            encoded_ = DeviceBuf<uint8_t>(encoded_bytes_, "malloc compact Fp tile");
+        }
+        const size_t step = encoded_bytes_ / width;
+        for (size_t off = 0; off < count; off += step) {
+            const auto n = static_cast<uint32_t>(std::min(step, count - off));
+            auto* encoded = encoded_.get();
+            Fp* out = dst + off;
+            h2d_fast_stream(encoded, src + off * width, n * width, stream, what);
+            switch (codec) {
+                case FpCodec::U8: launch_unpack_compact_fp<FpCodec::U8>(encoded, n, out, stream); break;
+                case FpCodec::U16: launch_unpack_compact_fp<FpCodec::U16>(encoded, n, out, stream); break;
+                case FpCodec::U32: launch_unpack_compact_fp<FpCodec::U32>(encoded, n, out, stream); break;
+                case FpCodec::I32_MOD_P: launch_unpack_compact_fp<FpCodec::I32_MOD_P>(encoded, n, out, stream); break;
+                case FpCodec::PACKED_INT20_SIGNED:
+                    launch_unpack_compact_fp<FpCodec::PACKED_INT20_SIGNED>(encoded, n, out, stream); break;
+                case FpCodec::PACKED_INT20_BIAS_LO16:
+                    launch_unpack_compact_fp<FpCodec::PACKED_INT20_BIAS_LO16>(encoded, n, out, stream); break;
+                case FpCodec::PACKED_INT20_BIAS_HI4:
+                    launch_unpack_compact_fp<FpCodec::PACKED_INT20_BIAS_HI4>(encoded, n, out, stream); break;
+                case FpCodec::FP64:
+                case FpCodec::IMPLICIT_ZERO: throw std::logic_error("Invalid compact CUDA decode codec");
+            }
+            check_cuda(cudaGetLastError(), "unpack_compact_fp_kernel");
+        }
+    }
+
+    std::span<const T> dense_;
+    size_t stride_;
+    const CompactFpRowSource* compact_;
+    DeviceBuf<uint8_t> encoded_;
+    size_t encoded_bytes_ = 0;
+};
 
 void d2h_fast(void* h_dst, const void* d_src, size_t bytes, const char* what) {
     if (bytes == 0) return;
@@ -5008,9 +5145,24 @@ void cuda_open_columns_fp(const Seed256& prf_seed,
                           std::span<const Fp> eval_xs,
                           std::span<Fp> fp_cols_out,
                           const Fp* d_data_opt) {
+    cuda_open_columns_fp(
+        prf_seed, tree_id, data_fp_row_major, m_rows, k_data,
+        b_tail, eval_xs, fp_cols_out, d_data_opt, nullptr);
+}
+
+void cuda_open_columns_fp(const Seed256& prf_seed,
+                          uint32_t tree_id,
+                          std::span<const Fp> data_fp_row_major,
+                          uint64_t m_rows,
+                          uint64_t k_data,
+                          uint64_t b_tail,
+                          std::span<const Fp> eval_xs,
+                          std::span<Fp> fp_cols_out,
+                          const Fp* d_data_opt,
+                          const CompactFpRowSource* compact_source) {
     const uint32_t q = static_cast<uint32_t>(eval_xs.size());
     if (m_rows == 0ULL || q == 0U) return;
-    ARCHZKP_CHECK(data_fp_row_major.size() == static_cast<size_t>(m_rows * k_data));
+    RowTileUpload<Fp> row_upload(data_fp_row_major, m_rows, k_data, compact_source);
     ARCHZKP_CHECK(fp_cols_out.size() == static_cast<size_t>(q) * static_cast<size_t>(m_rows));
 
     const KeyedBlake3Init ks = make_keyed_blake3_init(prf_seed);
@@ -5110,9 +5262,7 @@ void cuda_open_columns_fp(const Seed256& prf_seed,
     // Pre-stage chunk 0 on copy_stream when double-buffering from host.
     if (use_double_buf) {
         const uint32_t cnt0 = static_cast<uint32_t>(std::min<uint64_t>(chunk_cap, m_rows));
-        h2d_fast_stream(d_data_slots[0].get(), data_fp_row_major.data(),
-                        static_cast<size_t>(cnt0 * k_data) * sizeof(Fp),
-                        copy_stream.get(), "H2D open_fp data0");
+        row_upload.copy(d_data_slots[0].get(), 0, cnt0, copy_stream.get(), "H2D open_fp data0");
         check_cuda(cudaEventRecord(h2d_done[0].get(), copy_stream.get()), "record open_fp h2d0");
     }
 
@@ -5131,9 +5281,7 @@ void cuda_open_columns_fp(const Seed256& prf_seed,
                     check_cuda(cudaStreamWaitEvent(compute_stream.get(), h2d_done[cur].get(), 0),
                                "wait open_fp h2d_done");
                 } else {
-                    h2d_fast_stream(d_data_slots[0].get(), data_fp_row_major.data() + static_cast<size_t>(r0 * k_data),
-                                    static_cast<size_t>(cnt * k_data) * sizeof(Fp),
-                                    compute_stream.get(), "H2D open_fp data");
+                    row_upload.copy(d_data_slots[0].get(), r0, cnt, compute_stream.get(), "H2D open_fp data");
                 }
             }
             if (use_imma_data) {
@@ -5198,9 +5346,7 @@ void cuda_open_columns_fp(const Seed256& prf_seed,
                 check_cuda(cudaStreamWaitEvent(copy_stream.get(), compute_done[next].get(), 0),
                            "wait open_fp compute_done");
             }
-            h2d_fast_stream(d_data_slots[next].get(), data_fp_row_major.data() + static_cast<size_t>(r_next * k_data),
-                            static_cast<size_t>(cnt_next * k_data) * sizeof(Fp),
-                            copy_stream.get(), "H2D open_fp data next");
+            row_upload.copy(d_data_slots[next].get(), r_next, cnt_next, copy_stream.get(), "H2D open_fp data next");
             check_cuda(cudaEventRecord(h2d_done[next].get(), copy_stream.get()), "record open_fp h2d_next");
         }
 
@@ -5239,6 +5385,27 @@ void cuda_open_columns_fp_dual(const Seed256& prf_seed0,
                                uint64_t m_rows,
                                uint64_t k_data,
                                const Fp* d_data_opt) {
+    cuda_open_columns_fp_dual(
+        prf_seed0, tree_id0, b_tail0, eval_xs0, fp_cols_out0,
+        prf_seed1, tree_id1, b_tail1, eval_xs1, fp_cols_out1,
+        data_fp_row_major, m_rows, k_data, d_data_opt, nullptr);
+}
+
+void cuda_open_columns_fp_dual(const Seed256& prf_seed0,
+                               uint32_t tree_id0,
+                               uint64_t b_tail0,
+                               std::span<const Fp> eval_xs0,
+                               std::span<Fp> fp_cols_out0,
+                               const Seed256& prf_seed1,
+                               uint32_t tree_id1,
+                               uint64_t b_tail1,
+                               std::span<const Fp> eval_xs1,
+                               std::span<Fp> fp_cols_out1,
+                               std::span<const Fp> data_fp_row_major,
+                               uint64_t m_rows,
+                               uint64_t k_data,
+                               const Fp* d_data_opt,
+                               const CompactFpRowSource* compact_source) {
     const uint32_t q[2] = {
         static_cast<uint32_t>(eval_xs0.size()),
         static_cast<uint32_t>(eval_xs1.size()),
@@ -5246,15 +5413,15 @@ void cuda_open_columns_fp_dual(const Seed256& prf_seed0,
     if (m_rows == 0ULL || (q[0] == 0U && q[1] == 0U)) return;
     if (q[0] == 0U) {
         cuda_open_columns_fp(prf_seed1, tree_id1, data_fp_row_major, m_rows, k_data, b_tail1,
-                             eval_xs1, fp_cols_out1, d_data_opt);
+                             eval_xs1, fp_cols_out1, d_data_opt, compact_source);
         return;
     }
     if (q[1] == 0U) {
         cuda_open_columns_fp(prf_seed0, tree_id0, data_fp_row_major, m_rows, k_data, b_tail0,
-                             eval_xs0, fp_cols_out0, d_data_opt);
+                             eval_xs0, fp_cols_out0, d_data_opt, compact_source);
         return;
     }
-    ARCHZKP_CHECK(data_fp_row_major.size() == static_cast<size_t>(m_rows * k_data));
+    RowTileUpload<Fp> row_upload(data_fp_row_major, m_rows, k_data, compact_source);
     ARCHZKP_CHECK(fp_cols_out0.size() == static_cast<size_t>(q[0]) * static_cast<size_t>(m_rows));
     ARCHZKP_CHECK(fp_cols_out1.size() == static_cast<size_t>(q[1]) * static_cast<size_t>(m_rows));
 
@@ -5379,9 +5546,7 @@ void cuda_open_columns_fp_dual(const Seed256& prf_seed0,
 
     if (use_double_buf) {
         const uint32_t cnt0 = static_cast<uint32_t>(std::min<uint64_t>(chunk_cap, m_rows));
-        h2d_fast_stream(d_data_slots[0].get(), data_fp_row_major.data(),
-                        static_cast<size_t>(cnt0 * k_data) * sizeof(Fp),
-                        copy_stream.get(), "H2D open_fp_dual data0");
+        row_upload.copy(d_data_slots[0].get(), 0, cnt0, copy_stream.get(), "H2D open_fp_dual data0");
         check_cuda(cudaEventRecord(h2d_done[0].get(), copy_stream.get()), "record open_fp_dual h2d0");
     }
 
@@ -5400,9 +5565,7 @@ void cuda_open_columns_fp_dual(const Seed256& prf_seed0,
                     check_cuda(cudaStreamWaitEvent(compute_stream.get(), h2d_done[cur].get(), 0),
                                "wait open_fp_dual h2d_done");
                 } else {
-                    h2d_fast_stream(d_data_slots[0].get(), data_fp_row_major.data() + static_cast<size_t>(r0 * k_data),
-                                    static_cast<size_t>(cnt * k_data) * sizeof(Fp),
-                                    compute_stream.get(), "H2D open_fp_dual data");
+                    row_upload.copy(d_data_slots[0].get(), r0, cnt, compute_stream.get(), "H2D open_fp_dual data");
                 }
             }
             for (int t = 0; t < 2; ++t) {
@@ -5469,9 +5632,7 @@ void cuda_open_columns_fp_dual(const Seed256& prf_seed0,
                 check_cuda(cudaStreamWaitEvent(copy_stream.get(), compute_done[next].get(), 0),
                            "wait open_fp_dual compute_done");
             }
-            h2d_fast_stream(d_data_slots[next].get(), data_fp_row_major.data() + static_cast<size_t>(r_next * k_data),
-                            static_cast<size_t>(cnt_next * k_data) * sizeof(Fp),
-                            copy_stream.get(), "H2D open_fp_dual data next");
+            row_upload.copy(d_data_slots[next].get(), r_next, cnt_next, copy_stream.get(), "H2D open_fp_dual data next");
             check_cuda(cudaEventRecord(h2d_done[next].get(), copy_stream.get()), "record open_fp_dual h2d_next");
         }
 
@@ -5657,10 +5818,11 @@ void cuda_eval_rows_at_ext_impl(const Seed256& prf_seed,
                                 uint64_t b_tail,
                                 ExtField z,
                                 std::span<ExtField> out_evals,
-                                const T* d_data_opt) {
+                                const T* d_data_opt,
+                                const CompactFpRowSource* compact_source = nullptr) {
     constexpr bool kIsExt = std::is_same_v<T, ExtField>;
     if (m_rows == 0ULL) return;
-    ARCHZKP_CHECK(data_row_major.size() == static_cast<size_t>(m_rows * k_data));
+    RowTileUpload<T> row_upload(data_row_major, m_rows, k_data, compact_source);
     ARCHZKP_CHECK(out_evals.size() == static_cast<size_t>(m_rows));
     if (k_data == 0ULL && b_tail == 0ULL) {
         std::fill(out_evals.begin(), out_evals.end(), ExtField::zero());
@@ -5748,9 +5910,7 @@ void cuda_eval_rows_at_ext_impl(const Seed256& prf_seed,
 
     if (use_double_buf) {
         const uint32_t cnt0 = static_cast<uint32_t>(std::min<uint64_t>(chunk_cap, m_rows));
-        h2d_fast_stream(d_data_slots[0].get(), data_row_major.data(),
-                        static_cast<size_t>(cnt0 * k_data) * sizeof(T),
-                        copy_stream.get(), "H2D eval_ext_z data0");
+        row_upload.copy(d_data_slots[0].get(), 0, cnt0, copy_stream.get(), "H2D eval_ext_z data0");
         check_cuda(cudaEventRecord(h2d_done[0].get(), copy_stream.get()), "record eval_ext_z h2d0");
     }
 
@@ -5771,9 +5931,7 @@ void cuda_eval_rows_at_ext_impl(const Seed256& prf_seed,
                     check_cuda(cudaStreamWaitEvent(compute_stream.get(), h2d_done[cur].get(), 0),
                                "wait eval_ext_z h2d_done");
                 } else {
-                    h2d_fast_stream(d_data_slots[0].get(), data_row_major.data() + static_cast<size_t>(r0 * k_data),
-                                    static_cast<size_t>(cnt * k_data) * sizeof(T),
-                                    compute_stream.get(), "H2D eval_ext_z data");
+                    row_upload.copy(d_data_slots[0].get(), r0, cnt, compute_stream.get(), "H2D eval_ext_z data");
                 }
             }
             const dim3 grid(tiles_data, cnt);
@@ -5823,9 +5981,7 @@ void cuda_eval_rows_at_ext_impl(const Seed256& prf_seed,
                 check_cuda(cudaStreamWaitEvent(copy_stream.get(), compute_done[next].get(), 0),
                            "wait eval_ext_z compute_done");
             }
-            h2d_fast_stream(d_data_slots[next].get(), data_row_major.data() + static_cast<size_t>(r_next * k_data),
-                            static_cast<size_t>(cnt_next * k_data) * sizeof(T),
-                            copy_stream.get(), "H2D eval_ext_z data next");
+            row_upload.copy(d_data_slots[next].get(), r_next, cnt_next, copy_stream.get(), "H2D eval_ext_z data next");
             check_cuda(cudaEventRecord(h2d_done[next].get(), copy_stream.get()), "record eval_ext_z h2d_next");
         }
 
@@ -5868,8 +6024,23 @@ void cuda_eval_rows_fp_at_ext(const Seed256& prf_seed,
                               ExtField z,
                               std::span<ExtField> out_evals,
                               const Fp* d_data_opt) {
+    cuda_eval_rows_fp_at_ext(
+        prf_seed, tree_id, data_fp_row_major, m_rows, k_data,
+        b_tail, z, out_evals, d_data_opt, nullptr);
+}
+
+void cuda_eval_rows_fp_at_ext(const Seed256& prf_seed,
+                              uint32_t tree_id,
+                              std::span<const Fp> data_fp_row_major,
+                              uint64_t m_rows,
+                              uint64_t k_data,
+                              uint64_t b_tail,
+                              ExtField z,
+                              std::span<ExtField> out_evals,
+                              const Fp* d_data_opt,
+                              const CompactFpRowSource* compact_source) {
     cuda_eval_rows_at_ext_impl<Fp>(
-        prf_seed, tree_id, data_fp_row_major, m_rows, k_data, b_tail, z, out_evals, d_data_opt);
+        prf_seed, tree_id, data_fp_row_major, m_rows, k_data, b_tail, z, out_evals, d_data_opt, compact_source);
 }
 
 void cuda_eval_rows_ext_at_ext(const Seed256& prf_seed,
@@ -5899,8 +6070,19 @@ void cuda_eval_rows_fp_at_ext_dual(const Seed256& prf_seed0,
                                    uint64_t m_rows,
                                    uint64_t k_data,
                                    const Fp* d_data_opt) {
+    cuda_eval_rows_fp_at_ext_dual(prf_seed0, tree_id0, b_tail0, z0, out_evals0,
+                                  prf_seed1, tree_id1, b_tail1, z1, out_evals1,
+                                  data_fp_row_major, m_rows, k_data, d_data_opt, nullptr);
+}
+
+void cuda_eval_rows_fp_at_ext_dual(const Seed256& prf_seed0, uint32_t tree_id0, uint64_t b_tail0,
+                                   ExtField z0, std::span<ExtField> out_evals0,
+                                   const Seed256& prf_seed1, uint32_t tree_id1, uint64_t b_tail1,
+                                   ExtField z1, std::span<ExtField> out_evals1,
+                                   std::span<const Fp> data_fp_row_major, uint64_t m_rows, uint64_t k_data,
+                                   const Fp* d_data_opt, const CompactFpRowSource* compact_source) {
     if (m_rows == 0ULL) return;
-    ARCHZKP_CHECK(data_fp_row_major.size() == static_cast<size_t>(m_rows * k_data));
+    RowTileUpload<Fp> row_upload(data_fp_row_major, m_rows, k_data, compact_source);
     ARCHZKP_CHECK(out_evals0.size() == static_cast<size_t>(m_rows));
     ARCHZKP_CHECK(out_evals1.size() == static_cast<size_t>(m_rows));
     if (k_data == 0ULL && b_tail0 == 0ULL && b_tail1 == 0ULL) {
@@ -6015,9 +6197,7 @@ void cuda_eval_rows_fp_at_ext_dual(const Seed256& prf_seed0,
 
     if (use_double_buf) {
         const uint32_t cnt0 = static_cast<uint32_t>(std::min<uint64_t>(chunk_cap, m_rows));
-        h2d_fast_stream(d_data_slots[0].get(), data_fp_row_major.data(),
-                        static_cast<size_t>(cnt0 * k_data) * sizeof(Fp),
-                        copy_stream.get(), "H2D eval_ext_z_dual data0");
+        row_upload.copy(d_data_slots[0].get(), 0, cnt0, copy_stream.get(), "H2D eval_ext_z_dual data0");
         check_cuda(cudaEventRecord(h2d_done[0].get(), copy_stream.get()), "record eval_ext_z_dual h2d0");
     }
 
@@ -6040,9 +6220,7 @@ void cuda_eval_rows_fp_at_ext_dual(const Seed256& prf_seed0,
                     check_cuda(cudaStreamWaitEvent(compute_stream.get(), h2d_done[cur].get(), 0),
                                "wait eval_ext_z_dual h2d_done");
                 } else {
-                    h2d_fast_stream(d_data_slots[0].get(), data_fp_row_major.data() + static_cast<size_t>(r0 * k_data),
-                                    static_cast<size_t>(cnt * k_data) * sizeof(Fp),
-                                    compute_stream.get(), "H2D eval_ext_z_dual data");
+                    row_upload.copy(d_data_slots[0].get(), r0, cnt, compute_stream.get(), "H2D eval_ext_z_dual data");
                 }
             }
             const dim3 grid(tiles_data, cnt);
@@ -6091,9 +6269,7 @@ void cuda_eval_rows_fp_at_ext_dual(const Seed256& prf_seed0,
                 check_cuda(cudaStreamWaitEvent(copy_stream.get(), compute_done[next].get(), 0),
                            "wait eval_ext_z_dual compute_done");
             }
-            h2d_fast_stream(d_data_slots[next].get(), data_fp_row_major.data() + static_cast<size_t>(r_next * k_data),
-                            static_cast<size_t>(cnt_next * k_data) * sizeof(Fp),
-                            copy_stream.get(), "H2D eval_ext_z_dual data next");
+            row_upload.copy(d_data_slots[next].get(), r_next, cnt_next, copy_stream.get(), "H2D eval_ext_z_dual data next");
             check_cuda(cudaEventRecord(h2d_done[next].get(), copy_stream.get()), "record eval_ext_z_dual h2d_next");
         }
 
@@ -6137,7 +6313,9 @@ void combine_rows_with_blinders_to_device_fp(const Seed256& prf_seed,
                                              uint64_t k_msg,
                                              std::span<const ExtField> w_row,
                                              ExtField* d_out_k_msg,
-                                             const Fp* d_data_opt = nullptr) {
+                                             const Fp* d_data_opt = nullptr,
+                                             const CompactFpRowSource* compact_source = nullptr) {
+    RowTileUpload<Fp> row_upload(data_fp_row_major, m_rows, k_data, compact_source);
     const size_t active_len = static_cast<size_t>(k_data + b_tail);
     ScopedCudaStream compute_stream(cudaStreamNonBlocking);
     ScopedCudaStream copy_stream(cudaStreamNonBlocking);
@@ -6186,9 +6364,7 @@ void combine_rows_with_blinders_to_device_fp(const Seed256& prf_seed,
         } else {
             if (use_double_buf) {
                 const size_t cnt0 = static_cast<size_t>(std::min<uint64_t>(chunk_rows, m_rows));
-                h2d_fast_stream(d_data_slots[0].get(), data_fp_row_major.data(),
-                                cnt0 * static_cast<size_t>(k_data) * sizeof(Fp),
-                                copy_stream.get(), "H2D comb_blinders data_fp0");
+                row_upload.copy(d_data_slots[0].get(), 0, cnt0, copy_stream.get(), "H2D comb_blinders data_fp0");
                 check_cuda(cudaEventRecord(h2d_done[0].get(), copy_stream.get()), "record comb_fp h2d0");
 
                 bool slot_used[2] = {false, false};
@@ -6213,18 +6389,13 @@ void combine_rows_with_blinders_to_device_fp(const Seed256& prf_seed,
                             check_cuda(cudaStreamWaitEvent(copy_stream.get(), compute_done[next].get(), 0),
                                        "wait comb_fp compute_done");
                         }
-                        h2d_fast_stream(d_data_slots[next].get(),
-                                        data_fp_row_major.data() + static_cast<size_t>(r_next * k_data),
-                                        cnt_next * static_cast<size_t>(k_data) * sizeof(Fp),
-                                        copy_stream.get(), "H2D comb_blinders data_fp next");
+                        row_upload.copy(d_data_slots[next].get(), r_next, cnt_next, copy_stream.get(), "H2D comb_blinders data_fp next");
                         check_cuda(cudaEventRecord(h2d_done[next].get(), copy_stream.get()),
                                    "record comb_fp h2d_next");
                     }
                 }
             } else {
-                h2d_fast_stream(d_data_slots[0].get(), data_fp_row_major.data(),
-                                static_cast<size_t>(m_rows * k_data) * sizeof(Fp),
-                                compute_stream.get(), "H2D comb_blinders data_fp");
+                row_upload.copy(d_data_slots[0].get(), 0, m_rows, compute_stream.get(), "H2D comb_blinders data_fp");
                 combine_rows_accum_fp_kernel<<<grid, 256, 0, compute_stream.get()>>>(
                     d_data_slots[0].get(), static_cast<size_t>(m_rows), static_cast<size_t>(k_data),
                     d_w.get(), d_out_k_msg);
@@ -6377,7 +6548,9 @@ void combine_rows_with_blinders_to_device_fp_dual(const Seed256& prf_seed0,
                                                   std::span<const Fp> data_fp_row_major,
                                                   uint64_t m_rows,
                                                   uint64_t k_data,
-                                                  const Fp* d_data_opt = nullptr) {
+                                                  const Fp* d_data_opt = nullptr,
+                                                  const CompactFpRowSource* compact_source = nullptr) {
+    RowTileUpload<Fp> row_upload(data_fp_row_major, m_rows, k_data, compact_source);
     ScopedCudaStream compute_stream(cudaStreamNonBlocking);
     ScopedCudaStream copy_stream(cudaStreamNonBlocking);
     ScopedCudaEvent h2d_done[2];
@@ -6437,9 +6610,7 @@ void combine_rows_with_blinders_to_device_fp_dual(const Seed256& prf_seed0,
         } else {
             if (use_double_buf) {
                 const size_t cnt0 = static_cast<size_t>(std::min<uint64_t>(chunk_rows, m_rows));
-                h2d_fast_stream(d_data_slots[0].get(), data_fp_row_major.data(),
-                                cnt0 * static_cast<size_t>(k_data) * sizeof(Fp),
-                                copy_stream.get(), "H2D comb_blinders_dual data0");
+                row_upload.copy(d_data_slots[0].get(), 0, cnt0, copy_stream.get(), "H2D comb_blinders_dual data0");
                 check_cuda(cudaEventRecord(h2d_done[0].get(), copy_stream.get()), "record comb_dual h2d0");
 
                 bool slot_used[2] = {false, false};
@@ -6467,18 +6638,13 @@ void combine_rows_with_blinders_to_device_fp_dual(const Seed256& prf_seed0,
                             check_cuda(cudaStreamWaitEvent(copy_stream.get(), compute_done[next].get(), 0),
                                        "wait comb_dual compute_done");
                         }
-                        h2d_fast_stream(d_data_slots[next].get(),
-                                        data_fp_row_major.data() + static_cast<size_t>(r_next * k_data),
-                                        cnt_next * static_cast<size_t>(k_data) * sizeof(Fp),
-                                        copy_stream.get(), "H2D comb_blinders_dual data next");
+                        row_upload.copy(d_data_slots[next].get(), r_next, cnt_next, copy_stream.get(), "H2D comb_blinders_dual data next");
                         check_cuda(cudaEventRecord(h2d_done[next].get(), copy_stream.get()),
                                    "record comb_dual h2d_next");
                     }
                 }
             } else {
-                h2d_fast_stream(d_data_slots[0].get(), data_fp_row_major.data(),
-                                static_cast<size_t>(m_rows * k_data) * sizeof(Fp),
-                                compute_stream.get(), "H2D comb_blinders_dual data");
+                row_upload.copy(d_data_slots[0].get(), 0, m_rows, compute_stream.get(), "H2D comb_blinders_dual data");
                 combine_rows_accum_fp_kernel<<<grid, 256, 0, compute_stream.get()>>>(
                     d_data_slots[0].get(), static_cast<size_t>(m_rows), static_cast<size_t>(k_data),
                     d_w0.get(), d_out0);
@@ -6522,7 +6688,22 @@ void cuda_combine_rows_with_blinders_fp(const Seed256& prf_seed,
                                         std::span<const ExtField> w_row,
                                         std::span<ExtField> out_row,
                                         const Fp* d_data_opt) {
-    ARCHZKP_CHECK(data_fp_row_major.size() == static_cast<size_t>(m_rows * k_data));
+    cuda_combine_rows_with_blinders_fp(
+        prf_seed, tree_id, data_fp_row_major, m_rows, k_data,
+        b_tail, k_msg, w_row, out_row, d_data_opt, nullptr);
+}
+
+void cuda_combine_rows_with_blinders_fp(const Seed256& prf_seed,
+                                        uint32_t tree_id,
+                                        std::span<const Fp> data_fp_row_major,
+                                        uint64_t m_rows,
+                                        uint64_t k_data,
+                                        uint64_t b_tail,
+                                        uint64_t k_msg,
+                                        std::span<const ExtField> w_row,
+                                        std::span<ExtField> out_row,
+                                        const Fp* d_data_opt,
+                                        const CompactFpRowSource* compact_source) {
     ARCHZKP_CHECK(w_row.size() == static_cast<size_t>(m_rows) && out_row.size() == static_cast<size_t>(k_msg));
     ARCHZKP_CHECK(k_data + b_tail <= k_msg);
     if (k_msg == 0ULL) return;
@@ -6534,7 +6715,7 @@ void cuda_combine_rows_with_blinders_fp(const Seed256& prf_seed,
     const size_t active_len = static_cast<size_t>(k_data + b_tail);
     DeviceBuf<ExtField> d_accum(active_len, "malloc comb_blinders d_accum");
     combine_rows_with_blinders_to_device_fp(
-        prf_seed, tree_id, data_fp_row_major, m_rows, k_data, b_tail, active_len, w_row, d_accum.get(), d_data_opt);
+        prf_seed, tree_id, data_fp_row_major, m_rows, k_data, b_tail, active_len, w_row, d_accum.get(), d_data_opt, compact_source);
     d2h_fast(out_row.data(), d_accum.get(), active_len * sizeof(ExtField), "D2H comb_blinders fp");
     if (active_len < static_cast<size_t>(k_msg)) {
         std::fill(out_row.begin() + static_cast<ptrdiff_t>(active_len), out_row.end(), ExtField::zero());
@@ -6575,8 +6756,18 @@ void cuda_matrix_row_dots_batch_fp(std::span<const Fp> data_row_major,
                                    size_t row_stride,
                                    std::span<const RowDotQuery> queries,
                                    const Fp* d_data_opt) {
+    cuda_matrix_row_dots_batch_fp(
+        data_row_major, m_rows, row_stride, queries, d_data_opt, nullptr);
+}
+
+void cuda_matrix_row_dots_batch_fp(std::span<const Fp> data_row_major,
+                                   size_t m_rows,
+                                   size_t row_stride,
+                                   std::span<const RowDotQuery> queries,
+                                   const Fp* d_data_opt,
+                                   const CompactFpRowSource* compact_source) {
     if (m_rows == 0 || queries.empty()) return;
-    ARCHZKP_CHECK(data_row_major.size() == m_rows * row_stride);
+    RowTileUpload<Fp> row_upload(data_row_major, m_rows, row_stride, compact_source);
 
     const bool has_res_data = (d_data_opt != nullptr);
     const size_t free_vram = cuda_query_free_vram_bytes();
@@ -6624,8 +6815,7 @@ void cuda_matrix_row_dots_batch_fp(std::span<const Fp> data_row_major,
             const size_t cnt = std::min<size_t>(chunk_rows, m_rows - r0);
             const Fp* chunk_d_ptr = has_res_data ? (d_data_opt + r0 * row_stride) : d_data.get();
             if (!has_res_data) {
-                h2d_fast(d_data.get(), data_row_major.data() + r0 * row_stride,
-                         cnt * row_stride * sizeof(Fp), "H2D row_dots data_fp");
+                row_upload.copy(d_data.get(), r0, cnt, nullptr, "H2D row_dots data_fp");
             }
             for (size_t qi = q_begin; qi < q_end; ++qi) {
                 const auto& qr = queries[qi];
@@ -6770,6 +6960,11 @@ void cuda_matrix_row_dots_ext(std::span<const ExtField> data_row_major,
 // Wave-2 GPU Merkle Extractors, Zero-Bounce BLAKE3 Commits, Factored Tensor RowDots & GPU CodeSwitch
 // ============================================================================
 
+void cuda_copy_merkle_nodes(const void* d_tree_nodes, size_t offset, std::span<Digest256> nodes) {
+    const auto* src = static_cast<const uint8_t*>(d_tree_nodes) + offset * sizeof(Digest256);
+    d2h_fast(nodes.data(), src, nodes.size_bytes(), "D2H gpu_tree nodes");
+}
+
 std::vector<Digest256> cuda_extract_cap_layer_from_gpu_tree(const void* d_tree_nodes,
                                                             uint64_t n_code,
                                                             uint32_t requested_cap_depth) {
@@ -6844,7 +7039,8 @@ bool cuda_commit_master_tree_impl(const JointMatrixLayout& layout,
                                   bool allow_gpu_resident_tree,
                                   GpuCommitResult& result_out,
                                   bool allow_gpu_resident_data,
-                                  const T* existing_d_data_opt = nullptr) {
+                                  const T* existing_d_data_opt = nullptr,
+                                  const CompactFpRowSource* compact_source = nullptr) {
     constexpr bool kIsExt = std::is_same_v<T, ExtField>;
     const uint64_t m_rows = layout.m_rows;
     const uint64_t k_data = layout.k_data;
@@ -6856,7 +7052,7 @@ bool cuda_commit_master_tree_impl(const JointMatrixLayout& layout,
     if (m_rows == 0ULL || k_msg < 2ULL || n_code < 256ULL) {
         return false;
     }
-    ARCHZKP_CHECK(data_row_major.size() == static_cast<size_t>(m_rows * k_data));
+    RowTileUpload<T> row_upload(data_row_major, m_rows, k_data, compact_source);
     if (layout.has_periodic_mask) {
         ARCHZKP_CHECK(periodic_mask_cw.size() == layout.n_zk_code);
     }
@@ -6887,7 +7083,7 @@ bool cuda_commit_master_tree_impl(const JointMatrixLayout& layout,
     // matrices and >= 36 GiB for smaller matrices) so downstream IOPs & Merkle heaps fit cleanly!
     const uint64_t data_keep_floor = (data_bytes >= (32ULL << 30)) ? (54ULL << 30) : (36ULL << 30);
     bool keep_gpu_data =
-        !has_existing_d_data && allow_gpu_resident_data && (data_bytes >= (1ULL << 16)) &&
+        !compact_source && !has_existing_d_data && allow_gpu_resident_data && (data_bytes >= (1ULL << 16)) &&
         (data_bytes + data_keep_floor <= free_vram);
 
     uint64_t usable_vram = free_vram - kHeadroom - (keep_gpu_data ? data_bytes : 0ULL);
@@ -7160,10 +7356,8 @@ bool cuda_commit_master_tree_impl(const JointMatrixLayout& layout,
     // Pre-stage chunk 0 into d_full_data when keeping data resident (subsequent chunks overlap with GPU compute!).
     if (keep_gpu_data && !chunks.empty()) {
         const auto& ch0 = chunks[0];
-        h2d_fast_stream(d_full_data.get() + static_cast<size_t>(ch0.row_start * k_data),
-                        data_row_major.data() + static_cast<size_t>(ch0.row_start * k_data),
-                        static_cast<size_t>(ch0.chunk_rows * k_data) * sizeof(T),
-                        copy_stream.get(), "H2D commit data chunk0");
+        row_upload.copy(d_full_data.get() + static_cast<size_t>(ch0.row_start * k_data),
+                        ch0.row_start, ch0.chunk_rows, copy_stream.get(), "H2D commit data chunk0");
     }
 
     const bool need_zero_pad_tail = !coeffs_out_optional.empty();
@@ -7176,9 +7370,7 @@ bool cuda_commit_master_tree_impl(const JointMatrixLayout& layout,
                 check_cuda(cudaStreamWaitEvent(copy_stream.get(), stage_unpack_done[0].get(), 0),
                            "wait commit stage_unpack0");
             }
-            h2d_fast_stream(d_in_stage[0].get(), data_row_major.data() + static_cast<size_t>(ch0.row_start * k_data),
-                            static_cast<size_t>(ch0.chunk_rows * k_data) * sizeof(T),
-                            copy_stream.get(), "H2D commit stage chunk0");
+            row_upload.copy(d_in_stage[0].get(), ch0.row_start, ch0.chunk_rows, copy_stream.get(), "H2D commit stage chunk0");
             check_cuda(cudaEventRecord(stage_h2d_done[0].get(), copy_stream.get()), "record commit stage_h2d0");
         }
 
@@ -7243,8 +7435,10 @@ bool cuda_commit_master_tree_impl(const JointMatrixLayout& layout,
                 if (ci > 0 || outer_c0 > 0U) {
                     check_cuda(cudaStreamSynchronize(compute_stream.get()), "sync before reuse d_rs_scratch");
                 }
-                h2d_fast_stream(d_rs_scratch.get(), data_row_major.data() + static_cast<size_t>(ch.row_start * k_data),
-                                static_cast<size_t>(cr * k_data) * sizeof(T), copy_stream.get(), "H2D commit data chunk");
+                row_upload.copy(d_rs_scratch.get(), ch.row_start, cr, copy_stream.get(), "H2D commit data chunk");
+                if (compact_source != nullptr) {
+                    check_cuda(cudaStreamSynchronize(copy_stream.get()), "sync compact commit input");
+                }
                 d_chunk_in = d_rs_scratch.get();
             }
 
@@ -7420,18 +7614,15 @@ bool cuda_commit_master_tree_impl(const JointMatrixLayout& layout,
             if (ci + 1 < chunk_end) {
                 const auto& ch_next = chunks[ci + 1];
                 if (keep_gpu_data && outer_c0 == 0U) {
-                    h2d_fast_stream(d_full_data.get() + static_cast<size_t>(ch_next.row_start * k_data),
-                                    data_row_major.data() + static_cast<size_t>(ch_next.row_start * k_data),
-                                    static_cast<size_t>(ch_next.chunk_rows * k_data) * sizeof(T),
+                    row_upload.copy(d_full_data.get() + static_cast<size_t>(ch_next.row_start * k_data),
+                                    ch_next.row_start, ch_next.chunk_rows,
                                     copy_stream.get(), "H2D commit data next chunk");
                 } else if (stage_slots > 0) {
                     if (stage_slot_used[next_slot]) {
                         check_cuda(cudaStreamWaitEvent(copy_stream.get(), stage_unpack_done[next_slot].get(), 0),
                                    "wait commit stage_unpack_next");
                     }
-                    h2d_fast_stream(d_in_stage[next_slot].get(),
-                                    data_row_major.data() + static_cast<size_t>(ch_next.row_start * k_data),
-                                    static_cast<size_t>(ch_next.chunk_rows * k_data) * sizeof(T),
+                    row_upload.copy(d_in_stage[next_slot].get(), ch_next.row_start, ch_next.chunk_rows,
                                     copy_stream.get(), "H2D commit stage next chunk");
                     check_cuda(cudaEventRecord(stage_h2d_done[next_slot].get(), copy_stream.get()),
                                "record commit stage_h2d_next");
@@ -7462,6 +7653,7 @@ bool cuda_commit_master_tree_impl(const JointMatrixLayout& layout,
     check_cuda(cudaStreamSynchronize(compute_stream.get()), "sync commit leaf hash");
     check_cuda(cudaStreamSynchronize(copy_stream.get()), "sync commit copy stream");
     sync_guard.release();
+    row_upload.release_scratch();
     d_leaf_slice.reset();
     d_in_stage[0].reset();
     d_in_stage[1].reset();
@@ -7568,10 +7760,26 @@ bool cuda_commit_master_tree_fp(const JointMatrixLayout& layout,
                                 GpuCommitResult& result_out,
                                 bool allow_gpu_resident_data,
                                 const Fp* existing_d_data_opt) {
+    return cuda_commit_master_tree_fp(
+        layout, prf_seed, data_fp_row_major, periodic_mask_cw, coeffs_out_optional,
+        cw_out_optional, allow_gpu_resident_tree, result_out, allow_gpu_resident_data, existing_d_data_opt, nullptr);
+}
+
+bool cuda_commit_master_tree_fp(const JointMatrixLayout& layout,
+                                const Seed256& prf_seed,
+                                std::span<const Fp> data_fp_row_major,
+                                std::span<const ExtField> periodic_mask_cw,
+                                std::span<Fp> coeffs_out_optional,
+                                std::span<Fp> cw_out_optional,
+                                bool allow_gpu_resident_tree,
+                                GpuCommitResult& result_out,
+                                bool allow_gpu_resident_data,
+                                const Fp* existing_d_data_opt,
+                                const CompactFpRowSource* compact_source) {
     return cuda_commit_master_tree_impl<Fp>(
         layout, prf_seed, data_fp_row_major, periodic_mask_cw,
         coeffs_out_optional, cw_out_optional, allow_gpu_resident_tree, result_out,
-        allow_gpu_resident_data, existing_d_data_opt);
+        allow_gpu_resident_data, existing_d_data_opt, compact_source);
 }
 
 bool cuda_commit_master_tree_ext(const JointMatrixLayout& layout,
@@ -7600,6 +7808,17 @@ bool cuda_commit_master_tree_dual_fp(const JointMatrixLayout& layout0,
                                      GpuCommitResult& result1_out,
                                      bool allow_gpu_resident_data,
                                      const Fp* existing_d_data_opt) {
+    return cuda_commit_master_tree_dual_fp(layout0, prf_seed0, layout1, prf_seed1,
+                                           data_fp_row_major, allow_gpu_resident_tree, result0_out, result1_out,
+                                           allow_gpu_resident_data, existing_d_data_opt, nullptr);
+}
+
+bool cuda_commit_master_tree_dual_fp(const JointMatrixLayout& layout0, const Seed256& prf_seed0,
+                                     const JointMatrixLayout& layout1, const Seed256& prf_seed1,
+                                     std::span<const Fp> data_fp_row_major, bool allow_gpu_resident_tree,
+                                     GpuCommitResult& result0_out, GpuCommitResult& result1_out,
+                                     bool allow_gpu_resident_data, const Fp* existing_d_data_opt,
+                                     const CompactFpRowSource* compact_source) {
     if (layout0.is_ext || layout1.is_ext ||
         layout0.has_periodic_mask || layout1.has_periodic_mask) {
         return false;
@@ -7614,7 +7833,7 @@ bool cuda_commit_master_tree_dual_fp(const JointMatrixLayout& layout0,
         layout1.k_msg != k_msg || layout1.rate_inv != rate_inv || layout1.n_code != n_code) {
         return false;
     }
-    ARCHZKP_CHECK(data_fp_row_major.size() == static_cast<size_t>(m_rows * k_data));
+    RowTileUpload<Fp> row_upload(data_fp_row_major, m_rows, k_data, compact_source);
 
     const uint64_t total_leaf_bytes = 64ULL + m_rows * sizeof(Fp);
     const uint32_t req_slots = compute_blake3_state_slots(total_leaf_bytes);
@@ -7638,7 +7857,7 @@ bool cuda_commit_master_tree_dual_fp(const JointMatrixLayout& layout0,
     const bool has_existing_d_data = (existing_d_data_opt != nullptr);
     const uint64_t data_keep_floor = (data_bytes >= (32ULL << 30)) ? (54ULL << 30) : (36ULL << 30);
     bool keep_gpu_data =
-        !has_existing_d_data && allow_gpu_resident_data && (data_bytes >= (1ULL << 16)) &&
+        !compact_source && !has_existing_d_data && allow_gpu_resident_data && (data_bytes >= (1ULL << 16)) &&
         (data_bytes + data_keep_floor <= free_vram);
 
     uint64_t usable_vram = free_vram - kHeadroom - (keep_gpu_data ? data_bytes : 0ULL);
@@ -7757,14 +7976,11 @@ bool cuda_commit_master_tree_dual_fp(const JointMatrixLayout& layout0,
 
     if (keep_gpu_data && !chunks.empty()) {
         const auto& ch0 = chunks[0];
-        h2d_fast_stream(d_full_data.get() + static_cast<size_t>(ch0.row_start * k_data),
-                        data_fp_row_major.data() + static_cast<size_t>(ch0.row_start * k_data),
-                        static_cast<size_t>(ch0.chunk_rows * k_data) * sizeof(Fp),
-                        copy_stream.get(), "H2D commit_dual data chunk0");
+        row_upload.copy(d_full_data.get() + static_cast<size_t>(ch0.row_start * k_data),
+                        ch0.row_start, ch0.chunk_rows, copy_stream.get(), "H2D commit_dual data chunk0");
     } else if (stage_slots > 0 && !chunks.empty()) {
         const auto& ch0 = chunks[0];
-        h2d_fast_stream(d_in_stage[0].get(), data_fp_row_major.data() + static_cast<size_t>(ch0.row_start * k_data),
-                        static_cast<size_t>(ch0.chunk_rows * k_data) * sizeof(Fp),
+        row_upload.copy(d_in_stage[0].get(), ch0.row_start, ch0.chunk_rows,
                         copy_stream.get(), "H2D commit_dual stage chunk0");
         check_cuda(cudaEventRecord(stage_h2d_done[0].get(), copy_stream.get()), "record commit_dual stage_h2d0");
     }
@@ -7883,18 +8099,14 @@ bool cuda_commit_master_tree_dual_fp(const JointMatrixLayout& layout0,
         if (ci + 1 < chunks.size()) {
             const auto& ch_next = chunks[ci + 1];
             if (keep_gpu_data) {
-                h2d_fast_stream(d_full_data.get() + static_cast<size_t>(ch_next.row_start * k_data),
-                                data_fp_row_major.data() + static_cast<size_t>(ch_next.row_start * k_data),
-                                static_cast<size_t>(ch_next.chunk_rows * k_data) * sizeof(Fp),
-                                copy_stream.get(), "H2D commit_dual data next chunk");
+                row_upload.copy(d_full_data.get() + static_cast<size_t>(ch_next.row_start * k_data),
+                                ch_next.row_start, ch_next.chunk_rows, copy_stream.get(), "H2D commit_dual data next chunk");
             } else if (stage_slots > 0) {
                 if (stage_slot_used[next_slot]) {
                     check_cuda(cudaStreamWaitEvent(copy_stream.get(), stage_unpack_done[next_slot].get(), 0),
                                "wait commit_dual stage_unpack_next");
                 }
-                h2d_fast_stream(d_in_stage[next_slot].get(),
-                                data_fp_row_major.data() + static_cast<size_t>(ch_next.row_start * k_data),
-                                static_cast<size_t>(ch_next.chunk_rows * k_data) * sizeof(Fp),
+                row_upload.copy(d_in_stage[next_slot].get(), ch_next.row_start, ch_next.chunk_rows,
                                 copy_stream.get(), "H2D commit_dual stage next chunk");
                 check_cuda(cudaEventRecord(stage_h2d_done[next_slot].get(), copy_stream.get()),
                            "record commit_dual stage_h2d_next");
@@ -7907,6 +8119,7 @@ bool cuda_commit_master_tree_dual_fp(const JointMatrixLayout& layout0,
     check_cuda(cudaStreamSynchronize(compute_stream.get()), "sync commit_dual leaf hash");
     check_cuda(cudaStreamSynchronize(copy_stream.get()), "sync commit_dual copy stream");
     sync_guard.release();
+    row_upload.release_scratch();
     d_in_stage[0].reset();
     d_in_stage[1].reset();
     d_state_cv[0].reset();
@@ -8412,10 +8625,11 @@ void cuda_matrix_row_dots_tensor_batch_impl(std::span<const T> data_row_major,
                                             size_t m_rows,
                                             size_t row_stride,
                                             std::span<const TensorDotQuery> queries,
-                                            const T* d_data_opt) {
+                                            const T* d_data_opt,
+                                            const CompactFpRowSource* compact_source = nullptr) {
     constexpr bool kIsExt = std::is_same_v<T, ExtField>;
     if (m_rows == 0 || queries.empty()) return;
-    ARCHZKP_CHECK(data_row_major.size() == m_rows * row_stride);
+    RowTileUpload<T> row_upload(data_row_major, m_rows, row_stride, compact_source);
 
     const size_t num_q = queries.size();
     struct PackedTensorMeta {
@@ -8504,8 +8718,7 @@ void cuda_matrix_row_dots_tensor_batch_impl(std::span<const T> data_row_major,
 
     if (use_double_buf) {
         const size_t cnt0 = std::min<size_t>(chunk_rows, m_rows);
-        h2d_fast_stream(d_data_slots[0].get(), data_row_major.data(),
-                        cnt0 * row_stride * sizeof(T), copy_stream.get(), "H2D tensor_dots data0");
+        row_upload.copy(d_data_slots[0].get(), 0, cnt0, copy_stream.get(), "H2D tensor_dots data0");
         check_cuda(cudaEventRecord(h2d_done[0].get(), copy_stream.get()), "record tensor_dots h2d0");
     }
 
@@ -8522,8 +8735,7 @@ void cuda_matrix_row_dots_tensor_batch_impl(std::span<const T> data_row_major,
                 check_cuda(cudaStreamWaitEvent(compute_stream.get(), h2d_done[cur].get(), 0),
                            "wait tensor_dots h2d_done");
             } else {
-                h2d_fast_stream(d_data_slots[0].get(), data_row_major.data() + r0 * row_stride,
-                                cnt * row_stride * sizeof(T), compute_stream.get(), "H2D tensor_dots data");
+                row_upload.copy(d_data_slots[0].get(), r0, cnt, compute_stream.get(), "H2D tensor_dots data");
             }
         }
 
@@ -8637,8 +8849,7 @@ void cuda_matrix_row_dots_tensor_batch_impl(std::span<const T> data_row_major,
                     check_cuda(cudaStreamWaitEvent(copy_stream.get(), compute_done[next].get(), 0),
                                "wait tensor_dots compute_done");
                 }
-                h2d_fast_stream(d_data_slots[next].get(), data_row_major.data() + r_next * row_stride,
-                                cnt_next * row_stride * sizeof(T), copy_stream.get(), "H2D tensor_dots data next");
+                row_upload.copy(d_data_slots[next].get(), r_next, cnt_next, copy_stream.get(), "H2D tensor_dots data next");
                 check_cuda(cudaEventRecord(h2d_done[next].get(), copy_stream.get()),
                            "record tensor_dots h2d_next");
             }
@@ -8742,7 +8953,17 @@ void cuda_matrix_row_dots_tensor_batch_fp(std::span<const Fp> data_row_major,
                                           size_t row_stride,
                                           std::span<const TensorDotQuery> queries,
                                           const Fp* d_data_opt) {
-    cuda_matrix_row_dots_tensor_batch_impl<Fp>(data_row_major, m_rows, row_stride, queries, d_data_opt);
+    cuda_matrix_row_dots_tensor_batch_fp(
+        data_row_major, m_rows, row_stride, queries, d_data_opt, nullptr);
+}
+
+void cuda_matrix_row_dots_tensor_batch_fp(std::span<const Fp> data_row_major,
+                                          size_t m_rows,
+                                          size_t row_stride,
+                                          std::span<const TensorDotQuery> queries,
+                                          const Fp* d_data_opt,
+                                          const CompactFpRowSource* compact_source) {
+    cuda_matrix_row_dots_tensor_batch_impl<Fp>(data_row_major, m_rows, row_stride, queries, d_data_opt, compact_source);
 }
 
 void cuda_matrix_row_dots_tensor_batch_ext(std::span<const ExtField> data_row_major,
@@ -8896,12 +9117,27 @@ ExtField CudaCodeSwitchWorkspace::form_u0_fp(const Seed256& tree_prf_seed,
                                              std::span<const ExtField> w_row,
                                              ExtField lambda_init,
                                              const Fp* d_data_opt) {
+    return form_u0_fp(
+        tree_prf_seed, tree_id, data_fp_row_major, m_rows, k_data,
+        b_tail, w_row, lambda_init, d_data_opt, nullptr);
+}
+
+ExtField CudaCodeSwitchWorkspace::form_u0_fp(const Seed256& tree_prf_seed,
+                                             uint32_t tree_id,
+                                             std::span<const Fp> data_fp_row_major,
+                                             uint64_t m_rows,
+                                             uint64_t k_data,
+                                             uint64_t b_tail,
+                                             std::span<const ExtField> w_row,
+                                             ExtField lambda_init,
+                                             const Fp* d_data_opt,
+                                             const CompactFpRowSource* compact_source) {
     ARCHZKP_CHECK(active_ && d_b0_ != nullptr && d_q_cur_ != nullptr);
     if (d_u_cur_ == nullptr) {
         check_cuda(cudaMalloc(&d_u_cur_, static_cast<size_t>(k_msg_) * sizeof(ExtField)), "malloc cs d_u_cur");
     }
     combine_rows_with_blinders_to_device_fp(
-        tree_prf_seed, tree_id, data_fp_row_major, m_rows, k_data, b_tail, k_msg_, w_row, d_u_cur_, d_data_opt);
+        tree_prf_seed, tree_id, data_fp_row_major, m_rows, k_data, b_tail, k_msg_, w_row, d_u_cur_, d_data_opt, compact_source);
     const unsigned grid = static_cast<unsigned>(std::min<uint64_t>((k_msg_ + 255ULL) / 256ULL, 65535ULL));
     axpy_inplace_ext_kernel<<<grid, 256>>>(d_b0_, lambda_init, static_cast<size_t>(k_msg_), d_u_cur_);
     check_cuda(cudaGetLastError(), "axpy_inplace_ext_kernel u0 fp");
@@ -8945,6 +9181,29 @@ std::pair<ExtField, ExtField> CudaCodeSwitchWorkspace::form_u0_fp_pair(
     uint64_t k_data,
     ExtField lambda_init,
     const Fp* d_data_opt) {
+    return form_u0_fp_pair(
+        ws0, prf_seed0, tree_id0, b_tail0, w_row0,
+        ws1, prf_seed1, tree_id1, b_tail1, w_row1,
+        data_fp_row_major, m_rows, k_data, lambda_init, d_data_opt, nullptr);
+}
+
+std::pair<ExtField, ExtField> CudaCodeSwitchWorkspace::form_u0_fp_pair(
+    CudaCodeSwitchWorkspace& ws0,
+    const Seed256& prf_seed0,
+    uint32_t tree_id0,
+    uint64_t b_tail0,
+    std::span<const ExtField> w_row0,
+    CudaCodeSwitchWorkspace& ws1,
+    const Seed256& prf_seed1,
+    uint32_t tree_id1,
+    uint64_t b_tail1,
+    std::span<const ExtField> w_row1,
+    std::span<const Fp> data_fp_row_major,
+    uint64_t m_rows,
+    uint64_t k_data,
+    ExtField lambda_init,
+    const Fp* d_data_opt,
+    const CompactFpRowSource* compact_source) {
     ARCHZKP_CHECK(ws0.active_ && ws0.d_b0_ != nullptr && ws0.d_q_cur_ != nullptr);
     ARCHZKP_CHECK(ws1.active_ && ws1.d_b0_ != nullptr && ws1.d_q_cur_ != nullptr);
     if (ws0.d_u_cur_ == nullptr) {
@@ -8956,7 +9215,7 @@ std::pair<ExtField, ExtField> CudaCodeSwitchWorkspace::form_u0_fp_pair(
     combine_rows_with_blinders_to_device_fp_dual(
         prf_seed0, tree_id0, b_tail0, ws0.k_msg_, w_row0, ws0.d_u_cur_,
         prf_seed1, tree_id1, b_tail1, ws1.k_msg_, w_row1, ws1.d_u_cur_,
-        data_fp_row_major, m_rows, k_data, d_data_opt);
+        data_fp_row_major, m_rows, k_data, d_data_opt, compact_source);
     const unsigned grid0 = static_cast<unsigned>(std::min<uint64_t>((ws0.k_msg_ + 255ULL) / 256ULL, 65535ULL));
     axpy_inplace_ext_kernel<<<grid0, 256>>>(ws0.d_b0_, lambda_init, static_cast<size_t>(ws0.k_msg_), ws0.d_u_cur_);
     check_cuda(cudaGetLastError(), "axpy_inplace_ext_kernel u0 fp dual0");

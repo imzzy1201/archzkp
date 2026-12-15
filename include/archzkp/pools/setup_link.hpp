@@ -142,6 +142,15 @@ struct PublicStaticCommitment {
     static PublicStaticCommitment load_from_file(const std::string& path);
 };
 
+// Reuse a validated vault's private Merkle cache or reconstruct the static tree.
+// The model's in-memory packed weights must outlive the returned tree.
+JointMasterTree load_or_commit_static_master_tree(const StaticModelBundle& model,
+                                                 const PublicStaticCommitment& commitment,
+                                                 const ModelVaultHeader& vault_header,
+                                                 const std::string& vault_dir,
+                                                 const RegimeParams& regime,
+                                                 bool prefer_cuda = true);
+
 // ============================================================================
 // 3. Phase-1 Offline Master Setup (C_{M,0}, pi_setup)
 // ============================================================================
@@ -194,10 +203,8 @@ SetupResult prove_setup(const StaticModelBundle& model,
                         const Seed256& session_seed,
                         bool prefer_cuda = true);
 
-// Memory-optimized consuming overload of prove_setup:
-// releases model.W_packed (-24 GiB on 8B) right after unpacking into the static master
-// AlignedFpBuffer, before committing aux_tree and running Setup IOP/PCS.
-// Produces a 100% protocol-identical SetupResult.
+// Consuming overload of prove_setup. Streams packed weights through Setup
+// and releases the model after the proof and optional cache export.
 SetupResult prove_setup_consuming(StaticModelBundle&& model,
                                   const TokenizerSpec& tok,
                                   const std::string& master_vault_dir,
@@ -268,10 +275,8 @@ ReplicaLinkResult prove_replica_link(const StaticModelBundle& model,
                                      const Seed256& session_seed,
                                      bool prefer_cuda = true);
 
-// Memory-optimized consuming overload of prove_replica_link:
-// releases model.W_packed (-24 GiB on 8B) right after unpacking master_tree, then builds
-// replica_tree via parallel copy of master_tree.data_fp() into a fresh AlignedFpBuffer.
-// Produces a 100% protocol-identical ReplicaLinkResult.
+// Consuming overload of prove_replica_link. Streams the same packed weights
+// for both trees and releases the model after the proof and cache export.
 ReplicaLinkResult prove_replica_link_consuming(StaticModelBundle&& model,
                                                const PublicStaticCommitment& master_cm,
                                                const std::string& master_vault_dir,
