@@ -35,7 +35,7 @@ import numpy as np
 # 1. Protocol Constants, Tier Configs & Exact Rounding / Norm-Scale Helpers
 # ============================================================================
 
-PROTOCOL_VERSION: str = "ARCHZKP-PROD-V1"
+PROTOCOL_VERSION: str = "ARCHZKP-PROD-V2"
 AZKP_TOK_MAGIC: bytes = b"AZKPTOK1"
 AZKP_MODEL_MAGIC: bytes = b"AZKPMDL1"
 
