@@ -1278,12 +1278,11 @@ struct GpuJaggedWeightPlan {
     std::vector<ExtField> eq_slab;
 };
 
-// 100% GPU-resident Factored-Kronecker Jagged Reduction Sum-Check session:
-// ZERO host ExtField d_cur/w_cur allocation at ANY T <= 1024 (supports 1..7 multi-round
-// GPU strip folds + zero-copy cached / 1-pass resident D_fp + full HBM3 rounds!).
+// Factored-Kronecker Jagged Reduction Sum-Check with up to nine streamed
+// rounds before materializing the folded tables.
 class CudaJaggedReductionSession {
 public:
-    static constexpr uint32_t kMaxStreamRounds = 7U;
+    static constexpr uint32_t kMaxStreamRounds = 9U;
 
     static bool can_fit_vram(size_t n_pack,
                              uint32_t ell,
@@ -1293,11 +1292,16 @@ public:
     static std::unique_ptr<CudaJaggedReductionSession> try_create(
         std::span<const Fp> d_dense_fp, uint32_t ell, const GpuJaggedWeightPlan& plan);
 
-    // Worktree B (src/cuda/iop.cu). Read [0, n_pack) natively from the source
-    // for round 0 and zero-pad to 2^ell. The source must outlive the session.
+    // Read [0, n_pack) from the compact source in the streamed rounds and
+    // zero-pad to 2^ell. The source must outlive the session.
     // Returns nullptr when VRAM cannot admit a compact-source plan.
     static std::unique_ptr<CudaJaggedReductionSession> try_create(
         const CompactFpRowSource& source, size_t n_pack, uint32_t ell, const GpuJaggedWeightPlan& plan);
+
+    // Request a specific switch round, bounded by ell and kMaxStreamRounds.
+    static std::unique_ptr<CudaJaggedReductionSession> try_create(
+        const CompactFpRowSource& source, size_t n_pack, uint32_t ell, const GpuJaggedWeightPlan& plan,
+        uint32_t forced_stream_rounds);
 
     CudaJaggedReductionSession(std::span<const Fp> d_dense_fp,
                                uint32_t ell,
