@@ -7125,7 +7125,7 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
     std::vector<cuda::CudaCodeSwitchWorkspace> cs_ws(num_trees);
     std::vector<std::shared_ptr<void>> b0_codewords(num_trees);
     const bool cuda_available = prefer_cuda_ && is_cuda_available();
-    const auto b0_min_workspace = [](const JointMatrixLayout& lay) {
+    const auto b0_min_workspace = [](const JointMatrixLayout& lay) -> uint64_t {
         const uint64_t vec = lay.k_msg * sizeof(ExtField);
         const uint64_t periodic = lay.has_periodic_mask ? lay.n_zk_code * sizeof(ExtField) : 0;
         return 3 * vec + periodic + (1280ULL << 20);
@@ -7151,7 +7151,7 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
             pending_b0_state[t] = pending_b0_state[t + 1];
             if (lay.k_msg < 2048) continue;
             const uint64_t vec = lay.k_msg * sizeof(ExtField);
-            pending_b0[t] = std::max(b0_min_workspace(lay), 2 * vec + pending_b0[t]);
+            pending_b0[t] = std::max<uint64_t>(b0_min_workspace(lay), 2 * vec + pending_b0[t]);
             pending_b0_state[t] += 2 * vec;  // Coefficients and q survive until Step 3.
             form_u0_bytes += vec;
             const auto sched = compute_code_switch_schedule(lay.k_msg, regime_);
