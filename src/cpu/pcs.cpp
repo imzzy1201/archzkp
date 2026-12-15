@@ -1445,7 +1445,8 @@ struct AuxExtTree {
                              uint64_t k_msg,
                              uint32_t rate_inv,
                              const PrfDeriver& prf,
-                             bool prefer_cuda) {
+                             bool prefer_cuda,
+                             [[maybe_unused]] uint64_t keep_reserve) {
         AuxExtTree t;
         t.tree_tag = tree_tag;
         t.num_rows = num_rows;
@@ -1465,7 +1466,7 @@ struct AuxExtTree {
             if (cuda::cuda_commit_aux_tree_ext(
                     tree_tag, num_rows, k_msg, rate_inv, prf.seed(), coeffs_row_major, nullptr,
                     cache_cw ? std::span<ExtField>(t.codeword) : std::span<ExtField>{},
-                    /*allow_gpu_resident_tree=*/true, gpu_res)) {
+                    /*allow_gpu_resident_tree=*/true, gpu_res, keep_reserve)) {
                 t.root = gpu_res.root;
                 t.tree_nodes = std::move(gpu_res.host_tree_nodes);
                 t.tree_nodes_aligned = std::move(gpu_res.host_tree_nodes_aligned);
@@ -1672,10 +1673,8 @@ struct AuxExtTree {
         if (has_b1 && num_rows == 2U && coeffs.size() == static_cast<size_t>(k_msg)) {
             std::vector<ExtField> b0_evals(q);
 #if defined(ARCHZKP_CUDA_ENABLED)
-            if (prefer_cuda && k_msg >= 4096ULL && is_cuda_available() &&
-                cuda::cuda_query_free_vram_bytes() >= (512ULL << 20)) {
-                cuda::cuda_open_columns_ext(Seed256{}, 0U, coeffs, 1ULL, k_msg, 0ULL, xs, b0_evals);
-            } else
+            if (!(prefer_cuda && k_msg >= 4096ULL && is_cuda_available() &&
+                  cuda::cuda_open_columns_ext(Seed256{}, 0U, coeffs, 1ULL, k_msg, 0ULL, xs, b0_evals)))
 #else
             (void)prefer_cuda;
 #endif
@@ -1706,8 +1705,7 @@ struct AuxExtTree {
         ARCHZKP_CHECK(coeffs.size() == static_cast<size_t>(num_rows) * static_cast<size_t>(k_msg));
 #if defined(ARCHZKP_CUDA_ENABLED)
         if (prefer_cuda && static_cast<uint64_t>(num_rows) * k_msg >= 16384ULL && is_cuda_available() &&
-            cuda::cuda_query_free_vram_bytes() >= (512ULL << 20)) {
-            cuda::cuda_open_columns_ext(Seed256{}, 0U, coeffs, num_rows, k_msg, 0ULL, xs, cols_out);
+            cuda::cuda_open_columns_ext(Seed256{}, 0U, coeffs, num_rows, k_msg, 0ULL, xs, cols_out)) {
             return;
         }
 #endif
@@ -4426,7 +4424,7 @@ void JointMasterTree::materialize_row_ext(uint64_t row_idx, std::span<ExtField> 
     }
 }
 
-void JointMasterTree::finish_commit_fp() {
+void JointMasterTree::finish_commit_fp([[maybe_unused]] uint64_t merkle_keep_reserve) {
     const auto& layout = layout_;
     const auto& prf_seed = prf_seed_;
     const bool prefer_cuda = prefer_cuda_;
@@ -4498,7 +4496,7 @@ void JointMasterTree::finish_commit_fp() {
                 cache_cw ? std::span<Fp>(codeword_fp_) : std::span<Fp>{},
                 /*allow_gpu_resident_tree=*/true, gpu_res,
                 /*allow_gpu_resident_data=*/(!compact_source_ && existing_d_data == nullptr),
-                existing_d_data, compact_source())) {
+                existing_d_data, compact_source(), merkle_keep_reserve)) {
             root_ = gpu_res.root;
             tree_nodes_ = std::move(gpu_res.host_tree_nodes);
             if (!gpu_res.host_tree_nodes_aligned.empty()) {
@@ -4690,7 +4688,8 @@ void JointMasterTree::finish_commit_fp() {
 JointMasterTree JointMasterTree::commit_fp_compact(const JointMatrixLayout& layout,
                                                   const Seed256& prf_seed,
                                                   std::shared_ptr<const CompactFpRowSource> source,
-                                                  bool prefer_cuda) {
+                                                  bool prefer_cuda,
+                                                  uint64_t merkle_keep_reserve) {
     ARCHZKP_CHECK(!layout.is_ext && source && source->m_rows() == layout.m_rows &&
                   source->k_data() == layout.k_data);
     JointMasterTree tree;
@@ -4698,7 +4697,7 @@ JointMasterTree JointMasterTree::commit_fp_compact(const JointMatrixLayout& layo
     tree.prf_seed_ = prf_seed;
     tree.prefer_cuda_ = prefer_cuda;
     tree.compact_source_ = std::move(source);
-    tree.finish_commit_fp();
+    tree.finish_commit_fp(merkle_keep_reserve);
     return tree;
 }
 
@@ -6333,12 +6332,11 @@ void JointMasterTree::open_columns(std::span<const uint64_t> col_indices,
             }
             const auto dext = data_ext();
 #if defined(ARCHZKP_CUDA_ENABLED)
-            if (use_cuda && q > 0 && static_cast<uint64_t>(m_rows) * static_cast<uint64_t>(active_len) >= 16384ULL &&
-                is_cuda_available() && cuda::cuda_query_free_vram_bytes() >= (768ULL << 20)) {
-                cuda::cuda_open_columns_ext(prf_seed_, layout_.tree_id, dext,
-                                            layout_.m_rows, layout_.k_data, layout_.b_tail,
-                                            xs, ext_cols_out, device_data_ext());
-            } else
+            if (!(use_cuda && q > 0 && static_cast<uint64_t>(m_rows) * static_cast<uint64_t>(active_len) >= 16384ULL &&
+                  is_cuda_available() && cuda::cuda_query_free_vram_bytes() >= (768ULL << 20) &&
+                  cuda::cuda_open_columns_ext(prf_seed_, layout_.tree_id, dext,
+                                              layout_.m_rows, layout_.k_data, layout_.b_tail,
+                                              xs, ext_cols_out, device_data_ext())))
 #endif
             {
                 if (m_rows >= 4) {
@@ -6451,24 +6449,13 @@ std::vector<ExtField> JointMasterTree::combine_rows(std::span<const ExtField> w_
 #if defined(ARCHZKP_CUDA_ENABLED)
     const bool resident_input = compact_source_ && compact_source_->has_device_segments();
     if (prefer_cuda && (resident_input || m_rows * k_msg >= 4096) && is_cuda_available()) {
-        const uint64_t req_vram =
-            static_cast<uint64_t>(k_data + b_tail) * sizeof(ExtField) +
-            (256ULL * 1024ULL * 1024ULL) + (256ULL * 1024ULL * 1024ULL);
-        const uint64_t free_vram = static_cast<uint64_t>(cuda::cuda_query_free_vram_bytes());
-        if (free_vram >= req_vram) {
-            if (!layout_.is_ext) {
-                cuda::cuda_combine_rows_with_blinders_fp(
-                    prf_seed_, layout_.tree_id, data_fp(),
-                    layout_.m_rows, layout_.k_data, layout_.b_tail, layout_.k_msg, w_row, out,
-                    device_data_fp(), compact_source());
-            } else {
-                cuda::cuda_combine_rows_with_blinders_ext(
-                    prf_seed_, layout_.tree_id, data_ext(),
-                    layout_.m_rows, layout_.k_data, layout_.b_tail, layout_.k_msg, w_row, out,
-                    device_data_ext());
-            }
-            return out;
-        }
+        const bool combined = layout_.is_ext
+            ? cuda::cuda_combine_rows_with_blinders_ext(
+                prf_seed_, layout_.tree_id, data_ext(), m_rows, k_data, b_tail, k_msg, w_row, out, device_data_ext())
+            : cuda::cuda_combine_rows_with_blinders_fp(
+                prf_seed_, layout_.tree_id, data_fp(), m_rows, k_data, b_tail, k_msg, w_row, out,
+                device_data_fp(), compact_source());
+        if (combined) return out;
     }
 #else
     (void)prefer_cuda;
@@ -6690,26 +6677,32 @@ std::vector<CodeSwitchStepShape> compute_code_switch_schedule(uint64_t k_msg,
 }
 
 detail::PcsU0Staging detail::plan_pcs_u0_staging(uint64_t rows, uint64_t row_bytes, bool dense_resident,
-                                               size_t compact_segments, unsigned weight_rows) noexcept {
+                                                size_t compact_segments, unsigned weight_rows,
+                                                uint64_t budget) noexcept {
     PcsU0Staging staging;
     staging.bytes = weight_rows * rows * sizeof(ExtField);
     if (dense_resident || rows == 0 || row_bytes == 0) return staging;
 
-    constexpr uint64_t kTarget = 2ULL << 30;
-    if (rows <= kTarget / row_bytes || rows == 1) {
-        staging.rows = rows;
-        staging.slots = 1;
-    } else {
-        staging.rows = std::max<uint64_t>(1, kTarget / (2 * row_bytes));
-        staging.slots = 2;
-    }
-    staging.bytes += staging.slots * staging.rows * row_bytes;
     if (compact_segments != 0) {
         // Narrow input can use up to four bytes per Fp. A segment can also have a zero gap before it.
         staging.bytes += std::min(kCompactDecodeBytes, rows * row_bytes / 2);
         const uint64_t descriptors = 2 * compact_segments + 1;
         if (descriptors > kInlineCompactSegments) staging.bytes += descriptors * kCompactDescriptorBytes;
     }
+    constexpr uint64_t kTarget = 2ULL << 30;
+    const uint64_t slot_budget = budget > staging.bytes ? budget - staging.bytes : 0;
+    const uint64_t rows_in_budget = std::min(kTarget, slot_budget) / row_bytes;
+    if (rows <= rows_in_budget) {
+        staging.rows = rows;
+        staging.slots = 1;
+    } else if (rows_in_budget >= 2) {
+        staging.rows = rows_in_budget / 2;
+        staging.slots = 2;
+    } else {
+        staging.rows = 1;
+        staging.slots = 1;
+    }
+    staging.bytes += staging.slots * staging.rows * row_bytes;
     return staging;
 }
 
@@ -6751,7 +6744,8 @@ uint64_t estimate_pcs_online_late_workspace_bytes(std::span<const JointMatrixLay
         live_state += 2 * layout->k_msg * sizeof(ExtField);
     }
 
-    // Step 3 is sequential for the four online trees. Only b0 survives each fold.
+    // Step 3 retains b0. Fold heaps and coefficient snapshots may stay on device
+    // only if they leave the reserved workspace for the remaining folds.
     for (const auto* layout : layouts) {
         if (layout->k_msg < 2048) continue;
         const uint64_t row_bytes = layout->k_data * (layout->is_ext ? sizeof(ExtField) : sizeof(Fp));
@@ -7342,6 +7336,10 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
     std::vector<ExtField> b1_poly;
     std::vector<AuxExtTree> b0_trees(num_trees);
     std::vector<std::vector<ExtField>> q_col_trees(num_trees);
+    std::vector<std::vector<CodeSwitchStepShape>> all_sched(num_trees);
+    for (size_t t = 0; t < num_trees; ++t) {
+        all_sched[t] = compute_code_switch_schedule(trees_[t]->layout().k_msg, regime_);
+    }
 #if defined(ARCHZKP_CUDA_ENABLED)
     std::vector<cuda::CudaCodeSwitchWorkspace> cs_ws(num_trees);
     std::vector<std::shared_ptr<void>> b0_codewords(num_trees);
@@ -7382,7 +7380,7 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
             const size_t row_bytes = lay.k_data * (lay.is_ext ? sizeof(ExtField) : sizeof(Fp));
             u0_staging[t] = detail::plan_pcs_u0_staging(lay.m_rows, row_bytes, dense_resident, segments).bytes;
             max_u0_staging = std::max(max_u0_staging, u0_staging[t]);
-            const auto sched = compute_code_switch_schedule(lay.k_msg, regime_);
+            const auto& sched = all_sched[t];
             if (!sched.empty()) fold_headroom = std::max(fold_headroom, pcs_fold_workspace_bytes(sched.front()));
         }
     }
@@ -7593,14 +7591,35 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
             }
         }
     }
+
+    // Earlier fold outputs share VRAM with each later tree's u0 staging and
+    // first fold. b0 and q for those trees are already allocated.
+    std::vector<uint64_t> pending_fold_workspace(num_trees + 1, 0);
+    for (size_t t = num_trees; t-- > 0;) {
+        pending_fold_workspace[t] = pending_fold_workspace[t + 1];
+        if (!cs_ws[t].active()) continue;
+        const auto& sched = all_sched[t];
+        const uint64_t fold = sched.empty() ? 0 : pcs_fold_workspace_bytes(sched.front());
+        const uint64_t form = has_precomputed_v0[t] ? 0 : u0_staging[t] + (8ULL << 20);
+        const uint64_t u0 = has_precomputed_v0[t] ? 0 : trees_[t]->layout().k_msg * sizeof(ExtField);
+        pending_fold_workspace[t] = std::max(pending_fold_workspace[t], u0 + std::max(form, fold));
+    }
 #endif
 
     for (size_t t = 0; t < num_trees; ++t) {
         const auto& lay = trees_[t]->layout();
         auto& tp = proof.tree_proofs[t];
-        const auto sched = compute_code_switch_schedule(lay.k_msg, regime_);
+        const auto& sched = all_sched[t];
         tp.rounds.resize(sched.size());
         fold_trees[t].resize(sched.size());
+        const auto fold_keep_reserve = [&](size_t r) {
+            const uint64_t next_round = r + 1 < sched.size() ? pcs_fold_workspace_bytes(sched[r + 1]) : 0;
+#if defined(ARCHZKP_CUDA_ENABLED)
+            return std::max(next_round, pending_fold_workspace[t + 1]);
+#else
+            return next_round;
+#endif
+        };
 
         const auto run_cpu_cs_from = [&](size_t r_start,
                                          std::vector<ExtField>& u_cur,
@@ -7646,7 +7665,8 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
 
                 const uint32_t fold_tree_tag = 0x50000000U | (static_cast<uint32_t>(t) << 8) | static_cast<uint32_t>(r);
                 fold_trees[t][r] = AuxExtTree::commit(
-                    fold_tree_tag, mat, F + 1U, sched[r].k_next, lay.rate_inv, sess_prf, prefer_cuda_);
+                    fold_tree_tag, mat, F + 1U, sched[r].k_next, lay.rate_inv, sess_prf, prefer_cuda_,
+                    fold_keep_reserve(r));
                 rp.root = fold_trees[t][r].root;
                 const std::string rpref = "pcs/t" + std::to_string(t) + "/cs" + std::to_string(r);
                 tr.absorb_digest(rpref + "/root", rp.root);
@@ -7845,7 +7865,7 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
                 const auto begin_fold = [&] {
                     return cs_ws[t].begin_fold_round(
                         F, k_next, lay.rate_inv, hedged_session_seed, br_stream, fold_tree_tag,
-                        /*allow_gpu_resident_tree=*/true, fold_res, gpu_fold_coeffs, host_fold_coeffs);
+                        fold_keep_reserve(r), fold_res, gpu_fold_coeffs, host_fold_coeffs);
                 };
                 bool ok = begin_fold();
                 if (!ok) {
@@ -7994,11 +8014,9 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
 
     // Pre-squeeze column indices in exact tree order 0..num_trees-1 (zero absorbs happen in Step 4,
     // so transcript state is 100% bit-exact while enabling fused dual-tree GPU column opening!).
-    std::vector<std::vector<CodeSwitchStepShape>> all_sched(num_trees);
     std::vector<std::vector<uint64_t>> all_col0(num_trees);
     for (size_t t = 0; t < num_trees; ++t) {
         const auto& lay = trees_[t]->layout();
-        all_sched[t] = compute_code_switch_schedule(lay.k_msg, regime_);
         const uint64_t n_base = all_sched[t].empty() ? lay.n_code : all_sched[t].back().n_next;
         const uint64_t n_min = lay.has_periodic_mask ? std::min<uint64_t>(n_base, lay.n_zk_code) : n_base;
         const uint64_t lift_ratio = lay.n_code / n_min;

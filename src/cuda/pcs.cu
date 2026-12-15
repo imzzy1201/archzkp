@@ -523,6 +523,8 @@ private:
         } else {
             use_scratch(stream);
             if (n > descriptor_capacity_) {
+                descriptors_.reset();
+                descriptor_capacity_ = 0;
                 descriptors_ = DeviceBuf<CompactSegmentDesc>(n, "malloc compact segment descriptors");
                 descriptor_capacity_ = n;
             }
@@ -6267,7 +6269,7 @@ void cuda_eval_rows_ext_device(const ExtField* d_coeffs,
     }
 }
 
-void cuda_open_columns_ext(const Seed256& prf_seed,
+bool cuda_open_columns_ext(const Seed256& prf_seed,
                            uint32_t tree_id,
                            std::span<const ExtField> data_ext_row_major,
                            uint64_t m_rows,
@@ -6277,7 +6279,7 @@ void cuda_open_columns_ext(const Seed256& prf_seed,
                            std::span<ExtField> ext_cols_out,
                            const ExtField* d_data_opt) {
     const uint32_t q = static_cast<uint32_t>(eval_xs.size());
-    if (m_rows == 0ULL || q == 0U) return;
+    if (m_rows == 0ULL || q == 0U) return true;
     ARCHZKP_CHECK(data_ext_row_major.size() == static_cast<size_t>(m_rows * k_data));
     ARCHZKP_CHECK(ext_cols_out.size() == static_cast<size_t>(q) * static_cast<size_t>(m_rows));
 
@@ -6289,13 +6291,17 @@ void cuda_open_columns_ext(const Seed256& prf_seed,
     const uint32_t max_tiles = std::max(num_tiles_data, num_tiles_tail);
 
     const bool has_res_data = (d_data_opt != nullptr);
-    const size_t free_vram = cuda_query_free_vram_bytes();
+    const uint64_t free_vram = cuda_query_free_vram_bytes();
+    constexpr uint64_t kReserve = 256ULL << 20;
+    const uint64_t fixed_bytes = kReserve + q * sizeof(Fp);
+    const uint64_t row_bytes = ((has_res_data ? 0ULL : k_data) + b_tail +
+                                (static_cast<uint64_t>(max_tiles) + 1) * q) * sizeof(ExtField);
+    if (free_vram < (512ULL << 20) || free_vram < fixed_bytes + row_bytes) return false;
     const uint64_t max_chunk_bytes =
         std::min<uint64_t>(std::max<uint64_t>(256ULL << 20, free_vram / 6ULL), 2ULL << 30);
-    const uint64_t row_bytes =
-        std::max<uint64_t>(1ULL, ((has_res_data ? 0ULL : k_data) + b_tail + static_cast<uint64_t>(max_tiles) * q) * sizeof(ExtField));
+    const uint64_t row_budget = std::min(max_chunk_bytes, free_vram - fixed_bytes);
     const uint64_t chunk_cap = std::min<uint64_t>(
-        m_rows, std::min<uint64_t>(32768ULL, std::max<uint64_t>(1ULL, max_chunk_bytes / row_bytes)));
+        m_rows, std::clamp<uint64_t>(row_budget / row_bytes, 1, 32768));
 
     DeviceBuf<Fp> d_xs(q, "malloc open_ext d_xs");
     check_cuda(cudaMemcpy(d_xs.get(), eval_xs.data(), q * sizeof(Fp), cudaMemcpyHostToDevice), "H2D open_ext d_xs");
@@ -6361,6 +6367,7 @@ void cuda_open_columns_ext(const Seed256& prf_seed,
             }
         }
     }
+    return true;
 }
 
 namespace {
@@ -6860,7 +6867,9 @@ void cuda_eval_rows_fp_at_ext_dual(const Seed256& prf_seed0, uint32_t tree_id0, 
 
 namespace {
 
-void combine_rows_with_blinders_to_device_fp(const Seed256& prf_seed,
+constexpr uint64_t kCombineRowsReserve = 8ULL << 20;
+
+bool combine_rows_with_blinders_to_device_fp(const Seed256& prf_seed,
                                              uint32_t tree_id,
                                              std::span<const Fp> data_fp_row_major,
                                              uint64_t m_rows,
@@ -6869,10 +6878,15 @@ void combine_rows_with_blinders_to_device_fp(const Seed256& prf_seed,
                                              uint64_t k_msg,
                                              std::span<const ExtField> w_row,
                                              ExtField* d_out_k_msg,
-                                             const Fp* d_data_opt = nullptr,
-                                             const CompactFpRowSource* compact_source = nullptr) {
+                                             const Fp* d_data_opt,
+                                             const CompactFpRowSource* compact_source,
+                                             uint64_t staging_budget = UINT64_MAX) {
     RowTileUpload<Fp> row_upload(data_fp_row_major, m_rows, k_data, compact_source);
     const size_t active_len = static_cast<size_t>(k_data + b_tail);
+    const size_t segments = compact_source ? compact_source->segments_in_range(0, m_rows * k_data).size() : 0;
+    const auto staging = detail::plan_pcs_u0_staging(
+        m_rows, k_data * sizeof(Fp), d_data_opt != nullptr, segments, 1, staging_budget);
+    if (active_len != 0 && staging.bytes > staging_budget) return false;
     ScopedCudaStream compute_stream(cudaStreamNonBlocking);
     ScopedCudaStream copy_stream(cudaStreamNonBlocking);
     ScopedCudaEvent h2d_done[2];
@@ -6883,13 +6897,11 @@ void combine_rows_with_blinders_to_device_fp(const Seed256& prf_seed,
                    "memset comb_blinders d_out_fp");
         check_cuda(cudaStreamSynchronize(compute_stream.get()), "sync comb_blinders_fp empty");
         empty_guard.release();
-        return;
+        return true;
     }
 
     DeviceBuf<ExtField> d_w(static_cast<size_t>(m_rows), "malloc comb_blinders d_w");
     DeviceBuf<Fp> d_data_slots[2];
-    const size_t segments = compact_source ? compact_source->segments_in_range(0, m_rows * k_data).size() : 0;
-    const auto staging = detail::plan_pcs_u0_staging(m_rows, k_data * sizeof(Fp), d_data_opt != nullptr, segments);
     const uint64_t chunk_rows = staging.rows;
     const bool use_double_buf = staging.slots == 2;
     if (staging.slots != 0) {
@@ -6966,9 +6978,10 @@ void combine_rows_with_blinders_to_device_fp(const Seed256& prf_seed,
     check_cuda(cudaStreamSynchronize(copy_stream.get()), "sync comb_fp copy");
     check_cuda(cudaStreamSynchronize(compute_stream.get()), "sync combine_rows_with_blinders_to_device_fp");
     sync_guard.release();
+    return true;
 }
 
-void combine_rows_with_blinders_to_device_ext(const Seed256& prf_seed,
+bool combine_rows_with_blinders_to_device_ext(const Seed256& prf_seed,
                                               uint32_t tree_id,
                                               std::span<const ExtField> data_ext_row_major,
                                               uint64_t m_rows,
@@ -6977,8 +6990,12 @@ void combine_rows_with_blinders_to_device_ext(const Seed256& prf_seed,
                                               uint64_t k_msg,
                                               std::span<const ExtField> w_row,
                                               ExtField* d_out_k_msg,
-                                              const ExtField* d_data_opt = nullptr) {
+                                              const ExtField* d_data_opt,
+                                              uint64_t staging_budget = UINT64_MAX) {
     const size_t active_len = static_cast<size_t>(k_data + b_tail);
+    const auto staging = detail::plan_pcs_u0_staging(
+        m_rows, k_data * sizeof(ExtField), d_data_opt != nullptr, 0, 1, staging_budget);
+    if (active_len != 0 && staging.bytes > staging_budget) return false;
     ScopedCudaStream compute_stream(cudaStreamNonBlocking);
     ScopedCudaStream copy_stream(cudaStreamNonBlocking);
     ScopedCudaEvent h2d_done[2];
@@ -6989,12 +7006,11 @@ void combine_rows_with_blinders_to_device_ext(const Seed256& prf_seed,
                    "memset comb_blinders d_out_ext");
         check_cuda(cudaStreamSynchronize(compute_stream.get()), "sync comb_blinders_ext empty");
         empty_guard.release();
-        return;
+        return true;
     }
 
     DeviceBuf<ExtField> d_w(static_cast<size_t>(m_rows), "malloc comb_blinders d_w_ext");
     DeviceBuf<ExtField> d_data_slots[2];
-    const auto staging = detail::plan_pcs_u0_staging(m_rows, k_data * sizeof(ExtField), d_data_opt != nullptr, 0);
     const uint64_t chunk_rows = staging.rows;
     const bool use_double_buf = staging.slots == 2;
     if (staging.slots != 0) {
@@ -7055,13 +7071,15 @@ void combine_rows_with_blinders_to_device_ext(const Seed256& prf_seed,
                     }
                 }
             } else {
-                h2d_fast_stream(d_data_slots[0].get(), data_ext_row_major.data(),
-                                static_cast<size_t>(m_rows * k_data) * sizeof(ExtField),
-                                compute_stream.get(), "H2D comb_blinders data_ext");
-                combine_rows_accum_ext_kernel<<<grid, 256, 0, compute_stream.get()>>>(
-                    d_data_slots[0].get(), static_cast<size_t>(m_rows), static_cast<size_t>(k_data),
-                    d_w.get(), d_out_k_msg);
-                check_cuda(cudaGetLastError(), "combine_rows_accum_ext_kernel");
+                for (uint64_t r0 = 0; r0 < m_rows; r0 += chunk_rows) {
+                    const size_t cnt = static_cast<size_t>(std::min<uint64_t>(chunk_rows, m_rows - r0));
+                    h2d_fast_stream(d_data_slots[0].get(), data_ext_row_major.data() + static_cast<size_t>(r0 * k_data),
+                                    cnt * static_cast<size_t>(k_data) * sizeof(ExtField),
+                                    compute_stream.get(), "H2D comb_blinders data_ext");
+                    combine_rows_accum_ext_kernel<<<grid, 256, 0, compute_stream.get()>>>(
+                        d_data_slots[0].get(), cnt, static_cast<size_t>(k_data), d_w.get() + r0, d_out_k_msg);
+                    check_cuda(cudaGetLastError(), "combine_rows_accum_ext_kernel");
+                }
             }
         }
     }
@@ -7076,6 +7094,7 @@ void combine_rows_with_blinders_to_device_ext(const Seed256& prf_seed,
     check_cuda(cudaStreamSynchronize(copy_stream.get()), "sync comb_ext copy");
     check_cuda(cudaStreamSynchronize(compute_stream.get()), "sync combine_rows_with_blinders_to_device_ext");
     sync_guard.release();
+    return true;
 }
 
 void combine_rows_with_blinders_to_device_fp_dual(const Seed256& prf_seed0,
@@ -7218,7 +7237,7 @@ void combine_rows_with_blinders_to_device_fp_dual(const Seed256& prf_seed0,
 
 }  // namespace
 
-void cuda_combine_rows_with_blinders_fp(const Seed256& prf_seed,
+bool cuda_combine_rows_with_blinders_fp(const Seed256& prf_seed,
                                         uint32_t tree_id,
                                         std::span<const Fp> data_fp_row_major,
                                         uint64_t m_rows,
@@ -7228,12 +7247,12 @@ void cuda_combine_rows_with_blinders_fp(const Seed256& prf_seed,
                                         std::span<const ExtField> w_row,
                                         std::span<ExtField> out_row,
                                         const Fp* d_data_opt) {
-    cuda_combine_rows_with_blinders_fp(
+    return cuda_combine_rows_with_blinders_fp(
         prf_seed, tree_id, data_fp_row_major, m_rows, k_data,
         b_tail, k_msg, w_row, out_row, d_data_opt, nullptr);
 }
 
-void cuda_combine_rows_with_blinders_fp(const Seed256& prf_seed,
+bool cuda_combine_rows_with_blinders_fp(const Seed256& prf_seed,
                                         uint32_t tree_id,
                                         std::span<const Fp> data_fp_row_major,
                                         uint64_t m_rows,
@@ -7246,23 +7265,27 @@ void cuda_combine_rows_with_blinders_fp(const Seed256& prf_seed,
                                         const CompactFpRowSource* compact_source) {
     ARCHZKP_CHECK(w_row.size() == static_cast<size_t>(m_rows) && out_row.size() == static_cast<size_t>(k_msg));
     ARCHZKP_CHECK(k_data + b_tail <= k_msg);
-    if (k_msg == 0ULL) return;
-    if (m_rows == 0ULL) {
+    const size_t active_len = static_cast<size_t>(k_data + b_tail);
+    if (m_rows == 0ULL || active_len == 0) {
         std::fill(out_row.begin(), out_row.end(), ExtField::zero());
-        return;
+        return true;
     }
 
-    const size_t active_len = static_cast<size_t>(k_data + b_tail);
+    const uint64_t fixed_bytes = active_len * sizeof(ExtField) + kCombineRowsReserve;
+    const uint64_t free_vram = cuda_query_free_vram_bytes();
+    if (free_vram < fixed_bytes) return false;
     DeviceBuf<ExtField> d_accum(active_len, "malloc comb_blinders d_accum");
-    combine_rows_with_blinders_to_device_fp(
-        prf_seed, tree_id, data_fp_row_major, m_rows, k_data, b_tail, active_len, w_row, d_accum.get(), d_data_opt, compact_source);
+    if (!combine_rows_with_blinders_to_device_fp(
+            prf_seed, tree_id, data_fp_row_major, m_rows, k_data, b_tail, active_len,
+            w_row, d_accum.get(), d_data_opt, compact_source, free_vram - fixed_bytes)) return false;
     d2h_fast(out_row.data(), d_accum.get(), active_len * sizeof(ExtField), "D2H comb_blinders fp");
     if (active_len < static_cast<size_t>(k_msg)) {
         std::fill(out_row.begin() + static_cast<ptrdiff_t>(active_len), out_row.end(), ExtField::zero());
     }
+    return true;
 }
 
-void cuda_combine_rows_with_blinders_ext(const Seed256& prf_seed,
+bool cuda_combine_rows_with_blinders_ext(const Seed256& prf_seed,
                                          uint32_t tree_id,
                                          std::span<const ExtField> data_ext_row_major,
                                          uint64_t m_rows,
@@ -7275,20 +7298,24 @@ void cuda_combine_rows_with_blinders_ext(const Seed256& prf_seed,
     ARCHZKP_CHECK(data_ext_row_major.size() == static_cast<size_t>(m_rows * k_data));
     ARCHZKP_CHECK(w_row.size() == static_cast<size_t>(m_rows) && out_row.size() == static_cast<size_t>(k_msg));
     ARCHZKP_CHECK(k_data + b_tail <= k_msg);
-    if (k_msg == 0ULL) return;
-    if (m_rows == 0ULL) {
+    const size_t active_len = static_cast<size_t>(k_data + b_tail);
+    if (m_rows == 0ULL || active_len == 0) {
         std::fill(out_row.begin(), out_row.end(), ExtField::zero());
-        return;
+        return true;
     }
 
-    const size_t active_len = static_cast<size_t>(k_data + b_tail);
+    const uint64_t fixed_bytes = active_len * sizeof(ExtField) + kCombineRowsReserve;
+    const uint64_t free_vram = cuda_query_free_vram_bytes();
+    if (free_vram < fixed_bytes) return false;
     DeviceBuf<ExtField> d_accum(active_len, "malloc comb_blinders d_accum_ext");
-    combine_rows_with_blinders_to_device_ext(
-        prf_seed, tree_id, data_ext_row_major, m_rows, k_data, b_tail, active_len, w_row, d_accum.get(), d_data_opt);
+    if (!combine_rows_with_blinders_to_device_ext(
+            prf_seed, tree_id, data_ext_row_major, m_rows, k_data, b_tail, active_len,
+            w_row, d_accum.get(), d_data_opt, free_vram - fixed_bytes)) return false;
     d2h_fast(out_row.data(), d_accum.get(), active_len * sizeof(ExtField), "D2H comb_blinders ext");
     if (active_len < static_cast<size_t>(k_msg)) {
         std::fill(out_row.begin() + static_cast<ptrdiff_t>(active_len), out_row.end(), ExtField::zero());
     }
+    return true;
 }
 
 void cuda_matrix_row_dots_batch_fp(std::span<const Fp> data_row_major,
@@ -7621,7 +7648,8 @@ bool cuda_commit_master_tree_impl(const JointMatrixLayout& layout,
                                   GpuCommitResult& result_out,
                                   bool allow_gpu_resident_data,
                                   const T* existing_d_data_opt = nullptr,
-                                  const CompactFpRowSource* compact_source = nullptr) {
+                                  const CompactFpRowSource* compact_source = nullptr,
+                                  uint64_t merkle_keep_reserve = 0) {
     constexpr bool kIsExt = std::is_same_v<T, ExtField>;
     const uint64_t m_rows = layout.m_rows;
     const uint64_t k_data = layout.k_data;
@@ -8290,7 +8318,8 @@ bool cuda_commit_master_tree_impl(const JointMatrixLayout& layout,
 
     // Promote leaves-only when the full heap fits, and for large trees only if
     // it can stay resident after releasing the leaf plane.
-    const uint64_t tree_keep_floor = (full_tree_bytes >= (16ULL << 30)) ? (48ULL << 30) : (24ULL << 30);
+    const uint64_t tree_keep_floor = std::max<uint64_t>(
+        merkle_keep_reserve, full_tree_bytes >= (16ULL << 30) ? (48ULL << 30) : (24ULL << 30));
     if (!gpu_full_tree) {
         const uint64_t free_after_chunks = cuda_query_free_vram_bytes();
         const bool can_keep = allow_gpu_resident_tree &&
@@ -8309,8 +8338,7 @@ bool cuda_commit_master_tree_impl(const JointMatrixLayout& layout,
     if (gpu_full_tree) {
         result_out.root = build_merkle_inplace_device(d_tree_buf.get(), n_code);
         const uint64_t free_now = static_cast<uint64_t>(cuda_query_free_vram_bytes());
-        // Never pin a >= 16 GiB Merkle heap unless >= 48 GiB free VRAM remains so downstream IOPs
-        // and Step 2 b0_trees always have >= 50-60 GiB VRAM (eliminates VRAM pinning cliff & CPU b0 fallback!).
+        // Persistent heaps must leave the downstream workspace available.
         const bool keep_gpu =
             allow_gpu_resident_tree && (n_code >= (1ULL << 20)) && (free_now >= tree_keep_floor);
         if (keep_gpu) {
@@ -8380,11 +8408,12 @@ bool cuda_commit_master_tree_fp(const JointMatrixLayout& layout,
                                 GpuCommitResult& result_out,
                                 bool allow_gpu_resident_data,
                                 const Fp* existing_d_data_opt,
-                                const CompactFpRowSource* compact_source) {
+                                const CompactFpRowSource* compact_source,
+                                uint64_t merkle_keep_reserve) {
     return cuda_commit_master_tree_impl<Fp>(
         layout, prf_seed, data_fp_row_major, periodic_mask_cw,
         coeffs_out_optional, cw_out_optional, allow_gpu_resident_tree, result_out,
-        allow_gpu_resident_data, existing_d_data_opt, compact_source);
+        allow_gpu_resident_data, existing_d_data_opt, compact_source, merkle_keep_reserve);
 }
 
 bool cuda_commit_master_tree_ext(const JointMatrixLayout& layout,
@@ -8824,7 +8853,8 @@ bool cuda_commit_aux_tree_ext(uint32_t tree_tag,
                               const ExtField* d_coeffs_opt,
                               std::span<ExtField> cw_out_optional,
                               bool allow_gpu_resident_tree,
-                              GpuCommitResult& result_out) {
+                              GpuCommitResult& result_out,
+                              uint64_t keep_reserve) {
     const uint64_t n_code = k_msg * static_cast<uint64_t>(rate_inv);
     if (num_rows == 0U || k_msg < 2ULL || n_code < 16ULL) {
         return false;
@@ -8980,8 +9010,8 @@ bool cuda_commit_aux_tree_ext(uint32_t tree_tag,
     if (aux_gpu_full_tree) {
         result_out.root = build_merkle_inplace_device(d_tree_buf.get(), n_code);
         const uint64_t free_now = static_cast<uint64_t>(cuda_query_free_vram_bytes());
-        const bool keep_gpu =
-            allow_gpu_resident_tree && (n_code >= (1ULL << 20)) && (free_now >= (16ULL << 30));
+        const bool keep_gpu = allow_gpu_resident_tree && n_code >= (1ULL << 20) &&
+                              free_now >= std::max<uint64_t>(16ULL << 30, keep_reserve);
         if (keep_gpu) {
             result_out.gpu_tree_nodes = make_gpu_buf_shared(d_tree_buf.release());
         } else if (full_tree_bytes >= (16ULL << 20)) {
@@ -9987,8 +10017,9 @@ ExtField CudaCodeSwitchWorkspace::form_u0_fp(const Seed256& tree_prf_seed,
     if (d_u_cur_ == nullptr) {
         check_cuda(cudaMalloc(&d_u_cur_, static_cast<size_t>(k_msg_) * sizeof(ExtField)), "malloc cs d_u_cur");
     }
-    combine_rows_with_blinders_to_device_fp(
-        tree_prf_seed, tree_id, data_fp_row_major, m_rows, k_data, b_tail, k_msg_, w_row, d_u_cur_, d_data_opt, compact_source);
+    ARCHZKP_CHECK(combine_rows_with_blinders_to_device_fp(
+        tree_prf_seed, tree_id, data_fp_row_major, m_rows, k_data, b_tail, k_msg_, w_row, d_u_cur_, d_data_opt,
+        compact_source));
     const unsigned grid = static_cast<unsigned>(std::min<uint64_t>((k_msg_ + 255ULL) / 256ULL, 65535ULL));
     axpy_inplace_ext_kernel<<<grid, 256>>>(d_b0_, lambda_init, static_cast<size_t>(k_msg_), d_u_cur_);
     check_cuda(cudaGetLastError(), "axpy_inplace_ext_kernel u0 fp");
@@ -10008,8 +10039,8 @@ ExtField CudaCodeSwitchWorkspace::form_u0_ext(const Seed256& tree_prf_seed,
     if (d_u_cur_ == nullptr) {
         check_cuda(cudaMalloc(&d_u_cur_, static_cast<size_t>(k_msg_) * sizeof(ExtField)), "malloc cs d_u_cur");
     }
-    combine_rows_with_blinders_to_device_ext(
-        tree_prf_seed, tree_id, data_ext_row_major, m_rows, k_data, b_tail, k_msg_, w_row, d_u_cur_, d_data_opt);
+    ARCHZKP_CHECK(combine_rows_with_blinders_to_device_ext(
+        tree_prf_seed, tree_id, data_ext_row_major, m_rows, k_data, b_tail, k_msg_, w_row, d_u_cur_, d_data_opt));
     const unsigned grid = static_cast<unsigned>(std::min<uint64_t>((k_msg_ + 255ULL) / 256ULL, 65535ULL));
     axpy_inplace_ext_kernel<<<grid, 256>>>(d_b0_, lambda_init, static_cast<size_t>(k_msg_), d_u_cur_);
     check_cuda(cudaGetLastError(), "axpy_inplace_ext_kernel u0 ext");
@@ -10197,7 +10228,7 @@ bool CudaCodeSwitchWorkspace::begin_fold_round(uint32_t fold_factor,
                                                const Seed256& hedged_session_seed,
                                                uint32_t br_stream,
                                                uint32_t fold_tree_tag,
-                                               bool allow_gpu_resident_tree,
+                                                uint64_t keep_reserve,
                                                GpuCommitResult& fold_commit_out,
                                                std::shared_ptr<void>& gpu_fold_coeffs_out,
                                                std::vector<ExtField>& host_fold_coeffs_out) {
@@ -10264,7 +10295,7 @@ bool CudaCodeSwitchWorkspace::begin_fold_round(uint32_t fold_factor,
     // 3. Commit fold tree DIRECTLY from d_mat_ in-VRAM (0 D2H / 0 H2D!)
     if (!cuda_commit_aux_tree_ext(fold_tree_tag, fold_factor + 1U, k_next, rate_inv,
                                   hedged_session_seed, {}, d_mat_, {},
-                                  allow_gpu_resident_tree, fold_commit_out)) {
+                                  /*allow_gpu_resident_tree=*/true, fold_commit_out, keep_reserve)) {
         return false;
     }
 
@@ -10273,7 +10304,7 @@ bool CudaCodeSwitchWorkspace::begin_fold_round(uint32_t fold_factor,
     host_fold_coeffs_out.clear();
     const uint64_t mat_bytes = mat_elems * sizeof(ExtField);
     const uint64_t free_now = static_cast<uint64_t>(cuda_query_free_vram_bytes());
-    if (allow_gpu_resident_tree && free_now >= mat_bytes + (16ULL << 30)) {
+    if (free_now >= mat_bytes + std::max<uint64_t>(16ULL << 30, keep_reserve)) {
         DeviceBuf<ExtField> d_saved(mat_elems, "malloc cs saved fold_coeffs");
         check_cuda(cudaMemcpy(d_saved.get(), d_mat_, mat_bytes, cudaMemcpyDeviceToDevice), "D2D cs saved fold_coeffs");
         gpu_fold_coeffs_out = make_gpu_buf_shared(d_saved.release());

@@ -436,7 +436,8 @@ public:
     static JointMasterTree commit_fp_compact(const JointMatrixLayout& layout,
                                              const Seed256& prf_seed,
                                              std::shared_ptr<const CompactFpRowSource> source,
-                                             bool prefer_cuda = true);
+                                             bool prefer_cuda = true,
+                                             uint64_t merkle_keep_reserve = 0);
 
     static std::pair<JointMasterTree, JointMasterTree> commit_fp_compact_pair(
         const JointMatrixLayout& layout0, const Seed256& prf_seed0,
@@ -607,7 +608,7 @@ private:
         std::shared_ptr<AlignedFpBuffer> shared_data,
         std::shared_ptr<const CompactFpRowSource> compact_source, bool prefer_cuda);
 
-    void finish_commit_fp();
+    void finish_commit_fp(uint64_t merkle_keep_reserve = 0);
     void finish_commit_ext();
     CapMerkleOpening extract_merkle_opening(std::span<const uint64_t> col_indices,
                                            std::span<const Salt128> salts,
@@ -843,8 +844,10 @@ struct PcsU0Staging {
     uint64_t bytes = 0;  // Row slots, weights and compact decode scratch.
 };
 
+// If the budget is too small, bytes reports the minimum required.
 PcsU0Staging plan_pcs_u0_staging(uint64_t rows, uint64_t row_bytes, bool dense_resident,
-                                size_t compact_segments, unsigned weight_rows = 1) noexcept;
+                                size_t compact_segments, unsigned weight_rows = 1,
+                                uint64_t budget = UINT64_MAX) noexcept;
 uint64_t pcs_b0_min_workspace_bytes(const JointMatrixLayout& layout) noexcept;
 
 }  // namespace detail
@@ -1099,7 +1102,7 @@ void cuda_open_columns_fp(const Seed256& prf_seed,
                           const Fp* d_data_opt,
                           const CompactFpRowSource* compact_source);
 
-void cuda_open_columns_ext(const Seed256& prf_seed,
+bool cuda_open_columns_ext(const Seed256& prf_seed,
                            uint32_t tree_id,
                            std::span<const ExtField> data_ext_row_major,
                            uint64_t m_rows,
@@ -1142,8 +1145,8 @@ void cuda_eval_rows_ext_at_ext(const Seed256& prf_seed,
                                std::span<ExtField> out_evals,
                                const ExtField* d_data_opt = nullptr);
 
-// Streaming GPU combine_rows uploading only [0..k_data) and generating/accumulating [k_data..k_data+b_tail) on GPU.
-void cuda_combine_rows_with_blinders_fp(const Seed256& prf_seed,
+// Streaming GPU combine_rows with generated blinders. Returns false if VRAM cannot fit a row.
+bool cuda_combine_rows_with_blinders_fp(const Seed256& prf_seed,
                                         uint32_t tree_id,
                                         std::span<const Fp> data_fp_row_major,
                                         uint64_t m_rows,
@@ -1154,7 +1157,7 @@ void cuda_combine_rows_with_blinders_fp(const Seed256& prf_seed,
                                         std::span<ExtField> out_row,
                                         const Fp* d_data_opt = nullptr);
 
-void cuda_combine_rows_with_blinders_fp(const Seed256& prf_seed,
+bool cuda_combine_rows_with_blinders_fp(const Seed256& prf_seed,
                                         uint32_t tree_id,
                                         std::span<const Fp> data_fp_row_major,
                                         uint64_t m_rows,
@@ -1166,7 +1169,7 @@ void cuda_combine_rows_with_blinders_fp(const Seed256& prf_seed,
                                         const Fp* d_data_opt,
                                         const CompactFpRowSource* compact_source);
 
-void cuda_combine_rows_with_blinders_ext(const Seed256& prf_seed,
+bool cuda_combine_rows_with_blinders_ext(const Seed256& prf_seed,
                                          uint32_t tree_id,
                                          std::span<const ExtField> data_ext_row_major,
                                          uint64_t m_rows,
@@ -1332,7 +1335,8 @@ bool cuda_commit_master_tree_fp(const JointMatrixLayout& layout,
                                 GpuCommitResult& result_out,
                                 bool allow_gpu_resident_data,
                                 const Fp* existing_d_data_opt,
-                                const CompactFpRowSource* compact_source);
+                                const CompactFpRowSource* compact_source,
+                                uint64_t merkle_keep_reserve = 0);
 
 bool cuda_commit_master_tree_ext(const JointMatrixLayout& layout,
                                  const Seed256& prf_seed,
@@ -1430,7 +1434,8 @@ bool cuda_commit_aux_tree_ext(uint32_t tree_tag,
                               const ExtField* d_coeffs_opt,
                               std::span<ExtField> cw_out_optional,
                               bool allow_gpu_resident_tree,
-                              GpuCommitResult& result_out);
+                              GpuCommitResult& result_out,
+                              uint64_t keep_reserve = 0);
 
 bool cuda_commit_aux_b0_b1_ext(uint32_t tree_tag,
                                uint64_t k_msg,
@@ -1599,7 +1604,7 @@ public:
                           const Seed256& hedged_session_seed,
                           uint32_t br_stream,
                           uint32_t fold_tree_tag,
-                          bool allow_gpu_resident_tree,
+                          uint64_t keep_reserve,
                           GpuCommitResult& fold_commit_out,
                           std::shared_ptr<void>& gpu_fold_coeffs_out,
                           std::vector<ExtField>& host_fold_coeffs_out);

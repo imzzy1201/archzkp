@@ -1300,7 +1300,8 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
                                         const Seed256& online_prf_seed,
                                         bool prefer_cuda,
                                         BatchWitnessBus* disposable_bus_opt,
-                                        [[maybe_unused]] size_t tree1_device_budget) {
+                                        [[maybe_unused]] size_t tree1_device_budget,
+                                        [[maybe_unused]] size_t tree1_merkle_reserve) {
     ARCHZKP_CHECK(bus.has_aux_tables);
     auto trim_disposable_thp = [&]() noexcept {
 #if defined(__linux__)
@@ -1383,7 +1384,7 @@ Tree1BuildOutput build_and_commit_tree1(const StaticModelBundle& model,
             }
             release_attn_inputs();
             out.tree1 = JointMasterTree::commit_fp_compact(
-                plan.tree1_layout, online_prf_seed, std::move(compact), prefer_cuda);
+                plan.tree1_layout, online_prf_seed, std::move(compact), prefer_cuda, tree1_merkle_reserve);
             trim_host_heap();
             return out;
         }
@@ -7100,6 +7101,7 @@ OnlinePoolsProof prove_online_pools_authenticated(const StaticModelBundle& model
     ARCHZKP_CHECK(tid0 == 0U);
 
     size_t tree1_device_budget = 0;
+    size_t tree1_merkle_reserve = 0;
     size_t post_fold_workspace = 0;
     uint64_t cache_peak_vram = 0;
 #if defined(ARCHZKP_CUDA_ENABLED)
@@ -7129,13 +7131,14 @@ OnlinePoolsProof prove_online_pools_authenticated(const StaticModelBundle& model
             post_fold_workspace = residency.post_fold_workspace;
         }
         tree1_device_budget = residency.device_budget;
+        tree1_merkle_reserve = residency.post_fold_workspace;
         cache_peak_vram = residency.iop_workspace;
     }
 #endif
     // Commit & register Tree 1 (Jagged-packed online witnesses + unified T_u16 multiplicities + periodic mask!)
     auto t1_out = build_and_commit_tree1(
         model, tok, bus, prompt, response, plan, online_prf_seed, prefer_cuda, disposable_bus_opt,
-        tree1_device_budget);
+        tree1_device_budget, tree1_merkle_reserve);
     const uint32_t tid1 = pcs.register_tree(&t1_out.tree1, &tr);
     ARCHZKP_CHECK(tid1 == 1U);
 
