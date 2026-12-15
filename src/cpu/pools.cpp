@@ -3192,9 +3192,25 @@ Tree2And3BuildOutput build_and_commit_tree2_and_tree3(const StaticModelBundle& m
     const bool use_cuda = false;
 #endif
 
+    auto static_w_host_fp = [&]() noexcept -> std::span<const Fp> {
+        const auto& st_lay = static_tree.layout();
+        const auto st_data = static_tree.data_fp();
+        if (ST_W >= st_lay.tables.size()) return {};
+        const auto& ew = st_lay.tables[ST_W];
+        const size_t w_off = static_cast<size_t>(ew.row_start) * static_cast<size_t>(st_lay.k_data) +
+                             static_cast<size_t>(ew.col_start);
+        const size_t w_need = static_cast<size_t>(tier.R_cap) * D * D;
+        if (ew.num_elems != w_need || (ew.col_start != 0ULL && ew.num_rows != 1ULL) ||
+            w_off + w_need > st_data.size()) {
+            return {};
+        }
+        return st_data.subspan(w_off, w_need);
+    };
+
     // Single-pass dual 1-axis fold of ST_W -> BOTH T2_W_STAR_EMB and w_bar_tmp:
-    // reads directly from HBM-resident Tree-0 ST_W when available (0 B PCIe H2D!),
-    // retaining d_w_bar on GPU inside lin_bar_cache for sub-ms T2_P_MM & Tree-3 T3_WB_TILDE!
+    // Priority: (1) HBM-resident Tree-0 ST_W (0 B PCIe H2D), (2) model.W_packed if retained,
+    // (3) host Tree-0 ST_W Fp chunks streamed in 64 MiB pinned H2D blocks (when model.W_packed was freed!),
+    // (4) OpenMP CPU fallback (supports both W_packed and host Tree-0 ST_W Fp).
     bool did_gpu_w = false;
 #if defined(ARCHZKP_CUDA_ENABLED)
     if (use_cuda && static_cast<uint64_t>(tier.R_cap) * D >= 4096ULL) {
@@ -3212,36 +3228,72 @@ Tree2And3BuildOutput build_and_commit_tree2_and_tree3(const StaticModelBundle& m
                 did_gpu_w = true;
             }
         }
-        if (!did_gpu_w) {
+        if (!did_gpu_w && !model.W_packed.empty()) {
             cuda::cuda_auth_fold_w_packed_dual_1axis(
                 model.W_packed, tier.R_cap, D, eq_emb_c, eq_mm_c,
                 t2_w_star_emb, w_bar_tmp.span(), &lin_bar_cache);
             did_gpu_w = true;
         }
+        if (!did_gpu_w) {
+            const auto w_fp = static_w_host_fp();
+            if (!w_fp.empty()) {
+                cuda::cuda_auth_fold_w_host_fp_dual_1axis(
+                    w_fp, tier.R_cap, D, eq_emb_c, eq_mm_c,
+                    t2_w_star_emb, w_bar_tmp.span(), &lin_bar_cache);
+                did_gpu_w = true;
+            }
+        }
     }
 #endif
     if (!did_gpu_w) {
+        if (!model.W_packed.empty()) {
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) if (tier.R_cap >= 64U)
 #endif
-        for (int64_t r = 0; r < static_cast<int64_t>(tier.R_cap); ++r) {
-            const uint8_t* w_r = model.W_packed.data() + static_cast<size_t>(r) * D * D * 3ULL;
-            ExtField* out_emb = t2_w_star_emb.data() + static_cast<size_t>(r) * D;
-            ExtField* out_mm = w_bar_tmp.data() + static_cast<size_t>(r) * D;
-            for (uint32_t k = 0; k < D; ++k) {
-                const uint8_t* w_rk = w_r + static_cast<size_t>(k) * D * 3ULL;
-                ExtField acc_e = ExtField::zero();
-                ExtField acc_m = ExtField::zero();
-                for (uint32_t c = 0; c < D; ++c) {
-                    const int32_t wv = unpack_i24_3bytes(w_rk + static_cast<size_t>(c) * 3ULL);
-                    if (wv != 0) {
-                        const Fp wf = Fp::from_signed(wv);
-                        acc_e += eq_emb_c[c] * wf;
-                        acc_m += eq_mm_c[c] * wf;
+            for (int64_t r = 0; r < static_cast<int64_t>(tier.R_cap); ++r) {
+                const uint8_t* w_r = model.W_packed.data() + static_cast<size_t>(r) * D * D * 3ULL;
+                ExtField* out_emb = t2_w_star_emb.data() + static_cast<size_t>(r) * D;
+                ExtField* out_mm = w_bar_tmp.data() + static_cast<size_t>(r) * D;
+                for (uint32_t k = 0; k < D; ++k) {
+                    const uint8_t* w_rk = w_r + static_cast<size_t>(k) * D * 3ULL;
+                    ExtField acc_e = ExtField::zero();
+                    ExtField acc_m = ExtField::zero();
+                    for (uint32_t c = 0; c < D; ++c) {
+                        const int32_t wv = unpack_i24_3bytes(w_rk + static_cast<size_t>(c) * 3ULL);
+                        if (wv != 0) {
+                            const Fp wf = Fp::from_signed(wv);
+                            acc_e += eq_emb_c[c] * wf;
+                            acc_m += eq_mm_c[c] * wf;
+                        }
                     }
+                    out_emb[k] = acc_e;
+                    out_mm[k] = acc_m;
                 }
-                out_emb[k] = acc_e;
-                out_mm[k] = acc_m;
+            }
+        } else {
+            const auto w_fp = static_w_host_fp();
+            ARCHZKP_CHECK(!w_fp.empty());
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (tier.R_cap >= 64U)
+#endif
+            for (int64_t r = 0; r < static_cast<int64_t>(tier.R_cap); ++r) {
+                const Fp* w_r = w_fp.data() + static_cast<size_t>(r) * D * D;
+                ExtField* out_emb = t2_w_star_emb.data() + static_cast<size_t>(r) * D;
+                ExtField* out_mm = w_bar_tmp.data() + static_cast<size_t>(r) * D;
+                for (uint32_t k = 0; k < D; ++k) {
+                    const Fp* w_rk = w_r + static_cast<size_t>(k) * D;
+                    ExtField acc_e = ExtField::zero();
+                    ExtField acc_m = ExtField::zero();
+                    for (uint32_t c = 0; c < D; ++c) {
+                        const Fp wf = w_rk[c];
+                        if (wf.v != 0ULL) {
+                            acc_e += eq_emb_c[c] * wf;
+                            acc_m += eq_mm_c[c] * wf;
+                        }
+                    }
+                    out_emb[k] = acc_e;
+                    out_mm[k] = acc_m;
+                }
             }
         }
     }
@@ -3536,7 +3588,7 @@ Tree2And3BuildOutput build_and_commit_tree2_and_tree3(const StaticModelBundle& m
     if (!did_gpu_wb_tilde) {
         if (!w_bar_tmp.empty()) {
             t3[T3_WB_TILDE] = fold_ext_b(w_bar_tmp.span(), tier.R_cap, D, eq_mm_k, prefer_cuda);
-        } else {
+        } else if (!model.W_packed.empty()) {
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) if (tier.R_cap >= 64U)
 #endif
@@ -3549,6 +3601,26 @@ Tree2And3BuildOutput build_and_commit_tree2_and_tree3(const StaticModelBundle& m
                     for (uint32_t c = 0; c < D; ++c) {
                         const int32_t wv = unpack_i24_3bytes(w_rk + static_cast<size_t>(c) * 3ULL);
                         if (wv != 0) acc_k += eq_mm_c[c] * Fp::from_signed(wv);
+                    }
+                    acc_r += eq_mm_k[k] * acc_k;
+                }
+                t3[T3_WB_TILDE][static_cast<size_t>(r)] = acc_r;
+            }
+        } else {
+            const auto w_fp = static_w_host_fp();
+            ARCHZKP_CHECK(!w_fp.empty());
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (tier.R_cap >= 64U)
+#endif
+            for (int64_t r = 0; r < static_cast<int64_t>(tier.R_cap); ++r) {
+                const Fp* w_r = w_fp.data() + static_cast<size_t>(r) * D * D;
+                ExtField acc_r = ExtField::zero();
+                for (uint32_t k = 0; k < D; ++k) {
+                    const Fp* w_rk = w_r + static_cast<size_t>(k) * D;
+                    ExtField acc_k = ExtField::zero();
+                    for (uint32_t c = 0; c < D; ++c) {
+                        const Fp wf = w_rk[c];
+                        if (wf.v != 0ULL) acc_k += eq_mm_c[c] * wf;
                     }
                     acc_r += eq_mm_k[k] * acc_k;
                 }
@@ -3598,7 +3670,8 @@ std::pair<ZeroCheckProof, ZeroCheckOutput> prove_attn_qk_tri_contracted(
     std::span<const PublicCol> pub_cols,
     const PointwisePolyCallback& poly,
     const LinearForm& start_f,
-    const BatchWitnessBus& bus,
+    std::span<const int32_t> q_hat,
+    std::span<const int32_t> k_attn,
     ProverPcsSession& pcs,
     JaggedTreeClaimSink& t1_sink,
     Transcript& tr) {
@@ -3766,7 +3839,7 @@ std::pair<ZeroCheckProof, ZeroCheckOutput> prove_attn_qk_tri_contracted(
 #if defined(ARCHZKP_CUDA_ENABLED)
     if (pcs.prefer_cuda() && is_cuda_available() && static_cast<size_t>(H) * T * D >= 65536ULL) {
         did_gpu_phase1 = cuda::cuda_attn_qk_tri_phase1(
-            H, T, D, bus.Q_hat, bus.K_attn, eq_h, eq_a, eq_b, commit_plain_round,
+            H, T, D, q_hat, k_attn, eq_h, eq_a, eq_b, commit_plain_round,
             Qlo, Qhi, K_cur, Krev);
     }
 #endif
@@ -3802,8 +3875,8 @@ std::pair<ZeroCheckProof, ZeroCheckOutput> prove_attn_qk_tri_contracted(
 #endif
                 for (int64_t h_i = 0; h_i < static_cast<int64_t>(H); ++h_i) {
                     const uint32_t h = static_cast<uint32_t>(h_i);
-                    const int32_t* qh_h = bus.Q_hat.data() + static_cast<size_t>(h) * T * D;
-                    const int32_t* ka_h = bus.K_attn.data() + static_cast<size_t>(h) * T * D;
+                    const int32_t* qh_h = q_hat.data() + static_cast<size_t>(h) * T * D;
+                    const int32_t* ka_h = k_attn.data() + static_cast<size_t>(h) * T * D;
 
                     std::fill(plo0.begin(), plo0.end(), ExtField::zero());
                     std::fill(plo1.begin(), plo1.end(), ExtField::zero());
@@ -3926,8 +3999,8 @@ std::pair<ZeroCheckProof, ZeroCheckOutput> prove_attn_qk_tri_contracted(
 #endif
         for (int64_t h_i = 0; h_i < static_cast<int64_t>(H); ++h_i) {
             const uint32_t h = static_cast<uint32_t>(h_i);
-            const int32_t* qh_h = bus.Q_hat.data() + static_cast<size_t>(h) * T * D;
-            const int32_t* ka_h = bus.K_attn.data() + static_cast<size_t>(h) * T * D;
+            const int32_t* qh_h = q_hat.data() + static_cast<size_t>(h) * T * D;
+            const int32_t* ka_h = k_attn.data() + static_cast<size_t>(h) * T * D;
             for (uint32_t a = 0; a < Th; ++a) {
                 const size_t dst = (static_cast<size_t>(h) * Th + a) * str_D;
                 const int32_t* q_lo_p = qh_h + static_cast<size_t>(a) * D;
@@ -4611,12 +4684,21 @@ void run_online_constraints(const TierConfig& tier,
                             Transcript& tr,
                             OnlinePoolsProof& proof_inout,
                             const JointMasterTree* tree2_opt,
-                            const BatchWitnessBus* bus_opt
+                            std::span<const int32_t> q_hat_sp,
+                            std::span<const int32_t> k_attn_sp,
+                            std::vector<int32_t>* q_hat_owned_opt,
+                            std::vector<int32_t>* k_attn_owned_opt
 #if defined(ARCHZKP_CUDA_ENABLED)
                             ,
                             cuda::ScopedGpuTreeDataCache* gpu_tree_cache_opt = nullptr
 #endif
                             ) {
+    if constexpr (!IsProver) {
+        (void)q_hat_sp;
+        (void)k_attn_sp;
+        (void)q_hat_owned_opt;
+        (void)k_attn_owned_opt;
+    }
     const uint32_t D = tier.D;
     const uint32_t Dh = D / 2U;
     const uint32_t T = sdims.T;
@@ -5679,7 +5761,7 @@ void run_online_constraints(const TierConfig& tier,
         ZeroCheckOutput zout;
         if constexpr (IsProver) {
             auto [zp, zo] = prove_attn_qk_tri_contracted(
-                tier, T, tau_qk, priv, pub, poly, start_f, *bus_opt, pcs, t1_sink, tr);
+                tier, T, tau_qk, priv, pub, poly, start_f, q_hat_sp, k_attn_sp, pcs, t1_sink, tr);
             proof_inout.zc_proofs[18] = std::move(zp);
             zout = std::move(zo);
         } else {
@@ -5752,10 +5834,13 @@ void run_online_constraints(const TierConfig& tier,
                 const size_t dst = ha * D;
                 const size_t src = (static_cast<size_t>(h) * T + (Th + a)) * D;
                 for (uint32_t c = 0; c < D; ++c) {
-                    qhd_fp[dst + c] = Fp::from_signed(bus_opt->Q_hat[src + c]);
-                    kd_fp[dst + c] = Fp::from_signed(bus_opt->K_attn[src + c]);
+                    qhd_fp[dst + c] = Fp::from_signed(q_hat_sp[src + c]);
+                    kd_fp[dst + c] = Fp::from_signed(k_attn_sp[src + c]);
                 }
             }
+            if (q_hat_owned_opt != nullptr) release_vec(*q_hat_owned_opt);
+            if (k_attn_owned_opt != nullptr) release_vec(*k_attn_owned_opt);
+            if (q_hat_owned_opt != nullptr || k_attn_owned_opt != nullptr) trim_host_heap();
             vd = {VirtualExtColData{{}, qhd_fp}, VirtualExtColData{{}, kd_fp}};
         }
         PointwisePolyCallback poly;
@@ -6506,7 +6591,9 @@ OnlinePoolsProof prove_online_pools(const StaticModelBundle& model,
                                     const Seed256& online_prf_seed,
                                     const Seed256& session_seed,
                                     Transcript& tr,
-                                    bool prefer_cuda) {
+                                    bool prefer_cuda,
+                                    BatchWitnessBus* disposable_bus_opt) {
+    ARCHZKP_CHECK(disposable_bus_opt == nullptr || disposable_bus_opt == &bus);
     replica_cm.validate();
     if (!replica_cm.is_replica) {
         throw std::invalid_argument(
@@ -6586,7 +6673,7 @@ OnlinePoolsProof prove_online_pools(const StaticModelBundle& model,
         for (uint64_t len : plan.u12_plan.chunk_lens) max_u_ell = std::max(max_u_ell, log2_exact_u64(len));
         for (uint64_t len : plan.u8_plan.chunk_lens) max_u_ell = std::max(max_u_ell, log2_exact_u64(len));
         const uint32_t tbl_emb_ell = log2_exact_u64(static_cast<uint64_t>(model.tier.R_cap) * model.tier.D);
-        const uint32_t max_u_rebuilt = (max_u_ell >= 31U) ? 2U : 0U;
+        const uint32_t max_u_rebuilt = (max_u_ell >= 33U) ? 5U : ((max_u_ell >= 31U) ? 2U : 0U);
         cache_peak_vram =
             std::max(cuda::CudaLogUpGkrTree::estimate_vram_bytes(max_u_ell, true, max_u_rebuilt),
                      cuda::CudaLogUpGkrTree::estimate_vram_bytes(tbl_emb_ell, false, 0U)) +
@@ -6619,6 +6706,22 @@ OnlinePoolsProof prove_online_pools(const StaticModelBundle& model,
     t1_out.z_logit_k_i32.clear();
     t1_out.z_logit_k_i32.shrink_to_fit();
 
+    // Immediately release disposable BatchWitnessBus (-11..42 GiB Host RAM!) before IOP/PCS phases,
+    // retaining only the tiny Q_hat & K_attn slices (copied/moved into std::vector so HugepageExtentPool
+    // drops to live_allocs_.empty() and MADV_DONTNEED-trims secondary slabs immediately!).
+    std::vector<int32_t> q_hat_retained;
+    std::vector<int32_t> k_attn_retained;
+    std::span<const int32_t> q_hat_sp = bus.Q_hat;
+    std::span<const int32_t> k_attn_sp = bus.K_attn;
+    if (disposable_bus_opt != nullptr) {
+        q_hat_retained.assign(disposable_bus_opt->Q_hat.begin(), disposable_bus_opt->Q_hat.end());
+        k_attn_retained = std::move(disposable_bus_opt->K_attn);
+        *disposable_bus_opt = BatchWitnessBus{};
+        trim_host_heap();
+        q_hat_sp = q_hat_retained;
+        k_attn_sp = k_attn_retained;
+    }
+
     prf.tree2_root = t23_out.tree2.root();
     prf.tree3_root = t23_out.tree3.root();
 
@@ -6643,7 +6746,9 @@ OnlinePoolsProof prove_online_pools(const StaticModelBundle& model,
 
     run_online_constraints<true>(
         model.tier, tok, sdims, plan, ch, prompt, response, pcs, t1_sink, t1_aliases, fn_targets,
-        tr, prf, &t23_out.tree2, &bus
+        tr, prf, &t23_out.tree2, q_hat_sp, k_attn_sp,
+        (disposable_bus_opt != nullptr) ? &q_hat_retained : nullptr,
+        (disposable_bus_opt != nullptr) ? &k_attn_retained : nullptr
 #if defined(ARCHZKP_CUDA_ENABLED)
         ,
         &gpu_tree_cache
@@ -6721,7 +6826,7 @@ void verify_online_pools(const PublicStaticCommitment& replica_cm,
 
     run_online_constraints<false>(
         tier, tok, sdims, plan, ch, prompt, response, pcs, t1_sink, t1_aliases, fn_targets,
-        tr, prf_ref, nullptr, nullptr);
+        tr, prf_ref, nullptr, {}, {}, nullptr, nullptr);
 }
 
 }  // namespace archzkp

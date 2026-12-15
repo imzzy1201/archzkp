@@ -1,6 +1,7 @@
 #include "archzkp/pcs/pcs.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cuda_runtime.h>
 #include <cstring>
 #include <mutex>
@@ -3342,7 +3343,7 @@ std::vector<CommitChunkPlan> plan_commit_chunks(uint64_t m_rows,
                                                 uint64_t max_rows,
                                                 bool is_ext,
                                                 bool has_periodic_mask) {
-    ARCHZKP_CHECK(m_rows >= 1ULL && max_rows >= 16ULL && (max_rows % 16ULL) == 0ULL);
+    ARCHZKP_CHECK(m_rows >= 1ULL && max_rows >= 8ULL && (max_rows % 8ULL) == 0ULL);
     const uint64_t first_align =
         !is_ext ? (has_periodic_mask ? 5ULL : 8ULL) : (has_periodic_mask ? 7ULL : 8ULL);
     std::vector<CommitChunkPlan> chunks;
@@ -3351,8 +3352,8 @@ std::vector<CommitChunkPlan> plan_commit_chunks(uint64_t m_rows,
         return chunks;
     }
     uint64_t c0 = first_align;
-    while (c0 + 16ULL <= max_rows && c0 + 16ULL < m_rows) {
-        c0 += 16ULL;
+    while (c0 + 8ULL <= max_rows && c0 + 8ULL < m_rows) {
+        c0 += 8ULL;
     }
     chunks.push_back(CommitChunkPlan{0ULL, c0, true, false});
     uint64_t r = c0;
@@ -3368,15 +3369,96 @@ std::vector<CommitChunkPlan> plan_commit_chunks(uint64_t m_rows,
     return chunks;
 }
 
+// Process-lifetime singleton enforcing optional single-H100 (79.0 GiB) physical reservation
+// and/or soft ARCHZKP_VRAM_CAP_MIB ceiling across all CUDA subsystems.
+struct VramEnvelopeState {
+    std::once_flag init_once;
+    void* reserve_ptr = nullptr;      // Intentionally process-lifetime leaked (no cudaFree at exit)
+    size_t reserved_bytes = 0ULL;
+    uint64_t cap_bytes = 0ULL;        // Optional ARCHZKP_VRAM_CAP_MIB << 20
+    size_t baseline_free_bytes = 0ULL;
+};
+
+VramEnvelopeState& vram_envelope() {
+    static VramEnvelopeState* g_env = new VramEnvelopeState();
+    return *g_env;
+}
+
 }  // namespace
 
-size_t cuda_query_free_vram_bytes() noexcept {
+void cuda_ensure_vram_envelope() noexcept {
+    auto& env = vram_envelope();
+    std::call_once(env.init_once, [&]() noexcept {
+        size_t free_b = 0;
+        size_t total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return;
+        }
+        if (const char* res_env = std::getenv("ARCHZKP_RESERVE_H100_80G");
+            res_env != nullptr && res_env[0] != '\0' && res_env[0] != '0') {
+            constexpr uint64_t kLargeGpuThresh = 85ULL << 30;
+            constexpr uint64_t kH100Ceiling = 79ULL << 30;
+            if (static_cast<uint64_t>(total_b) > kLargeGpuThresh) {
+                const size_t reserve_bytes = static_cast<size_t>(static_cast<uint64_t>(total_b) - kH100Ceiling);
+                if (free_b > reserve_bytes + (256ULL << 20)) {
+                    void* p = nullptr;
+                    if (cudaMalloc(&p, reserve_bytes) == cudaSuccess) {
+                        env.reserve_ptr = p;
+                        env.reserved_bytes = reserve_bytes;
+                    } else {
+                        (void)cudaGetLastError();
+                    }
+                }
+            }
+        }
+        if (const char* cap_env = std::getenv("ARCHZKP_VRAM_CAP_MIB");
+            cap_env != nullptr && cap_env[0] != '\0') {
+            char* endp = nullptr;
+            const unsigned long long mib = std::strtoull(cap_env, &endp, 10);
+            if (endp != cap_env && mib > 0ULL && mib <= (1ULL << 30)) {
+                env.cap_bytes = static_cast<uint64_t>(mib) << 20;
+            }
+        }
+        size_t post_free = 0;
+        size_t post_total = 0;
+        if (cudaMemGetInfo(&post_free, &post_total) == cudaSuccess) {
+            env.baseline_free_bytes = post_free;
+        } else {
+            (void)cudaGetLastError();
+            env.baseline_free_bytes = free_b;
+        }
+    });
+}
+
+size_t cuda_query_free_vram_bytes_with_reclaim(size_t reclaimable_bytes) noexcept {
+    cuda_ensure_vram_envelope();
     size_t free_bytes = 0;
     size_t total_bytes = 0;
     if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+        (void)cudaGetLastError();
         return 0;
     }
-    return free_bytes;
+    const uint64_t eff_phys_free =
+        static_cast<uint64_t>(free_bytes) + static_cast<uint64_t>(reclaimable_bytes);
+    const auto& env = vram_envelope();
+    if (env.cap_bytes > 0ULL) {
+        const uint64_t used_since_init =
+            (env.baseline_free_bytes > free_bytes)
+                ? static_cast<uint64_t>(env.baseline_free_bytes - free_bytes)
+                : 0ULL;
+        const uint64_t adj_used =
+            (used_since_init > static_cast<uint64_t>(reclaimable_bytes))
+                ? (used_since_init - static_cast<uint64_t>(reclaimable_bytes))
+                : 0ULL;
+        const uint64_t capped_free = (env.cap_bytes > adj_used) ? (env.cap_bytes - adj_used) : 0ULL;
+        return static_cast<size_t>(std::min<uint64_t>(eff_phys_free, capped_free));
+    }
+    return static_cast<size_t>(eff_phys_free);
+}
+
+size_t cuda_query_free_vram_bytes() noexcept {
+    return cuda_query_free_vram_bytes_with_reclaim(0ULL);
 }
 
 CudaMasterLeafHasher::CudaMasterLeafHasher(uint64_t max_col_stripe)
@@ -5111,16 +5193,17 @@ bool cuda_commit_master_tree_impl(const JointMatrixLayout& layout,
     const uint64_t full_tree_bytes = 2ULL * n_code * 32ULL;
     const uint64_t leaves_only_bytes = n_code * 32ULL;
 
-    // Preserve >= 54 GiB free VRAM for huge (>= 32 GiB) online matrices (e.g. 1B T=256)
-    // so downstream 2^30-row GPU LogUp-GKR trees (49.25 GiB w/ In-Slab Reuse) stay 100% in HBM3!
-    const uint64_t data_keep_floor = (data_bytes >= (32ULL << 30)) ? (54ULL << 30) : (24ULL << 30);
+    // Never pin huge (>= 32..40 GiB) data matrices on an 80 GiB H100 (leave >= 54 GiB for >= 32 GiB
+    // matrices and >= 36 GiB for smaller matrices) so downstream IOPs & Merkle heaps fit cleanly!
+    const uint64_t data_keep_floor = (data_bytes >= (32ULL << 30)) ? (54ULL << 30) : (36ULL << 30);
     bool keep_gpu_data =
         allow_gpu_resident_data && (data_bytes >= (1ULL << 16)) &&
         (data_bytes + data_keep_floor <= free_vram);
 
     uint64_t usable_vram = free_vram - kHeadroom - (keep_gpu_data ? data_bytes : 0ULL);
 
-    // Choose 64B/128B-aligned max_chunk_rows (multiple of 16): larger when row_k_bytes is modest to cut state R/W!
+    // Choose 64B-aligned max_chunk_rows (multiple of 8): shrink down to 8 rows when row_k_bytes is huge
+    // (e.g. 8B Setup Aux k_msg = 2^25 -> 256 MiB/row) so full_state + full_tree stay in 80 GiB H100 VRAM!
     uint64_t max_rows = 16ULL;
     if (row_k_bytes <= (64ULL << 20)) {
         max_rows = 32ULL;
@@ -5128,18 +5211,29 @@ bool cuda_commit_master_tree_impl(const JointMatrixLayout& layout,
     if (row_k_bytes <= (16ULL << 20)) {
         max_rows = 64ULL;
     }
-    while (max_rows > 16ULL && max_rows * 3ULL * row_k_bytes > (usable_vram / 3ULL)) {
-        max_rows -= 16ULL;
+    while (max_rows > 8ULL && max_rows * 3ULL * row_k_bytes > (usable_vram / 3ULL)) {
+        max_rows -= 8ULL;
     }
-    const auto chunks = plan_commit_chunks(m_rows, max_rows, kIsExt, layout.has_periodic_mask);
+    auto chunks = plan_commit_chunks(m_rows, max_rows, kIsExt, layout.has_periodic_mask);
     uint64_t max_cr = 0ULL;
     for (const auto& ch : chunks) {
         if (ch.chunk_rows > max_cr) max_cr = ch.chunk_rows;
     }
-    const bool multi_chunk = (chunks.size() > 1);
+    bool multi_chunk = (chunks.size() > 1);
 
     // Determine GPU state & tree placement with guaranteed zero-OOM budget.
-    const uint64_t min_chunk_ws = max_cr * 3ULL * row_k_bytes + pm_bytes;
+    uint64_t min_chunk_ws = max_cr * 3ULL * row_k_bytes + pm_bytes;
+    if (max_rows > 8ULL &&
+        (min_chunk_ws + (multi_chunk ? full_state_bytes : 0ULL) + full_tree_bytes > usable_vram)) {
+        max_rows = 8ULL;
+        chunks = plan_commit_chunks(m_rows, max_rows, kIsExt, layout.has_periodic_mask);
+        max_cr = 0ULL;
+        for (const auto& ch : chunks) {
+            if (ch.chunk_rows > max_cr) max_cr = ch.chunk_rows;
+        }
+        multi_chunk = (chunks.size() > 1);
+        min_chunk_ws = max_cr * 3ULL * row_k_bytes + pm_bytes;
+    }
     if (keep_gpu_data && (min_chunk_ws + full_tree_bytes + (multi_chunk ? full_state_bytes : 0ULL) > usable_vram)) {
         keep_gpu_data = false;
         usable_vram = free_vram - kHeadroom;
@@ -5154,7 +5248,7 @@ bool cuda_commit_master_tree_impl(const JointMatrixLayout& layout,
         multi_chunk ? (gpu_full_state ? full_state_bytes : (k_msg * per_col_state_bytes)) : 0ULL;
 
     // Can we hold the full 2*n_code Merkle heap in VRAM during the final chunk (zero extra leaves buffer)?
-    const bool gpu_full_tree =
+    bool gpu_full_tree =
         (min_chunk_ws + active_state_bytes + full_tree_bytes <= usable_vram);
     const uint64_t leaves_stage_bytes = gpu_full_tree ? full_tree_bytes : leaves_only_bytes;
     if (min_chunk_ws + active_state_bytes + leaves_stage_bytes > usable_vram) {
@@ -5463,6 +5557,17 @@ bool cuda_commit_master_tree_impl(const JointMatrixLayout& layout,
         result_out.gpu_data = make_gpu_buf_shared(d_full_data.release());
     }
 
+    // Now that chunk buffers & BLAKE3 state are freed, promote leaves-only into full in-VRAM Merkle heap if VRAM allows!
+    if (!gpu_full_tree && static_cast<uint64_t>(cuda_query_free_vram_bytes()) >= full_tree_bytes + (1ULL << 30)) {
+        d_tree_buf = DeviceBuf<uint8_t>(static_cast<size_t>(full_tree_bytes), "malloc commit promote d_tree");
+        check_cuda(cudaMemcpy(d_tree_buf.get() + static_cast<size_t>(n_code) * 32ULL,
+                              d_leaves_only.get(), static_cast<size_t>(leaves_only_bytes),
+                              cudaMemcpyDeviceToDevice),
+                   "D2D commit promote leaves");
+        d_leaves_only.reset();
+        gpu_full_tree = true;
+    }
+
     if (gpu_full_tree) {
         result_out.root = build_merkle_inplace_device(d_tree_buf.get(), n_code);
         const uint64_t free_now = static_cast<uint64_t>(cuda_query_free_vram_bytes());
@@ -5657,21 +5762,44 @@ bool cuda_commit_aux_tree_ext(uint32_t tree_tag,
     d_coeffs_owner.reset();
 
     result_out.host_tree_nodes.clear();
+    result_out.host_tree_nodes_aligned.reset();
     result_out.gpu_tree_nodes.reset();
 
-    if (gpu_full_tree) {
+    bool aux_gpu_full_tree = gpu_full_tree;
+    if (!aux_gpu_full_tree && static_cast<uint64_t>(cuda_query_free_vram_bytes()) >= full_tree_bytes + (1ULL << 30)) {
+        d_tree_buf = DeviceBuf<uint8_t>(static_cast<size_t>(full_tree_bytes), "malloc aux promote d_tree");
+        check_cuda(cudaMemcpy(d_tree_buf.get() + static_cast<size_t>(n_code) * 32ULL,
+                              d_leaves_only.get(), static_cast<size_t>(leaves_only_bytes),
+                              cudaMemcpyDeviceToDevice),
+                   "D2D aux promote leaves");
+        d_leaves_only.reset();
+        aux_gpu_full_tree = true;
+    }
+
+    if (aux_gpu_full_tree) {
         result_out.root = build_merkle_inplace_device(d_tree_buf.get(), n_code);
         const uint64_t free_now = static_cast<uint64_t>(cuda_query_free_vram_bytes());
         const bool keep_gpu =
             allow_gpu_resident_tree && (n_code >= (1ULL << 20)) && (free_now >= (16ULL << 30));
         if (keep_gpu) {
             result_out.gpu_tree_nodes = make_gpu_buf_shared(d_tree_buf.release());
+        } else if (full_tree_bytes >= (16ULL << 20)) {
+            result_out.host_tree_nodes_aligned = AlignedDigestBuffer(static_cast<size_t>(2ULL * n_code), false);
+            result_out.host_tree_nodes_aligned[0] = Digest256{};
+            d2h_fast(result_out.host_tree_nodes_aligned.data() + 1, d_tree_buf.get() + 32ULL,
+                     static_cast<size_t>(2ULL * n_code - 1ULL) * 32ULL, "D2H aux tree_nodes");
         } else {
             result_out.host_tree_nodes.resize(static_cast<size_t>(2ULL * n_code));
             result_out.host_tree_nodes[0] = Digest256{};
             d2h_fast(result_out.host_tree_nodes.data() + 1, d_tree_buf.get() + 32ULL,
                      static_cast<size_t>(2ULL * n_code - 1ULL) * 32ULL, "D2H aux tree_nodes");
         }
+    } else if (full_tree_bytes >= (16ULL << 20)) {
+        result_out.host_tree_nodes_aligned = AlignedDigestBuffer(static_cast<size_t>(2ULL * n_code), false);
+        d2h_fast(result_out.host_tree_nodes_aligned.data() + static_cast<size_t>(n_code), d_leaves_only.get(),
+                 static_cast<size_t>(n_code) * 32ULL, "D2H aux leaves");
+        d_leaves_only.reset();
+        result_out.root = build_merkle_tiled_in_host_heap(result_out.host_tree_nodes_aligned.span(), n_code);
     } else {
         result_out.host_tree_nodes.resize(static_cast<size_t>(2ULL * n_code));
         d2h_fast(result_out.host_tree_nodes.data() + static_cast<size_t>(n_code), d_leaves_only.get(),
@@ -5810,9 +5938,21 @@ bool cuda_commit_aux_b0_b1_ext(uint32_t tree_tag,
     d_b0_owner.reset();
 
     result_out.host_tree_nodes.clear();
+    result_out.host_tree_nodes_aligned.reset();
     result_out.gpu_tree_nodes.reset();
 
-    if (gpu_full_tree) {
+    bool b0_gpu_full_tree = gpu_full_tree;
+    if (!b0_gpu_full_tree && static_cast<uint64_t>(cuda_query_free_vram_bytes()) >= full_tree_bytes + (1ULL << 30)) {
+        d_tree_buf = DeviceBuf<uint8_t>(static_cast<size_t>(full_tree_bytes), "malloc b0 promote d_tree");
+        check_cuda(cudaMemcpy(d_tree_buf.get() + static_cast<size_t>(n_code) * 32ULL,
+                              d_leaves_only.get(), static_cast<size_t>(leaves_only_bytes),
+                              cudaMemcpyDeviceToDevice),
+                   "D2D b0 promote leaves");
+        d_leaves_only.reset();
+        b0_gpu_full_tree = true;
+    }
+
+    if (b0_gpu_full_tree) {
         result_out.root = build_merkle_inplace_device(d_tree_buf.get(), n_code);
         const uint64_t free_now = static_cast<uint64_t>(cuda_query_free_vram_bytes());
         const bool keep_gpu =
@@ -5820,17 +5960,36 @@ bool cuda_commit_aux_b0_b1_ext(uint32_t tree_tag,
         if (keep_gpu) {
             result_out.gpu_tree_nodes = make_gpu_buf_shared(d_tree_buf.release());
         } else if (!allow_drop_tree_nodes) {
-            result_out.host_tree_nodes.resize(static_cast<size_t>(2ULL * n_code));
-            result_out.host_tree_nodes[0] = Digest256{};
-            d2h_fast(result_out.host_tree_nodes.data() + 1, d_tree_buf.get() + 32ULL,
-                     static_cast<size_t>(2ULL * n_code - 1ULL) * 32ULL, "D2H b0 tree_nodes");
+            if (full_tree_bytes >= (16ULL << 20)) {
+                result_out.host_tree_nodes_aligned = AlignedDigestBuffer(static_cast<size_t>(2ULL * n_code), false);
+                result_out.host_tree_nodes_aligned[0] = Digest256{};
+                d2h_fast(result_out.host_tree_nodes_aligned.data() + 1, d_tree_buf.get() + 32ULL,
+                         static_cast<size_t>(2ULL * n_code - 1ULL) * 32ULL, "D2H b0 tree_nodes");
+            } else {
+                result_out.host_tree_nodes.resize(static_cast<size_t>(2ULL * n_code));
+                result_out.host_tree_nodes[0] = Digest256{};
+                d2h_fast(result_out.host_tree_nodes.data() + 1, d_tree_buf.get() + 32ULL,
+                         static_cast<size_t>(2ULL * n_code - 1ULL) * 32ULL, "D2H b0 tree_nodes");
+            }
         }
-    } else {
-        result_out.host_tree_nodes.resize(static_cast<size_t>(2ULL * n_code));
-        d2h_fast(result_out.host_tree_nodes.data() + static_cast<size_t>(n_code), d_leaves_only.get(),
+    } else if (full_tree_bytes >= (16ULL << 20)) {
+        AlignedDigestBuffer tmp_heap(static_cast<size_t>(2ULL * n_code), false);
+        d2h_fast(tmp_heap.data() + static_cast<size_t>(n_code), d_leaves_only.get(),
                  static_cast<size_t>(n_code) * 32ULL, "D2H b0 leaves");
         d_leaves_only.reset();
-        result_out.root = build_merkle_tiled_in_host_heap(result_out.host_tree_nodes, n_code);
+        result_out.root = build_merkle_tiled_in_host_heap(tmp_heap.span(), n_code);
+        if (!allow_drop_tree_nodes) {
+            result_out.host_tree_nodes_aligned = std::move(tmp_heap);
+        }
+    } else {
+        std::vector<Digest256> tmp_heap(static_cast<size_t>(2ULL * n_code));
+        d2h_fast(tmp_heap.data() + static_cast<size_t>(n_code), d_leaves_only.get(),
+                 static_cast<size_t>(n_code) * 32ULL, "D2H b0 leaves");
+        d_leaves_only.reset();
+        result_out.root = build_merkle_tiled_in_host_heap(tmp_heap, n_code);
+        if (!allow_drop_tree_nodes) {
+            result_out.host_tree_nodes = std::move(tmp_heap);
+        }
     }
     return true;
 }
@@ -6615,6 +6774,9 @@ bool CudaCodeSwitchWorkspace::recompute_and_open_b0_merkle(uint32_t tree_tag,
     if (res.gpu_tree_nodes != nullptr) {
         opening_out = cuda_extract_cap_merkle_opening_from_gpu_tree(
             res.gpu_tree_nodes.get(), n_code, cap_depth, col_indices, col_salts);
+    } else if (!res.host_tree_nodes_aligned.empty()) {
+        opening_out = extract_cap_merkle_opening(
+            res.host_tree_nodes_aligned.span(), n_code, cap_depth, col_indices, col_salts);
     } else {
         opening_out = extract_cap_merkle_opening(res.host_tree_nodes, n_code, cap_depth, col_indices, col_salts);
     }

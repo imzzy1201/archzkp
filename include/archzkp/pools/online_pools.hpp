@@ -442,7 +442,8 @@ OnlinePoolsProof prove_online_pools(const StaticModelBundle& model,
                                     const Seed256& online_prf_seed,
                                     const Seed256& session_seed,
                                     Transcript& tr,
-                                    bool prefer_cuda = true);
+                                    bool prefer_cuda = true,
+                                    BatchWitnessBus* disposable_bus_opt = nullptr);
 
 void verify_online_pools(const PublicStaticCommitment& replica_cm,
                          const TokenizerSpec& tok,
@@ -722,6 +723,17 @@ void cuda_auth_fold_w_dev_fp_dual_1axis(const Fp* d_st_w,
                                         std::span<ExtField> out_emb_rd,
                                         std::span<ExtField> out_mm_rd,
                                         GpuLinBarCache* retain_mm_cache_opt = nullptr);
+
+// Single-pass double-buffered 64 MiB pinned H2D dual 1-axis fold reading host-resident Tree-0 ST_W
+// (Fp[R_cap * D * D]), used when model.W_packed has already been released to save host RAM.
+void cuda_auth_fold_w_host_fp_dual_1axis(std::span<const Fp> w_fp,
+                                         uint32_t R_cap,
+                                         uint32_t D,
+                                         std::span<const ExtField> eq_emb_c,
+                                         std::span<const ExtField> eq_mm_c,
+                                         std::span<ExtField> out_emb_rd,
+                                         std::span<ExtField> out_mm_rd,
+                                         GpuLinBarCache* retain_mm_cache_opt = nullptr);
 
 // Stream-fold 3D int32 tensor X[S_cap, T, D] over axis 1 with eq_t[T] -> out_sd[S_cap, D],
 // optionally retaining d_x_bar on GPU inside retain_x_cache_opt.

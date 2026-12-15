@@ -194,6 +194,19 @@ SetupResult prove_setup(const StaticModelBundle& model,
                         const Seed256& session_seed,
                         bool prefer_cuda = true);
 
+// Memory-optimized consuming overload of prove_setup:
+// releases model.W_packed (-24 GiB on 8B) right after unpacking into the static master
+// AlignedFpBuffer, before committing aux_tree and running Setup IOP/PCS.
+// Produces a 100% protocol-identical SetupResult.
+SetupResult prove_setup_consuming(StaticModelBundle&& model,
+                                  const TokenizerSpec& tok,
+                                  const std::string& master_vault_dir,
+                                  uint64_t max_replica_links,
+                                  const RegimeParams& regime,
+                                  const Seed256& master_prf_seed,
+                                  const Seed256& session_seed,
+                                  bool prefer_cuda = true);
+
 // Verify (C_{M,0}, pi_setup) against public TokenizerSpec and RegimeParams.
 // Validates master_cm.is_replica == false, authenticates tok.tokenizer_digest from tok's contents,
 // checks every Gruen ZeroCheck, LogUp-GKR, and BAT-sigma PCS claim under DOMAIN_SETUP_TRANSCRIPT,
@@ -254,6 +267,20 @@ ReplicaLinkResult prove_replica_link(const StaticModelBundle& model,
                                      const Seed256& replica_prf_seed,
                                      const Seed256& session_seed,
                                      bool prefer_cuda = true);
+
+// Memory-optimized consuming overload of prove_replica_link:
+// releases model.W_packed (-24 GiB on 8B) right after unpacking master_tree, then builds
+// replica_tree via parallel copy of master_tree.data_fp() into a fresh AlignedFpBuffer.
+// Produces a 100% protocol-identical ReplicaLinkResult.
+ReplicaLinkResult prove_replica_link_consuming(StaticModelBundle&& model,
+                                               const PublicStaticCommitment& master_cm,
+                                               const std::string& master_vault_dir,
+                                               const std::string& replica_vault_dir,
+                                               uint64_t replica_max_queries,
+                                               const RegimeParams& regime,
+                                               const Seed256& replica_prf_seed,
+                                               const Seed256& session_seed,
+                                               bool prefer_cuda = true);
 
 // Verify that replica_cm is a valid re-blinded replica of the previously verified master_cm
 // (matching verified_master_digest, tier_id, regime, pow_bits, tokenizer_digest, and all 44 tables),

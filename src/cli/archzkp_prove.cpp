@@ -19,6 +19,10 @@
 #include <cwctype>
 #endif
 
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
+
 namespace {
 
 void print_usage(const char* prog) {
@@ -326,7 +330,7 @@ int main(int argc, char** argv) {
         }
 
         const auto tok = archzkp::TokenizerSpec::load_from_file(tok_path);
-        const auto model = archzkp::StaticModelBundle::load_from_file(model_path);
+        auto model = archzkp::StaticModelBundle::load_from_file(model_path);
         const auto replica_cm = archzkp::PublicStaticCommitment::load_from_file(replica_cm_path);
         const auto prompt = parse_id_list(prompt_csv, "--prompt-ids");
 
@@ -389,8 +393,72 @@ int main(int argc, char** argv) {
             tok.validate_online_io(prompt, response, max_new_tokens, model.tier);
         }
 
-        // Validate model bundle & authenticate Tree 0 against replica_cm BEFORE any VM execution!
+        // 1. Validate model bundle upfront before any VM or tree work.
         model.validate(tok);
+
+        // 2. Run VM generation (if needed) + batch witness BEFORE committing Tree 0
+        //    so CudaVmEngine never overlaps with Tree 0's Host/VRAM footprint, then release CudaVmEngine.
+        archzkp::BatchWitnessBus bus;
+        double vm_witness_ms_cli = 0.0;
+        {
+            const uint64_t avail = static_cast<uint64_t>(model.tier.T_max) - static_cast<uint64_t>(prompt.size());
+            uint32_t eff_max_new = max_new_tokens;
+            uint32_t max_len = 2U;
+            if (response_csv.empty()) {
+                if (max_new_tokens < 1U) {
+                    throw std::invalid_argument("archzkp_prove: --max-new-tokens must be >= 1");
+                }
+                eff_max_new = static_cast<uint32_t>(std::min<uint64_t>(max_new_tokens, avail));
+                const uint64_t need_len = std::max<uint64_t>(
+                    2ULL, static_cast<uint64_t>(prompt.size()) + static_cast<uint64_t>(eff_max_new));
+                max_len = static_cast<uint32_t>(
+                    std::min<uint64_t>(archzkp::next_pow2_u64(need_len), static_cast<uint64_t>(model.tier.T_max)));
+            } else {
+                const auto sdims_pre = archzkp::SessionDims::compute(
+                    static_cast<uint32_t>(prompt.size()), static_cast<uint32_t>(response.size()), model.tier.T_max);
+                max_len = sdims_pre.T;
+            }
+
+            bool have_response = !response_csv.empty();
+            bool have_bus = false;
+            if (prefer_cuda && archzkp::cuda_vm_available() && cuda_vm_fits_free_vram_cli(model, max_len)) {
+                try {
+                    archzkp::CudaVmEngine eng(model, tok, max_len);
+                    const auto kmode = (model.tier.D == 128U)
+                                           ? archzkp::CudaLinearKernelMode::PTX_IMMA_3X3
+                                           : archzkp::CudaLinearKernelMode::DENSE_SCALAR;
+                    if (!have_response) {
+                        const auto gen = eng.generate_greedy(prompt, eff_max_new);
+                        response = gen.response_tokens;
+                        have_response = true;
+                    }
+                    tok.validate_online_io(prompt, response, max_new_tokens, model.tier);
+                    const auto t0 = std::chrono::steady_clock::now();
+                    bus = eng.run_batch_witness(prompt, response, max_new_tokens, kmode, true);
+                    const auto t1 = std::chrono::steady_clock::now();
+                    vm_witness_ms_cli = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                    have_bus = true;
+                } catch (const std::exception& ex) {
+                    if (std::strstr(ex.what(), "cuda") == nullptr && std::strstr(ex.what(), "CUDA") == nullptr) {
+                        throw;
+                    }
+                }
+            }
+            if (!have_response) {
+                const auto gen = archzkp::generate_greedy_cpu(model, tok, prompt, eff_max_new);
+                response = gen.response_tokens;
+                have_response = true;
+            }
+            if (!have_bus) {
+                tok.validate_online_io(prompt, response, max_new_tokens, model.tier);
+                const auto t0 = std::chrono::steady_clock::now();
+                bus = archzkp::run_batch_witness_cpu(model, tok, prompt, response, max_new_tokens, true);
+                const auto t1 = std::chrono::steady_clock::now();
+                vm_witness_ms_cli = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            }
+        }
+
+        // 3. Reconstruct Tree 0 and authenticate BOTH root and static_ood_evals strictly BEFORE quota consumption!
         const auto static_tree = archzkp::commit_static_master_tree(
             model, vhdr.prf_seed, replica_cm.max_openings, regime, prefer_cuda);
         if (!archzkp::constant_time_digest_eq(static_tree.root(), replica_cm.static_master_root)) {
@@ -398,34 +466,16 @@ int main(int argc, char** argv) {
                 "archzkp_prove: reconstructed static tree root does not match replica_cm.static_master_root "
                 "(check model file and --fast-test / q_pcs regime parameters)");
         }
-
-        if (response_csv.empty()) {
-            if (max_new_tokens < 1U) {
-                throw std::invalid_argument("archzkp_prove: --max-new-tokens must be >= 1");
-            }
-            const uint64_t avail = static_cast<uint64_t>(model.tier.T_max) - static_cast<uint64_t>(prompt.size());
-            const uint32_t eff_max_new = static_cast<uint32_t>(std::min<uint64_t>(max_new_tokens, avail));
-            const uint64_t need_len = static_cast<uint64_t>(prompt.size()) + static_cast<uint64_t>(eff_max_new);
-            const uint32_t max_len = static_cast<uint32_t>(
-                std::min<uint64_t>(archzkp::next_pow2_u64(need_len), static_cast<uint64_t>(model.tier.T_max)));
-            bool ran_cuda = false;
-            if (prefer_cuda && archzkp::cuda_vm_available() && cuda_vm_fits_free_vram_cli(model, max_len)) {
-                try {
-                    archzkp::CudaVmEngine eng(model, tok, max_len);
-                    const auto gen = eng.generate_greedy(prompt, eff_max_new);
-                    response = gen.response_tokens;
-                    ran_cuda = true;
-                } catch (const std::exception& ex) {
-                    if (std::strstr(ex.what(), "cuda") == nullptr && std::strstr(ex.what(), "CUDA") == nullptr) {
-                        throw;
-                    }
-                }
-            }
-            if (!ran_cuda) {
-                const auto gen = archzkp::generate_greedy_cpu(model, tok, prompt, eff_max_new);
-                response = gen.response_tokens;
-            }
+        if (static_tree.static_ood_evals() != replica_cm.static_ood_evals) {
+            throw std::runtime_error(
+                "archzkp_prove: reconstructed static tree static_ood_evals mismatch with replica_cm");
         }
+
+        // 4. Immediately release model.W_packed (-24 GiB Host RAM on 8B!) now that VM & Tree 0 are complete.
+        std::vector<uint8_t>{}.swap(model.W_packed);
+#if defined(__GLIBC__)
+        (void)malloc_trim(0);
+#endif
 
         if (!has_nonce) client_nonce = archzkp::generate_csprng_seed();
         if (!has_seed) online_seed = archzkp::generate_csprng_seed();
@@ -433,7 +483,8 @@ int main(int argc, char** argv) {
 
         const auto res = archzkp::prove_inference(
             model, tok, replica_cm, replica_vault_dir, prompt, response, max_new_tokens,
-            client_nonce, regime, online_seed, session_seed, prefer_cuda, &static_tree);
+            client_nonce, regime, online_seed, session_seed, prefer_cuda, &static_tree, &bus, &bus);
+        const double eff_vm_ms = (res.vm_witness_ms > 0.0) ? res.vm_witness_ms : vm_witness_ms_cli;
 
         res.proof.save_to_file(out_proof_path);
         if (!out_resp_path.empty()) {
@@ -453,7 +504,7 @@ int main(int argc, char** argv) {
                   << " response_len=" << response.size()
                   << " proof_bytes=" << res.proof_bytes
                   << " (" << (static_cast<double>(res.proof_bytes) / (1024.0 * 1024.0)) << " MiB)"
-                  << " vm_ms=" << res.vm_witness_ms
+                  << " vm_ms=" << eff_vm_ms
                   << " prove_ms=" << res.prove_ms << "\n"
                   << "  replica_digest=" << archzkp::digest256_to_hex(rep_digest) << "\n"
                   << "  client_nonce=" << archzkp::digest256_to_hex(client_nonce) << "\n"

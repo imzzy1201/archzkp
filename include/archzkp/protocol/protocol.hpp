@@ -119,7 +119,8 @@ ProveInferenceResult prove_inference(const StaticModelBundle& model,
                                      const Seed256& session_seed,
                                      bool prefer_cuda = true,
                                      const JointMasterTree* cached_static_tree = nullptr,
-                                     const BatchWitnessBus* precomputed_bus = nullptr);
+                                     const BatchWitnessBus* precomputed_bus = nullptr,
+                                     BatchWitnessBus* disposable_bus_opt = nullptr);
 
 // Pure-CPU verifier for a single online inference proof against a known verified replica digest.
 // Strictly rejects !replica_cm.is_replica, enforces constant-time digest equality, recomputes

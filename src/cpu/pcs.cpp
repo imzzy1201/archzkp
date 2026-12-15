@@ -1012,11 +1012,16 @@ struct AuxExtTree {
     std::vector<ExtField> codeword;     // num_rows * n_code (cached only for tiny trees <= 4M elems or CPU fallback)
     std::vector<ExtField> coeffs;       // fallback coefficients when codeword omitted and gpu_coeffs is null
     std::vector<ExtField> b1_cw;        // periodic B_1 codeword (length n_zk_code) when has_b1
-    std::vector<Digest256> tree_nodes;  // 2 * n_code (empty when gpu_tree_nodes != nullptr)
+    std::vector<Digest256> tree_nodes;  // 2 * n_code (empty when gpu_tree_nodes != nullptr or tree_nodes_aligned used)
+    AlignedDigestBuffer tree_nodes_aligned;  // THP-aligned zero-fault storage for large host Merkle heaps
 #if defined(ARCHZKP_CUDA_ENABLED)
     std::shared_ptr<void> gpu_tree_nodes;
     std::shared_ptr<void> gpu_coeffs;
 #endif
+
+    std::span<const Digest256> host_nodes_span() const noexcept {
+        return !tree_nodes_aligned.empty() ? tree_nodes_aligned.span() : std::span<const Digest256>(tree_nodes);
+    }
 
     void release() noexcept {
         codeword.clear();
@@ -1027,6 +1032,7 @@ struct AuxExtTree {
         b1_cw.shrink_to_fit();
         tree_nodes.clear();
         tree_nodes.shrink_to_fit();
+        tree_nodes_aligned.reset();
 #if defined(ARCHZKP_CUDA_ENABLED)
         gpu_tree_nodes.reset();
         gpu_coeffs.reset();
@@ -1062,6 +1068,7 @@ struct AuxExtTree {
                     /*allow_gpu_resident_tree=*/true, gpu_res)) {
                 t.root = gpu_res.root;
                 t.tree_nodes = std::move(gpu_res.host_tree_nodes);
+                t.tree_nodes_aligned = std::move(gpu_res.host_tree_nodes_aligned);
                 t.gpu_tree_nodes = std::move(gpu_res.gpu_tree_nodes);
                 if (!cache_cw) {
                     t.coeffs.assign(coeffs_row_major.begin(), coeffs_row_major.end());
@@ -1153,6 +1160,7 @@ struct AuxExtTree {
                     /*allow_gpu_resident_tree=*/true, gpu_res)) {
                 t.root = gpu_res.root;
                 t.tree_nodes = std::move(gpu_res.host_tree_nodes);
+                t.tree_nodes_aligned = std::move(gpu_res.host_tree_nodes_aligned);
                 t.gpu_tree_nodes = std::move(gpu_res.gpu_tree_nodes);
                 if (!cache_cw) {
                     t.coeffs.assign(b0_coeffs.begin(), b0_coeffs.end());
@@ -1241,7 +1249,7 @@ struct AuxExtTree {
         } else
 #endif
         {
-            merkle_out = extract_cap_merkle_opening(tree_nodes, n_code, cap_depth, col_indices, opened_salts);
+            merkle_out = extract_cap_merkle_opening(host_nodes_span(), n_code, cap_depth, col_indices, opened_salts);
         }
 
         cols_out.resize(q * static_cast<size_t>(num_rows));
@@ -4622,6 +4630,7 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
                 bt.root = b0_res.root;
                 bt.b1_cw = std::move(b1_cw);
                 bt.tree_nodes = std::move(b0_res.host_tree_nodes);
+                bt.tree_nodes_aligned = std::move(b0_res.host_tree_nodes_aligned);
                 bt.gpu_tree_nodes = std::move(b0_res.gpu_tree_nodes);
                 proof.tree_proofs[t].b0_root = bt.root;
                 tr.absorb_digest("pcs/t" + std::to_string(t) + "/b0_root", bt.root);
@@ -4968,6 +4977,7 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
                 ft.prf_seed = hedged_session_seed;
                 ft.root = fold_res.root;
                 ft.tree_nodes = std::move(fold_res.host_tree_nodes);
+                ft.tree_nodes_aligned = std::move(fold_res.host_tree_nodes_aligned);
                 ft.gpu_tree_nodes = std::move(fold_res.gpu_tree_nodes);
                 ft.gpu_coeffs = std::move(gpu_fold_coeffs);
                 ft.coeffs = std::move(host_fold_coeffs);
@@ -5132,9 +5142,9 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
             if (bt.gpu_tree_nodes != nullptr) {
                 tp.b0_merkle = cuda::cuda_extract_cap_merkle_opening_from_gpu_tree(
                     bt.gpu_tree_nodes.get(), lay.n_code, regime_.cap_depth, col0, opened_salts);
-            } else if (!bt.tree_nodes.empty()) {
+            } else if (!bt.host_nodes_span().empty()) {
                 tp.b0_merkle = extract_cap_merkle_opening(
-                    bt.tree_nodes, lay.n_code, regime_.cap_depth, col0, opened_salts);
+                    bt.host_nodes_span(), lay.n_code, regime_.cap_depth, col0, opened_salts);
             } else {
                 cs_ws[t].release_fold_buffers();
                 if (!cs_ws[t].recompute_and_open_b0_merkle(
@@ -5156,7 +5166,7 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
                         sess_prf, /*prefer_cuda=*/false);
                     ARCHZKP_CHECK(b0_fb.root == bt.root);
                     tp.b0_merkle = extract_cap_merkle_opening(
-                        b0_fb.tree_nodes, lay.n_code, regime_.cap_depth, col0, opened_salts);
+                        b0_fb.host_nodes_span(), lay.n_code, regime_.cap_depth, col0, opened_salts);
                     b0_fb.release();
                 }
             }

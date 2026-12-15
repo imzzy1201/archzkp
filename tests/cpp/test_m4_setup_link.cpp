@@ -1416,6 +1416,124 @@ void test_audit_m4_regressions(const StaticModelBundle& good_model,
                  "pre-quota layout check, concurrent .vault_init.lock, 8B k=32 UBSan)\n";
 }
 
+void test_consuming_setup_link_and_gpu_parity(const StaticModelBundle& good_model,
+                                              const TokenizerSpec& tok,
+                                              bool prefer_cuda) {
+    TempDirGuard tmp("consuming_apis");
+    const auto tier = TierConfig::get(good_model.tier.tier_id);
+
+    // 1. Positive prove_setup_consuming -> verify_setup -> prove_replica_link_consuming -> verify_replica_link
+    //    across all 3 regimes (JOHNSON_OOD, CA_D2, STRICT_D3), asserting early W_packed release!
+    uint8_t seed_tag = 230U;
+    for (const auto reg_enum : {SecurityRegime::JOHNSON_OOD, SecurityRegime::CA_D2, SecurityRegime::STRICT_D3}) {
+        const auto reg = RegimeParams::make_fast_test(reg_enum);
+        const std::string mv_dir = tmp.sub("mv_" + std::to_string(static_cast<int>(reg_enum)));
+        const std::string rv_dir = tmp.sub("rv_" + std::to_string(static_cast<int>(reg_enum)));
+
+        const Seed256 su_seed_m = make_det_seed(seed_tag++);
+        const Seed256 su_seed_s = make_det_seed(seed_tag++);
+        StaticModelBundle su_model = good_model;
+        ARCHZKP_CHECK(!su_model.W_packed.empty());
+        const auto su_res = prove_setup_consuming(
+            std::move(su_model), tok, mv_dir, /*max_replica_links=*/3ULL, reg,
+            su_seed_m, su_seed_s, prefer_cuda);
+        ARCHZKP_CHECK(su_model.W_packed.empty() && su_model.W_packed.capacity() == 0ULL);
+
+        BinaryWriter cm0_w, su_w;
+        su_res.master_cm.serialize(cm0_w);
+        su_res.proof.serialize(su_w);
+        ARCHZKP_CHECK(cm0_w.size() == PublicStaticCommitment::exact_wire_bytes(tier, reg_enum));
+        ARCHZKP_CHECK(su_w.size() == SetupProof::exact_wire_bytes(tier, su_res.master_cm.max_openings, reg));
+
+        BinaryReader cm0_r(cm0_w.data()), su_r(su_w.data());
+        const auto parsed_cm0 = PublicStaticCommitment::deserialize(cm0_r);
+        const auto parsed_su = SetupProof::deserialize(su_r, tier, parsed_cm0.max_openings, reg);
+        ARCHZKP_CHECK(cm0_r.eof() && su_r.eof());
+        const Digest256 verified_m_dig = verify_setup(parsed_cm0, tok, parsed_su, reg);
+        ARCHZKP_CHECK(verified_m_dig == su_res.master_digest);
+
+        const Seed256 lk_seed_r = make_det_seed(seed_tag++);
+        const Seed256 lk_seed_s = make_det_seed(seed_tag++);
+        StaticModelBundle lk_model = good_model;
+        ARCHZKP_CHECK(!lk_model.W_packed.empty());
+        const auto lk_res = prove_replica_link_consuming(
+            std::move(lk_model), parsed_cm0, mv_dir, rv_dir, /*replica_max_queries=*/6ULL, reg,
+            lk_seed_r, lk_seed_s, prefer_cuda);
+        ARCHZKP_CHECK(lk_model.W_packed.empty() && lk_model.W_packed.capacity() == 0ULL);
+        ARCHZKP_CHECK(lk_res.master_link_index == 0ULL);
+        ARCHZKP_CHECK(lk_res.replica_cm.is_replica);
+        ARCHZKP_CHECK(lk_res.replica_cm.linked_master_digest == verified_m_dig);
+        ARCHZKP_CHECK(lk_res.replica_cm.static_master_root != parsed_cm0.static_master_root);
+
+        BinaryWriter cmj_w, lk_w;
+        lk_res.replica_cm.serialize(cmj_w);
+        lk_res.proof.serialize(lk_w);
+        ARCHZKP_CHECK(cmj_w.size() == PublicStaticCommitment::exact_wire_bytes(tier, reg_enum));
+        ARCHZKP_CHECK(lk_w.size() == ReplicaLinkProof::exact_wire_bytes(
+                                         tier, parsed_cm0.max_openings, lk_res.replica_cm.max_openings, reg));
+
+        BinaryReader cmj_r(cmj_w.data()), lk_r(lk_w.data());
+        const auto parsed_cmj = PublicStaticCommitment::deserialize(cmj_r);
+        const auto parsed_lk = ReplicaLinkProof::deserialize(
+            lk_r, tier, parsed_cm0.max_openings, parsed_cmj.max_openings, reg);
+        ARCHZKP_CHECK(cmj_r.eof() && lk_r.eof());
+        ARCHZKP_CHECK(verify_replica_link(verified_m_dig, parsed_cm0, parsed_cmj, parsed_lk, reg) ==
+                      lk_res.replica_digest);
+    }
+
+    // 2. CPU-only vs GPU consuming parity + negative consuming checks (0 quota burned on pre-flight fail!)
+    {
+        const auto reg = RegimeParams::make_fast_test(SecurityRegime::CA_D2);
+        const std::string mv_cpu = tmp.sub("mv_cpu");
+        const std::string rv_cpu = tmp.sub("rv_cpu");
+        StaticModelBundle cpu_su_m = good_model;
+        const auto su_cpu = prove_setup_consuming(
+            std::move(cpu_su_m), tok, mv_cpu, /*max_replica_links=*/2ULL, reg,
+            make_det_seed(245), make_det_seed(246), /*prefer_cuda=*/false);
+        ARCHZKP_CHECK(cpu_su_m.W_packed.empty());
+        const Digest256 dig_cpu = verify_setup(su_cpu.master_cm, tok, su_cpu.proof, reg);
+        ARCHZKP_CHECK(dig_cpu == su_cpu.master_digest);
+
+        // Mutated model passed to prove_replica_link_consuming must reject AND burn 0 master quota!
+        {
+            StaticModelBundle mut = good_model;
+            const size_t off = static_cast<size_t>(1U) * mut.tier.D * mut.tier.D * 3ULL;
+            const int32_t old_w = unpack_i24_3bytes(mut.W_packed.data() + off);
+            pack_int20((old_w == INT20_MAX) ? (old_w - 1) : (old_w + 1), mut.W_packed.data() + off);
+            ARCHZKP_CHECK(expect_throws([&]() {
+                (void)prove_replica_link_consuming(
+                    std::move(mut), su_cpu.master_cm, mv_cpu, tmp.sub("rv_mut_fail"), 4ULL, reg,
+                    make_det_seed(247), make_det_seed(248), prefer_cuda);
+            }));
+            ARCHZKP_CHECK(ModelVault(mv_cpu).used_queries() == 0ULL);
+        }
+
+        // Invalid int20 weight passed to prove_setup_consuming must reject!
+        {
+            StaticModelBundle bad_w = good_model;
+            const size_t off = static_cast<size_t>(1U) * bad_w.tier.D * bad_w.tier.D * 3ULL;
+            pack_int20(static_cast<int32_t>(INT20_MAX + 1LL), bad_w.W_packed.data() + off);
+            ARCHZKP_CHECK(expect_throws([&]() {
+                (void)prove_setup_consuming(
+                    std::move(bad_w), tok, tmp.sub("mv_bad_i20"), 2ULL, reg,
+                    make_det_seed(249), make_det_seed(250), prefer_cuda);
+            }));
+        }
+
+        // Valid CPU-only consuming link
+        StaticModelBundle cpu_lk_m = good_model;
+        const auto lk_cpu = prove_replica_link_consuming(
+            std::move(cpu_lk_m), su_cpu.master_cm, mv_cpu, rv_cpu, 4ULL, reg,
+            make_det_seed(251), make_det_seed(252), /*prefer_cuda=*/false);
+        ARCHZKP_CHECK(cpu_lk_m.W_packed.empty());
+        ARCHZKP_CHECK(verify_replica_link(dig_cpu, su_cpu.master_cm, lk_cpu.replica_cm, lk_cpu.proof, reg) ==
+                      lk_cpu.replica_digest);
+    }
+
+    std::cout << "[PASS] Test 8: Consuming APIs (prove_setup_consuming / prove_replica_link_consuming "
+                 "early W_packed release, all 3 regimes, CPU/GPU parity, 0-quota pre-flight rejection)\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1475,6 +1593,7 @@ int main(int argc, char** argv) {
         test_negative_setup_and_tamper_rejection(tiny_models[0].second, tiny_tok, prefer_cuda);
         test_negative_link_mutation_and_quota(tiny_models[0].second, tiny_tok, prefer_cuda);
         test_audit_m4_regressions(tiny_models[0].second, tiny_tok, prefer_cuda);
+        test_consuming_setup_link_and_gpu_parity(tiny_models[0].second, tiny_tok, prefer_cuda);
 
         // Production 128-bit regime tests (JOHNSON_OOD + CA_D2)
         {

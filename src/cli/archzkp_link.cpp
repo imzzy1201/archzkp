@@ -267,7 +267,7 @@ int main(int argc, char** argv) {
             {{"--master-vault", master_vault_dir}, {"--replica-vault", replica_vault_dir}});
 
         const auto master_cm = archzkp::PublicStaticCommitment::load_from_file(master_cm_path);
-        const auto model = archzkp::StaticModelBundle::load_from_file(model_path);
+        auto model = archzkp::StaticModelBundle::load_from_file(model_path);
 
         if (!has_max_queries) {
             max_queries = static_cast<uint64_t>(model.tier.Q_rep_default);
@@ -285,8 +285,8 @@ int main(int argc, char** argv) {
         }
 
         const auto t0 = std::chrono::steady_clock::now();
-        const auto res = archzkp::prove_replica_link(
-            model, master_cm, master_vault_dir, replica_vault_dir, max_queries,
+        const auto res = archzkp::prove_replica_link_consuming(
+            std::move(model), master_cm, master_vault_dir, replica_vault_dir, max_queries,
             regime, replica_seed, session_seed, prefer_cuda);
         const auto t1 = std::chrono::steady_clock::now();
         const double prove_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();

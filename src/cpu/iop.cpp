@@ -1970,21 +1970,30 @@ std::pair<ZeroCheckProof, ZeroCheckOutput> prove_gruen_zerocheck(
                 }
             }
 
-            const uint64_t need_vram = cuda::CudaZeroCheckSession::estimate_vram_bytes(ell, gpu_priv, gpu_pub);
-            if (cuda::cuda_iop_effective_free_vram_bytes() >= need_vram) {
-                const uint32_t r_handoff = (ell > 10U) ? (ell - 10U) : ell;
+            const uint32_t zc_sr = cuda::CudaZeroCheckSession::select_stream_rounds(
+                ell, gpu_priv, gpu_pub, cuda::cuda_iop_effective_free_vram_bytes());
+            if (zc_sr != UINT32_MAX) {
                 std::vector<std::vector<ExtField>> tail_priv_ext, tail_pub_ext;
+                uint32_t r_handoff = ell;
                 {
-                    cuda::CudaZeroCheckSession gpu_sess(ell, d, is_eq_mode, gpu_priv, gpu_pub, eff_prog, tau);
-                    // Release temporary host public vectors immediately now that GPU holds them
-                    pub_fp_owned.clear();
-                    pub_ext_owned.clear();
+                    cuda::CudaZeroCheckSession gpu_sess(ell, d, is_eq_mode, gpu_priv, gpu_pub, eff_prog, tau, zc_sr);
+                    const uint32_t eff_sr = gpu_sess.stream_rounds();
+                    r_handoff = (ell > 10U) ? std::max<uint32_t>(ell - 10U, eff_sr) : ell;
+                    if (eff_sr == 0U) {
+                        // Release temporary host public vectors immediately when fully GPU-resident
+                        pub_fp_owned.clear();
+                        pub_ext_owned.clear();
+                    }
 
                     for (uint32_t r = 0; r < r_handoff; ++r) {
                         std::array<ExtField, 4> f_ev{};
                         gpu_sess.eval_round_gpu_eq(r, f_ev);
                         const ExtField gamma_r = finish_round_transcript(r, f_ev);
                         gpu_sess.fold_round(r, gamma_r);
+                        if (eff_sr > 0U && r + 1U == eff_sr) {
+                            pub_fp_owned.clear();
+                            pub_ext_owned.clear();
+                        }
                     }
                     if (r_handoff == ell) {
                         gpu_sess.fetch_endpoints(end_priv_vals, end_pub_vals);
@@ -3947,14 +3956,18 @@ LogUpGkrProof prove_logup_gkr(std::string_view stmt_id,
     const auto alphas = (d_col > 1) ? tr.squeeze_ext_vec("lu/alphas", d_col - 1) : std::vector<ExtField>{};
     const ExtField gamma = tr.squeeze_ext("lu/gamma");
 
-    // Pass 1 (Streaming / Single-Build GPU Cache): compute segment roots (A_s, B_s), caching CudaLogUpGkrTree
-    // in HBM3 whenever VRAM comfortably allows so Pass 2 reuses the built tree with ZERO duplicate pass!
+    // Pass 1 (Streaming / Single-Build GPU Cache): compute segment roots (A_s, B_s).
+    // Only cache CudaLogUpGkrTree across Pass 1 -> Pass 2 when K == 1 (or K <= 4 with <= 2 GiB total
+    // cached VRAM) so multi-segment K > 1 lookups (e.g. K = 67 su/lu_u16) never hoard VRAM or lock d_arena!
     std::vector<ExtField> q_root_a(K), q_root_b(K);
 #if defined(ARCHZKP_CUDA_ENABLED)
     std::vector<std::unique_ptr<OwnedGpuLogUpSegment>> cached_q_segs(K);
     std::vector<std::unique_ptr<cuda::CudaLogUpGkrTree>> cached_q_trees(K);
     std::unique_ptr<OwnedGpuLogUpSegment> cached_t_seg;
     std::unique_ptr<cuda::CudaLogUpGkrTree> cached_t_tree;
+    constexpr uint64_t kMaxMultiSegCacheBytes = 2ULL << 30;
+    uint64_t cached_total_bytes = 0ULL;
+    size_t cached_q_count = 0ULL;
     auto is_unit_query = [](const LogUpQuerySpec& q) noexcept -> bool {
         return q.mu_is_public && q.mu_pub.kind == PublicColKind::CONST_FP &&
                q.mu_pub.const_fp_val == Fp::one();
@@ -3971,13 +3984,24 @@ LogUpGkrProof prove_logup_gkr(std::string_view stmt_id,
             const uint64_t eff_free = cuda::cuda_iop_effective_free_vram_bytes();
             const uint64_t cache_budget = (eff_free > (4ULL << 30)) ? (eff_free - (4ULL << 30)) : 0ULL;
             const uint32_t rb_cache = cuda::CudaLogUpGkrTree::select_rebuilt(q_ell, q_unit_p, cache_budget);
-            // Cache in Pass 1 when rebuilt <= 1 fits cleanly (zero duplicate pass in Pass 2; larger rebuilt
-            // trees stream root in <= 300 MiB and run solo in Pass 2 with full VRAM after earlier trees free!).
+            bool allow_cache_q = false;
+            uint64_t est_q_bytes = 0ULL;
             if (q_ell >= 12U && rb_cache <= 1U) {
+                est_q_bytes = cuda::CudaLogUpGkrTree::estimate_vram_bytes(q_ell, q_unit_p, rb_cache);
+                if (K == 1ULL) {
+                    allow_cache_q = true;
+                } else if (K <= 4ULL && est_q_bytes <= kMaxMultiSegCacheBytes &&
+                           cached_total_bytes <= kMaxMultiSegCacheBytes - est_q_bytes) {
+                    allow_cache_q = true;
+                }
+            }
+            if (allow_cache_q) {
                 cached_q_segs[s] = std::make_unique<OwnedGpuLogUpSegment>(
                     build_gpu_query_segment(queries[s], alphas, gamma, pcs, jagged_sink));
                 cached_q_trees[s] = std::make_unique<cuda::CudaLogUpGkrTree>(cached_q_segs[s]->src, sid, rb_cache);
                 std::tie(ra, rb) = cached_q_trees[s]->root_values();
+                cached_total_bytes += est_q_bytes;
+                ++cached_q_count;
                 used_gpu_root = true;
             } else if (eff_free >= (1024ULL << 20)) {
                 const auto seg = build_gpu_query_segment(queries[s], alphas, gamma, pcs, jagged_sink);
@@ -4014,7 +4038,20 @@ LogUpGkrProof prove_logup_gkr(std::string_view stmt_id,
             const uint64_t eff_free = cuda::cuda_iop_effective_free_vram_bytes();
             const uint64_t cache_budget = (eff_free > (4ULL << 30)) ? (eff_free - (4ULL << 30)) : 0ULL;
             const uint32_t rb_cache = cuda::CudaLogUpGkrTree::select_rebuilt(t_ell, false, cache_budget);
-            if (t_ell >= 12U && rb_cache <= 1U) {
+            // Only cache table tree when all K query trees were also cached (avoids locking d_arena
+            // during Pass-2 uncached query tree builds) and total extra cached bytes stay <= 2 GiB!
+            const bool all_q_cached = (cached_q_count == K);
+            bool allow_cache_t = false;
+            if (all_q_cached && t_ell >= 12U && rb_cache <= 1U) {
+                const uint64_t est_t_bytes = cuda::CudaLogUpGkrTree::estimate_vram_bytes(t_ell, false, rb_cache);
+                if (K == 1ULL && est_t_bytes <= kMaxMultiSegCacheBytes) {
+                    allow_cache_t = true;
+                } else if (K <= 4ULL && est_t_bytes <= kMaxMultiSegCacheBytes &&
+                           cached_total_bytes <= kMaxMultiSegCacheBytes - est_t_bytes) {
+                    allow_cache_t = true;
+                }
+            }
+            if (allow_cache_t) {
                 cached_t_seg = std::make_unique<OwnedGpuLogUpSegment>(
                     build_gpu_table_segment(table, alphas, gamma, pcs, jagged_sink));
                 cached_t_tree = std::make_unique<cuda::CudaLogUpGkrTree>(cached_t_seg->src, sid, rb_cache);

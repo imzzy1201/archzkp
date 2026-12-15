@@ -327,7 +327,12 @@ ProveInferenceResult prove_inference(const StaticModelBundle& model,
                                      const Seed256& session_seed,
                                      bool prefer_cuda,
                                      const JointMasterTree* cached_static_tree,
-                                     const BatchWitnessBus* precomputed_bus) {
+                                     const BatchWitnessBus* precomputed_bus,
+                                     BatchWitnessBus* disposable_bus_opt) {
+    if (disposable_bus_opt != nullptr && disposable_bus_opt != precomputed_bus) {
+        throw std::invalid_argument(
+            "prove_inference: disposable_bus_opt must be null or match precomputed_bus");
+    }
     // 1. Strict pre-validation (BEFORE consuming quota so invalid requests fail cleanly without wasting quota
     //    OR wait: verify replica_cm, tokenizer, online I/O, and vault integrity first!)
     replica_cm.validate();
@@ -455,9 +460,10 @@ ProveInferenceResult prove_inference(const StaticModelBundle& model,
     proof.B_V = tok_dims.B_V;
     proof.prompt_len = sdims.prompt_len;
     proof.response_len = sdims.response_len;
+    BatchWitnessBus* eff_disposable_bus = (precomputed_bus == nullptr) ? &owned_bus : disposable_bus_opt;
     proof.pools_proof = prove_online_pools(
         model, tok, *static_tree_ptr, replica_cm, *bus_ptr, prompt, response,
-        regime, eff_online_prf_seed, eff_session_seed, tr, prefer_cuda);
+        regime, eff_online_prf_seed, eff_session_seed, tr, prefer_cuda, eff_disposable_bus);
 
     const auto p1 = std::chrono::steady_clock::now();
     const double prove_ms = std::chrono::duration<double, std::milli>(p1 - p0).count();

@@ -759,6 +759,10 @@ private:
 #if defined(ARCHZKP_CUDA_ENABLED)
 namespace cuda {
 
+// Lazily enforce optional hardware VRAM envelope env vars (ARCHZKP_RESERVE_H100_80G=1, ARCHZKP_VRAM_CAP_MIB=<mib>).
+void cuda_ensure_vram_envelope() noexcept;
+
+size_t cuda_query_free_vram_bytes_with_reclaim(size_t reclaimable_bytes) noexcept;
 size_t cuda_query_free_vram_bytes() noexcept;
 
 void cuda_hash_master_leaves_fp(const JointMatrixLayout& layout,

@@ -875,11 +875,25 @@ public:
     static constexpr size_t kMaxPrivCols = 64;
     static constexpr size_t kMaxPubCols = 16;
     static constexpr size_t kMaxProgLen = 256;
+    static constexpr uint32_t kMaxStreamRounds = 6U;
 
-    // Query exact VRAM bytes required to host this session on GPU (including 256 MiB headroom).
+    // Query exact VRAM bytes required to host this session on GPU at `stream_rounds` (including headroom).
+    static uint64_t estimate_vram_bytes_for_stream_rounds(uint32_t ell,
+                                                          std::span<const GpuZeroCheckColInput> priv_cols,
+                                                          std::span<const GpuZeroCheckColInput> pub_cols,
+                                                          uint32_t stream_rounds) noexcept;
+
+    // Query exact VRAM bytes required for fully resident (stream_rounds = 0) execution.
     static uint64_t estimate_vram_bytes(uint32_t ell,
                                         std::span<const GpuZeroCheckColInput> priv_cols,
                                         std::span<const GpuZeroCheckColInput> pub_cols) noexcept;
+
+    // Auto-select smallest stream_rounds in [0 .. min(ell - 1, kMaxStreamRounds)] fitting in avail_vram_bytes
+    // (returns UINT32_MAX if even kMaxStreamRounds exceeds avail_vram_bytes).
+    static uint32_t select_stream_rounds(uint32_t ell,
+                                         std::span<const GpuZeroCheckColInput> priv_cols,
+                                         std::span<const GpuZeroCheckColInput> pub_cols,
+                                         uint64_t avail_vram_bytes) noexcept;
 
     CudaZeroCheckSession(uint32_t ell,
                          uint32_t degree,
@@ -887,10 +901,13 @@ public:
                          std::span<const GpuZeroCheckColInput> priv_cols,
                          std::span<const GpuZeroCheckColInput> pub_cols,
                          std::span<const GpuPolyInst> prog,
-                         std::span<const ExtField> tau = {});
+                         std::span<const ExtField> tau = {},
+                         uint32_t forced_stream_rounds = UINT32_MAX);
     CudaZeroCheckSession(const CudaZeroCheckSession&) = delete;
     CudaZeroCheckSession& operator=(const CudaZeroCheckSession&) = delete;
     ~CudaZeroCheckSession();
+
+    uint32_t stream_rounds() const noexcept;
 
     // Evaluate round r (r in [0..ell-1]) sums f_ev[0..degree] on GPU.
     // For eq_mode, pass eq_lo & eq_hi (empty spans for SUM mode).
@@ -953,13 +970,13 @@ struct GpuLogUpSegmentSource {
 std::pair<ExtField, ExtField> cuda_logup_gkr_reduce_root_from_source(const GpuLogUpSegmentSource& src,
                                                                      bool& pole_hit_out);
 
-// Persistent-HBM3 GPU LogUp-GKR engine with dynamic FlashProve-style `rebuilt in [0 .. 4]`:
+// Persistent-HBM3 GPU LogUp-GKR engine with dynamic FlashProve-style `rebuilt in [0 .. 5]`:
 //   rebuilt = 0: stores layers 0..ell-1 in HBM3 (48*N slab), recomputes layer ell on the fly.
 //   rebuilt = r: stores layers 0..ell-1-r in HBM3 ((48*N)>>r slab), recomputes bottom (r+1) layers on GPU
 //   with multi-round Phase-B strip streaming so peak VRAM scales down to (48*N)>>r with 0 host ExtField RAM!
 class CudaLogUpGkrTree {
 public:
-    static constexpr uint32_t kMaxRebuilt = 4U;
+    static constexpr uint32_t kMaxRebuilt = 5U;
 
     // Estimate peak HBM3 VRAM bytes required for a tree of size 2^ell at `rebuilt` (including 768 MiB headroom).
     static uint64_t estimate_vram_bytes(uint32_t ell,
@@ -1139,11 +1156,11 @@ struct GpuJaggedWeightPlan {
 };
 
 // 100% GPU-resident Factored-Kronecker Jagged Reduction Sum-Check session:
-// ZERO host ExtField d_cur/w_cur allocation at ANY T <= 1024 (supports 1..6 multi-round
+// ZERO host ExtField d_cur/w_cur allocation at ANY T <= 1024 (supports 1..7 multi-round
 // GPU strip folds + zero-copy cached / 1-pass resident D_fp + full HBM3 rounds!).
 class CudaJaggedReductionSession {
 public:
-    static constexpr uint32_t kMaxStreamRounds = 6U;
+    static constexpr uint32_t kMaxStreamRounds = 7U;
 
     static bool can_fit_vram(size_t n_pack,
                              uint32_t ell,

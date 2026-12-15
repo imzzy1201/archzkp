@@ -249,7 +249,7 @@ int main(int argc, char** argv) {
             {{"--vault-dir", vault_dir}});
 
         const auto tok = archzkp::TokenizerSpec::load_from_file(tok_path);
-        const auto model = archzkp::StaticModelBundle::load_from_file(model_path);
+        auto model = archzkp::StaticModelBundle::load_from_file(model_path);
 
         if (!has_max_links) {
             max_links = static_cast<uint64_t>(model.tier.Q_rep_default);
@@ -266,8 +266,8 @@ int main(int argc, char** argv) {
         }
 
         const auto t0 = std::chrono::steady_clock::now();
-        const auto res = archzkp::prove_setup(
-            model, tok, vault_dir, max_links, regime, master_seed, session_seed, prefer_cuda);
+        const auto res = archzkp::prove_setup_consuming(
+            std::move(model), tok, vault_dir, max_links, regime, master_seed, session_seed, prefer_cuda);
         const auto t1 = std::chrono::steady_clock::now();
         const double prove_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 

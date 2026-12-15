@@ -2355,8 +2355,8 @@ void test_cuda_rebuilt_gkr_and_streaming_jagged_parity() {
                 cpu_ends[k] = {p0[0], q0[0], p1[0], q1[0]};
             }
 
-            // Test rebuilt = 0, 1, 2 against exact CPU reference!
-            for (uint32_t rb = 0U; rb <= 2U; ++rb) {
+            // Test rebuilt = 0..5 (including ell=33..34 H100 rebuilt=4,5 paths) against exact CPU reference!
+            for (uint32_t rb = 0U; rb <= cuda::CudaLogUpGkrTree::kMaxRebuilt; ++rb) {
                 cuda::CudaLogUpGkrTree tree(src, tag, rb);
                 ARCHZKP_CHECK(tree.ell() == kEll);
                 ARCHZKP_CHECK(tree.rebuilt() == rb);
@@ -2524,6 +2524,19 @@ void test_cuda_rebuilt_gkr_and_streaming_jagged_parity() {
             src.gamma = gamma;
             verify_gkr_case("general_multi_col", src, lp, lq);
         }
+
+        // Verify 8B ell = 33..34 VRAM budget selection for rebuilt = 4, 5
+        {
+            const uint64_t v33_rb4 = cuda::CudaLogUpGkrTree::estimate_vram_bytes(33U, true, 4U);
+            const uint64_t v33_rb5 = cuda::CudaLogUpGkrTree::estimate_vram_bytes(33U, true, 5U);
+            const uint64_t v34_rb5 = cuda::CudaLogUpGkrTree::estimate_vram_bytes(34U, true, 5U);
+            ARCHZKP_CHECK(v33_rb4 <= (26ULL << 30));
+            ARCHZKP_CHECK(v33_rb5 <= (14ULL << 30));
+            ARCHZKP_CHECK(v34_rb5 <= (26ULL << 30));
+            ARCHZKP_CHECK(cuda::CudaLogUpGkrTree::select_rebuilt(33U, true, 26ULL << 30) == 4U);
+            ARCHZKP_CHECK(cuda::CudaLogUpGkrTree::select_rebuilt(33U, true, 14ULL << 30) == 5U);
+            ARCHZKP_CHECK(cuda::CudaLogUpGkrTree::select_rebuilt(34U, true, 26ULL << 30) == 5U);
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -2681,26 +2694,280 @@ void test_cuda_rebuilt_gkr_and_streaming_jagged_parity() {
             ARCHZKP_CHECK(sess.fetch_endpoints() == cpu_end);
         };
 
-        // Uncached D_fp: auto (single_chunk), plus forced_stream_rounds = 1, 2, 3 x {resident, streamed}
+        // Uncached D_fp: auto (single_chunk), plus forced_stream_rounds = 1..7 x {resident, streamed}
         run_gpu_jagged(0U, false);
-        for (uint32_t rs = 1U; rs <= 3U; ++rs) {
+        for (uint32_t rs = 1U; rs <= cuda::CudaJaggedReductionSession::kMaxStreamRounds; ++rs) {
             run_gpu_jagged(rs, false);
             run_gpu_jagged(rs, true);
         }
 
-        // Zero-copy cached D_fp via ScopedGpuTreeDataCache across rs = 1, 2, 3
+        // Zero-copy cached D_fp via ScopedGpuTreeDataCache across rs = 1..7
         {
             cuda::ScopedGpuTreeDataCache cache;
             ARCHZKP_CHECK(cache.try_cache_fp(d_dense, 0ULL));
-            for (uint32_t rs = 1U; rs <= 3U; ++rs) {
+            for (uint32_t rs = 1U; rs <= cuda::CudaJaggedReductionSession::kMaxStreamRounds; ++rs) {
                 run_gpu_jagged(rs, false);
             }
         }
     }
 
+    // ------------------------------------------------------------------------
+    // Part 3: CudaZeroCheckSession multi-round strip-streaming bit-exact
+    //         CPU == CUDA parity for stream_rounds = 0, 1, 2, 4, 5, 6
+    //         (covering pure-Fp / Horner-Fp fast path, broadcast masks,
+    //         mixed Fp + Ext + gpu_eq + cached columns, EQ + SUM modes,
+    //         CPU-tail download handoff, and 8B ell=33 VRAM budgeting)!
+    // ------------------------------------------------------------------------
+    {
+        constexpr uint32_t kEll = 12U;
+        constexpr size_t kN = size_t(1) << kEll;
+        Transcript rng("TEST_STREAM_ZC_PARITY");
+
+        auto compact_bits = [](size_t idx, uint64_t mask) -> size_t {
+            size_t out = 0ULL;
+            uint32_t out_b = 0U;
+            for (uint32_t bit = 0U; bit < 64U; ++bit) {
+                if (((mask >> bit) & 1ULL) != 0ULL) {
+                    out |= ((idx >> bit) & 1ULL) << out_b;
+                    ++out_b;
+                }
+            }
+            return out;
+        };
+        auto popcnt64 = [](uint64_t x) -> uint32_t {
+            uint32_t n = 0U;
+            while (x != 0ULL) {
+                x &= (x - 1ULL);
+                ++n;
+            }
+            return n;
+        };
+
+        auto run_zc_parity_case = [&](std::string_view tag,
+                                      bool is_eq_mode,
+                                      uint32_t degree,
+                                      std::span<const cuda::GpuZeroCheckColInput> priv_in,
+                                      std::span<const cuda::GpuZeroCheckColInput> pub_in,
+                                      std::span<const GpuPolyInst> prog,
+                                      const std::function<ExtField(const ExtField*, const ExtField*)>& eval_fn) {
+            const auto tau = is_eq_mode ? rng.squeeze_ext_vec(std::string(tag) + "/tau", kEll)
+                                        : std::vector<ExtField>{};
+            const auto gammas = rng.squeeze_ext_vec(std::string(tag) + "/gam", kEll);
+
+            // Build exact full-domain CPU reference columns
+            auto expand_col = [&](const cuda::GpuZeroCheckColInput& c) -> std::vector<ExtField> {
+                std::vector<ExtField> src_ext;
+                if (c.is_gpu_eq_point) {
+                    src_ext = build_eq_table(c.eq_target_point);
+                } else if (c.is_fp) {
+                    src_ext.resize(c.fp_data.size());
+                    for (size_t i = 0; i < c.fp_data.size(); ++i) src_ext[i] = ExtField(c.fp_data[i]);
+                } else {
+                    src_ext.assign(c.ext_data.begin(), c.ext_data.end());
+                }
+                std::vector<ExtField> full(kN);
+                for (size_t i = 0; i < kN; ++i) {
+                    full[i] = src_ext[compact_bits(i, c.bit_dep_mask)];
+                }
+                return full;
+            };
+
+            std::vector<std::vector<ExtField>> cpu_priv(priv_in.size()), cpu_pub(pub_in.size());
+            for (size_t c = 0; c < priv_in.size(); ++c) cpu_priv[c] = expand_col(priv_in[c]);
+            for (size_t c = 0; c < pub_in.size(); ++c) cpu_pub[c] = expand_col(pub_in[c]);
+
+            std::vector<std::array<ExtField, 4>> cpu_evals(kEll);
+            for (uint32_t r = 0U; r < kEll; ++r) {
+                const uint32_t rem = kEll - 1U - r;
+                const size_t pairs = size_t(1) << rem;
+                const std::vector<ExtField> eq_tbl =
+                    is_eq_mode ? build_eq_table(std::span<const ExtField>(tau).subspan(r + 1U, rem))
+                               : std::vector<ExtField>{};
+                std::array<ExtField, 4> acc = {ExtField::zero(), ExtField::zero(), ExtField::zero(), ExtField::zero()};
+                std::vector<ExtField> pv(priv_in.size()), bv(pub_in.size());
+                for (size_t i = 0; i < pairs; ++i) {
+                    const ExtField w = is_eq_mode ? eq_tbl[i] : ExtField::one();
+                    for (uint32_t k = 0U; k <= degree; ++k) {
+                        const Fp kf = Fp::from_raw_unchecked(k);
+                        for (size_t c = 0; c < priv_in.size(); ++c) {
+                            const ExtField v0 = cpu_priv[c][2 * i];
+                            const ExtField v1 = cpu_priv[c][2 * i + 1];
+                            pv[c] = v0 + (v1 - v0) * kf;
+                        }
+                        for (size_t c = 0; c < pub_in.size(); ++c) {
+                            const ExtField v0 = cpu_pub[c][2 * i];
+                            const ExtField v1 = cpu_pub[c][2 * i + 1];
+                            bv[c] = v0 + (v1 - v0) * kf;
+                        }
+                        acc[k] += w * eval_fn(pv.data(), bv.data());
+                    }
+                }
+                cpu_evals[r] = acc;
+                const ExtField gr = gammas[r];
+                for (auto& col : cpu_priv) {
+                    for (size_t i = 0; i < pairs; ++i) col[i] = col[2 * i] + gr * (col[2 * i + 1] - col[2 * i]);
+                    col.resize(pairs);
+                }
+                for (auto& col : cpu_pub) {
+                    for (size_t i = 0; i < pairs; ++i) col[i] = col[2 * i] + gr * (col[2 * i + 1] - col[2 * i]);
+                    col.resize(pairs);
+                }
+            }
+            std::vector<ExtField> cpu_end_priv(priv_in.size()), cpu_end_pub(pub_in.size());
+            for (size_t c = 0; c < priv_in.size(); ++c) cpu_end_priv[c] = cpu_priv[c][0];
+            for (size_t c = 0; c < pub_in.size(); ++c) cpu_end_pub[c] = cpu_pub[c][0];
+
+            const std::array<uint32_t, 6> test_sr = {0U, 1U, 2U, 4U, 5U, 6U};
+            for (uint32_t sr : test_sr) {
+                cuda::CudaZeroCheckSession sess(kEll, degree, is_eq_mode, priv_in, pub_in, prog, tau, sr);
+                ARCHZKP_CHECK(sess.stream_rounds() == sr);
+                for (uint32_t r = 0U; r < kEll; ++r) {
+                    std::array<ExtField, 4> ev_gpu{};
+                    sess.eval_round_gpu_eq(r, ev_gpu);
+                    for (uint32_t k = 0U; k <= degree; ++k) {
+                        ARCHZKP_CHECK(ev_gpu[k] == cpu_evals[r][k]);
+                    }
+                    sess.fold_round(r, gammas[r]);
+                }
+                std::vector<ExtField> gpu_end_priv(priv_in.size()), gpu_end_pub(pub_in.size());
+                sess.fetch_endpoints(gpu_end_priv, gpu_end_pub);
+                ARCHZKP_CHECK(gpu_end_priv == cpu_end_priv);
+                ARCHZKP_CHECK(gpu_end_pub == cpu_end_pub);
+
+                // Also verify download_state CPU-tail handoff at r_ho = max(kEll - 3, sr)
+                cuda::CudaZeroCheckSession sess_ho(kEll, degree, is_eq_mode, priv_in, pub_in, prog, tau, sr);
+                const uint32_t r_ho = std::max(kEll - 3U, sr);
+                for (uint32_t r = 0U; r < r_ho; ++r) {
+                    std::array<ExtField, 4> ev_gpu{};
+                    sess_ho.eval_round_gpu_eq(r, ev_gpu);
+                    for (uint32_t k = 0U; k <= degree; ++k) {
+                        ARCHZKP_CHECK(ev_gpu[k] == cpu_evals[r][k]);
+                    }
+                    sess_ho.fold_round(r, gammas[r]);
+                }
+                std::vector<std::vector<ExtField>> ho_priv, ho_pub;
+                sess_ho.download_state(ho_priv, ho_pub);
+                ARCHZKP_CHECK(ho_priv.size() == priv_in.size() && ho_pub.size() == pub_in.size());
+                auto check_tail_cols = [&](std::vector<std::vector<ExtField>>& ho_cols,
+                                           std::span<const cuda::GpuZeroCheckColInput> specs,
+                                           std::span<const ExtField> expected_end) {
+                    for (size_t c = 0; c < specs.size(); ++c) {
+                        const uint64_t hi_mask = specs[c].bit_dep_mask >> r_ho;
+                        const size_t expected_sz = size_t(1) << popcnt64(hi_mask);
+                        ARCHZKP_CHECK(ho_cols[c].size() == expected_sz);
+                        for (uint32_t r = r_ho; r < kEll; ++r) {
+                            if (((specs[c].bit_dep_mask >> r) & 1ULL) == 0ULL) continue;
+                            const size_t half = ho_cols[c].size() >> 1;
+                            const ExtField gr = gammas[r];
+                            for (size_t i = 0; i < half; ++i) {
+                                ho_cols[c][i] = ho_cols[c][2 * i] + gr * (ho_cols[c][2 * i + 1] - ho_cols[c][2 * i]);
+                            }
+                            ho_cols[c].resize(half);
+                        }
+                        ARCHZKP_CHECK(ho_cols[c].size() == 1ULL && ho_cols[c][0] == expected_end[c]);
+                    }
+                };
+                check_tail_cols(ho_priv, priv_in, cpu_end_priv);
+                check_tail_cols(ho_pub, pub_in, cpu_end_pub);
+            }
+        };
+
+        // Case 3a: Horner-Fp fast path on round 0 + multi-round streaming with mixed full & broadcast Fp cols
+        {
+            const ExtField eta = rng.squeeze_ext("zc3a/eta");
+            constexpr uint64_t m0 = 0xFFFULL;  // 12 bits (full)
+            constexpr uint64_t m1 = 0x355ULL;  // 6 bits (skips odd low bits & top bits)
+            constexpr uint64_t m2 = 0xF00ULL;  // 4 bits (independent of all low 8 bits -> zero folds in S <= 6!)
+            constexpr uint64_t mb = 0xAAAULL;  // 6 bits (only odd bits)
+            std::vector<Fp> p0(size_t(1) << 12), p1(size_t(1) << 6), p2(size_t(1) << 4), b0(size_t(1) << 6);
+            for (size_t i = 0; i < p0.size(); ++i) p0[i] = Fp::from_raw_unchecked((i * 1103515245ULL + 12345ULL) % GOLDILOCKS_P);
+            for (size_t i = 0; i < p1.size(); ++i) p1[i] = Fp::from_raw_unchecked((i * 7919ULL + 71ULL) % GOLDILOCKS_P);
+            for (size_t i = 0; i < p2.size(); ++i) p2[i] = Fp::from_raw_unchecked((i * 3571ULL + 13ULL) % GOLDILOCKS_P);
+            for (size_t i = 0; i < b0.size(); ++i) b0[i] = Fp::from_raw_unchecked((i * 104729ULL + 29ULL) % GOLDILOCKS_P);
+
+            GpuPolyBuilder pb;
+            // Horner batch: (p0 * p2 * b0 + p1) * eta + (p0 * p1 - p2 * b0)
+            pb.load_priv(0U).load_priv(2U).mul().load_pub(0U).mul().load_priv(1U).add();
+            pb.load_priv(0U).load_priv(1U).mul().load_priv(2U).load_pub(0U).mul().sub().horner_step(eta);
+            const auto prog = std::move(pb).build();
+            auto eval_fn = [eta](const ExtField* p, const ExtField* b) -> ExtField {
+                const ExtField r0 = p[0] * p[1] - p[2] * b[0];
+                const ExtField r1 = p[0] * p[2] * b[0] + p[1];
+                return r0 + eta * r1;
+            };
+            const std::array<cuda::GpuZeroCheckColInput, 3> priv_in = {{
+                {m0, true, p0, {}, false, {}},
+                {m1, true, p1, {}, false, {}},
+                {m2, true, p2, {}, false, {}},
+            }};
+            const std::array<cuda::GpuZeroCheckColInput, 1> pub_in = {{
+                {mb, true, b0, {}, false, {}},
+            }};
+            run_zc_parity_case("zc3a_eq", true, 3U, priv_in, pub_in, prog, eval_fn);
+            run_zc_parity_case("zc3a_sum", false, 3U, priv_in, pub_in, prog, eval_fn);
+        }
+
+        // Case 3b: Mixed cached Fp + streamed Ext + gpu_eq public column (general Ext RPN path)
+        {
+            constexpr uint64_t m0 = 0xFFFULL;
+            constexpr uint64_t m1 = 0x7CFULL;  // 9 bits (skips bits 4, 5, 11)
+            constexpr uint64_t mb = 0x0FFULL;  // 8 bits (gpu_eq_point over low 8 bits!)
+            std::vector<Fp> p0(size_t(1) << 12);
+            std::vector<ExtField> p1(size_t(1) << 9);
+            for (size_t i = 0; i < p0.size(); ++i) p0[i] = Fp::from_raw_unchecked((i * 48271ULL + 5ULL) % GOLDILOCKS_P);
+            for (size_t i = 0; i < p1.size(); ++i) {
+                p1[i] = ExtField(Fp::from_raw_unchecked((i * 17ULL + 1ULL) % GOLDILOCKS_P),
+                                 Fp::from_raw_unchecked((i * 31ULL + 7ULL) % GOLDILOCKS_P),
+                                 Fp::from_raw_unchecked((i * 53ULL + 19ULL) % GOLDILOCKS_P));
+            }
+            const auto eq_pt = rng.squeeze_ext_vec("zc3b/eq_pt", 8U);
+
+            GpuPolyBuilder pb;
+            // b0 * (p0 * p0 * p1 + p1 - p0)  -- degree 3 in (p0, p1) -> degree 4 with b0? Use degree 3: b0 * (p0 * p1 + p1 - p0)
+            pb.load_pub(0U).load_priv(0U).load_priv(1U).mul().load_priv(1U).add().load_priv(0U).sub().mul();
+            const auto prog = std::move(pb).build();
+            auto eval_fn = [](const ExtField* p, const ExtField* b) -> ExtField {
+                return b[0] * (p[0] * p[1] + p[1] - p[0]);
+            };
+
+            cuda::ScopedGpuTreeDataCache cache;
+            ARCHZKP_CHECK(cache.try_cache_fp(p0, 0ULL));
+            cuda::GpuZeroCheckColInput pub_eq{};
+            pub_eq.is_fp = false;
+            pub_eq.bit_dep_mask = mb;
+            pub_eq.is_gpu_eq_point = true;
+            pub_eq.eq_target_point = eq_pt;
+            const std::array<cuda::GpuZeroCheckColInput, 2> priv_in = {{
+                {m0, true, p0, {}, false, {}},
+                {m1, false, {}, p1, false, {}},
+            }};
+            const std::array<cuda::GpuZeroCheckColInput, 1> pub_in = {{pub_eq}};
+            run_zc_parity_case("zc3b_eq", true, 3U, priv_in, pub_in, prog, eval_fn);
+            run_zc_parity_case("zc3b_sum", false, 3U, priv_in, pub_in, prog, eval_fn);
+        }
+
+        // Verify 8B ell = 33 ZeroCheck VRAM budget selection (3 full-domain 2^33 Fp cols)
+        {
+            const uint64_t full33 = (1ULL << 33) - 1ULL;
+            cuda::GpuZeroCheckColInput c33{};
+            c33.is_fp = true;
+            c33.bit_dep_mask = full33;
+            const std::array<cuda::GpuZeroCheckColInput, 3> priv33 = {{c33, c33, c33}};
+            const uint64_t v_sr4 = cuda::CudaZeroCheckSession::estimate_vram_bytes_for_stream_rounds(33U, priv33, {}, 4U);
+            const uint64_t v_sr5 = cuda::CudaZeroCheckSession::estimate_vram_bytes_for_stream_rounds(33U, priv33, {}, 5U);
+            const uint64_t v_sr6 = cuda::CudaZeroCheckSession::estimate_vram_bytes_for_stream_rounds(33U, priv33, {}, 6U);
+            ARCHZKP_CHECK(v_sr4 <= (56ULL << 30));
+            ARCHZKP_CHECK(v_sr5 <= (29ULL << 30));
+            ARCHZKP_CHECK(v_sr6 <= (15ULL << 30));
+            ARCHZKP_CHECK(cuda::CudaZeroCheckSession::select_stream_rounds(33U, priv33, {}, 29ULL << 30) == 5U);
+            ARCHZKP_CHECK(cuda::CudaZeroCheckSession::select_stream_rounds(33U, priv33, {}, 15ULL << 30) == 6U);
+        }
+    }
+
     cuda::cuda_iop_release_scratch();
-    std::cout << "  [OK] CUDA rebuilt-GKR (rebuilt=0,1,2 x unit_fp/msb_pair/general) & "
-                 "multi-round streaming JaggedReduction (rs=1,2,3 x resident/streamed/cached) CPU==CUDA bit-exact\n"
+    std::cout << "  [OK] CUDA rebuilt-GKR (rebuilt=0..5 x unit_fp/msb_pair/general), "
+                 "streaming JaggedReduction (rs=1..7 x resident/streamed/cached), & "
+                 "streaming ZeroCheck (sr=0..6 x Fp/Horner/Ext/broadcast/gpu_eq) CPU==CUDA bit-exact\n"
               << std::flush;
 #endif
 }
