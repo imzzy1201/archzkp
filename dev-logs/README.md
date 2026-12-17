@@ -17,6 +17,7 @@ Record repository maintenance, architectural decisions, C++20/CUDA implementatio
 - [2026-12-14](2026-12-14.md): Completed M5–M6, 3 `Codex` `gpt-6.2-sol` (`max`) audit rounds (`0 CRITICAL/HIGH`), and H200 long-seq benchmarks (`SMALL` `T<=512` `1.99 MiB`/`125ms` ver; `1B` `T<=4096` gen & `T<=64` ZK; `8B` `T<=2048`).
 - [2026-12-15](2026-12-15.md): Landed `ARCHZKP-PROD-V2`, `0.5B..8B` presets & 3-audit zero-proto-change H100 loop (`8B` SU `72.6s`, Link `24.8s`, T64 `28.3s`, T128 `65.6s`; `3B` SU `34.7s`/T128 `32.6s`; Verify `78–133ms`).
 - [2026-12-16](2026-12-16.md): Ran 5-wave zero-proto-change Codex gpt-6.2-sol H100 optimization & audit loop (8B SU 93.2->53.9s/-166G RSS, Link 33.2->16.6s, T16/64/128 12.5/30.6/66.8->7.5/18.9/42.6s; 3B SU 47.0->22.5s; 1.5B T256 42.2->23.3s).
+- [2026-12-17](2026-12-17.md): Added `docs/PRESETS_AND_BENCHMARKS.md` and updated `README.md` with full 6-preset `ARCHZKP-PROD-V2` hyperparameters, 16-model occupancy tables, and solo-H100 5-stage benchmark results.
 
 ## Template for a New Date
 
