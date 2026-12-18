@@ -1063,10 +1063,10 @@ OnlinePoolPlan OnlinePoolPlan::build(const TierConfig& tier,
         log2_exact_u64(T_FN_TOTAL_SIZE),
     };
 
-    // Build deterministic JointMatrixLayouts for Trees 0, 1 (Jagged), 2, 3
+    // Build deterministic JointMatrixLayouts for Trees 0 (static 1/8), 1 (Jagged, online 1/4), 2 & 3 (online 1/4)
     plan.tree0_layout = build_static_master_layout(tier, replica_max_openings, regime);
 
-    const uint64_t b_tail_onl = static_cast<uint64_t>(regime.per_opening_blinding_slots());
+    const uint64_t b_tail_onl = static_cast<uint64_t>(regime.per_opening_blinding_slots_for(/*is_online=*/true));
     const auto t1_specs = build_tree1_jagged_specs(tier, tok_dims, sdims, plan);
     uint64_t t1_elems = 0ULL;
     for (const auto& sp : t1_specs) t1_elems += sp.exact_elems;
@@ -1079,18 +1079,18 @@ OnlinePoolPlan OnlinePoolPlan::build(const TierConfig& tier,
     for (const auto& r : t2_regs) t2_elems += r.num_elems;
     plan.tree2_layout = JointMatrixLayout::build(
         /*tree_id=*/2U, /*is_ext=*/true, t2_regs, choose_tree2_k_data(t2_elems), b_tail_onl,
-        regime, /*attach_periodic_mask=*/false, 0ULL);
+        regime, /*attach_periodic_mask=*/false, 0ULL, /*has_static_ood_anchor=*/false, /*use_online_rate=*/true);
 
     const auto t3_regs = build_tree3_regs(tier);
     uint64_t t3_elems = 0ULL;
     for (const auto& r : t3_regs) t3_elems += r.num_elems;
     plan.tree3_layout = JointMatrixLayout::build(
         /*tree_id=*/3U, /*is_ext=*/true, t3_regs, choose_tree3_k_data(t3_elems), b_tail_onl,
-        regime, /*attach_periodic_mask=*/false, 0ULL);
+        regime, /*attach_periodic_mask=*/false, 0ULL, /*has_static_ood_anchor=*/false, /*use_online_rate=*/true);
 
     const auto t1_probe = JointMatrixLayout::build(
         /*tree_id=*/1U, /*is_ext=*/false, t1_block_regs, t1_k_data, b_tail_onl,
-        regime, /*attach_periodic_mask=*/false, 0ULL);
+        regime, /*attach_periodic_mask=*/false, 0ULL, /*has_static_ood_anchor=*/false, /*use_online_rate=*/true);
     ARCHZKP_CHECK(t1_probe.m_rows == plan.jagged_t1.m_rows_packed);
 
     auto row_merge_slots_for = [](const JointMatrixLayout& lay) noexcept -> uint64_t {
@@ -1115,11 +1115,11 @@ OnlinePoolPlan OnlinePoolPlan::build(const TierConfig& tier,
 
     plan.tree1_layout = JointMatrixLayout::build(
         /*tree_id=*/1U, /*is_ext=*/false, t1_block_regs, t1_k_data, b_tail_onl,
-        regime, /*attach_periodic_mask=*/true, plan.required_mask_slots);
+        regime, /*attach_periodic_mask=*/true, plan.required_mask_slots,
+        /*has_static_ood_anchor=*/false, /*use_online_rate=*/true);
     ARCHZKP_CHECK(plan.tree1_layout.m_rows == plan.jagged_t1.m_rows_packed);
     ARCHZKP_CHECK(plan.tree1_layout.log2_m_rows == t1_probe.log2_m_rows);
-    ARCHZKP_CHECK(plan.required_mask_slots <=
-                  plan.tree1_layout.max_usable_mask_slots(regime.per_opening_blinding_slots()));
+    ARCHZKP_CHECK(plan.required_mask_slots <= plan.tree1_layout.max_usable_mask_slots(regime));
 
     return plan;
 }
@@ -1197,6 +1197,132 @@ OnlinePoolsProof OnlinePoolsProof::deserialize(BinaryReader& r,
         plan.tree0_layout, plan.tree1_layout, plan.tree2_layout, plan.tree3_layout,
     };
     prf.pcs_proof = BatSigmaPcsProof::deserialize(r, layouts, regime);
+    return prf;
+}
+
+JointMatrixLayout build_batch_bridge_layout(uint32_t batch_size, const RegimeParams& regime) {
+    const uint32_t max_batch = max_batch_infer_size_for_regime(regime);
+    if (batch_size == 0U || batch_size > max_batch) {
+        throw std::invalid_argument(
+            "build_batch_bridge_layout: batch_size must be in [1, " + std::to_string(max_batch) + "]");
+    }
+    const uint64_t k_bridge_data = std::max<uint64_t>(64ULL, next_pow2_u64(static_cast<uint64_t>(batch_size)));
+    const std::array<TableRegistration, 1> regs = {
+        TableRegistration::make("bridge_mask", {static_cast<uint32_t>(k_bridge_data)}),
+    };
+    const bool use_static_ood = (regime.num_ood_samples > 0U);
+    const uint64_t b_tail =
+        (static_cast<uint64_t>(batch_size) + 1ULL) *
+            static_cast<uint64_t>(regime.per_opening_blinding_slots_for(/*is_online=*/true)) +
+        (use_static_ood ? (3ULL * static_cast<uint64_t>(regime.num_ood_samples)) : 0ULL);
+    return JointMatrixLayout::build(
+        /*tree_id=*/4U,
+        /*is_ext=*/true,
+        regs,
+        /*target_k_data=*/k_bridge_data,
+        b_tail,
+        regime,
+        /*attach_periodic_mask=*/false,
+        /*min_mask_slots=*/0ULL,
+        /*has_static_ood_anchor=*/use_static_ood,
+        /*use_online_rate=*/true);
+}
+
+JointMatrixLayout build_batch_stage_b_mask_layout(const RegimeParams& regime) {
+    const std::array<TableRegistration, 1> regs = {
+        TableRegistration::make("batch_sb/zero_anchor", {1U}),
+    };
+    return JointMatrixLayout::build(
+        /*tree_id=*/5U,
+        /*is_ext=*/false,
+        regs,
+        /*target_k_data=*/1ULL,
+        /*b_tail=*/static_cast<uint64_t>(regime.per_opening_blinding_slots_for(/*is_online=*/true)),
+        regime,
+        /*attach_periodic_mask=*/true,
+        /*min_mask_slots=*/256ULL,
+        /*has_static_ood_anchor=*/false,
+        /*use_online_rate=*/true);
+}
+
+size_t BatchStageAProof::exact_wire_bytes(const TierConfig& tier,
+                                          const TokenizerDims& tok_dims,
+                                          const SessionDims& sdims,
+                                          uint64_t replica_max_openings,
+                                          const JointMatrixLayout& bridge_layout,
+                                          const RegimeParams& regime) {
+    const auto plan = OnlinePoolPlan::build(tier, tok_dims, sdims, replica_max_openings, regime);
+    size_t bytes = 3ULL * 32ULL + 2ULL * 24ULL;  // 3 Merkle roots + 2 masked bridge scalars
+    for (const auto& zm : plan.zc_metas) {
+        bytes += ZeroCheckProof::exact_wire_bytes(zm.num_vars, zm.degree, zm.priv_degree, zm.num_end_values);
+    }
+    for (const auto& lm : plan.logup_metas) {
+        bytes += LogUpGkrProof::exact_wire_bytes(lm.query_log2_sizes, lm.table_log2_size);
+    }
+    bytes += LogUpStarProof::exact_wire_bytes(plan.lu_fn_meta.query_log2_sizes, plan.lu_fn_meta.table_log2_size);
+    bytes += JaggedReductionProof::exact_wire_bytes(plan.jagged_t1.log2_dense_domain);
+    bytes += 24ULL;  // shown_0
+    const std::array<JointMatrixLayout, 4> online_layouts = {
+        plan.tree1_layout, plan.tree2_layout, plan.tree3_layout, bridge_layout,
+    };
+    bytes += BatSigmaPcsProof::exact_wire_bytes(online_layouts, regime);
+    return bytes;
+}
+
+void BatchStageAProof::serialize(BinaryWriter& w) const {
+    ARCHZKP_CHECK(zc_proofs.size() == NUM_ONLINE_ZEROCHECKS);
+    ARCHZKP_CHECK(logup_proofs.size() == NUM_ONLINE_LOGUPS);
+
+    write_digest(w, tree1_root);
+    write_digest(w, tree2_root);
+    write_digest(w, tree3_root);
+    write_ext_le(w, s_logit_bridge_shown);
+    write_ext_le(w, s_attn_diag_shown);
+    for (const auto& zp : zc_proofs) zp.serialize(w);
+    for (const auto& lp : logup_proofs) lp.serialize(w);
+    lu_fn_proof.serialize(w);
+    tree1_jagged_proof.serialize(w);
+    write_ext_le(w, shown_0);
+    online_pcs_proof.serialize(w);
+}
+
+BatchStageAProof BatchStageAProof::deserialize(BinaryReader& r,
+                                               const TierConfig& tier,
+                                               const TokenizerDims& tok_dims,
+                                               const SessionDims& sdims,
+                                               uint64_t replica_max_openings,
+                                               const JointMatrixLayout& bridge_layout,
+                                               const RegimeParams& regime) {
+    const auto plan = OnlinePoolPlan::build(tier, tok_dims, sdims, replica_max_openings, regime);
+    BatchStageAProof prf;
+    prf.tree1_root = read_digest(r);
+    prf.tree2_root = read_digest(r);
+    prf.tree3_root = read_digest(r);
+    prf.s_logit_bridge_shown = read_ext_canonical(r);
+    prf.s_attn_diag_shown = read_ext_canonical(r);
+
+    prf.zc_proofs.resize(NUM_ONLINE_ZEROCHECKS);
+    for (size_t i = 0; i < NUM_ONLINE_ZEROCHECKS; ++i) {
+        const auto& zm = plan.zc_metas[i];
+        prf.zc_proofs[i] = ZeroCheckProof::deserialize(
+            r, zm.mode, zm.num_vars, zm.degree, zm.priv_degree, zm.num_end_values);
+    }
+
+    prf.logup_proofs.resize(NUM_ONLINE_LOGUPS);
+    for (size_t i = 0; i < NUM_ONLINE_LOGUPS; ++i) {
+        const auto& lm = plan.logup_metas[i];
+        prf.logup_proofs[i] = LogUpGkrProof::deserialize(r, lm.query_log2_sizes, lm.table_log2_size);
+    }
+
+    prf.lu_fn_proof = LogUpStarProof::deserialize(
+        r, plan.lu_fn_meta.query_log2_sizes, plan.lu_fn_meta.table_log2_size);
+    prf.tree1_jagged_proof = JaggedReductionProof::deserialize(r, plan.jagged_t1.log2_dense_domain);
+    prf.shown_0 = read_ext_canonical(r);
+
+    const std::array<JointMatrixLayout, 4> online_layouts = {
+        plan.tree1_layout, plan.tree2_layout, plan.tree3_layout, bridge_layout,
+    };
+    prf.online_pcs_proof = BatSigmaPcsProof::deserialize(r, online_layouts, regime);
     return prf;
 }
 
@@ -2552,14 +2678,14 @@ inline std::array<ExtField, 4> eval_srs12_local(const ExtField& acc,
 
 // Run ZC[12], ZC[13], ZC[15], ZC[16] right after Tree 1 commitment (they depend ONLY on Tree 0 & Tree 1!)
 // so their 5 LogUp* evaluation endpoints (r_s, val_ref_s) are fixed BEFORE Tree 2 commits T2_M_FN_PUSH!
-template <bool IsProver, typename PcsSession>
+template <bool IsProver, typename PcsSession, typename ProofT>
 std::array<FnEvalTarget, NUM_FN_SLICES> run_pre_tree2_fn_zcs(const TierConfig& tier,
                                                              const SessionDims& sdims,
                                                              const OnlinePoolPlan& plan,
                                                              PcsSession& pcs,
                                                              JaggedTreeClaimSink& t1_sink,
                                                              Transcript& tr,
-                                                             OnlinePoolsProof& proof_inout,
+                                                             ProofT& proof_inout,
                                                              const BatchWitnessBus* bus_opt
 #if defined(ARCHZKP_CUDA_ENABLED)
                                                              , cuda::GpuTree1FnPlanes* gpu_planes = nullptr
@@ -5069,7 +5195,7 @@ std::pair<ZeroCheckProof, ZeroCheckOutput> prove_attn_qk_tri_contracted(
 // 9. Shared Prover/Verifier Constraints Engine (100% Lockstep Transcript & Claims!)
 // ============================================================================
 
-template <bool IsProver, typename PcsSession>
+template <bool IsProver, bool FinalizePcs = true, typename PcsSession, typename ProofT>
 void run_online_constraints(const TierConfig& tier,
                             const TokenizerSpec& tok,
                             const SessionDims& sdims,
@@ -5082,7 +5208,7 @@ void run_online_constraints(const TierConfig& tier,
                             const Tree1JaggedAliases& t1_aliases,
                             const std::array<FnEvalTarget, NUM_FN_SLICES>& fn_targets,
                             Transcript& tr,
-                            OnlinePoolsProof& proof_inout,
+                            ProofT& proof_inout,
                             const JointMasterTree* tree2_opt,
                             std::span<const int32_t> q_hat_sp,
                             std::span<const int32_t> k_attn_sp,
@@ -6980,12 +7106,136 @@ void run_online_constraints(const TierConfig& tier,
         verify_jagged_reduction("onl/tree1_jagged", t1_sink, proof_inout.tree1_jagged_proof, pcs, tr);
     }
 
-    // Finalize unified 4-tree BAT-sigma + Code-Switch PCS!
-    if constexpr (IsProver) {
-        proof_inout.pcs_proof = pcs.finalize_and_prove(tr);
-    } else {
-        pcs.finalize_and_verify(proof_inout.pcs_proof, tr);
+    if constexpr (FinalizePcs) {
+        // Finalize unified 4-tree BAT-sigma + Code-Switch PCS!
+        if constexpr (IsProver) {
+            proof_inout.pcs_proof = pcs.finalize_and_prove(tr);
+        } else {
+            pcs.finalize_and_verify(proof_inout.pcs_proof, tr);
+        }
     }
+}
+
+std::vector<ExtField> corner_point_local(uint64_t idx, uint32_t log2_len) {
+    ARCHZKP_CHECK(log2_len < 64U && idx < (1ULL << log2_len));
+    std::vector<ExtField> pt(log2_len);
+    for (uint32_t r = 0U; r < log2_len; ++r) {
+        pt[r] = (((idx >> r) & 1ULL) != 0ULL) ? ExtField::one() : ExtField::zero();
+    }
+    return pt;
+}
+
+ExtField eval_static_terms_on_tree0(const JointMasterTree& static_tree,
+                                    std::span<const TableEvalClaimTerm> static_terms,
+                                    bool prefer_cuda) {
+    if (static_terms.empty()) return ExtField::zero();
+    const auto& lay = static_tree.layout();
+    ARCHZKP_CHECK(!lay.is_ext);
+
+    ExtField total = ExtField::zero();
+#if defined(ARCHZKP_CUDA_ENABLED)
+    if (prefer_cuda && is_cuda_available()) {
+        struct StaticColGroup {
+            size_t col_offset = 0ULL;
+            uint32_t active_bits = 0U;
+            std::vector<ExtField> active_pt;
+            std::vector<ExtField> row_weights;
+            std::vector<ExtField> out_dots;
+        };
+        std::vector<StaticColGroup> groups;
+        const size_t m_rows = static_cast<size_t>(lay.m_rows);
+
+        for (const auto& tm : static_terms) {
+            ARCHZKP_CHECK(tm.tree_idx == 0U && tm.table_id < lay.tables.size());
+            if (tm.coeff.is_zero()) continue;
+            const auto& ent = lay.tables[tm.table_id];
+            ARCHZKP_CHECK(tm.point.size() == ent.log2_elems);
+            const size_t col_off = (ent.num_elems >= lay.k_data) ? 0ULL : static_cast<size_t>(ent.col_start);
+            const uint32_t active_bits = (ent.num_elems >= lay.k_data) ? lay.log2_k_data : ent.log2_elems;
+            if (active_bits == 0U) {
+                total += tm.coeff * static_tree.eval_table_mle(tm.table_id, tm.point);
+                continue;
+            }
+            const std::span<const ExtField> apt(tm.point.data(), active_bits);
+            size_t g_idx = groups.size();
+            for (size_t gi = 0; gi < groups.size(); ++gi) {
+                if (groups[gi].col_offset == col_off &&
+                    groups[gi].active_bits == active_bits &&
+                    groups[gi].active_pt.size() == apt.size() &&
+                    std::equal(apt.begin(), apt.end(), groups[gi].active_pt.begin())) {
+                    g_idx = gi;
+                    break;
+                }
+            }
+            if (g_idx == groups.size()) {
+                StaticColGroup g;
+                g.col_offset = col_off;
+                g.active_bits = active_bits;
+                g.active_pt.assign(apt.begin(), apt.end());
+                g.row_weights.assign(m_rows, ExtField::zero());
+                groups.push_back(std::move(g));
+            }
+            auto& rw = groups[g_idx].row_weights;
+            if (ent.num_elems >= lay.k_data) {
+                const auto eq_row = build_eq_table_local(std::span<const ExtField>(tm.point).subspan(lay.log2_k_data));
+                ARCHZKP_CHECK(eq_row.size() == ent.num_rows && ent.row_start + ent.num_rows <= m_rows);
+                for (size_t r = 0; r < eq_row.size(); ++r) {
+                    rw[static_cast<size_t>(ent.row_start) + r] += tm.coeff * eq_row[r];
+                }
+            } else {
+                ARCHZKP_CHECK(ent.row_start < m_rows);
+                rw[static_cast<size_t>(ent.row_start)] += tm.coeff;
+            }
+        }
+
+        if (!groups.empty()) {
+            std::vector<cuda::TensorDotQuery> tdq;
+            tdq.reserve(groups.size());
+            for (auto& g : groups) {
+                g.out_dots.assign(m_rows, ExtField::zero());
+                tdq.push_back(cuda::TensorDotQuery{g.col_offset, g.active_bits, g.active_pt, g.out_dots});
+            }
+            cuda::cuda_matrix_row_dots_tensor_batch_fp(
+                static_tree.data_fp(), m_rows, static_cast<size_t>(lay.k_data),
+                tdq, static_tree.device_data_fp(), static_tree.compact_source());
+            for (const auto& g : groups) {
+                total += ExtField::dot_n(g.row_weights, g.out_dots);
+            }
+        }
+        return total;
+    }
+#else
+    (void)prefer_cuda;
+#endif
+
+    struct CpuEvalEntry {
+        uint32_t table_id = 0U;
+        std::vector<ExtField> point;
+        ExtField coeff = ExtField::zero();
+    };
+    std::vector<CpuEvalEntry> dedup;
+    dedup.reserve(static_terms.size());
+    for (const auto& tm : static_terms) {
+        ARCHZKP_CHECK(tm.tree_idx == 0U && tm.table_id < lay.tables.size());
+        if (tm.coeff.is_zero()) continue;
+        bool merged = false;
+        for (auto& e : dedup) {
+            if (e.table_id == tm.table_id && e.point == tm.point) {
+                e.coeff += tm.coeff;
+                merged = true;
+                break;
+            }
+        }
+        if (!merged) {
+            dedup.push_back(CpuEvalEntry{tm.table_id, tm.point, tm.coeff});
+        }
+    }
+    for (const auto& e : dedup) {
+        if (!e.coeff.is_zero()) {
+            total += e.coeff * static_tree.eval_table_mle(e.table_id, e.point);
+        }
+    }
+    return total;
 }
 
 }  // namespace
@@ -7121,6 +7371,7 @@ OnlinePoolsProof prove_online_pools_authenticated(const StaticModelBundle& model
         }
         auto residency = cuda::cuda_plan_tree1_residency(model.tier, sdims.T, plan, regime, reclaimable_st_w_bytes);
         if (residency.device_budget < residency.native_bytes || residency.evict_weights_before_pack) {
+            release_gpu_arena();
             cuda::cuda_iop_release_device_scratch();
             cuda::cuda_pools_release_device_scratch();
             residency = cuda::cuda_plan_tree1_residency(model.tier, sdims.T, plan, regime, reclaimable_st_w_bytes);
@@ -7203,6 +7454,7 @@ OnlinePoolsProof prove_online_pools_authenticated(const StaticModelBundle& model
     // to avoid cudaFreeHost/cudaMallocHost driver overhead!
     if (prefer_cuda && is_cuda_available() &&
         static_cast<uint64_t>(cuda::cuda_query_free_vram_bytes()) < (36ULL << 30)) {
+        release_gpu_arena();
         cuda::cuda_iop_release_device_scratch();
     }
 #endif
@@ -7349,9 +7601,433 @@ void verify_online_pools_authenticated(const PublicStaticCommitment& replica_cm,
     const uint32_t tid3 = pcs.register_tree(MasterTreeCommitment{plan.tree3_layout, proof.tree3_root}, &tr);
     ARCHZKP_CHECK(tid3 == 3U);
 
-    run_online_constraints<false>(
+    run_online_constraints<false, true>(
         tier, tok, sdims, plan, ch, prompt, response, pcs, t1_sink, t1_aliases, fn_targets,
         tr, prf_ref, nullptr, {}, {}, nullptr, nullptr);
+}
+
+BatchStageAProverOutput prove_online_pools_batch_stage_a(
+    const StaticModelBundle& model,
+    const AuthenticatedTokenizerRef& auth_tok,
+    const JointMasterTree& static_tree,
+    const PublicStaticCommitment& replica_cm,
+    const JointMasterTree& bridge_tree,
+    ExtField m_bridge_b,
+    uint32_t batch_idx,
+    const BatchWitnessBus& bus,
+    const std::vector<uint32_t>& prompt,
+    const std::vector<uint32_t>& response,
+    const RegimeParams& regime,
+    const Seed256& online_prf_seed_b,
+    const Seed256& session_seed_b,
+    Transcript& tr_b,
+    bool prefer_cuda,
+    BatchWitnessBus* disposable_bus_opt) {
+    ARCHZKP_CHECK(disposable_bus_opt == nullptr || disposable_bus_opt == &bus);
+    replica_cm.validate();
+    if (!replica_cm.is_replica) {
+        throw std::invalid_argument(
+            "prove_online_pools_batch_stage_a: direct online proving on sealed master C_{M,0} is forbidden");
+    }
+    if (replica_cm.max_openings < 2ULL) {
+        throw std::invalid_argument("prove_online_pools_batch_stage_a: replica_cm.max_openings must be >= 2");
+    }
+    if (replica_cm.tier_id != model.tier.tier_id) {
+        throw std::invalid_argument("prove_online_pools_batch_stage_a: replica_cm.tier_id mismatch");
+    }
+    if (replica_cm.regime != regime.regime || replica_cm.pow_bits != regime.pow_bits) {
+        throw std::invalid_argument("prove_online_pools_batch_stage_a: replica_cm regime/pow_bits mismatch");
+    }
+    const TokenizerSpec& tok = auth_tok.tok();
+    ARCHZKP_CHECK(auth_tok.tier_id() == model.tier.tier_id);
+    ARCHZKP_CHECK(tok.V_tok <= tok.valid_vocab.size() && tok.V_tok <= tok.is_eos.size());
+    if (!ct_digest_eq_local(tok.tokenizer_digest, replica_cm.tokenizer_digest) ||
+        !ct_digest_eq_local(tok.tokenizer_digest, model.tokenizer_digest)) {
+        throw std::invalid_argument("prove_online_pools_batch_stage_a: tokenizer_digest mismatch");
+    }
+    if (response.empty() || response.size() > model.tier.T_max) {
+        throw std::invalid_argument("prove_online_pools_batch_stage_a: invalid response length");
+    }
+    validate_authenticated_online_io(auth_tok, prompt, response, static_cast<uint32_t>(response.size()), model.tier);
+    if (!ct_digest_eq_local(static_tree.root(), replica_cm.static_master_root)) {
+        throw std::invalid_argument("prove_online_pools_batch_stage_a: static_tree root mismatch");
+    }
+    ARCHZKP_CHECK(bus.has_aux_tables);
+    const auto& bridge_layout = bridge_tree.layout();
+    ARCHZKP_CHECK(bridge_layout.is_ext && bridge_layout.tables.size() == 1U &&
+                  !bridge_layout.has_periodic_mask &&
+                  static_cast<uint64_t>(batch_idx) < bridge_layout.tables[0].num_elems);
+
+    const auto tok_dims = TokenizerDims::from_v_tok(tok.V_tok, tok.D);
+    const auto sdims = SessionDims::compute(
+        static_cast<uint32_t>(prompt.size()), static_cast<uint32_t>(response.size()), model.tier.T_max);
+    ARCHZKP_CHECK(bus.T == sdims.T && bus.K_pad == sdims.K_pad);
+
+    const auto plan = OnlinePoolPlan::build(model.tier, tok_dims, sdims, replica_cm.max_openings, regime);
+
+    // Collector session registers [0]=Tree 0, [1]=Tree 1^(b), [2]=Tree 2^(b), [3]=Tree 3^(b)
+    // so all 24 ZCs, 10 LogUps, LogUp*, and Jagged Reduction run identically without finalizing Tree 0 here.
+    ProverPcsSession collector_pcs(regime, session_seed_b, prefer_cuda);
+    const uint32_t tid0 = collector_pcs.register_tree(&static_tree, &tr_b);
+    ARCHZKP_CHECK(tid0 == 0U);
+
+    size_t tree1_device_budget = 0;
+    size_t tree1_merkle_reserve = 0;
+    size_t post_fold_workspace = 0;
+    uint64_t cache_peak_vram = 0;
+#if defined(ARCHZKP_CUDA_ENABLED)
+    if (prefer_cuda && is_cuda_available()) {
+        size_t reclaimable_st_w_bytes = 0;
+        if (const auto* source = static_tree.compact_source()) {
+            const auto& layout = static_tree.layout();
+            if (ST_W < layout.tables.size()) {
+                const auto& weight = layout.tables[ST_W];
+                const size_t off = weight.row_start * layout.k_data + weight.col_start;
+                const auto read = source->lock_device_segments_in_range(off, weight.num_elems);
+                const auto segments = read.segments();
+                if (segments.size() == 1 && segments.front().device_bytes != nullptr) {
+                    reclaimable_st_w_bytes = segments.front().bytes.size();
+                }
+            }
+        }
+        auto residency = cuda::cuda_plan_tree1_residency(model.tier, sdims.T, plan, regime, reclaimable_st_w_bytes);
+        if (residency.device_budget < residency.native_bytes || residency.evict_weights_before_pack) {
+            release_gpu_arena();
+            cuda::cuda_iop_release_device_scratch();
+            cuda::cuda_pools_release_device_scratch();
+            residency = cuda::cuda_plan_tree1_residency(model.tier, sdims.T, plan, regime, reclaimable_st_w_bytes);
+        }
+        if (residency.evict_weights_before_pack) {
+            const_cast<JointMasterTree&>(static_tree).release_compact_device_cache();
+        } else if (reclaimable_st_w_bytes != 0) {
+            post_fold_workspace = residency.post_fold_workspace;
+        }
+        tree1_device_budget = residency.device_budget;
+        tree1_merkle_reserve = residency.post_fold_workspace;
+        cache_peak_vram = residency.iop_workspace;
+    }
+#endif
+
+    auto t1_out = build_and_commit_tree1(
+        model, tok, bus, prompt, response, plan, online_prf_seed_b, prefer_cuda, disposable_bus_opt,
+        tree1_device_budget, tree1_merkle_reserve);
+    const uint32_t tid1 = collector_pcs.register_tree(&t1_out.tree1, &tr_b);
+    ARCHZKP_CHECK(tid1 == 1U);
+
+    BatchStageAProverOutput out;
+    auto& prf = out.proof;
+    prf.tree1_root = t1_out.tree1.root();
+    prf.zc_proofs.resize(NUM_ONLINE_ZEROCHECKS);
+    prf.logup_proofs.resize(NUM_ONLINE_LOGUPS);
+
+    JaggedTreeClaimSink t1_sink = JaggedTreeClaimSink::create(1U, plan.jagged_t1, &t1_out.tree1);
+    const Tree1JaggedAliases t1_aliases = configure_tree1_jagged_sink(t1_sink, tok_dims, sdims, plan);
+
+#if defined(ARCHZKP_CUDA_ENABLED)
+    struct GpuScratchGuard {
+        bool active = false;
+        ~GpuScratchGuard() {
+            if (active) {
+                cuda::cuda_iop_release_scratch();
+                cuda::cuda_pools_release_scratch();
+            }
+        }
+    } gpu_scratch_guard;
+    cuda::ScopedGpuTreeDataCache gpu_tree_cache;
+    auto occupied_prefix_len = [](const JointMatrixLayout& lay, size_t total_len) -> size_t {
+        size_t max_end = 0ULL;
+        for (const auto& tb : lay.tables) {
+            const size_t end = static_cast<size_t>(tb.row_start * lay.k_data + tb.col_start + tb.num_elems);
+            if (end > max_end) max_end = end;
+        }
+        return std::min(max_end, total_len);
+    };
+    if (prefer_cuda && is_cuda_available()) {
+        gpu_scratch_guard.active = true;
+        if (static_tree.device_data_fp() != nullptr) {
+            const auto& lay = static_tree.layout();
+            const auto dense = static_tree.try_dense_fp_range(0, lay.m_rows * lay.k_data);
+            gpu_tree_cache.register_external_fp(dense, static_tree.device_data_fp());
+        }
+        if (!t1_out.tree1.has_compact_source()) {
+            const auto& lay = t1_out.tree1.layout();
+            const auto dense = t1_out.tree1.try_dense_fp_range(0, lay.m_rows * lay.k_data);
+            if (t1_out.tree1.device_data_fp() != nullptr) {
+                gpu_tree_cache.register_external_fp(dense, t1_out.tree1.device_data_fp());
+            } else if (!dense.empty()) {
+                (void)gpu_tree_cache.try_cache_fp(
+                    dense.first(plan.jagged_t1.total_packed_elems), cache_peak_vram);
+            }
+        }
+    }
+#endif
+
+    const auto fn_targets = run_pre_tree2_fn_zcs<true>(
+        model.tier, sdims, plan, collector_pcs, t1_sink, tr_b, prf, &bus
+#if defined(ARCHZKP_CUDA_ENABLED)
+        , &t1_out.fn_planes
+#endif
+    );
+#if defined(ARCHZKP_CUDA_ENABLED)
+    t1_out.fn_planes = {};
+    if (prefer_cuda && is_cuda_available() &&
+        static_cast<uint64_t>(cuda::cuda_query_free_vram_bytes()) < (36ULL << 30)) {
+        release_gpu_arena();
+        cuda::cuda_iop_release_device_scratch();
+    }
+#endif
+    if (disposable_bus_opt != nullptr) {
+        release_vec(disposable_bus_opt->c_raw);
+        release_vec(disposable_bus_opt->s_raw);
+        release_vec(disposable_bus_opt->m_max);
+        release_vec(disposable_bus_opt->raw_exp);
+#if defined(__linux__)
+        detail::HugepageExtentPool::instance().trim_free_extents();
+#endif
+    }
+
+    auto ch = OnlineRoundChallenges::squeeze_round1(model.tier, tok_dims, sdims, tr_b);
+
+    auto t23_out = build_and_commit_tree2_and_tree3(
+        model, tok, static_tree, t1_out.tree1, bus, t1_out.z_logit_k_i32, plan, t1_sink, t1_aliases, fn_targets,
+        ch, online_prf_seed_b, collector_pcs, tr_b, prefer_cuda, disposable_bus_opt, cache_peak_vram,
+        post_fold_workspace);
+    t1_out.z_logit_k_i32.clear();
+    t1_out.z_logit_k_i32.shrink_to_fit();
+
+    std::vector<int32_t> q_hat_retained;
+    std::vector<int32_t> k_attn_retained;
+    std::span<const int32_t> q_hat_sp = bus.Q_hat;
+    std::span<const int32_t> k_attn_sp = bus.K_attn;
+    if (disposable_bus_opt != nullptr) {
+        q_hat_retained.assign(disposable_bus_opt->Q_hat.begin(), disposable_bus_opt->Q_hat.end());
+        k_attn_retained.assign(disposable_bus_opt->K_attn.begin(), disposable_bus_opt->K_attn.end());
+        *disposable_bus_opt = BatchWitnessBus{};
+#if defined(__linux__)
+        detail::HugepageExtentPool::instance().trim_free_extents();
+#endif
+        trim_host_heap();
+        q_hat_sp = q_hat_retained;
+        k_attn_sp = k_attn_retained;
+    }
+
+    prf.tree2_root = t23_out.tree2.root();
+    prf.tree3_root = t23_out.tree3.root();
+
+#if defined(ARCHZKP_CUDA_ENABLED)
+    if (prefer_cuda && is_cuda_available()) {
+        const auto t2_ext = t23_out.tree2.data_ext();
+        if (t23_out.tree2.device_data_ext() != nullptr) {
+            gpu_tree_cache.register_external_ext(t2_ext, t23_out.tree2.device_data_ext());
+        } else if (!t23_out.mm_bars.has_mm_bars()) {
+            (void)gpu_tree_cache.try_cache_ext(
+                t2_ext.subspan(0, occupied_prefix_len(t23_out.tree2.layout(), t2_ext.size())), cache_peak_vram);
+        }
+        const auto t3_ext = t23_out.tree3.data_ext();
+        if (t23_out.tree3.device_data_ext() != nullptr) {
+            gpu_tree_cache.register_external_ext(t3_ext, t23_out.tree3.device_data_ext());
+        } else {
+            (void)gpu_tree_cache.try_cache_ext(
+                t3_ext.subspan(0, occupied_prefix_len(t23_out.tree3.layout(), t3_ext.size())), cache_peak_vram);
+        }
+    }
+#endif
+
+    // Run all 24 ZCs + 10 LogUps + LogUp* + Tree 1 Jagged Reduction WITHOUT finalizing collector_pcs!
+    run_online_constraints<true, false>(
+        model.tier, tok, sdims, plan, ch, prompt, response, collector_pcs, t1_sink, t1_aliases, fn_targets,
+        tr_b, prf, &t23_out.tree2, q_hat_sp, k_attn_sp,
+        (disposable_bus_opt != nullptr) ? &q_hat_retained : nullptr,
+        (disposable_bus_opt != nullptr) ? &k_attn_retained : nullptr
+#if defined(ARCHZKP_CUDA_ENABLED)
+        ,
+        &gpu_tree_cache, &t23_out.mm_bars, &t1_out.tree1
+#endif
+    );
+
+    // Split all collected IOP LinearForms into online_lf (Trees 1..3 + masks) and static_terms (Tree 0)
+    // using Fiat-Shamir challenge beta_fold squeezed after absorbing every LinearForm!
+    const auto& all_lfs = collector_pcs.claims();
+    tr_b.absorb_u64("bat_a/num_lfs", all_lfs.size());
+    for (size_t m = 0; m < all_lfs.size(); ++m) {
+        ARCHZKP_CHECK(all_lfs[m].bilinear_terms.empty());
+        absorb_linear_form(tr_b, "bat_a/lf" + std::to_string(m), all_lfs[m]);
+    }
+    const ExtField beta_fold = squeeze_ext_nonzero_local(tr_b, "bat_a/beta_fold");
+
+    LinearForm online_lf;
+    ExtField beta_pow = ExtField::one();
+    for (const auto& lf : all_lfs) {
+        online_lf.add_const(beta_pow * lf.const_term);
+        for (const auto& [slot, coeff] : lf.mask_terms) {
+            online_lf.add_mask(slot, beta_pow * coeff);
+        }
+        for (const auto& tm : lf.table_terms) {
+            const ExtField sc = beta_pow * tm.coeff;
+            if (sc.is_zero()) continue;
+            if (tm.tree_idx == 0U) {
+                out.static_terms.push_back(TableEvalClaimTerm{0U, tm.table_id, tm.point, sc});
+            } else {
+                ARCHZKP_CHECK(tm.tree_idx >= 1U && tm.tree_idx <= 3U);
+                online_lf.add_table_eval(tm.tree_idx - 1U, tm.table_id, tm.point, sc);
+            }
+        }
+        beta_pow *= beta_fold;
+    }
+
+    // Evaluate true scalar S_0^(b) on Tree 0, blind with M_bridge[b], absorb shown_0, and bind T_bridge!
+    const ExtField s_0 = eval_static_terms_on_tree0(static_tree, out.static_terms, prefer_cuda);
+    prf.shown_0 = s_0 + m_bridge_b;
+    tr_b.absorb_ext("bat_a/shown_0", prf.shown_0);
+
+    const uint32_t log2_k_bridge = bridge_layout.tables[0].log2_elems;
+    online_lf.add_const(prf.shown_0);
+    online_lf.add_table_eval(3U /*T_bridge*/, 0U, corner_point_local(batch_idx, log2_k_bridge), -ExtField::one());
+
+    // Open ONLY online trees [0]=Tree 1^(b), [1]=Tree 2^(b), [2]=Tree 3^(b), [3]=T_bridge!
+    ProverPcsSession online_pcs_b(regime, session_seed_b, prefer_cuda);
+    ARCHZKP_CHECK(online_pcs_b.register_tree(&t1_out.tree1, &tr_b) == 0U);
+    ARCHZKP_CHECK(online_pcs_b.register_tree(&t23_out.tree2, &tr_b) == 1U);
+    ARCHZKP_CHECK(online_pcs_b.register_tree(&t23_out.tree3, &tr_b) == 2U);
+    ARCHZKP_CHECK(online_pcs_b.register_tree(&bridge_tree, &tr_b) == 3U);
+    const uint32_t base_slot = online_pcs_b.alloc_mask_slots(collector_pcs.used_mask_slots());
+    ARCHZKP_CHECK(base_slot == 0U);
+    online_pcs_b.add_claim(std::move(online_lf));
+    prf.online_pcs_proof = online_pcs_b.finalize_and_prove(tr_b);
+
+    tr_b.absorb_u64("bat_a/end", 1ULL);
+    out.end_digest = tr_b.state();
+    return out;
+}
+
+BatchStageAVerifierOutput verify_online_pools_batch_stage_a(
+    const PublicStaticCommitment& replica_cm,
+    const AuthenticatedTokenizerRef& auth_tok,
+    const MasterTreeCommitment& bridge_comm,
+    uint32_t batch_idx,
+    const std::vector<uint32_t>& prompt,
+    const std::vector<uint32_t>& response,
+    const BatchStageAProof& proof,
+    const RegimeParams& regime,
+    Transcript& tr_b,
+    std::optional<uint32_t> max_new_tokens_opt) {
+    replica_cm.validate();
+    if (!replica_cm.is_replica) {
+        throw std::runtime_error(
+            "verify_online_pools_batch_stage_a: rejecting direct online verification on sealed master C_{M,0}");
+    }
+    if (replica_cm.max_openings < 2ULL) {
+        throw std::runtime_error("verify_online_pools_batch_stage_a: rejecting replica_cm with max_openings < 2");
+    }
+    if (replica_cm.regime != regime.regime || replica_cm.pow_bits != regime.pow_bits) {
+        throw std::runtime_error("verify_online_pools_batch_stage_a: replica_cm regime/pow_bits mismatch");
+    }
+    const TierConfig tier = TierConfig::get(replica_cm.tier_id);
+    const TokenizerSpec& tok = auth_tok.tok();
+    ARCHZKP_CHECK(auth_tok.tier_id() == tier.tier_id);
+    ARCHZKP_CHECK(tok.V_tok <= tok.valid_vocab.size() && tok.V_tok <= tok.is_eos.size());
+    if (!ct_digest_eq_local(tok.tokenizer_digest, replica_cm.tokenizer_digest)) {
+        throw std::runtime_error("verify_online_pools_batch_stage_a: tokenizer_digest mismatch");
+    }
+    if (response.empty() || response.size() > tier.T_max) {
+        throw std::runtime_error("verify_online_pools_batch_stage_a: invalid response length");
+    }
+    const uint32_t eff_max_new = max_new_tokens_opt.value_or(static_cast<uint32_t>(response.size()));
+    validate_authenticated_online_io(auth_tok, prompt, response, eff_max_new, tier);
+    const auto tok_dims = TokenizerDims::from_v_tok(tok.V_tok, tok.D);
+    const auto sdims = SessionDims::compute(
+        static_cast<uint32_t>(prompt.size()), static_cast<uint32_t>(response.size()), tier.T_max);
+
+    if (proof.zc_proofs.size() != NUM_ONLINE_ZEROCHECKS) {
+        throw std::runtime_error("Verifier: BatchStageAProof zc_proofs count mismatch");
+    }
+    if (proof.logup_proofs.size() != NUM_ONLINE_LOGUPS) {
+        throw std::runtime_error("Verifier: BatchStageAProof logup_proofs count mismatch");
+    }
+    ARCHZKP_CHECK(bridge_comm.layout.is_ext && bridge_comm.layout.tables.size() == 1U &&
+                  !bridge_comm.layout.has_periodic_mask &&
+                  static_cast<uint64_t>(batch_idx) < bridge_comm.layout.tables[0].num_elems);
+
+    const auto plan = OnlinePoolPlan::build(tier, tok_dims, sdims, replica_cm.max_openings, regime);
+
+    VerifierPcsSession collector_pcs(regime);
+    ARCHZKP_CHECK(collector_pcs.register_tree(replica_cm.to_master_tree_commitment(regime), &tr_b) == 0U);
+    const MasterTreeCommitment t1_comm{plan.tree1_layout, proof.tree1_root};
+    ARCHZKP_CHECK(collector_pcs.register_tree(t1_comm, &tr_b) == 1U);
+
+    JaggedTreeClaimSink t1_sink = JaggedTreeClaimSink::create(1U, plan.jagged_t1, nullptr);
+    const Tree1JaggedAliases t1_aliases = configure_tree1_jagged_sink(t1_sink, tok_dims, sdims, plan);
+
+    BatchStageAProof& prf_ref = const_cast<BatchStageAProof&>(proof);
+    const auto fn_targets = run_pre_tree2_fn_zcs<false>(
+        tier, sdims, plan, collector_pcs, t1_sink, tr_b, prf_ref, nullptr);
+
+    auto ch = OnlineRoundChallenges::squeeze_round1(tier, tok_dims, sdims, tr_b);
+
+    const MasterTreeCommitment t2_comm{plan.tree2_layout, proof.tree2_root};
+    ARCHZKP_CHECK(collector_pcs.register_tree(t2_comm, &tr_b) == 2U);
+
+    ch.squeeze_round2(tier, tr_b);
+
+    const MasterTreeCommitment t3_comm{plan.tree3_layout, proof.tree3_root};
+    ARCHZKP_CHECK(collector_pcs.register_tree(t3_comm, &tr_b) == 3U);
+
+    run_online_constraints<false, false>(
+        tier, tok, sdims, plan, ch, prompt, response, collector_pcs, t1_sink, t1_aliases, fn_targets,
+        tr_b, prf_ref, nullptr, {}, {}, nullptr, nullptr);
+
+    const auto& all_lfs = collector_pcs.claims();
+    tr_b.absorb_u64("bat_a/num_lfs", all_lfs.size());
+    for (size_t m = 0; m < all_lfs.size(); ++m) {
+        if (!all_lfs[m].bilinear_terms.empty()) {
+            throw std::runtime_error("Verifier: unexpected bilinear_terms in Stage-A claim");
+        }
+        absorb_linear_form(tr_b, "bat_a/lf" + std::to_string(m), all_lfs[m]);
+    }
+    const ExtField beta_fold = squeeze_ext_nonzero_local(tr_b, "bat_a/beta_fold");
+
+    BatchStageAVerifierOutput out;
+    LinearForm online_lf;
+    ExtField beta_pow = ExtField::one();
+    for (const auto& lf : all_lfs) {
+        online_lf.add_const(beta_pow * lf.const_term);
+        for (const auto& [slot, coeff] : lf.mask_terms) {
+            online_lf.add_mask(slot, beta_pow * coeff);
+        }
+        for (const auto& tm : lf.table_terms) {
+            const ExtField sc = beta_pow * tm.coeff;
+            if (sc.is_zero()) continue;
+            if (tm.tree_idx == 0U) {
+                out.static_terms.push_back(TableEvalClaimTerm{0U, tm.table_id, tm.point, sc});
+            } else {
+                if (tm.tree_idx < 1U || tm.tree_idx > 3U) {
+                    throw std::runtime_error("Verifier: invalid tree_idx in Stage-A claim");
+                }
+                online_lf.add_table_eval(tm.tree_idx - 1U, tm.table_id, tm.point, sc);
+            }
+        }
+        beta_pow *= beta_fold;
+    }
+
+    tr_b.absorb_ext("bat_a/shown_0", proof.shown_0);
+
+    const uint32_t log2_k_bridge = bridge_comm.layout.tables[0].log2_elems;
+    online_lf.add_const(proof.shown_0);
+    online_lf.add_table_eval(3U /*T_bridge*/, 0U, corner_point_local(batch_idx, log2_k_bridge), -ExtField::one());
+
+    VerifierPcsSession online_pcs_b(regime);
+    ARCHZKP_CHECK(online_pcs_b.register_tree(t1_comm, &tr_b) == 0U);
+    ARCHZKP_CHECK(online_pcs_b.register_tree(t2_comm, &tr_b) == 1U);
+    ARCHZKP_CHECK(online_pcs_b.register_tree(t3_comm, &tr_b) == 2U);
+    ARCHZKP_CHECK(online_pcs_b.register_tree(bridge_comm, &tr_b) == 3U);
+    const uint32_t base_slot = online_pcs_b.alloc_mask_slots(collector_pcs.used_mask_slots());
+    ARCHZKP_CHECK(base_slot == 0U);
+    online_pcs_b.add_claim(std::move(online_lf));
+    online_pcs_b.finalize_and_verify(proof.online_pcs_proof, tr_b);
+
+    tr_b.absorb_u64("bat_a/end", 1ULL);
+    out.end_digest = tr_b.state();
+    return out;
 }
 
 }  // namespace detail

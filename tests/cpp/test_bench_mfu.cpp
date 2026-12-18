@@ -5,11 +5,14 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <memory>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -271,8 +274,10 @@ double estimate_tree_ntt_fp_ops(const JointMatrixLayout& lay) noexcept {
     const double elem_scale = lay.is_ext ? 3.0 : 1.0;
     const double k_ops =
         1.5 * static_cast<double>(lay.k_msg) * static_cast<double>(lay.log2_k_msg);
-    const double n_ops =
-        1.5 * static_cast<double>(lay.n_code) * static_cast<double>(lay.tree_depth);
+    const uint64_t eff_n_code =
+        (lay.n_code > 0ULL) ? lay.n_code : (lay.k_msg * static_cast<uint64_t>(lay.rate_inv));
+    const double log2_n = std::log2(static_cast<double>(std::max<uint64_t>(eff_n_code, 2ULL)));
+    const double n_ops = 1.5 * static_cast<double>(eff_n_code) * log2_n;
     double total = static_cast<double>(lay.m_rows) * (k_ops + n_ops) * elem_scale;
     if (lay.has_periodic_mask && lay.k_zk > 1ULL && lay.n_zk_code > 1ULL) {
         const double log2_kzk = std::log2(static_cast<double>(lay.k_zk));
@@ -287,16 +292,56 @@ double estimate_code_switch_fp_ops(const JointMatrixLayout& lay, const RegimePar
     // Row folding q_row^T * A_data: Fp*Ext MAC = 6 Fp-ops, Ext*Ext MAC = 18 Fp-ops.
     const double mac_ops = lay.is_ext ? 18.0 : 6.0;
     double total = static_cast<double>(lay.m_rows) * static_cast<double>(lay.k_data) * mac_ops;
-    // Recursive code-switch folding NTTs over ExtField.
+
+    // Use the layout's actual rate_inv, k_msg, n_code, and rate-specific q_pcs_for_rate(rate_inv).
+    const uint32_t rate_inv = (lay.rate_inv >= 2U) ? lay.rate_inv : rp.rate_inv_for(lay.is_online_rate);
+    const uint64_t eff_n_code =
+        (lay.n_code > 0ULL) ? lay.n_code : (lay.k_msg * static_cast<uint64_t>(rate_inv));
+    const uint32_t q_pcs = rp.q_pcs_for_rate(rate_inv);
+
+    // Blinding row B_0 ExtField RS NTT of size (k_msg -> n_code).
+    const double log_k0 = std::log2(static_cast<double>(std::max<uint64_t>(lay.k_msg, 2ULL)));
+    const double log_n0 = std::log2(static_cast<double>(std::max<uint64_t>(eff_n_code, 2ULL)));
+    total += 4.5 * (static_cast<double>(lay.k_msg) * log_k0 +
+                    static_cast<double>(eff_n_code) * log_n0);
+    // Sampled column opening linear checks across m_rows at q_pcs columns.
+    total += static_cast<double>(q_pcs) * static_cast<double>(lay.m_rows) * mac_ops;
+
+    // Recursive code-switch folding NTTs over ExtField using actual lay.rate_inv.
     uint64_t k_cur = lay.k_msg;
     while (k_cur > static_cast<uint64_t>(rp.code_switch_base_limit)) {
         k_cur /= static_cast<uint64_t>(rp.code_switch_fold);
-        const uint64_t n_cur = k_cur * static_cast<uint64_t>(rp.rs_rate_inv);
+        const uint64_t n_cur = k_cur * static_cast<uint64_t>(rate_inv);
         const double log_k = std::log2(static_cast<double>(std::max<uint64_t>(k_cur, 2ULL)));
         const double log_n = std::log2(static_cast<double>(std::max<uint64_t>(n_cur, 2ULL)));
         total += 4.5 * (static_cast<double>(k_cur) * log_k + static_cast<double>(n_cur) * log_n);
+        total += static_cast<double>(q_pcs) * static_cast<double>(rp.code_switch_fold + 1U) * 18.0;
     }
     return total;
+}
+
+double estimate_online_iop_fp_ops(const OnlinePoolPlan& plan) noexcept {
+    double fp_ops = 0.0;
+    // 24 Gruen ZeroCheck sumchecks.
+    for (const auto& zc : plan.zc_metas) {
+        const double domain = std::ldexp(1.0, static_cast<int>(zc.num_vars));
+        // 2 * domain total fold work across rounds, ~(degree + 1) * 12 Fp-ops per ExtField step.
+        fp_ops += 2.0 * domain * static_cast<double>(zc.degree + 1U) * 12.0;
+    }
+
+    // 10 LogUp-GKR binary-tree sumchecks + LogUp* pushforward lu_fn.
+    auto add_logup_ops = [&](const OnlineLogUpShapeMeta& lu) {
+        double gates = 2.0 * std::ldexp(1.0, static_cast<int>(lu.table_log2_size));
+        for (uint32_t ql : lu.query_log2_sizes) {
+            gates += 2.0 * std::ldexp(1.0, static_cast<int>(ql));
+        }
+        fp_ops += gates * 36.0;
+    };
+    for (const auto& lu : plan.logup_metas) {
+        add_logup_ops(lu);
+    }
+    add_logup_ops(plan.lu_fn_meta);
+    return fp_ops;
 }
 
 double estimate_online_zkp_fp_ops(const OnlinePoolPlan& plan, const RegimeParams& rp) noexcept {
@@ -306,29 +351,43 @@ double estimate_online_zkp_fp_ops(const OnlinePoolPlan& plan, const RegimeParams
     fp_ops += estimate_tree_ntt_fp_ops(plan.tree2_layout);
     fp_ops += estimate_tree_ntt_fp_ops(plan.tree3_layout);
 
-    // 2. 24 Gruen ZeroCheck sumchecks.
-    for (const auto& zc : plan.zc_metas) {
-        const double domain = std::ldexp(1.0, static_cast<int>(zc.num_vars));
-        // 2 * domain total fold work across rounds, ~(degree + 1) * 12 Fp-ops per ExtField step.
-        fp_ops += 2.0 * domain * static_cast<double>(zc.degree + 1U) * 12.0;
-    }
+    // 2. Gruen ZeroChecks + LogUp-GKR + LogUp*.
+    fp_ops += estimate_online_iop_fp_ops(plan);
 
-    // 3. 13 LogUp-GKR binary-tree sumchecks.
-    for (const auto& lu : plan.logup_metas) {
-        double gates = 2.0 * std::ldexp(1.0, static_cast<int>(lu.table_log2_size));
-        for (uint32_t ql : lu.query_log2_sizes) {
-            gates += 2.0 * std::ldexp(1.0, static_cast<int>(ql));
-        }
-        fp_ops += gates * 36.0;
-    }
-
-    // 4. Unified 4-tree BAT-sigma + Code-Switch PCS openings.
+    // 3. Unified 4-tree BAT-sigma + Code-Switch PCS openings.
     fp_ops += estimate_code_switch_fp_ops(plan.tree0_layout, rp);
     fp_ops += estimate_code_switch_fp_ops(plan.tree1_layout, rp);
     fp_ops += estimate_code_switch_fp_ops(plan.tree2_layout, rp);
     fp_ops += estimate_code_switch_fp_ops(plan.tree3_layout, rp);
 
     return fp_ops;
+}
+
+double estimate_batch_zkp_fp_ops(const OnlinePoolPlan& plan,
+                                 const JointMatrixLayout& bridge_layout,
+                                 const JointMatrixLayout& stage_b_mask_layout,
+                                 uint32_t batch_size,
+                                 const RegimeParams& rp) noexcept {
+    // Stage A (repeated B times): online Trees 1, 2, 3 + IOP + 4-tree online PCS (Trees 1, 2, 3, T_bridge).
+    double stage_a_per_req = 0.0;
+    stage_a_per_req += estimate_tree_ntt_fp_ops(plan.tree1_layout);
+    stage_a_per_req += estimate_tree_ntt_fp_ops(plan.tree2_layout);
+    stage_a_per_req += estimate_tree_ntt_fp_ops(plan.tree3_layout);
+    stage_a_per_req += estimate_online_iop_fp_ops(plan);
+    stage_a_per_req += estimate_code_switch_fp_ops(plan.tree1_layout, rp);
+    stage_a_per_req += estimate_code_switch_fp_ops(plan.tree2_layout, rp);
+    stage_a_per_req += estimate_code_switch_fp_ops(plan.tree3_layout, rp);
+    stage_a_per_req += estimate_code_switch_fp_ops(bridge_layout, rp);
+
+    // Stage B (once per batch): T_bridge + Stage-B mask tree + single shared PCS over (Tree 0, T_bridge, mask).
+    double stage_b_ops = 0.0;
+    stage_b_ops += estimate_tree_ntt_fp_ops(bridge_layout);
+    stage_b_ops += estimate_tree_ntt_fp_ops(stage_b_mask_layout);
+    stage_b_ops += estimate_code_switch_fp_ops(plan.tree0_layout, rp);
+    stage_b_ops += estimate_code_switch_fp_ops(bridge_layout, rp);
+    stage_b_ops += estimate_code_switch_fp_ops(stage_b_mask_layout, rp);
+
+    return static_cast<double>(batch_size) * stage_a_per_req + stage_b_ops;
 }
 
 ProveMetrics compute_prove_metrics(const OnlinePoolPlan& plan,
@@ -828,6 +887,51 @@ double verify_inference_with_threads_ms(int num_threads,
     return std::chrono::duration<double, std::milli>(v1 - v0).count();
 }
 
+double verify_inference_batch_with_threads_ms(int num_threads,
+                                              const Digest256& rep_dig,
+                                              const PublicStaticCommitment& replica_cm,
+                                              const TokenizerSpec& tok,
+                                              std::span<const BatchRequestSpec> requests,
+                                              const BatchInferenceProof& proof,
+                                              const RegimeParams& regime) {
+#if defined(_OPENMP)
+    const int prev_threads = omp_get_max_threads();
+    omp_set_num_threads(std::max(1, num_threads));
+#else
+    (void)num_threads;
+#endif
+    const auto v0 = std::chrono::steady_clock::now();
+    verify_inference_batch(rep_dig, replica_cm, tok, requests, proof, regime);
+    const auto v1 = std::chrono::steady_clock::now();
+#if defined(_OPENMP)
+    omp_set_num_threads(prev_threads);
+#endif
+    return std::chrono::duration<double, std::milli>(v1 - v0).count();
+}
+
+struct GpuArenaScope {
+    bool prev = is_prover_gpu_arena_enabled();
+
+    explicit GpuArenaScope(bool requested) noexcept {
+        set_prover_gpu_arena_enabled(requested);
+    }
+
+    ~GpuArenaScope() {
+        release_prover_gpu_arena();
+        set_prover_gpu_arena_enabled(prev);
+    }
+};
+
+Digest256 derive_batch_nonce(const Digest256& base_nonce, uint32_t idx) {
+    Blake3State st;
+    st.init();
+    constexpr char kTag[] = "AZKP_BENCH_BATCH_NONCE_V3";
+    st.update(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(kTag), sizeof(kTag) - 1U));
+    st.update(base_nonce);
+    st.update_u32_le(idx);
+    return st.finalize_256();
+}
+
 // ============================================================================
 // 5. CLI Parsing & Case Specification
 // ============================================================================
@@ -851,6 +955,29 @@ uint32_t parse_u32_strict(const std::string& s, const char* flag) {
         throw std::invalid_argument(std::string("Integer overflow for ") + flag + ": " + s);
     }
     return static_cast<uint32_t>(v);
+}
+
+std::optional<bool> parse_env_bool(const char* name) {
+    const char* raw = std::getenv(name);
+    if (raw == nullptr || raw[0] == '\0') {
+        return std::nullopt;
+    }
+    const std::string val(raw);
+    if (val == "1" || val == "true" || val == "TRUE" || val == "yes" || val == "on") {
+        return true;
+    }
+    if (val == "0" || val == "false" || val == "FALSE" || val == "no" || val == "off") {
+        return false;
+    }
+    throw std::invalid_argument(std::string("Invalid boolean env ") + name + ": " + val);
+}
+
+std::optional<uint32_t> parse_env_u32(const char* name) {
+    const char* raw = std::getenv(name);
+    if (raw == nullptr || raw[0] == '\0') {
+        return std::nullopt;
+    }
+    return parse_u32_strict(std::string(raw), name);
 }
 
 std::vector<BenchCase> parse_cases_list(const std::string& spec) {
@@ -901,8 +1028,10 @@ void print_usage(const char* prog) {
         << "  " << prog << "                          # Fast <2s CTest smoke mode (TINY --fast-test)\n"
         << "  " << prog << " --bench --tier <TINY|SMALL|0.5B|1.5B|3B|8B>\n"
         << "      [--model <path.azkp_model> --tokenizer <path.azkp_tok>]\n"
-        << "      [--cases <P1:R1,P2:R2,...>] [--regime ca|d3|johnson] [--pow-bits 28]\n"
-        << "      [--active-mm <N>] [--gen-witness-only] [--fast-test] [--cpu-only]\n";
+        << "      [--cases <P1:R1,P2:R2,...>] [--seq-len <T>] [--batch <B>]\n"
+        << "      [--regime ca|d3|johnson] [--pow-bits 28] [--active-mm <N>]\n"
+        << "      [--gpu-arena|--no-gpu-arena] [--gen-witness-only] [--fast-test] [--cpu-only]\n"
+        << "  Env overrides: ARCHZKP_BENCH_GPU_ARENA=1, ARCHZKP_BENCH_BATCH=<B>, ARCHZKP_BENCH_T=<T>\n";
 }
 
 // ============================================================================
@@ -964,6 +1093,10 @@ void run_fast_smoke_test(const HardwareSpec& hw, const fs::path& tmp_root) {
         nonce, inf.proof, regime);
 
     const auto plan = OnlinePoolPlan::build(tier, tok_dims, sdims, fix.replica_cm.max_openings, regime);
+    ARCHZKP_CHECK(plan.tree1_layout.rate_inv == regime.online_rs_rate_inv);
+    ARCHZKP_CHECK(regime.q_pcs_for_rate(plan.tree1_layout.rate_inv) == regime.online_q_pcs);
+    ARCHZKP_CHECK(plan.tree0_layout.rate_inv == regime.rs_rate_inv);
+    ARCHZKP_CHECK(regime.q_pcs_for_rate(plan.tree0_layout.rate_inv) == regime.q_pcs);
     const auto pm = compute_prefill_metrics(tier, cnt, static_cast<uint32_t>(prompt.size()), gen.prefill_ms, hw);
     const auto dm = compute_decode_metrics(tier, cnt, static_cast<uint32_t>(prompt.size()),
                                            static_cast<uint32_t>(gen.response_tokens.size()), gen.decode_ms, hw);
@@ -1001,12 +1134,18 @@ struct BenchConfig {
     std::string regime_str = "ca";
     uint32_t pow_bits = 28U;
     uint32_t active_mm_target = 0U;
+    uint32_t batch_size = 1U;
+    uint32_t seq_len_override = 0U;
     bool gen_witness_only = false;
     bool fast_test = false;
     bool prefer_cuda = true;
+    std::optional<bool> gpu_arena;
 };
 
 void run_full_benchmark(const BenchConfig& cfg, const HardwareSpec& hw, const fs::path& tmp_root) {
+    const bool requested_arena = cfg.gpu_arena.value_or(is_prover_gpu_arena_enabled());
+    const GpuArenaScope arena_scope(requested_arena);
+
     double peak_vram_gib = query_used_vram_gib();
     auto sample_vram = [&]() {
         const double cur = query_used_vram_gib();
@@ -1040,7 +1179,13 @@ void run_full_benchmark(const BenchConfig& cfg, const HardwareSpec& hw, const fs
 
     uint32_t max_total_tokens = 2U;
     for (const auto& bc : cfg.cases) {
-        const uint32_t tot = bc.prompt_len + bc.resp_len;
+        const uint64_t tot64 = static_cast<uint64_t>(bc.prompt_len) + static_cast<uint64_t>(bc.resp_len);
+        if (tot64 > static_cast<uint64_t>(tier.T_max)) {
+            throw std::invalid_argument(
+                "Benchmark case P+R=" + std::to_string(tot64) + " exceeds tier " +
+                tier.tier_id + " T_max=" + std::to_string(tier.T_max));
+        }
+        const uint32_t tot = static_cast<uint32_t>(tot64);
         if (tot > max_total_tokens) max_total_tokens = tot;
     }
     // Engine max_seq_len must accommodate next_pow2(L_seq) for BatchWitness!
@@ -1052,7 +1197,8 @@ void run_full_benchmark(const BenchConfig& cfg, const HardwareSpec& hw, const fs
     std::cout << "================================================================================\n";
     std::cout << std::fixed << std::setprecision(2)
               << "  GPU           : " << hw.gpu_name
-              << (use_cuda ? " [CUDA ACTIVE]" : " [CPU FALLBACK]") << "\n"
+              << (use_cuda ? " [CUDA ACTIVE]" : " [CPU FALLBACK]")
+              << (is_prover_gpu_arena_enabled() ? " [GPU ARENA ON]" : "") << "\n"
               << "  HW Peaks      : INT8=" << hw.peak_int8_tops << " TOPS | BF16="
               << hw.peak_bf16_tflops << " TFLOPS | HBM=" << hw.peak_hbm_gbs
               << " GB/s | Fp=" << hw.peak_fp_gops << " G-Fp-Op/s\n"
@@ -1064,8 +1210,11 @@ void run_full_benchmark(const BenchConfig& cfg, const HardwareSpec& hw, const fs
               << "%), active_lin=" << cnt.active_lin << ", active_attn=" << cnt.active_attn
               << ", active_drawers=" << cnt.active_drawers << "/" << tier.S_cap << "\n"
               << "  Regime        : " << regime_to_string(regime.regime)
-              << " (pow_bits=" << regime.pow_bits << ", q_pcs=" << regime.q_pcs
-              << ", cap_depth=" << regime.cap_depth << ", ood=" << regime.num_ood_samples
+              << " (pow_bits=" << regime.pow_bits
+              << ", static_rate=1/" << regime.rs_rate_inv << " q_pcs=" << regime.q_pcs
+              << ", online_rate=1/" << regime.online_rs_rate_inv << " online_q_pcs=" << regime.online_q_pcs
+              << ", ood=" << regime.num_ood_samples
+              << ", batch=" << cfg.batch_size
               << ", fast_test=" << (cfg.fast_test ? "true" : "false")
               << ", gen_witness_only=" << (cfg.gen_witness_only ? "true" : "false") << ")\n";
     if (hw.has_cuda) {
@@ -1073,14 +1222,67 @@ void run_full_benchmark(const BenchConfig& cfg, const HardwareSpec& hw, const fs
     }
     std::cout << "================================================================================\n";
 
-    // Build VM engine once for all cases.
-    std::unique_ptr<CudaVmEngine> cuda_eng;
-    if (use_cuda) {
-        cuda_eng = std::make_unique<CudaVmEngine>(model, tok, engine_max_seq);
-        sample_vram();
+    // Run VM generation & batch-witness timing inside a dedicated scope and destroy CudaVmEngine
+    // BEFORE committing Tree 0 and running prove_inference / prove_inference_batch so engine VRAM
+    // never overlaps with Tree 0 or ZKP proving on 8B / long-T runs!
+    struct CaseVmTiming {
+        std::vector<uint32_t> prompt;
+        GenerationResult gen;
+        double bw_ms = 0.0;
+    };
+    std::vector<CaseVmTiming> vm_timings;
+    vm_timings.reserve(cfg.cases.size());
+    BatchWitnessBus single_case_bus;
+    bool have_single_case_bus = false;
+    {
+        std::unique_ptr<CudaVmEngine> cuda_eng;
+        if (use_cuda) {
+            cuda_eng = std::make_unique<CudaVmEngine>(model, tok, engine_max_seq);
+            sample_vram();
+        }
+        const bool retain_single_bus =
+            (!cfg.gen_witness_only && cfg.batch_size <= 1U && cfg.cases.size() == 1U);
+
+        for (size_t ci = 0; ci < cfg.cases.size(); ++ci) {
+            const auto& bc = cfg.cases[ci];
+            CaseVmTiming item;
+            item.prompt = make_valid_prompt(tok, bc.prompt_len);
+            const uint32_t max_new = bc.resp_len;
+
+            // Warmup a tiny 1-token pass on first case to eliminate CUDA JIT/context first-call skew.
+            if (ci == 0 && use_cuda && cuda_eng) {
+                const auto warm_prompt = make_valid_prompt(tok, 1U);
+                (void)cuda_eng->generate_greedy(warm_prompt, 1U, CudaLinearKernelMode::PTX_IMMA_3X3);
+            }
+
+            BatchWitnessBus bus;
+            if (use_cuda && cuda_eng) {
+                item.gen = cuda_eng->generate_greedy(item.prompt, max_new, CudaLinearKernelMode::PTX_IMMA_3X3);
+                sample_vram();
+                const auto w0 = std::chrono::steady_clock::now();
+                bus = cuda_eng->run_batch_witness(item.prompt, item.gen.response_tokens, max_new,
+                                                  CudaLinearKernelMode::PTX_IMMA_3X3, true,
+                                                  /*minimal_online_bus=*/retain_single_bus);
+                const auto w1 = std::chrono::steady_clock::now();
+                item.bw_ms = std::chrono::duration<double, std::milli>(w1 - w0).count();
+                sample_vram();
+            } else {
+                item.gen = generate_greedy_cpu(model, tok, item.prompt, max_new);
+                const auto w0 = std::chrono::steady_clock::now();
+                bus = run_batch_witness_cpu(model, tok, item.prompt, item.gen.response_tokens, max_new, true);
+                const auto w1 = std::chrono::steady_clock::now();
+                item.bw_ms = std::chrono::duration<double, std::milli>(w1 - w0).count();
+            }
+            if (retain_single_bus) {
+                single_case_bus = std::move(bus);
+                have_single_case_bus = true;
+            }
+            vm_timings.push_back(std::move(item));
+        }
+        cuda_eng.reset();
     }
 
-    // Commit Tree 0 once (if proving is enabled) so replica static tree is amortized across cases.
+    // Commit Tree 0 once (if proving is enabled) with zero resident CudaVmEngine VRAM!
     std::unique_ptr<DirectReplicaFixture> replica_fix;
     std::string rvault_dir;
     if (!cfg.gen_witness_only) {
@@ -1098,34 +1300,10 @@ void run_full_benchmark(const BenchConfig& cfg, const HardwareSpec& hw, const fs
 
     for (size_t ci = 0; ci < cfg.cases.size(); ++ci) {
         const auto& bc = cfg.cases[ci];
-        const auto prompt = make_valid_prompt(tok, bc.prompt_len);
+        const auto& prompt = vm_timings[ci].prompt;
+        const auto& gen = vm_timings[ci].gen;
+        const double bw_ms = vm_timings[ci].bw_ms;
         const uint32_t max_new = bc.resp_len;
-
-        // Warmup a tiny 1-token pass on first case to eliminate CUDA JIT/context first-call skew.
-        if (ci == 0 && use_cuda && cuda_eng) {
-            const auto warm_prompt = make_valid_prompt(tok, 1U);
-            (void)cuda_eng->generate_greedy(warm_prompt, 1U, CudaLinearKernelMode::PTX_IMMA_3X3);
-        }
-
-        GenerationResult gen;
-        BatchWitnessBus bus;
-        double bw_ms = 0.0;
-        if (use_cuda && cuda_eng) {
-            gen = cuda_eng->generate_greedy(prompt, max_new, CudaLinearKernelMode::PTX_IMMA_3X3);
-            sample_vram();
-            const auto w0 = std::chrono::steady_clock::now();
-            bus = cuda_eng->run_batch_witness(prompt, gen.response_tokens, max_new,
-                                              CudaLinearKernelMode::PTX_IMMA_3X3, true);
-            const auto w1 = std::chrono::steady_clock::now();
-            bw_ms = std::chrono::duration<double, std::milli>(w1 - w0).count();
-            sample_vram();
-        } else {
-            gen = generate_greedy_cpu(model, tok, prompt, max_new);
-            const auto w0 = std::chrono::steady_clock::now();
-            bus = run_batch_witness_cpu(model, tok, prompt, gen.response_tokens, max_new, true);
-            const auto w1 = std::chrono::steady_clock::now();
-            bw_ms = std::chrono::duration<double, std::milli>(w1 - w0).count();
-        }
 
         const uint32_t resp_len = static_cast<uint32_t>(gen.response_tokens.size());
         const auto sdims = SessionDims::compute(bc.prompt_len, resp_len, tier.T_max);
@@ -1136,7 +1314,8 @@ void run_full_benchmark(const BenchConfig& cfg, const HardwareSpec& hw, const fs
         std::cout << "\n--------------------------------------------------------------------------------\n";
         std::cout << "Case " << (ci + 1) << "/" << cfg.cases.size()
                   << ": P=" << bc.prompt_len << ", R=" << resp_len
-                  << " (L_seq=" << sdims.L_seq << ", T=" << sdims.T << ", K_pad=" << sdims.K_pad << ")\n";
+                  << " (L_seq=" << sdims.L_seq << ", T=" << sdims.T << ", K_pad=" << sdims.K_pad
+                  << ", batch=" << cfg.batch_size << ")\n";
         std::cout << std::fixed
                   << "  Prefill         : " << std::setprecision(3) << pm.ms << " ms"
                   << " | " << std::setprecision(1) << pm.tok_per_s << " tok/s"
@@ -1152,38 +1331,123 @@ void run_full_benchmark(const BenchConfig& cfg, const HardwareSpec& hw, const fs
                   << " | Model-MFU=" << bwm.model_mfu_pct << "%\n";
 
         if (!cfg.gen_witness_only && replica_fix) {
-            const auto nonce = make_det_seed(static_cast<uint8_t>(40U + ci));
-            const auto inf = prove_inference(
-                model, tok, replica_fix->replica_cm, rvault_dir,
-                prompt, gen.response_tokens, max_new, nonce, regime,
-                make_det_seed(static_cast<uint8_t>(60U + ci)),
-                make_det_seed(static_cast<uint8_t>(80U + ci)),
-                use_cuda, &replica_fix->static_tree, &bus);
-            sample_vram();
-
             const auto plan = OnlinePoolPlan::build(
                 tier, tok_dims, sdims, replica_fix->replica_cm.max_openings, regime);
-            const auto prm = compute_prove_metrics(
-                plan, regime, sdims, inf.prove_ms * 1e-3, inf.proof_bytes, hw);
+            const auto& t1_lay = plan.tree1_layout;
+            const auto& t0_lay = plan.tree0_layout;
+            std::cout << "  RS Layouts      : Tree1(k_msg=" << t1_lay.k_msg
+                      << ", rate_inv=" << t1_lay.rate_inv
+                      << ", n_code=" << t1_lay.n_code
+                      << ", q_pcs=" << regime.q_pcs_for_rate(t1_lay.rate_inv) << ")"
+                      << " | Tree0(k_msg=" << t0_lay.k_msg
+                      << ", rate_inv=" << t0_lay.rate_inv
+                      << ", n_code=" << t0_lay.n_code
+                      << ", q_pcs=" << regime.q_pcs_for_rate(t0_lay.rate_inv) << ")\n";
 
-            const double v1_ms = verify_inference_with_threads_ms(
-                1, replica_fix->replica_digest, replica_fix->replica_cm, tok,
-                prompt, gen.response_tokens, max_new, nonce, inf.proof, regime);
-            const double v32_ms = verify_inference_with_threads_ms(
-                32, replica_fix->replica_digest, replica_fix->replica_cm, tok,
-                prompt, gen.response_tokens, max_new, nonce, inf.proof, regime);
+            if (cfg.batch_size <= 1U) {
+                const auto nonce = make_det_seed(static_cast<uint8_t>(40U + ci));
+                BatchWitnessBus* pre_bus = have_single_case_bus ? &single_case_bus : nullptr;
+                const auto inf = prove_inference(
+                    model, tok, replica_fix->replica_cm, rvault_dir,
+                    prompt, gen.response_tokens, max_new, nonce, regime,
+                    make_det_seed(static_cast<uint8_t>(60U + ci)),
+                    make_det_seed(static_cast<uint8_t>(80U + ci)),
+                    use_cuda, &replica_fix->static_tree, pre_bus, pre_bus);
+                have_single_case_bus = false;
+                sample_vram();
 
-            std::cout << std::fixed
-                      << "  Tree 0 Commit   : " << std::setprecision(3) << replica_fix->static_commit_s << " s (amortized)\n"
-                      << "  ProveInference  : " << std::setprecision(3) << prm.prove_s << " s"
-                      << " | " << prm.s_per_r_tok << " s/R_tok"
-                      << " | " << prm.s_per_l_tok << " s/L_tok"
-                      << " | proof=" << prm.proof_mib << " MiB"
-                      << " | ZKP-MFU=" << prm.zkp_mfu_pct << "%"
-                      << " (" << std::setprecision(2) << prm.achieved_gfp_ops_per_s
-                      << " G-Fp-Op/s, est " << prm.total_gfp_ops << " G-Fp-Op)\n"
-                      << "  VerifyInference : 1T=" << std::setprecision(2) << v1_ms << " ms"
-                      << " | 32T=" << v32_ms << " ms\n";
+                const auto prm = compute_prove_metrics(
+                    plan, regime, sdims, inf.prove_ms * 1e-3, inf.proof_bytes, hw);
+
+                const double v1_ms = verify_inference_with_threads_ms(
+                    1, replica_fix->replica_digest, replica_fix->replica_cm, tok,
+                    prompt, gen.response_tokens, max_new, nonce, inf.proof, regime);
+                const double v32_ms = verify_inference_with_threads_ms(
+                    32, replica_fix->replica_digest, replica_fix->replica_cm, tok,
+                    prompt, gen.response_tokens, max_new, nonce, inf.proof, regime);
+
+                std::cout << std::fixed
+                          << "  Tree 0 Commit   : " << std::setprecision(3) << replica_fix->static_commit_s << " s (amortized)\n"
+                          << "  ProveInference  : " << std::setprecision(3) << prm.prove_s << " s"
+                          << " | " << prm.s_per_r_tok << " s/R_tok"
+                          << " | " << prm.s_per_l_tok << " s/L_tok"
+                          << " | proof=" << prm.proof_mib << " MiB"
+                          << " | ZKP-MFU=" << prm.zkp_mfu_pct << "%"
+                          << " (" << std::setprecision(2) << prm.achieved_gfp_ops_per_s
+                          << " G-Fp-Op/s, est " << prm.total_gfp_ops << " G-Fp-Op)\n"
+                          << "  VerifyInference : 1T=" << std::setprecision(2) << v1_ms << " ms"
+                          << " | 32T=" << v32_ms << " ms\n";
+            } else {
+                const Digest256 base_nonce = make_det_seed(static_cast<uint8_t>(40U + ci));
+                std::vector<BatchRequestSpec> batch_reqs;
+                batch_reqs.reserve(cfg.batch_size);
+                for (uint32_t b = 0; b < cfg.batch_size; ++b) {
+                    BatchRequestSpec req;
+                    req.prompt = prompt;
+                    req.response = gen.response_tokens;
+                    req.max_new_tokens = max_new;
+                    req.client_nonce = derive_batch_nonce(base_nonce, b);
+                    batch_reqs.push_back(std::move(req));
+                }
+
+                // Let prove_inference_batch stream witnesses sequentially with short-lived VM scope
+                // (reclaiming GPU arenas if VRAM is tight and destroying CudaVmEngine before Stage A).
+                const auto binf = prove_inference_batch(
+                    model, tok, replica_fix->replica_cm, rvault_dir,
+                    batch_reqs, regime,
+                    make_det_seed(static_cast<uint8_t>(60U + ci)),
+                    make_det_seed(static_cast<uint8_t>(80U + ci)),
+                    use_cuda, &replica_fix->static_tree);
+                sample_vram();
+
+                const double v1_ms = verify_inference_batch_with_threads_ms(
+                    1, replica_fix->replica_digest, replica_fix->replica_cm, tok,
+                    batch_reqs, binf.proof, regime);
+                const double v32_ms = verify_inference_batch_with_threads_ms(
+                    32, replica_fix->replica_digest, replica_fix->replica_cm, tok,
+                    batch_reqs, binf.proof, regime);
+
+                const uint64_t total_T =
+                    static_cast<uint64_t>(cfg.batch_size) * static_cast<uint64_t>(sdims.T);
+                const double prove_s = binf.prove_ms * 1e-3;
+                const double tok_per_s = (prove_s > 0.0) ? (static_cast<double>(total_T) / prove_s) : 0.0;
+                const double proof_mib = bytes_to_mib(binf.proof_bytes);
+                const double mib_per_req = proof_mib / static_cast<double>(cfg.batch_size);
+                const double peak_ram_gib = query_host_vmhwm_gib();
+
+                const auto bridge_layout = build_batch_bridge_layout(cfg.batch_size, regime);
+                const auto stage_b_mask_layout = build_batch_stage_b_mask_layout(regime);
+                const double batch_gfp_ops =
+                    estimate_batch_zkp_fp_ops(plan, bridge_layout, stage_b_mask_layout, cfg.batch_size, regime) * 1e-9;
+                const double achieved_gfp_s = (prove_s > 0.0) ? (batch_gfp_ops / prove_s) : 0.0;
+                const double zkp_mfu_pct = 100.0 * achieved_gfp_s / hw.peak_fp_gops;
+
+                std::cout << std::fixed
+                          << "  Tree 0 Commit   : " << std::setprecision(3) << replica_fix->static_commit_s << " s (amortized)\n"
+                          << "  ProveBatch      : batch_size=" << cfg.batch_size
+                          << " | total_T=" << total_T
+                          << " | stage_a_ms=" << std::setprecision(3) << binf.stage_a_ms
+                          << " | stage_b_ms=" << binf.stage_b_ms
+                          << " | prove_ms=" << binf.prove_ms
+                          << " | tok_per_s=" << std::setprecision(2) << tok_per_s << "\n"
+                          << "  BatchProof      : proof_mib=" << std::setprecision(3) << proof_mib
+                          << " | mib_per_req=" << mib_per_req
+                          << " | ZKP-MFU=" << zkp_mfu_pct << "%"
+                          << " (" << std::setprecision(2) << achieved_gfp_s
+                          << " G-Fp-Op/s, est " << batch_gfp_ops << " G-Fp-Op)\n"
+                          << "  VerifyBatch     : 1T=" << std::setprecision(2) << v1_ms << " ms"
+                          << " | 32T=" << v32_ms << " ms\n"
+                          << "  BatchSummary    : batch_size=" << cfg.batch_size
+                          << " total_T=" << total_T
+                          << " stage_a_ms=" << std::setprecision(3) << binf.stage_a_ms
+                          << " stage_b_ms=" << binf.stage_b_ms
+                          << " prove_ms=" << binf.prove_ms
+                          << " tok_per_s=" << std::setprecision(2) << tok_per_s
+                          << " proof_mib=" << std::setprecision(3) << proof_mib
+                          << " mib_per_req=" << mib_per_req
+                          << " peak_vram_gib=" << std::setprecision(2) << peak_vram_gib
+                          << " peak_ram_gib=" << peak_ram_gib << "\n";
+            }
         }
         std::cout << std::fixed << std::setprecision(2)
                   << "  Memory          : Peak GPU VRAM=" << peak_vram_gib
@@ -1210,6 +1474,8 @@ int main(int argc, char** argv) {
     try {
         const auto hw = detect_hardware_spec();
         if (argc <= 1) {
+            const auto env_arena = parse_env_bool("ARCHZKP_BENCH_GPU_ARENA");
+            const GpuArenaScope smoke_arena(env_arena.value_or(is_prover_gpu_arena_enabled()));
             fs::remove_all(tmp_root);
             fs::create_directories(tmp_root);
             run_fast_smoke_test(hw, tmp_root);
@@ -1219,6 +1485,25 @@ int main(int argc, char** argv) {
 
         bool bench_mode = false;
         BenchConfig cfg;
+
+        // Apply environment defaults before CLI argument overrides.
+        if (const auto env_arena = parse_env_bool("ARCHZKP_BENCH_GPU_ARENA"); env_arena.has_value()) {
+            cfg.gpu_arena = *env_arena;
+        }
+        if (const auto env_batch = parse_env_u32("ARCHZKP_BENCH_BATCH"); env_batch.has_value()) {
+            if (*env_batch == 0U || *env_batch > MAX_BATCH_INFER_SIZE) {
+                throw std::invalid_argument(
+                    "ARCHZKP_BENCH_BATCH must be in [1, " +
+                    std::to_string(MAX_BATCH_INFER_SIZE) + "]");
+            }
+            cfg.batch_size = *env_batch;
+        }
+        if (const auto env_t = parse_env_u32("ARCHZKP_BENCH_T"); env_t.has_value()) {
+            if (*env_t < 2U) {
+                throw std::invalid_argument("ARCHZKP_BENCH_T must be >= 2");
+            }
+            cfg.seq_len_override = *env_t;
+        }
 
         auto need_arg = [&](int& i, const char* flag) -> std::string {
             if (i + 1 >= argc) {
@@ -1242,12 +1527,29 @@ int main(int argc, char** argv) {
                 cfg.tok_path = need_arg(i, "--tokenizer");
             } else if (arg == "--cases") {
                 cfg.cases = parse_cases_list(need_arg(i, "--cases"));
+            } else if (arg == "--seq-len") {
+                const uint32_t t_val = parse_u32_strict(need_arg(i, "--seq-len"), "--seq-len");
+                if (t_val < 2U) {
+                    throw std::invalid_argument("--seq-len must be >= 2");
+                }
+                cfg.seq_len_override = t_val;
+            } else if (arg == "--batch") {
+                const uint32_t b_val = parse_u32_strict(need_arg(i, "--batch"), "--batch");
+                if (b_val == 0U || b_val > MAX_BATCH_INFER_SIZE) {
+                    throw std::invalid_argument(
+                        "--batch must be in [1, " + std::to_string(MAX_BATCH_INFER_SIZE) + "]");
+                }
+                cfg.batch_size = b_val;
             } else if (arg == "--regime") {
                 cfg.regime_str = need_arg(i, "--regime");
             } else if (arg == "--pow-bits") {
                 cfg.pow_bits = parse_u32_strict(need_arg(i, "--pow-bits"), "--pow-bits");
             } else if (arg == "--active-mm") {
                 cfg.active_mm_target = parse_u32_strict(need_arg(i, "--active-mm"), "--active-mm");
+            } else if (arg == "--gpu-arena") {
+                cfg.gpu_arena = true;
+            } else if (arg == "--no-gpu-arena") {
+                cfg.gpu_arena = false;
             } else if (arg == "--gen-witness-only") {
                 cfg.gen_witness_only = true;
             } else if (arg == "--fast-test") {
@@ -1263,10 +1565,17 @@ int main(int argc, char** argv) {
         fs::create_directories(tmp_root);
 
         if (!bench_mode) {
+            const GpuArenaScope smoke_arena(cfg.gpu_arena.value_or(is_prover_gpu_arena_enabled()));
             run_fast_smoke_test(hw, tmp_root);
         } else {
             if (cfg.cases.empty()) {
-                cfg.cases = {{16U, 48U}, {64U, 192U}};
+                if (cfg.seq_len_override > 0U) {
+                    const uint32_t p_len = std::max(1U, cfg.seq_len_override / 4U);
+                    const uint32_t r_len = cfg.seq_len_override - p_len;
+                    cfg.cases = {{p_len, std::max(1U, r_len)}};
+                } else {
+                    cfg.cases = {{16U, 48U}, {64U, 192U}};
+                }
             }
             run_full_benchmark(cfg, hw, tmp_root);
         }

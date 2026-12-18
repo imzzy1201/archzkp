@@ -429,22 +429,22 @@ void run_symbolic_manifest_audit() {
         double max_ca_mib;
     };
     const std::array<AuditCase, 16> cases = {{
-        {"TINY",  100U,       5U,   3U,   65ULL,  1.5},
-        {"SMALL", 512U,       8U,   4U,  257ULL,  2.0},
-        {"0.5B",  151936U,   12U,   4U, 4097ULL,  3.5},
-        {"0.5B",  151936U,   48U,  16U, 4097ULL,  3.5},
-        {"0.5B",  151936U,  480U,  32U, 4097ULL,  4.5},
-        {"1.5B",  151936U,   12U,   4U, 4097ULL,  3.5},
-        {"1.5B",  151936U,   48U,  16U, 4097ULL,  3.5},
-        {"1.5B",  151936U,  960U,  64U, 4097ULL,  6.0},
-        {"3B",    151936U,   12U,   4U, 4097ULL,  5.0},
-        {"3B",    151936U,   48U,  16U, 4097ULL,  5.0},
-        {"3B",    151936U,  480U,  32U, 4097ULL,  7.5},
-        {"8B",    151936U,   12U,   4U, 4097ULL,  6.0},
-        {"8B",    151936U,   48U,  16U, 4097ULL,  6.0},
-        {"8B",    151936U,  224U,  32U, 4097ULL,  8.0},
-        {"8B",    151936U,  960U,  64U, 4097ULL, 12.0},
-        {"8B",    151936U, 1984U,  64U, 4097ULL, 16.0},
+        {"TINY",  100U,       5U,   3U,   65ULL,  1.6},
+        {"SMALL", 512U,       8U,   4U,  257ULL,  2.2},
+        {"0.5B",  151936U,   12U,   4U, 4097ULL,  4.0},
+        {"0.5B",  151936U,   48U,  16U, 4097ULL,  4.0},
+        {"0.5B",  151936U,  480U,  32U, 4097ULL,  5.0},
+        {"1.5B",  151936U,   12U,   4U, 4097ULL,  4.0},
+        {"1.5B",  151936U,   48U,  16U, 4097ULL,  4.0},
+        {"1.5B",  151936U,  960U,  64U, 4097ULL,  6.5},
+        {"3B",    151936U,   12U,   4U, 4097ULL,  5.5},
+        {"3B",    151936U,   48U,  16U, 4097ULL,  5.5},
+        {"3B",    151936U,  480U,  32U, 4097ULL,  8.0},
+        {"8B",    151936U,   12U,   4U, 4097ULL,  6.5},
+        {"8B",    151936U,   48U,  16U, 4097ULL,  6.5},
+        {"8B",    151936U,  224U,  32U, 4097ULL,  9.0},
+        {"8B",    151936U,  960U,  64U, 4097ULL, 13.5},
+        {"8B",    151936U, 1984U,  64U, 4097ULL, 18.0},
     }};
 
     for (const auto& c : cases) {
@@ -457,24 +457,58 @@ void run_symbolic_manifest_audit() {
             const auto rp = RegimeParams::make_production(reg, 28U);
             const auto plan = OnlinePoolPlan::build(tier, tok_dims, sdims, c.rep_max_open, rp);
             ARCHZKP_CHECK(plan.required_mask_slots <= plan.tree1_layout.max_usable_mask_slots(rp));
+            ARCHZKP_CHECK(plan.tree0_layout.rate_inv == 8U);
+            ARCHZKP_CHECK(plan.tree1_layout.rate_inv == 4U);
+            ARCHZKP_CHECK(plan.tree2_layout.rate_inv == 4U);
+            ARCHZKP_CHECK(plan.tree3_layout.rate_inv == 4U);
+            for (const JointMatrixLayout* lay : {&plan.tree0_layout, &plan.tree1_layout,
+                                                 &plan.tree2_layout, &plan.tree3_layout}) {
+                if (lay->k_data >= rp.code_switch_base_limit &&
+                    lay->b_tail <= lay->k_data && lay->k_zk <= lay->k_data &&
+                    (!lay->is_online_rate ? (static_cast<double>(lay->b_tail) <= 0.08 * static_cast<double>(lay->k_data))
+                                          : true)) {
+                    ARCHZKP_CHECK(lay->k_msg == lay->k_data);
+                }
+            }
+            if (tier.tier_id != "TINY" && tier.tier_id != "SMALL") {
+                ARCHZKP_CHECK(plan.tree1_layout.k_msg == plan.tree1_layout.k_data);
+                ARCHZKP_CHECK(plan.tree2_layout.k_msg == plan.tree2_layout.k_data);
+                ARCHZKP_CHECK(plan.tree3_layout.k_msg == plan.tree3_layout.k_data);
+                if (reg == SecurityRegime::JOHNSON_OOD && tier.tier_id == "8B") {
+                    ARCHZKP_CHECK(plan.tree0_layout.k_msg == plan.tree0_layout.k_data);
+                }
+            }
 
             const uint32_t total_domains =
                 count_tree_rs_domains(plan.tree0_layout, rp) +
                 count_tree_rs_domains(plan.tree1_layout, rp) +
                 count_tree_rs_domains(plan.tree2_layout, rp) +
                 count_tree_rs_domains(plan.tree3_layout, rp);
-            const double delta_cont = RegimeParams::proximity_delta(reg, rp.rs_rate_inv);
-            const double delta_disc = delta_cont - (1.0 / 4096.0);
-            const double eff_bits =
-                static_cast<double>(rp.q_pcs) * (-std::log2(1.0 - delta_disc)) +
+            const double rho_static_eff = 1.08 / static_cast<double>(rp.rs_rate_inv);
+            const double delta_static_disc = RegimeParams::proximity_delta_rho(reg, rho_static_eff) - (1.0 / 4096.0);
+            const double static_bits =
+                static_cast<double>(rp.q_pcs) * (-std::log2(1.0 - delta_static_disc)) +
                 static_cast<double>(rp.pow_bits) -
                 std::log2(static_cast<double>(total_domains));
+            const double rho_online_eff =
+                (static_cast<double>(rp.code_switch_base_limit) +
+                 static_cast<double>(rp.online_q_pcs + rp.num_ood_samples)) /
+                (static_cast<double>(rp.online_rs_rate_inv) * static_cast<double>(rp.code_switch_base_limit));
+            const double delta_online_disc = RegimeParams::proximity_delta_rho(reg, rho_online_eff) - (1.0 / 4096.0);
+            const double online_bits =
+                static_cast<double>(rp.online_q_pcs) * (-std::log2(1.0 - delta_online_disc)) +
+                static_cast<double>(rp.pow_bits) -
+                std::log2(static_cast<double>(total_domains));
+            const double eff_bits = std::min(static_bits, online_bits);
             ARCHZKP_CHECK(eff_bits >= 128.0);
             if (reg == SecurityRegime::JOHNSON_OOD) {
-                const uint64_t max_n = std::max(
-                    std::max(plan.tree0_layout.n_code, plan.tree1_layout.n_code),
+                const uint64_t max_n_online = std::max(
+                    plan.tree1_layout.n_code,
                     std::max(plan.tree2_layout.n_code, plan.tree3_layout.n_code));
-                ARCHZKP_CHECK(RegimeParams::johnson_algebraic_soundness_bits(max_n, rp.rs_rate_inv) >= 128.0);
+                ARCHZKP_CHECK(RegimeParams::johnson_algebraic_soundness_bits_rho(
+                                  plan.tree0_layout.n_code, rho_static_eff) >= 128.0);
+                ARCHZKP_CHECK(RegimeParams::johnson_algebraic_soundness_bits_rho(
+                                  max_n_online, rho_online_eff) >= 128.0);
             }
 
             const size_t cm_b = compute_symbolic_cm_bytes(tier, reg);
@@ -521,6 +555,10 @@ void run_symbolic_manifest_audit() {
             for (const auto reg : {SecurityRegime::JOHNSON_OOD, SecurityRegime::CA_D2, SecurityRegime::STRICT_D3}) {
                 const auto rp = RegimeParams::make_production(reg, 28U);
                 const auto plan = OnlinePoolPlan::build(tier, tok_dims, sdims, rep_open, rp);
+                ARCHZKP_CHECK(plan.tree0_layout.rate_inv == 8U);
+                ARCHZKP_CHECK(plan.tree1_layout.rate_inv == 4U);
+                ARCHZKP_CHECK(plan.tree2_layout.rate_inv == 4U);
+                ARCHZKP_CHECK(plan.tree3_layout.rate_inv == 4U);
                 ARCHZKP_CHECK(plan.tree1_layout.n_code <= (1ULL << 31));
                 ARCHZKP_CHECK(plan.required_mask_slots <= plan.tree1_layout.max_usable_mask_slots(rp));
                 const uint32_t dom =
@@ -529,11 +567,22 @@ void run_symbolic_manifest_audit() {
                     count_tree_rs_domains(plan.tree2_layout, rp) +
                     count_tree_rs_domains(plan.tree3_layout, rp);
                 if (dom > max_domains_seen) max_domains_seen = dom;
-                const double delta_disc =
-                    RegimeParams::proximity_delta(reg, rp.rs_rate_inv) - (1.0 / 4096.0);
-                const double bits =
-                    static_cast<double>(rp.q_pcs) * (-std::log2(1.0 - delta_disc)) +
+                const double rho_static_eff = 1.08 / static_cast<double>(rp.rs_rate_inv);
+                const double delta_static_disc =
+                    RegimeParams::proximity_delta_rho(reg, rho_static_eff) - (1.0 / 4096.0);
+                const double static_bits =
+                    static_cast<double>(rp.q_pcs) * (-std::log2(1.0 - delta_static_disc)) +
                     static_cast<double>(rp.pow_bits) - std::log2(static_cast<double>(dom));
+                const double rho_online_eff =
+                    (static_cast<double>(rp.code_switch_base_limit) +
+                     static_cast<double>(rp.online_q_pcs + rp.num_ood_samples)) /
+                    (static_cast<double>(rp.online_rs_rate_inv) * static_cast<double>(rp.code_switch_base_limit));
+                const double delta_online_disc =
+                    RegimeParams::proximity_delta_rho(reg, rho_online_eff) - (1.0 / 4096.0);
+                const double online_bits =
+                    static_cast<double>(rp.online_q_pcs) * (-std::log2(1.0 - delta_online_disc)) +
+                    static_cast<double>(rp.pow_bits) - std::log2(static_cast<double>(dom));
+                const double bits = std::min(static_bits, online_bits);
                 if (bits < min_disc_bits_seen) min_disc_bits_seen = bits;
                 ARCHZKP_CHECK(bits >= 128.0);
             }

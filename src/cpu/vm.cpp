@@ -616,7 +616,7 @@ StaticModelBundle StaticModelBundle::load_from_file(const std::string& path, boo
 
     StaticModelBundle b;
     b.protocol_version = read_string_stream(ifs, "protocol_version");
-    if (b.protocol_version != PROTOCOL_VERSION) {
+    if (b.protocol_version != PROTOCOL_VERSION && b.protocol_version != "ARCHZKP-PROD-V2") {
         throw std::runtime_error("Unsupported protocol_version: " + b.protocol_version);
     }
     const std::string tier_id = read_string_stream(ifs, "tier_id");

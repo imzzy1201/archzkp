@@ -582,7 +582,7 @@ void test_tiny_heterogeneous_hiding_and_regimes(const fs::path& tmp_root) {
         models.push_back(build_heterogeneous_model("TINY", tok, k, 5000ULL + static_cast<uint64_t>(k) * 97ULL));
     }
 
-    // Test ALL THREE V2 regimes: JOHNSON_OOD, CA_D2, and STRICT_D3 (pow=12 for speed)!
+    // Test ALL THREE V3 regimes: JOHNSON_OOD, CA_D2, and STRICT_D3 (pow=12 for speed)!
     const std::array<RegimeParams, 3> regimes = {
         RegimeParams::make_production(SecurityRegime::JOHNSON_OOD, /*pow_bits=*/12U),
         RegimeParams::make_production(SecurityRegime::CA_D2, /*pow_bits=*/12U),
@@ -652,6 +652,9 @@ void test_tiny_heterogeneous_hiding_and_regimes(const fs::path& tmp_root) {
             const size_t sym_infer = compute_symbolic_inference_bytes(
                 tier, tok_dims, sdims, lk.replica_cm.max_openings, regime);
             const auto wire = inf.proof.to_bytes();
+            ARCHZKP_CHECK(inf.proof.protocol_version == "ARCHZKP-PROD-V3");
+            ARCHZKP_CHECK(wire.size() >= 8U &&
+                          std::string_view(reinterpret_cast<const char*>(wire.data()), 8U) == "AZKPIN03");
             ARCHZKP_CHECK(wire.size() == sym_infer);
 
             const auto parsed = InferenceProof::from_bytes(
@@ -739,9 +742,19 @@ void test_tiny_heterogeneous_hiding_and_regimes(const fs::path& tmp_root) {
         ARCHZKP_CHECK(link_sizes[0] == link_sizes[1] && link_sizes[1] == link_sizes[2]);
         if (resp_lens[0] == resp_lens[1]) ARCHZKP_CHECK(infer_sizes[0] == infer_sizes[1]);
         if (resp_lens[1] == resp_lens[2]) ARCHZKP_CHECK(infer_sizes[1] == infer_sizes[2]);
-        // Also verify symbolic OnlinePoolPlan Jagged layout invariance across families:
+        // Also verify symbolic OnlinePoolPlan V3 layered rates, coset-folded k_msg, and Jagged layout invariance:
         const auto sdims_ref = SessionDims::compute(static_cast<uint32_t>(prompt.size()), max_new, tier.T_max);
         const auto plan_ref = OnlinePoolPlan::build(tier, tok_dims, sdims_ref, 5ULL, regime);
+        ARCHZKP_CHECK(plan_ref.tree0_layout.rate_inv == 8U);
+        ARCHZKP_CHECK(plan_ref.tree1_layout.rate_inv == 4U);
+        ARCHZKP_CHECK(plan_ref.tree2_layout.rate_inv == 4U);
+        ARCHZKP_CHECK(plan_ref.tree3_layout.rate_inv == 4U);
+        for (const JointMatrixLayout* lay : {&plan_ref.tree0_layout, &plan_ref.tree1_layout,
+                                             &plan_ref.tree2_layout, &plan_ref.tree3_layout}) {
+            if (lay->b_tail <= lay->k_data && lay->k_zk <= lay->k_data) {
+                ARCHZKP_CHECK(lay->k_msg == lay->k_data);
+            }
+        }
         ARCHZKP_CHECK(plan_ref.jagged_t1.slices[T1_Z_LOGIT_K].exact_elems ==
                       static_cast<uint64_t>(sdims_ref.K_pad) * tok_dims.V_tok);
         std::cout << "[PASS] TINY Cross-Family Byte-Identical C_M/Setup/Link/Infer Manifest (regime=" << rtag

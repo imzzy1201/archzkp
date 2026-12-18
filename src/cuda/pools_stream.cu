@@ -2,11 +2,18 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
+#include <cstdlib>
 #include <cstring>
 #include <cuda_runtime.h>
 #if defined(__AVX512F__)
 #include <immintrin.h>
+#endif
+#if defined(_WIN32)
+#include <malloc.h>
+#elif defined(__linux__)
+#include <sys/mman.h>
 #endif
 #include <stdexcept>
 #include <string>
@@ -32,8 +39,23 @@ inline void check_cuda(cudaError_t err, const char* what) {
 }
 
 template <typename T>
+cudaError_t cuda_malloc_with_reclaim(T** dst, size_t bytes) noexcept {
+    auto status = cudaMalloc(dst, bytes);
+    if (status == cudaErrorMemoryAllocation) {
+        (void)cudaGetLastError();
+        cuda_iop_release_device_scratch();
+        release_gpu_arena();
+        status = cudaMalloc(dst, bytes);
+    }
+    if (status != cudaSuccess) {
+        (void)cudaGetLastError();
+    }
+    return status;
+}
+
+template <typename T>
 bool try_cuda_alloc(T** dst, size_t bytes, const char* what) {
-    const auto status = cudaMalloc(dst, bytes);
+    const auto status = cuda_malloc_with_reclaim(dst, bytes);
     if (status == cudaErrorMemoryAllocation) {
         (void)cudaGetLastError();
         return false;
@@ -73,7 +95,7 @@ struct DeviceBuf {
             ptr = nullptr;
         }
         if (count > 0) {
-            check_cuda(cudaMalloc(&ptr, count * sizeof(T)), what);
+            check_cuda(cuda_malloc_with_reclaim(&ptr, count * sizeof(T)), what);
         }
     }
     ~DeviceBuf() {
@@ -82,6 +104,37 @@ struct DeviceBuf {
         }
     }
     T* get() const noexcept { return ptr; }
+};
+
+struct ScopedPoolsScratchGuard {
+    uint32_t* depth_ptr = nullptr;
+    ScopedPoolsScratchGuard() = default;
+    ScopedPoolsScratchGuard(const ScopedPoolsScratchGuard&) = delete;
+    ScopedPoolsScratchGuard& operator=(const ScopedPoolsScratchGuard&) = delete;
+    ScopedPoolsScratchGuard(ScopedPoolsScratchGuard&& o) noexcept : depth_ptr(o.depth_ptr) {
+        o.depth_ptr = nullptr;
+    }
+    ScopedPoolsScratchGuard& operator=(ScopedPoolsScratchGuard&& o) noexcept {
+        if (this != &o) {
+            reset();
+            depth_ptr = o.depth_ptr;
+            o.depth_ptr = nullptr;
+        }
+        return *this;
+    }
+    void arm(uint32_t& depth) noexcept {
+        if (depth_ptr == nullptr) {
+            depth_ptr = &depth;
+            ++(*depth_ptr);
+        }
+    }
+    void reset() noexcept {
+        if (depth_ptr != nullptr) {
+            --(*depth_ptr);
+            depth_ptr = nullptr;
+        }
+    }
+    ~ScopedPoolsScratchGuard() noexcept { reset(); }
 };
 
 // Reusable double-buffered pinned host staging + device scratch arena for pools_stream.cu.
@@ -104,6 +157,7 @@ struct PoolsGpuContext {
 
     uint8_t* d_scratch = nullptr;
     size_t d_scratch_cap = 0ULL;
+    uint32_t scratch_in_use_depth = 0U;
 
     void ensure_streams() {
         if (!initialized) {
@@ -170,36 +224,57 @@ struct PoolsGpuContext {
         h_pin_out1_cap = target;
     }
 
-    uint8_t* acquire_scratch(size_t need, DeviceBuf<uint8_t>& temp_overflow) {
+    uint8_t* acquire_scratch(size_t need,
+                             DeviceBuf<uint8_t>& temp_overflow,
+                             ScopedPoolsScratchGuard& scratch_guard) {
+        scratch_guard.reset();
         if (need == 0ULL) return nullptr;
-        if (need <= d_scratch_cap) return d_scratch;
-        if (need <= kMaxRetainScratchBytes) {
-            sync_streams();
-            if (d_scratch != nullptr) {
-                (void)cudaFree(d_scratch);
-                d_scratch = nullptr;
-                d_scratch_cap = 0ULL;
+        if (scratch_in_use_depth == 0U) {
+            if (need <= d_scratch_cap && d_scratch != nullptr) {
+                scratch_guard.arm(scratch_in_use_depth);
+                return d_scratch;
             }
-            const size_t alloc_b = align256(std::max<size_t>(need, 16ULL << 20));
-            check_cuda(cudaMalloc(reinterpret_cast<void**>(&d_scratch), alloc_b), "pools/malloc d_scratch");
-            d_scratch_cap = alloc_b;
-            return d_scratch;
+            if (need <= kMaxRetainScratchBytes) {
+                sync_streams();
+                (void)cudaStreamSynchronize(nullptr);
+                if (d_scratch != nullptr) {
+                    (void)cudaFree(d_scratch);
+                    d_scratch = nullptr;
+                    d_scratch_cap = 0ULL;
+                }
+                const size_t alloc_b = align256(std::max<size_t>(need, 16ULL << 20));
+                check_cuda(cuda_malloc_with_reclaim(reinterpret_cast<void**>(&d_scratch), alloc_b),
+                           "pools/malloc d_scratch");
+                d_scratch_cap = alloc_b;
+                scratch_guard.arm(scratch_in_use_depth);
+                return d_scratch;
+            }
         }
         temp_overflow.alloc(need, "pools/malloc temp_scratch");
         return temp_overflow.get();
     }
 
-    uint8_t* try_acquire_scratch(size_t need, size_t reserve, DeviceBuf<uint8_t>& overflow) {
-        if (need <= d_scratch_cap) {
-            return cuda_pools_free_vram_bytes() >= reserve ? d_scratch : nullptr;
-        }
-        if (need <= kMaxRetainScratchBytes) {
-            const size_t bytes = align256(std::max<size_t>(need, 16ULL << 20U));
-            if (cuda_query_free_vram_bytes_with_reclaim(d_scratch_cap) < bytes + reserve) return nullptr;
-            release_device_scratch();
-            if (!try_cuda_alloc(&d_scratch, bytes, "pools/malloc d_scratch")) return nullptr;
-            d_scratch_cap = bytes;
-            return d_scratch;
+    uint8_t* try_acquire_scratch(size_t need,
+                                 size_t reserve,
+                                 DeviceBuf<uint8_t>& overflow,
+                                 ScopedPoolsScratchGuard& scratch_guard) {
+        scratch_guard.reset();
+        if (need == 0ULL) return nullptr;
+        if (scratch_in_use_depth == 0U) {
+            if (need <= d_scratch_cap && d_scratch != nullptr) {
+                if (cuda_pools_free_vram_bytes() < reserve) return nullptr;
+                scratch_guard.arm(scratch_in_use_depth);
+                return d_scratch;
+            }
+            if (need <= kMaxRetainScratchBytes) {
+                const size_t bytes = align256(std::max<size_t>(need, 16ULL << 20U));
+                if (cuda_query_free_vram_bytes_with_reclaim(d_scratch_cap) < bytes + reserve) return nullptr;
+                release_device_scratch();
+                if (!try_cuda_alloc(&d_scratch, bytes, "pools/malloc d_scratch")) return nullptr;
+                d_scratch_cap = bytes;
+                scratch_guard.arm(scratch_in_use_depth);
+                return d_scratch;
+            }
         }
         if (cuda_pools_free_vram_bytes() < need + reserve) return nullptr;
         return try_cuda_alloc(&overflow.ptr, need, "pools/malloc temp_scratch") ? overflow.get() : nullptr;
@@ -214,8 +289,9 @@ struct PoolsGpuContext {
     }
 
     void release_device_scratch() noexcept {
-        if (d_scratch != nullptr) {
+        if (scratch_in_use_depth == 0U && d_scratch != nullptr) {
             sync_streams();
+            (void)cudaStreamSynchronize(nullptr);
             (void)cudaFree(d_scratch);
             d_scratch = nullptr;
             d_scratch_cap = 0ULL;
@@ -257,6 +333,50 @@ struct PoolsGpuContext {
 PoolsGpuContext& pools_ctx() {
     static PoolsGpuContext* g_ctx = new PoolsGpuContext();
     return *g_ctx;
+}
+
+std::atomic<bool>& pools_arena_flag() noexcept {
+    static std::atomic<bool> flag = []() noexcept {
+        const char* env = std::getenv("ARCHZKP_GPU_ARENA");
+        return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
+    }();
+    return flag;
+}
+
+std::shared_ptr<uint8_t> allocate_thp_host_bytes(size_t bytes) {
+    if (bytes == 0ULL) return {};
+    constexpr size_t kThpAlign = 2ULL << 20U;
+    if (bytes >= kThpAlign) {
+        const size_t alloc_bytes = ((bytes + kThpAlign - 1ULL) / kThpAlign) * kThpAlign;
+        void* raw = nullptr;
+#if defined(_WIN32)
+        raw = _aligned_malloc(alloc_bytes, kThpAlign);
+#else
+        if (posix_memalign(&raw, kThpAlign, alloc_bytes) != 0) {
+            raw = nullptr;
+        }
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+        if (raw != nullptr) {
+            (void)madvise(raw, alloc_bytes, MADV_HUGEPAGE);
+        }
+#endif
+#endif
+        if (raw == nullptr) {
+            throw std::bad_alloc();
+        }
+        return std::shared_ptr<uint8_t>(static_cast<uint8_t*>(raw), [](uint8_t* p) noexcept {
+            if (p != nullptr) {
+#if defined(_WIN32)
+                _aligned_free(p);
+#else
+                std::free(p);
+#endif
+            }
+        });
+    }
+    std::shared_ptr<uint8_t[]> arr(new uint8_t[bytes]);
+    uint8_t* ptr = arr.get();
+    return std::shared_ptr<uint8_t>(std::move(arr), ptr);
 }
 
 struct PoolsStreamSyncGuard {
@@ -2270,6 +2390,215 @@ __global__ __launch_bounds__(256, 2) void tree1_attn_ile_kernel(size_t n, uint32
     if (i < n) dst[i] = Fp::from_raw_unchecked((i % T) <= (i / T));
 }
 
+template <typename T>
+__device__ __forceinline__ T dev_select_load(bool pick_lo, const T* p_lo, const T* p_hi, size_t idx) {
+    return (pick_lo ? p_lo : p_hi)[idx];
+}
+
+// Sub-head AttentionPool kernels supporting arbitrary large T (T = 512, 1024, 2048) within bounded tile scratch.
+__global__ __launch_bounds__(256) void attn_tri_fold_subhead_kernel(
+    size_t n_tri,
+    uint32_t T,
+    uint32_t log2_T,
+    uint32_t a0,
+    uint32_t ac,
+    AttnTriDevIn in_lo,
+    AttnTriDevIn in_hi,
+    AttnTriDevOut out,
+    uint32_t* __restrict__ err_flag) {
+    const size_t dst_ab = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (dst_ab >= n_tri) return;
+
+    const uint32_t b = static_cast<uint32_t>(dst_ab & (static_cast<size_t>(T) - 1ULL));
+    const uint32_t a_rel = static_cast<uint32_t>(dst_ab >> log2_T);
+    const uint32_t a = a0 + a_rel;
+    const bool is_le = (b <= a);
+    const size_t src_ij = is_le
+        ? ((static_cast<size_t>(a_rel) << log2_T) + b)
+        : ((static_cast<size_t>(ac - 1U - a_rel) << log2_T) + (T - 1U - b));
+
+    out.m_win[dst_ab] = Fp::from_raw_unchecked(dev_select_load(is_le, in_lo.m_win, in_hi.m_win, src_ij));
+    out.b_big[dst_ab] = Fp::from_raw_unchecked(dev_select_load(is_le, in_lo.b_big, in_hi.b_big, src_ij));
+    out.e_tri[dst_ab] = Fp::from_raw_unchecked(dev_select_load(is_le, in_lo.e_attn, in_hi.e_attn, src_ij));
+    out.u_diff[dst_ab] = dev_fp_from_signed(dev_select_load(is_le, in_lo.u_diff, in_hi.u_diff, src_ij));
+
+    {
+        const uint32_t di = dev_select_load(is_le, in_lo.d_in, in_hi.d_in, src_ij);
+        const uint32_t do_ = dev_select_load(is_le, in_lo.d_out, in_hi.d_out, src_ij);
+        if (di >= (1U << 24) || do_ >= (1U << 24)) atomicOr(err_flag, 1U);
+        out.din0[dst_ab] = Fp::from_raw_unchecked(di & 0xFFFFU);
+        out.din1[dst_ab] = Fp::from_raw_unchecked((di >> 16) & 0xFFU);
+        out.dout0[dst_ab] = Fp::from_raw_unchecked(do_ & 0xFFFFU);
+        out.dout1[dst_ab] = Fp::from_raw_unchecked((do_ >> 16) & 0xFFU);
+    }
+
+    {
+        const int64_t sqk_v = dev_select_load(is_le, in_lo.s_qk, in_hi.s_qk, src_ij);
+        out.s_qk[dst_ab] = dev_fp_from_signed(sqk_v);
+        const int64_t sqk_sh_i = sqk_v + (1LL << 47);
+        if (sqk_sh_i < 0LL || static_cast<uint64_t>(sqk_sh_i) >= (1ULL << 48)) {
+            atomicOr(err_flag, 2U);
+        }
+        const uint64_t sqk_sh = static_cast<uint64_t>(sqk_sh_i);
+        out.sqk0[dst_ab] = Fp::from_raw_unchecked(sqk_sh & 0xFFFFULL);
+        out.sqk1[dst_ab] = Fp::from_raw_unchecked((sqk_sh >> 16) & 0xFFFFULL);
+        out.sqk2[dst_ab] = Fp::from_raw_unchecked((sqk_sh >> 32) & 0xFFFFULL);
+    }
+
+    {
+        const int64_t rqk_v = dev_select_load(is_le, in_lo.r_qk, in_hi.r_qk, src_ij);
+        if (rqk_v < 0LL || rqk_v >= 4096LL) atomicOr(err_flag, 4U);
+        out.r_qk[dst_ab] = Fp::from_raw_unchecked(static_cast<uint64_t>(rqk_v));
+    }
+
+    {
+        const uint32_t ui = dev_select_load(is_le, in_lo.u_idx, in_hi.u_idx, src_ij);
+        if (ui >= T_U16_SIZE) atomicOr(err_flag, 4U);
+        out.u_idx[dst_ab] = Fp::from_raw_unchecked(ui);
+        if (out.exp_idx != nullptr) {
+            out.exp_idx[dst_ab] = Fp::from_raw_unchecked(static_cast<uint64_t>(T_FN_EXP18_OFFSET) + ui);
+        }
+        if (out.exp_val != nullptr) {
+            out.exp_val[dst_ab] = Fp::from_raw_unchecked(dev_select_load(is_le, in_lo.raw_exp, in_hi.raw_exp, src_ij));
+        }
+    }
+
+    {
+        const int64_t dbg_i = dev_select_load(is_le, in_lo.d_big, in_hi.d_big, src_ij);
+        if (dbg_i < 0LL || static_cast<uint64_t>(dbg_i) >= (1ULL << 48)) {
+            atomicOr(err_flag, 8U);
+        }
+        const uint64_t dbg = static_cast<uint64_t>(dbg_i);
+        out.db0[dst_ab] = Fp::from_raw_unchecked(dbg & 0xFFFFULL);
+        out.db1[dst_ab] = Fp::from_raw_unchecked((dbg >> 16) & 0xFFFFULL);
+        out.db2[dst_ab] = Fp::from_raw_unchecked((dbg >> 32) & 0xFFFFULL);
+    }
+}
+
+__global__ __launch_bounds__(256) void attn_diag_subhead_kernel(
+    uint32_t ac,
+    const int64_t* __restrict__ s_qk,
+    const uint32_t* __restrict__ b_big,
+    const uint32_t* __restrict__ e_attn,
+    const int64_t* __restrict__ r_qk,
+    const uint32_t* __restrict__ u_idx,
+    const uint32_t* __restrict__ raw_exp,
+    const int64_t* __restrict__ d_big,
+    AttnDiagDevOut out,
+    uint32_t* __restrict__ err_flag) {
+    const uint32_t dst_d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (dst_d >= ac) return;
+
+    const int64_t sqk_v = s_qk[dst_d];
+    out.sqk_d[dst_d] = dev_fp_from_signed(sqk_v);
+    out.bbig_d[dst_d] = Fp::from_raw_unchecked(b_big[dst_d]);
+    out.e_diag[dst_d] = Fp::from_raw_unchecked(e_attn[dst_d]);
+
+    const int64_t sqk_sh_i = sqk_v + (1LL << 47);
+    if (sqk_sh_i < 0LL || static_cast<uint64_t>(sqk_sh_i) >= (1ULL << 48)) {
+        atomicOr(err_flag, 1U);
+    }
+    const uint64_t sqk_sh = static_cast<uint64_t>(sqk_sh_i);
+    out.sqkd0[dst_d] = Fp::from_raw_unchecked(sqk_sh & 0xFFFFULL);
+    out.sqkd1[dst_d] = Fp::from_raw_unchecked((sqk_sh >> 16) & 0xFFFFULL);
+    out.sqkd2[dst_d] = Fp::from_raw_unchecked((sqk_sh >> 32) & 0xFFFFULL);
+
+    const int64_t rqk_v = r_qk[dst_d];
+    const uint32_t ui = u_idx[dst_d];
+    if (rqk_v < 0LL || rqk_v >= 4096LL || ui >= T_U16_SIZE) atomicOr(err_flag, 2U);
+    out.r_qkd[dst_d] = Fp::from_raw_unchecked(static_cast<uint64_t>(rqk_v));
+    out.uidx_d[dst_d] = Fp::from_raw_unchecked(ui);
+    if (out.expd_idx != nullptr) {
+        out.expd_idx[dst_d] = Fp::from_raw_unchecked(static_cast<uint64_t>(T_FN_EXP18_OFFSET) + ui);
+    }
+    if (out.expd_val != nullptr) {
+        out.expd_val[dst_d] = Fp::from_raw_unchecked(raw_exp[dst_d]);
+    }
+
+    const int64_t dbg_i = d_big[dst_d];
+    if (dbg_i < 0LL || static_cast<uint64_t>(dbg_i) >= (1ULL << 48)) {
+        atomicOr(err_flag, 8U);
+    }
+    const uint64_t dbg = static_cast<uint64_t>(dbg_i);
+    out.dbd0[dst_d] = Fp::from_raw_unchecked(dbg & 0xFFFFULL);
+    out.dbd1[dst_d] = Fp::from_raw_unchecked((dbg >> 16) & 0xFFFFULL);
+    out.dbd2[dst_d] = Fp::from_raw_unchecked((dbg >> 32) & 0xFFFFULL);
+}
+
+__global__ __launch_bounds__(256) void attn_peak_route_subhead_kernel(
+    uint32_t T,
+    uint32_t log2_T,
+    uint32_t a0,
+    uint32_t ac,
+    const uint32_t* __restrict__ jp_lo,
+    const uint32_t* __restrict__ jp_hi,
+    Fp* __restrict__ bpk_tri_lo,
+    Fp* __restrict__ apk_lo,
+    Fp* __restrict__ bpk_lo,
+    Fp* __restrict__ dpk0_lo,
+    Fp* __restrict__ dpk1_lo,
+    Fp* __restrict__ bpk_tri_hi,
+    Fp* __restrict__ apk_hi,
+    Fp* __restrict__ bpk_hi,
+    Fp* __restrict__ dpk0_hi,
+    Fp* __restrict__ dpk1_hi,
+    unsigned long long* __restrict__ m_attn_peak_u64,
+    uint32_t* __restrict__ err_flag) {
+    const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= 2U * ac) return;
+
+    if (idx < ac) {
+        const uint32_t a_rel = idx;
+        const uint32_t t = a0 + a_rel;
+        const uint32_t jp = jp_lo[a_rel];
+        const bool valid = jp < T && t >= jp;
+        if (!valid) atomicOr(err_flag, 1U);
+        const uint32_t count = static_cast<uint32_t>(valid);
+        const uint32_t d = (t - jp) * count;
+        bpk_tri_lo[a_rel] = Fp::from_raw_unchecked(1U);
+        apk_lo[a_rel] = Fp::from_raw_unchecked(t * count);
+        bpk_lo[a_rel] = Fp::from_raw_unchecked(jp * count);
+        dpk0_lo[a_rel] = Fp::from_raw_unchecked(d & 0xFFFFU);
+        dpk1_lo[a_rel] = Fp::from_raw_unchecked((d >> 16) & 0xFFU);
+        const size_t dst_ab = (static_cast<size_t>(a_rel) << log2_T) + (count != 0U ? jp : t);
+        atomicAdd(&m_attn_peak_u64[dst_ab], static_cast<unsigned long long>(count));
+    } else {
+        const uint32_t r = idx - ac;
+        const uint32_t t = (T - a0 - ac) + r;
+        const uint32_t jp = jp_hi[r];
+        const uint32_t b_tri = (jp == t) ? 0U : 1U;
+        bpk_tri_hi[r] = Fp::from_raw_unchecked(b_tri);
+        const bool valid = jp < T && t >= jp + 1U;
+        if (b_tri != 0U && !valid) atomicOr(err_flag, 1U);
+        const uint32_t count = b_tri * static_cast<uint32_t>(valid);
+        const uint32_t a = T - 1U - t;
+        const uint32_t b = T - 1U - jp;
+        const uint32_t d = (t - jp - 1U) * count;
+        apk_hi[r] = Fp::from_raw_unchecked(a * count);
+        bpk_hi[r] = Fp::from_raw_unchecked(b * count);
+        dpk0_hi[r] = Fp::from_raw_unchecked(d & 0xFFFFU);
+        dpk1_hi[r] = Fp::from_raw_unchecked((d >> 16) & 0xFFU);
+        const uint32_t a_rel = ac - 1U - r;
+        const size_t dst_ab = (static_cast<size_t>(a_rel) << log2_T) + (count != 0U ? b : t);
+        atomicAdd(&m_attn_peak_u64[dst_ab], static_cast<unsigned long long>(count));
+    }
+}
+
+__global__ __launch_bounds__(256, 2) void tree1_attn_mmax_subhead_kernel(
+    uint32_t ac,
+    const int64_t* __restrict__ mmax_lo_in,
+    const int64_t* __restrict__ mmax_hi_in,
+    const int64_t* __restrict__ mmax_diag_in,
+    Fp* __restrict__ mmax_lo_out,
+    Fp* __restrict__ mmax_rev_out,
+    Fp* __restrict__ mmax_hi_out) {
+    const uint32_t r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= ac) return;
+    mmax_lo_out[r] = dev_fp_from_signed(mmax_lo_in[r]);
+    mmax_rev_out[r] = dev_fp_from_signed(mmax_hi_in[ac - 1U - r]);
+    mmax_hi_out[r] = dev_fp_from_signed(mmax_diag_in[r]);
+}
+
 constexpr size_t kTree1TileCells = 1ULL << 18U;
 constexpr size_t kTree1TileInBytes = 32ULL << 20U;
 constexpr size_t kTree1TileOutBytes = 56ULL << 20U;
@@ -2719,8 +3048,17 @@ struct Tree1PackMemory {
 };
 
 bool tree1_pack_supported(const TierConfig& tier, uint32_t T) {
-    return T >= 2U && std::has_single_bit(T) && tier.D >= 2U && std::has_single_bit(tier.D) &&
-        tier.D <= (1U << 16U) && static_cast<uint64_t>(T) * T / 2ULL <= (1U << 16U);
+    return T >= 2U && std::has_single_bit(T) && T <= (1U << 16U) &&
+        tier.D >= 2U && std::has_single_bit(tier.D) && tier.D <= (1U << 16U) &&
+        static_cast<uint64_t>(T) * tier.D <= kTree1TileCells;
+}
+
+size_t tree1_merkle_keep_bytes(const JointMatrixLayout& layout) noexcept {
+    // V3 GPU TreeKeep Half-Merkle retains only n_code * 32B internal nodes when n_code >= 2^22
+    // (8.0 GiB on 8B T=128 n_code=2^28 — 8x smaller than V2's 64 GiB full heap).
+    // Smaller trees (< 2^22, <= 256 MiB) keep the full 2 * n_code * 32B heap.
+    const uint64_t nodes = (layout.n_code >= (1ULL << 22U)) ? layout.n_code : (2ULL * layout.n_code);
+    return static_cast<size_t>(nodes * sizeof(Digest256));
 }
 
 Tree1PackMemory::Tree1PackMemory(const TierConfig& tier, uint32_t T, const OnlinePoolPlan& plan)
@@ -2837,6 +3175,7 @@ Tree1ResidencyPlan cuda_plan_tree1_residency(const TierConfig& tier, uint32_t T,
     const std::array layouts{&plan.tree0_layout, &plan.tree1_layout, &plan.tree2_layout, &plan.tree3_layout};
     const size_t pcs_workspace = estimate_pcs_online_late_workspace_bytes(layouts, regime);
     result.post_fold_workspace = std::max<size_t>(result.iop_workspace, pcs_workspace + (2ULL << 30U));
+    result.merkle_keep_bytes = tree1_merkle_keep_bytes(plan.tree1_layout);
     if (!tree1_pack_supported(tier, T)) return result;
 
     const Tree1PackMemory memory(tier, T, plan);
@@ -2847,10 +3186,19 @@ Tree1ResidencyPlan cuda_plan_tree1_residency(const TierConfig& tier, uint32_t T,
     const size_t host_pack = memory.fn_bytes + kTree1HostPackScratch;
     const FoldWWorkspace streamed_fold(tier.R_cap, tier.D, 3, /*resident=*/false);
     const size_t streamed_workspace = streamed_fold.scratch_bytes(false) + kFoldWSafetyReserve;
+    // Account for V3 TreeKeep Half-Merkle (n_code * 32B when n_code >= 2^22) whenever VRAM
+    // can retain it alongside commit & post-fold workspaces, so Tree 1 commits 100% in VRAM
+    // with 0 GiB host Merkle allocation and without unnecessary ST_W eviction on 8B T=128.
+    const bool can_afford_merkle_keep =
+        after_reclaim > result.post_fold_workspace + result.merkle_keep_bytes &&
+        after_reclaim > commit + result.merkle_keep_bytes;
+    const size_t merkle_reserve = can_afford_merkle_keep ? result.merkle_keep_bytes : size_t{0};
+    const size_t late_reserve = result.post_fold_workspace + merkle_reserve;
+    const size_t early_commit = commit + merkle_reserve;
     const auto budget = [&](size_t available, size_t pack_fold) {
         // ST_W can cover the late reserve only after it has served Pool 2.
-        const size_t early = std::max(commit, pack_fold);
-        const size_t late = tree1_remaining(after_reclaim, result.post_fold_workspace);
+        const size_t early = std::max(early_commit, pack_fold);
+        const size_t late = tree1_remaining(after_reclaim, late_reserve);
         if (std::min(tree1_remaining(available, early), late) >= memory.native_bytes) return memory.native_bytes;
         return std::min(tree1_remaining(available, std::max(early, host_pack)), late);
     };
@@ -2863,7 +3211,7 @@ Tree1ResidencyPlan cuda_plan_tree1_residency(const TierConfig& tier, uint32_t T,
     const bool oversized = tier.tier_id == "8B" && T >= 256U;
     const bool gains_full = reclaimed_budget == memory.native_bytes;
     const bool gains_large = !oversized && reclaimed_budget >= result.device_budget + (8ULL << 30U);
-    const size_t min_resident_weight_workspace = std::max(host_pack, memory.pack_fold_workspace);
+    const size_t min_resident_weight_workspace = std::max({host_pack, memory.pack_fold_workspace, commit});
     const size_t min_streamed_weight_workspace = std::max(min_resident_weight_workspace, streamed_workspace);
     const bool needs_pack_space = free < min_resident_weight_workspace && after_reclaim >= min_streamed_weight_workspace;
     if (gains_full || gains_large || needs_pack_space) {
@@ -2921,6 +3269,9 @@ bool cuda_pack_tree1_compact(const StaticModelBundle& model,
         return false;
     }
     const auto slab = alloc_bytes(resident_bytes);
+    if (!slab && resident_bytes != 0) {
+        for (auto& table : storage) table.on_device = false;
+    }
     const bool stream_native = !slab || std::any_of(storage.begin(), storage.end(), [](const auto& table) {
         return table.count != 0 && !table.on_device;
     });
@@ -2950,9 +3301,9 @@ bool cuda_pack_tree1_compact(const StaticModelBundle& model,
                 table.host_bytes = reinterpret_cast<uint8_t*>(values->data());
                 host_owners.push_back(std::move(values));
             } else {
-                std::shared_ptr<uint8_t[]> values(new uint8_t[table.count * table.width]);
+                auto values = allocate_thp_host_bytes(table.count * table.width);
                 table.host_bytes = values.get();
-                host_owners.emplace_back(values, values.get());
+                host_owners.push_back(std::move(values));
             }
         }
     }
@@ -3244,61 +3595,193 @@ bool cuda_pack_tree1_compact(const StaticModelBundle& model,
             n, log2_D, log2_T, q, scale, o, rem, z, out, d_err.get());
     });
 
-    for_tiles(atri, tri_per_head, [&](Tree1PackTile& tile, size_t i, size_t n) {
-        const size_t d = i / T, nd = n / T;
-        const size_t row = 2ULL * d, nr = 2ULL * nd;
-        const size_t src = 2ULL * i, ns = 2ULL * n;
-        const AttnTriDevIn in{
-            tile.input(bus.M_win, src, ns), tile.input(bus.d_in, src, ns), tile.input(bus.d_out, src, ns),
-            tile.input(bus.b_big, src, ns), tile.input(bus.u_idx, src, ns), tile.input(bus.raw_exp, src, ns),
-            tile.input(bus.E_attn, src, ns), tile.input(bus.S_qk, src, ns), tile.input(bus.u_diff, src, ns),
-            tile.input(bus.r_qk, src, ns), tile.input(bus.d_big, src, ns),
-        };
-        const auto* jp = tile.input(bus.j_peak, row, nr);
-        const auto* mmax = tile.input(bus.m_max, row, nr);
-        auto* jp_fp = tile.table(T1_ATTN_JPEAK, row, nr);
-        auto* mmax_fp = tile.table(T1_ATTN_MMAX, row, nr);
-        auto* mmax_lo = planes.attn_tri.get() + tri_per_head + d;
-        auto* mmax_rev = mmax_lo + hth;
-        auto* mmax_hi = planes.attn_diag.get() + d;
-        const AttnTriDevOut tri{
-            tile.table(T1_ATTN_MWIN, i, n), tile.table(T1_ATTN_SQK, i, n), tile.table(T1_ATTN_UDIFF, i, n),
-            tile.table(T1_ATTN_BBIG, i, n), tile.table(T1_ATTN_E_TRI, i, n),
-            tile.limb(U16_ATTN_DIN_L0, i, n), tile.limb(U8_ATTN_DIN_L1, i, n),
-            tile.limb(U16_ATTN_DOUT_L0, i, n), tile.limb(U8_ATTN_DOUT_L1, i, n),
-            tile.limb(U16_ATTN_SQK_L0, i, n), tile.limb(U16_ATTN_SQK_L1, i, n), tile.limb(U16_ATTN_SQK_L2, i, n),
-            tile.limb(U12_ATTN_R_QK, i, n), tile.limb(U16_ATTN_UIDX, i, n),
-            nullptr, planes.attn_tri.get() + tri_per_head + 2ULL * hth + i,
-            tile.limb(U16_ATTN_DBIG_L0, i, n), tile.limb(U16_ATTN_DBIG_L1, i, n), tile.limb(U16_ATTN_DBIG_L2, i, n),
-        };
-        const AttnDiagDevOut diag{
-            tile.table(T1_ATTN_SQK_DIAG, d, nd), tile.table(T1_ATTN_BBIG_DIAG, d, nd), tile.table(T1_ATTN_E_DIAG, d, nd),
-            tile.limb(U16_ATTN_SQKD_L0, d, nd), tile.limb(U16_ATTN_SQKD_L1, d, nd), tile.limb(U16_ATTN_SQKD_L2, d, nd),
-            tile.limb(U12_ATTN_R_QK_DIAG, d, nd), tile.limb(U16_ATTN_UIDX_D, d, nd),
-            nullptr, mmax_hi + hth,
-            tile.limb(U16_ATTN_DBIGD_L0, d, nd), tile.limb(U16_ATTN_DBIGD_L1, d, nd), tile.limb(U16_ATTN_DBIGD_L2, d, nd),
-        };
-        auto* bpk_tri = tile.table(T1_ATTN_BPK_TRI, row, nr);
-        auto* apk = tile.table(T1_ATTN_APK, row, nr);
-        auto* bpk = tile.table(T1_ATTN_BPK, row, nr);
-        auto* dpk0 = tile.limb(U16_ATTN_DPK_L0, row, nr);
-        auto* dpk1 = tile.limb(U8_ATTN_DPK_L1, row, nr);
-        auto* m_peak = tile.table(T1_M_ATTN_PEAK, i, n);
-        tile.upload();
-        attn_tri_fold_witness_kernel<<<tree1_grid(n), kTree1Block, 0, tile.stream>>>(
-            n, T, log2_T, log2_Th, in, tri, d_err.get());
-        attn_diag_witness_kernel<<<tree1_grid(nd), kTree1Block, 0, tile.stream>>>(
-            nd, Th, log2_T, log2_Th, in.s_qk, in.b_big, in.e_attn, in.r_qk, in.u_idx,
-            in.raw_exp, in.d_big, diag, d_err.get());
-        check_cuda(cudaMemsetAsync(m_peak, 0, n * sizeof(Fp), tile.stream), "tree1 peak multiplicity clear");
-        attn_peak_route_witness_kernel<<<tree1_grid(nr), kTree1Block, 0, tile.stream>>>(
-            nr, T, Th, log2_T, log2_Th, jp, bpk_tri, apk, bpk, dpk0, dpk1,
-            reinterpret_cast<unsigned long long*>(m_peak), d_err.get());
-        convert_u32_to_fp_kernel<<<tree1_grid(nr), kTree1Block, 0, tile.stream>>>(jp, nr, jp_fp);
-        convert_i64_to_fp_kernel<<<tree1_grid(nr), kTree1Block, 0, tile.stream>>>(mmax, nr, mmax_fp);
-        tree1_attn_mmax_kernel<<<tree1_grid(nd), kTree1Block, 0, tile.stream>>>(
-            nd, T, log2_Th, mmax, mmax_lo, mmax_rev, mmax_hi);
-    });
+    if (tri_per_head <= (1ULL << 16U)) {
+        for_tiles(atri, tri_per_head, [&](Tree1PackTile& tile, size_t i, size_t n) {
+            const size_t d = i / T, nd = n / T;
+            const size_t row = 2ULL * d, nr = 2ULL * nd;
+            const size_t src = 2ULL * i, ns = 2ULL * n;
+            const AttnTriDevIn in{
+                tile.input(bus.M_win, src, ns), tile.input(bus.d_in, src, ns), tile.input(bus.d_out, src, ns),
+                tile.input(bus.b_big, src, ns), tile.input(bus.u_idx, src, ns), tile.input(bus.raw_exp, src, ns),
+                tile.input(bus.E_attn, src, ns), tile.input(bus.S_qk, src, ns), tile.input(bus.u_diff, src, ns),
+                tile.input(bus.r_qk, src, ns), tile.input(bus.d_big, src, ns),
+            };
+            const auto* jp = tile.input(bus.j_peak, row, nr);
+            const auto* mmax = tile.input(bus.m_max, row, nr);
+            auto* jp_fp = tile.table(T1_ATTN_JPEAK, row, nr);
+            auto* mmax_fp = tile.table(T1_ATTN_MMAX, row, nr);
+            auto* mmax_lo = planes.attn_tri.get() + tri_per_head + d;
+            auto* mmax_rev = mmax_lo + hth;
+            auto* mmax_hi = planes.attn_diag.get() + d;
+            const AttnTriDevOut tri{
+                tile.table(T1_ATTN_MWIN, i, n), tile.table(T1_ATTN_SQK, i, n), tile.table(T1_ATTN_UDIFF, i, n),
+                tile.table(T1_ATTN_BBIG, i, n), tile.table(T1_ATTN_E_TRI, i, n),
+                tile.limb(U16_ATTN_DIN_L0, i, n), tile.limb(U8_ATTN_DIN_L1, i, n),
+                tile.limb(U16_ATTN_DOUT_L0, i, n), tile.limb(U8_ATTN_DOUT_L1, i, n),
+                tile.limb(U16_ATTN_SQK_L0, i, n), tile.limb(U16_ATTN_SQK_L1, i, n), tile.limb(U16_ATTN_SQK_L2, i, n),
+                tile.limb(U12_ATTN_R_QK, i, n), tile.limb(U16_ATTN_UIDX, i, n),
+                nullptr, planes.attn_tri.get() + tri_per_head + 2ULL * hth + i,
+                tile.limb(U16_ATTN_DBIG_L0, i, n), tile.limb(U16_ATTN_DBIG_L1, i, n), tile.limb(U16_ATTN_DBIG_L2, i, n),
+            };
+            const AttnDiagDevOut diag{
+                tile.table(T1_ATTN_SQK_DIAG, d, nd), tile.table(T1_ATTN_BBIG_DIAG, d, nd), tile.table(T1_ATTN_E_DIAG, d, nd),
+                tile.limb(U16_ATTN_SQKD_L0, d, nd), tile.limb(U16_ATTN_SQKD_L1, d, nd), tile.limb(U16_ATTN_SQKD_L2, d, nd),
+                tile.limb(U12_ATTN_R_QK_DIAG, d, nd), tile.limb(U16_ATTN_UIDX_D, d, nd),
+                nullptr, mmax_hi + hth,
+                tile.limb(U16_ATTN_DBIGD_L0, d, nd), tile.limb(U16_ATTN_DBIGD_L1, d, nd), tile.limb(U16_ATTN_DBIGD_L2, d, nd),
+            };
+            auto* bpk_tri = tile.table(T1_ATTN_BPK_TRI, row, nr);
+            auto* apk = tile.table(T1_ATTN_APK, row, nr);
+            auto* bpk = tile.table(T1_ATTN_BPK, row, nr);
+            auto* dpk0 = tile.limb(U16_ATTN_DPK_L0, row, nr);
+            auto* dpk1 = tile.limb(U8_ATTN_DPK_L1, row, nr);
+            auto* m_peak = tile.table(T1_M_ATTN_PEAK, i, n);
+            tile.upload();
+            attn_tri_fold_witness_kernel<<<tree1_grid(n), kTree1Block, 0, tile.stream>>>(
+                n, T, log2_T, log2_Th, in, tri, d_err.get());
+            attn_diag_witness_kernel<<<tree1_grid(nd), kTree1Block, 0, tile.stream>>>(
+                nd, Th, log2_T, log2_Th, in.s_qk, in.b_big, in.e_attn, in.r_qk, in.u_idx,
+                in.raw_exp, in.d_big, diag, d_err.get());
+            check_cuda(cudaMemsetAsync(m_peak, 0, n * sizeof(Fp), tile.stream), "tree1 peak multiplicity clear");
+            attn_peak_route_witness_kernel<<<tree1_grid(nr), kTree1Block, 0, tile.stream>>>(
+                nr, T, Th, log2_T, log2_Th, jp, bpk_tri, apk, bpk, dpk0, dpk1,
+                reinterpret_cast<unsigned long long*>(m_peak), d_err.get());
+            convert_u32_to_fp_kernel<<<tree1_grid(nr), kTree1Block, 0, tile.stream>>>(jp, nr, jp_fp);
+            convert_i64_to_fp_kernel<<<tree1_grid(nr), kTree1Block, 0, tile.stream>>>(mmax, nr, mmax_fp);
+            tree1_attn_mmax_kernel<<<tree1_grid(nd), kTree1Block, 0, tile.stream>>>(
+                nd, T, log2_Th, mmax, mmax_lo, mmax_rev, mmax_hi);
+        });
+    } else {
+        // Sub-head a-striping for T >= 512 (tri_per_head > 65536): bounds per-tile staging to <= 65536 cells
+        // while keeping m_attn_peak updates strictly local to each stripe with zero cross-stripe atomics.
+        const uint32_t a_chunk = std::min<uint32_t>(
+            Th, std::max<uint32_t>(1U, static_cast<uint32_t>((1ULL << 16U) / T)));
+        const size_t tt = static_cast<size_t>(T) * T;
+        for (uint32_t h = 0U; h < tier.B_attn; ++h) {
+            const size_t head_src_base = static_cast<size_t>(h) * tt;
+            const size_t head_tri_base = static_cast<size_t>(h) * tri_per_head;
+            const size_t head_diag_base = static_cast<size_t>(h) * Th;
+            const size_t head_row_base = static_cast<size_t>(h) * T;
+            for (uint32_t a0 = 0U; a0 < Th; a0 += a_chunk) {
+                const uint32_t ac = std::min<uint32_t>(a_chunk, Th - a0);
+                if (!tiles[slot].has_room()) {
+                    tiles[slot].submit(d_counts.get(), d_err.get());
+                    slot ^= 1U;
+                    tiles[slot].drain();
+                }
+                auto& tile = tiles[slot];
+                const size_t n_tri = static_cast<size_t>(ac) * T;
+                const size_t tri_off = head_tri_base + static_cast<size_t>(a0) * T;
+                const size_t diag_off = head_diag_base + a0;
+                const size_t row_lo_off = head_row_base + a0;
+                const size_t row_hi_off = head_row_base + (T - a0 - ac);
+                const size_t src_lo_off = head_src_base + static_cast<size_t>(a0) * T;
+                const size_t src_hi_off = head_src_base + static_cast<size_t>(T - a0 - ac) * T;
+
+                const AttnTriDevIn in_lo{
+                    tile.input(bus.M_win, src_lo_off, n_tri), tile.input(bus.d_in, src_lo_off, n_tri),
+                    tile.input(bus.d_out, src_lo_off, n_tri), tile.input(bus.b_big, src_lo_off, n_tri),
+                    tile.input(bus.u_idx, src_lo_off, n_tri), tile.input(bus.raw_exp, src_lo_off, n_tri),
+                    tile.input(bus.E_attn, src_lo_off, n_tri), tile.input(bus.S_qk, src_lo_off, n_tri),
+                    tile.input(bus.u_diff, src_lo_off, n_tri), tile.input(bus.r_qk, src_lo_off, n_tri),
+                    tile.input(bus.d_big, src_lo_off, n_tri),
+                };
+                const AttnTriDevIn in_hi{
+                    tile.input(bus.M_win, src_hi_off, n_tri), tile.input(bus.d_in, src_hi_off, n_tri),
+                    tile.input(bus.d_out, src_hi_off, n_tri), tile.input(bus.b_big, src_hi_off, n_tri),
+                    tile.input(bus.u_idx, src_hi_off, n_tri), tile.input(bus.raw_exp, src_hi_off, n_tri),
+                    tile.input(bus.E_attn, src_hi_off, n_tri), tile.input(bus.S_qk, src_hi_off, n_tri),
+                    tile.input(bus.u_diff, src_hi_off, n_tri), tile.input(bus.r_qk, src_hi_off, n_tri),
+                    tile.input(bus.d_big, src_hi_off, n_tri),
+                };
+
+                auto gather_diag = [&](const auto& vec) {
+                    using ElemT = typename std::decay_t<decltype(vec)>::value_type;
+                    return tile.gather<ElemT>(ac, [&](ElemT* dst) {
+                        for (uint32_t r = 0U; r < ac; ++r) {
+                            const size_t t_orig = static_cast<size_t>(Th + a0 + r);
+                            dst[r] = vec[head_src_base + t_orig * T + t_orig];
+                        }
+                    });
+                };
+                const int64_t* diag_sqk = gather_diag(bus.S_qk);
+                const uint32_t* diag_bbig = gather_diag(bus.b_big);
+                const uint32_t* diag_e = gather_diag(bus.E_attn);
+                const int64_t* diag_rqk = gather_diag(bus.r_qk);
+                const uint32_t* diag_uidx = gather_diag(bus.u_idx);
+                const uint32_t* diag_rexp = gather_diag(bus.raw_exp);
+                const int64_t* diag_dbig = gather_diag(bus.d_big);
+
+                const auto* jp_lo = tile.input(bus.j_peak, row_lo_off, ac);
+                const auto* jp_hi = tile.input(bus.j_peak, row_hi_off, ac);
+                const auto* mmax_lo_in = tile.input(bus.m_max, row_lo_off, ac);
+                const auto* mmax_hi_in = tile.input(bus.m_max, row_hi_off, ac);
+                const auto* mmax_diag_in = tile.input(bus.m_max, head_row_base + Th + a0, ac);
+
+                auto* jp_lo_fp = tile.table(T1_ATTN_JPEAK, row_lo_off, ac);
+                auto* jp_hi_fp = tile.table(T1_ATTN_JPEAK, row_hi_off, ac);
+                auto* mmax_lo_fp = tile.table(T1_ATTN_MMAX, row_lo_off, ac);
+                auto* mmax_hi_fp = tile.table(T1_ATTN_MMAX, row_hi_off, ac);
+                auto* mmax_lo_p = planes.attn_tri.get() + tri_per_head + diag_off;
+                auto* mmax_rev_p = mmax_lo_p + hth;
+                auto* mmax_hi_p = planes.attn_diag.get() + diag_off;
+
+                const AttnTriDevOut tri{
+                    tile.table(T1_ATTN_MWIN, tri_off, n_tri), tile.table(T1_ATTN_SQK, tri_off, n_tri),
+                    tile.table(T1_ATTN_UDIFF, tri_off, n_tri), tile.table(T1_ATTN_BBIG, tri_off, n_tri),
+                    tile.table(T1_ATTN_E_TRI, tri_off, n_tri),
+                    tile.limb(U16_ATTN_DIN_L0, tri_off, n_tri), tile.limb(U8_ATTN_DIN_L1, tri_off, n_tri),
+                    tile.limb(U16_ATTN_DOUT_L0, tri_off, n_tri), tile.limb(U8_ATTN_DOUT_L1, tri_off, n_tri),
+                    tile.limb(U16_ATTN_SQK_L0, tri_off, n_tri), tile.limb(U16_ATTN_SQK_L1, tri_off, n_tri),
+                    tile.limb(U16_ATTN_SQK_L2, tri_off, n_tri), tile.limb(U12_ATTN_R_QK, tri_off, n_tri),
+                    tile.limb(U16_ATTN_UIDX, tri_off, n_tri),
+                    nullptr, planes.attn_tri.get() + tri_per_head + 2ULL * hth + tri_off,
+                    tile.limb(U16_ATTN_DBIG_L0, tri_off, n_tri), tile.limb(U16_ATTN_DBIG_L1, tri_off, n_tri),
+                    tile.limb(U16_ATTN_DBIG_L2, tri_off, n_tri),
+                };
+                const AttnDiagDevOut diag{
+                    tile.table(T1_ATTN_SQK_DIAG, diag_off, ac), tile.table(T1_ATTN_BBIG_DIAG, diag_off, ac),
+                    tile.table(T1_ATTN_E_DIAG, diag_off, ac),
+                    tile.limb(U16_ATTN_SQKD_L0, diag_off, ac), tile.limb(U16_ATTN_SQKD_L1, diag_off, ac),
+                    tile.limb(U16_ATTN_SQKD_L2, diag_off, ac), tile.limb(U12_ATTN_R_QK_DIAG, diag_off, ac),
+                    tile.limb(U16_ATTN_UIDX_D, diag_off, ac), nullptr, mmax_hi_p + hth,
+                    tile.limb(U16_ATTN_DBIGD_L0, diag_off, ac), tile.limb(U16_ATTN_DBIGD_L1, diag_off, ac),
+                    tile.limb(U16_ATTN_DBIGD_L2, diag_off, ac),
+                };
+                auto* bpk_tri_lo = tile.table(T1_ATTN_BPK_TRI, row_lo_off, ac);
+                auto* apk_lo = tile.table(T1_ATTN_APK, row_lo_off, ac);
+                auto* bpk_lo = tile.table(T1_ATTN_BPK, row_lo_off, ac);
+                auto* dpk0_lo = tile.limb(U16_ATTN_DPK_L0, row_lo_off, ac);
+                auto* dpk1_lo = tile.limb(U8_ATTN_DPK_L1, row_lo_off, ac);
+                auto* bpk_tri_hi = tile.table(T1_ATTN_BPK_TRI, row_hi_off, ac);
+                auto* apk_hi = tile.table(T1_ATTN_APK, row_hi_off, ac);
+                auto* bpk_hi = tile.table(T1_ATTN_BPK, row_hi_off, ac);
+                auto* dpk0_hi = tile.limb(U16_ATTN_DPK_L0, row_hi_off, ac);
+                auto* dpk1_hi = tile.limb(U8_ATTN_DPK_L1, row_hi_off, ac);
+                auto* m_peak = tile.table(T1_M_ATTN_PEAK, tri_off, n_tri);
+
+                tile.upload();
+                attn_tri_fold_subhead_kernel<<<tree1_grid(n_tri), kTree1Block, 0, tile.stream>>>(
+                    n_tri, T, log2_T, a0, ac, in_lo, in_hi, tri, d_err.get());
+                attn_diag_subhead_kernel<<<tree1_grid(ac), kTree1Block, 0, tile.stream>>>(
+                    ac, diag_sqk, diag_bbig, diag_e, diag_rqk, diag_uidx, diag_rexp, diag_dbig, diag, d_err.get());
+                check_cuda(cudaMemsetAsync(m_peak, 0, n_tri * sizeof(Fp), tile.stream),
+                           "tree1 subhead peak multiplicity clear");
+                attn_peak_route_subhead_kernel<<<tree1_grid(2ULL * ac), kTree1Block, 0, tile.stream>>>(
+                    T, log2_T, a0, ac, jp_lo, jp_hi,
+                    bpk_tri_lo, apk_lo, bpk_lo, dpk0_lo, dpk1_lo,
+                    bpk_tri_hi, apk_hi, bpk_hi, dpk0_hi, dpk1_hi,
+                    reinterpret_cast<unsigned long long*>(m_peak), d_err.get());
+                convert_u32_to_fp_kernel<<<tree1_grid(ac), kTree1Block, 0, tile.stream>>>(jp_lo, ac, jp_lo_fp);
+                convert_u32_to_fp_kernel<<<tree1_grid(ac), kTree1Block, 0, tile.stream>>>(jp_hi, ac, jp_hi_fp);
+                convert_i64_to_fp_kernel<<<tree1_grid(ac), kTree1Block, 0, tile.stream>>>(mmax_lo_in, ac, mmax_lo_fp);
+                convert_i64_to_fp_kernel<<<tree1_grid(ac), kTree1Block, 0, tile.stream>>>(mmax_hi_in, ac, mmax_hi_fp);
+                tree1_attn_mmax_subhead_kernel<<<tree1_grid(ac), kTree1Block, 0, tile.stream>>>(
+                    ac, mmax_lo_in, mmax_hi_in, mmax_diag_in, mmax_lo_p, mmax_rev_p, mmax_hi_p);
+                tile.finish_tile();
+            }
+        }
+    }
 
     auto slack = [&](const FlatPackPlan& ranges, size_t kind) {
         uint64_t unused = 0, used = 0;
@@ -3382,11 +3865,30 @@ bool cuda_pack_tree1(const StaticModelBundle& model,
 }
 
 void cuda_pools_release_scratch() noexcept {
+    if (pools_arena_flag().load(std::memory_order_relaxed)) {
+        pools_ctx().sync_streams();
+        return;
+    }
     pools_ctx().release();
 }
 
 void cuda_pools_release_device_scratch() noexcept {
     pools_ctx().release_device_scratch();
+}
+
+void cuda_set_pools_arena_enabled(bool enabled) noexcept {
+    pools_arena_flag().store(enabled, std::memory_order_relaxed);
+    if (!enabled) {
+        cuda_release_pools_arena();
+    }
+}
+
+bool cuda_is_pools_arena_enabled() noexcept {
+    return pools_arena_flag().load(std::memory_order_relaxed);
+}
+
+void cuda_release_pools_arena() noexcept {
+    pools_ctx().release();
 }
 
 GpuLinBarCache& GpuLinBarCache::operator=(GpuLinBarCache&& o) noexcept {
@@ -3439,6 +3941,7 @@ void cuda_auth_fold_w_packed_1axis(std::span<const uint8_t> w_packed,
     auto& ctx = pools_ctx();
     ctx.ensure_streams();
     DeviceBuf<uint8_t> overflow;
+    ScopedPoolsScratchGuard scratch_guard;
     PoolsStreamSyncGuard guard{ctx};
 
     const size_t out_per_r = static_cast<size_t>(D) * sizeof(ExtField);
@@ -3457,7 +3960,7 @@ void cuda_auth_fold_w_packed_1axis(std::span<const uint8_t> w_packed,
 
     const size_t need_dev = align256(static_cast<size_t>(D) * sizeof(ExtField)) +
                             2ULL * (align256(chunk_in_b) + align256(chunk_out_b));
-    BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow), 0ULL};
+    BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow, scratch_guard), 0ULL};
     ExtField* d_eqc = ba.take<ExtField>(D);
     uint8_t* d_w[2] = {ba.take<uint8_t>(chunk_in_b), ba.take<uint8_t>(chunk_in_b)};
     ExtField* d_out[2] = {ba.take<ExtField>(static_cast<size_t>(r_alloc) * D),
@@ -3560,17 +4063,21 @@ static bool fold_w_dual(const WeightT* weights,
     // Complete admission and allocation before any Tree 2 output is written.
     const size_t fold_bytes = fold_elems * sizeof(ExtField);
     DeviceBuf<uint8_t> overflow;
+    ScopedPoolsScratchGuard scratch_guard;
     DeviceBuf<ExtField> retained;
     uint8_t* scratch = nullptr;
     if (retain_cache != nullptr) {
-        scratch = ctx.try_acquire_scratch(work.scratch_bytes(true), fold_bytes + kFoldWRetainHeadroom, overflow);
+        scratch = ctx.try_acquire_scratch(
+            work.scratch_bytes(true), fold_bytes + kFoldWRetainHeadroom, overflow, scratch_guard);
         if (scratch != nullptr && !try_cuda_alloc(&retained.ptr, fold_bytes, "w_dual/malloc retained output")) {
+            scratch_guard.reset();
             overflow.alloc(0, "w_dual/release temp scratch");
             scratch = nullptr;
         }
     }
     if (scratch == nullptr) {
-        scratch = ctx.try_acquire_scratch(work.scratch_bytes(false), kFoldWSafetyReserve, overflow);
+        scratch = ctx.try_acquire_scratch(
+            work.scratch_bytes(false), kFoldWSafetyReserve, overflow, scratch_guard);
         if (scratch == nullptr) return false;
     }
     ExtField* d_retained = retained.get();
@@ -3856,6 +4363,7 @@ void cuda_gather_and_dot_mm_bars(std::span<const ExtField> x_bar,
     auto& ctx = pools_ctx();
     ctx.ensure_streams();
     DeviceBuf<uint8_t> overflow;
+    ScopedPoolsScratchGuard scratch_guard;
     PoolsStreamSyncGuard guard{ctx};
 
     const size_t xb_bytes = x_bar.size() * sizeof(ExtField);
@@ -3879,7 +4387,7 @@ void cuda_gather_and_dot_mm_bars(std::span<const ExtField> x_bar,
                             align256(wb_bytes) +
                             2ULL * align256(idx_bytes) +
                             align256(out_bytes);
-    BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow), 0ULL};
+    BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow, scratch_guard), 0ULL};
     ExtField* d_xb = ba.take<ExtField>(x_bar.size());
     ExtField* d_wb = ba.take<ExtField>(w_bar.size());
     uint32_t* d_sx = ba.take<uint32_t>(I_mm);
@@ -3959,6 +4467,7 @@ void cuda_auth_fold_w_packed_2axis(std::span<const uint8_t> w_packed,
     auto& ctx = pools_ctx();
     ctx.ensure_streams();
     DeviceBuf<uint8_t> overflow;
+    ScopedPoolsScratchGuard scratch_guard;
     PoolsStreamSyncGuard guard{ctx};
 
     const uint32_t r_lim_in = static_cast<uint32_t>(std::max<size_t>(1ULL, PoolsGpuContext::kMaxPinInBytes / block_bytes));
@@ -3975,7 +4484,7 @@ void cuda_auth_fold_w_packed_2axis(std::span<const uint8_t> w_packed,
 
     const size_t need_dev = 2ULL * align256(static_cast<size_t>(D) * sizeof(ExtField)) +
                             2ULL * (align256(chunk_in_b) + align256(chunk_out_b));
-    BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow), 0ULL};
+    BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow, scratch_guard), 0ULL};
     ExtField* d_eqk = ba.take<ExtField>(D);
     ExtField* d_eqc = ba.take<ExtField>(D);
     uint8_t* d_w[2] = {ba.take<uint8_t>(chunk_in_b), ba.take<uint8_t>(chunk_in_b)};
@@ -4054,6 +4563,7 @@ static void run_auth_fold_int_bc(std::span<const IntT> src_abc,
     auto& ctx = pools_ctx();
     ctx.ensure_streams();
     DeviceBuf<uint8_t> overflow;
+    ScopedPoolsScratchGuard scratch_guard;
     PoolsStreamSyncGuard guard{ctx};
 
     const size_t slice_bytes = bc * sizeof(IntT);
@@ -4072,7 +4582,7 @@ static void run_auth_fold_int_bc(std::span<const IntT> src_abc,
     const size_t need_dev = align256(static_cast<size_t>(B) * sizeof(ExtField)) +
                             align256(static_cast<size_t>(C) * sizeof(ExtField)) +
                             2ULL * (align256(chunk_in_b) + align256(chunk_out_b));
-    BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow), 0ULL};
+    BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow, scratch_guard), 0ULL};
     ExtField* d_eqb = ba.take<ExtField>(B);
     ExtField* d_eqc = ba.take<ExtField>(C);
     IntT* d_src[2] = {ba.take<IntT>(static_cast<size_t>(a_alloc) * bc),
@@ -4171,13 +4681,14 @@ static void auth_fold_device_bc(const T* d_src_abc,
     auto& ctx = pools_ctx();
     ctx.ensure_streams();
     DeviceBuf<uint8_t> overflow;
+    ScopedPoolsScratchGuard scratch_guard;
     PoolsStreamSyncGuard guard{ctx};
 
     const size_t out_b = static_cast<size_t>(A) * sizeof(ExtField);
     const size_t need_dev = align256(static_cast<size_t>(B) * sizeof(ExtField)) +
                             align256(static_cast<size_t>(C) * sizeof(ExtField)) +
                             align256(out_b);
-    BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow), 0ULL};
+    BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow, scratch_guard), 0ULL};
     ExtField* d_eqb = ba.take<ExtField>(B);
     ExtField* d_eqc = ba.take<ExtField>(C);
     ExtField* d_out = ba.take<ExtField>(A);
@@ -4229,6 +4740,7 @@ static void auth_fold_x_bar_device_b(const X* d_x,
     auto& ctx = pools_ctx();
     ctx.ensure_streams();
     DeviceBuf<uint8_t> overflow;
+    ScopedPoolsScratchGuard scratch_guard;
     PoolsStreamSyncGuard guard{ctx};
 
     ExtField* d_x_bar_retained = nullptr;
@@ -4247,6 +4759,8 @@ static void auth_fold_x_bar_device_b(const X* d_x,
                 ci->x_S = S_cap;
                 ci->x_D = D;
                 d_x_bar_retained = ci->d_x_bar;
+            } else {
+                (void)cudaGetLastError();
             }
         }
     }
@@ -4263,7 +4777,7 @@ static void auth_fold_x_bar_device_b(const X* d_x,
 
     const size_t need_dev = align256(static_cast<size_t>(T) * sizeof(ExtField)) +
                             2ULL * (d_x_bar_retained == nullptr ? align256(chunk_out_b) : 0ULL);
-    BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow), 0ULL};
+    BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow, scratch_guard), 0ULL};
     ExtField* d_eqb = ba.take<ExtField>(T);
     ExtField* d_out[2] = {
         (d_x_bar_retained == nullptr) ? ba.take<ExtField>(static_cast<size_t>(a_alloc) * D) : nullptr,
@@ -4354,6 +4868,7 @@ void cuda_auth_fold_x_bar_b(std::span<const int32_t> x_src,
     auto& ctx = pools_ctx();
     ctx.ensure_streams();
     DeviceBuf<uint8_t> overflow;
+    ScopedPoolsScratchGuard scratch_guard;
     PoolsStreamSyncGuard guard{ctx};
 
     ExtField* d_x_bar_retained = nullptr;
@@ -4372,6 +4887,8 @@ void cuda_auth_fold_x_bar_b(std::span<const int32_t> x_src,
                 ci->x_S = S_cap;
                 ci->x_D = D;
                 d_x_bar_retained = ci->d_x_bar;
+            } else {
+                (void)cudaGetLastError();
             }
         }
     }
@@ -4392,7 +4909,7 @@ void cuda_auth_fold_x_bar_b(std::span<const int32_t> x_src,
 
     const size_t need_dev = align256(static_cast<size_t>(T) * sizeof(ExtField)) +
                             2ULL * (align256(chunk_in_b) + (d_x_bar_retained == nullptr ? align256(chunk_out_b) : 0ULL));
-    BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow), 0ULL};
+    BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow, scratch_guard), 0ULL};
     ExtField* d_eqb = ba.take<ExtField>(T);
     int32_t* d_src[2] = {ba.take<int32_t>(static_cast<size_t>(a_alloc) * bc),
                          ba.take<int32_t>(static_cast<size_t>(a_alloc) * bc)};
@@ -4486,6 +5003,7 @@ static void run_auth_fold_int_c(std::span<const IntT> src_abc,
     auto& ctx = pools_ctx();
     ctx.ensure_streams();
     DeviceBuf<uint8_t> overflow;
+    ScopedPoolsScratchGuard scratch_guard;
     PoolsStreamSyncGuard guard{ctx};
 
     const size_t row_bytes = static_cast<size_t>(C) * sizeof(IntT);
@@ -4503,7 +5021,7 @@ static void run_auth_fold_int_c(std::span<const IntT> src_abc,
 
     const size_t need_dev = align256(static_cast<size_t>(C) * sizeof(ExtField)) +
                             2ULL * (align256(chunk_in_b) + align256(chunk_out_b));
-    BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow), 0ULL};
+    BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow, scratch_guard), 0ULL};
     ExtField* d_eqc = ba.take<ExtField>(C);
     IntT* d_src[2] = {ba.take<IntT>(ab_alloc * C), ba.take<IntT>(ab_alloc * C)};
     ExtField* d_out[2] = {ba.take<ExtField>(ab_alloc), ba.take<ExtField>(ab_alloc)};
@@ -4594,6 +5112,7 @@ void cuda_auth_fold_ext_b(std::span<const ExtField> src_ab,
     auto& ctx = pools_ctx();
     ctx.ensure_streams();
     DeviceBuf<uint8_t> overflow;
+    ScopedPoolsScratchGuard scratch_guard;
     PoolsStreamSyncGuard guard{ctx};
 
     const size_t row_bytes = static_cast<size_t>(B) * sizeof(ExtField);
@@ -4611,7 +5130,7 @@ void cuda_auth_fold_ext_b(std::span<const ExtField> src_ab,
 
     const size_t need_dev = align256(static_cast<size_t>(B) * sizeof(ExtField)) +
                             2ULL * (align256(chunk_in_b) + align256(chunk_out_b));
-    BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow), 0ULL};
+    BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow, scratch_guard), 0ULL};
     ExtField* d_eqb = ba.take<ExtField>(B);
     ExtField* d_src[2] = {ba.take<ExtField>(static_cast<size_t>(a_alloc) * B),
                           ba.take<ExtField>(static_cast<size_t>(a_alloc) * B)};
@@ -4689,11 +5208,12 @@ bool cuda_compute_lin_p_mm_from_cache(const GpuLinBarCache& cache,
     auto& ctx = pools_ctx();
     ctx.ensure_streams();
     DeviceBuf<uint8_t> overflow;
+    ScopedPoolsScratchGuard scratch_guard;
     PoolsStreamSyncGuard guard{ctx};
 
     const size_t need_dev = 2ULL * align256(static_cast<size_t>(I_mm) * sizeof(uint32_t)) +
                             align256(static_cast<size_t>(I_mm) * sizeof(ExtField));
-    BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow), 0ULL};
+    BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow, scratch_guard), 0ULL};
     uint32_t* d_sx = ba.take<uint32_t>(I_mm);
     uint32_t* d_wid = ba.take<uint32_t>(I_mm);
     ExtField* d_out = ba.take<ExtField>(I_mm);
@@ -4791,11 +5311,12 @@ bool cuda_fold_x_tilde_from_cache(const GpuLinBarCache& cache,
     auto& ctx = pools_ctx();
     ctx.ensure_streams();
     DeviceBuf<uint8_t> overflow;
+    ScopedPoolsScratchGuard scratch_guard;
     PoolsStreamSyncGuard guard{ctx};
 
     const size_t need_dev = align256(static_cast<size_t>(D) * sizeof(ExtField)) +
                             align256(static_cast<size_t>(S_cap) * sizeof(ExtField));
-    BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow), 0ULL};
+    BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow, scratch_guard), 0ULL};
     ExtField* d_eqk = ba.take<ExtField>(D);
     ExtField* d_out = ba.take<ExtField>(S_cap);
 
@@ -4827,11 +5348,12 @@ bool cuda_fold_wb_tilde_from_cache(const GpuLinBarCache& cache,
     auto& ctx = pools_ctx();
     ctx.ensure_streams();
     DeviceBuf<uint8_t> overflow;
+    ScopedPoolsScratchGuard scratch_guard;
     PoolsStreamSyncGuard guard{ctx};
 
     const size_t need_dev = align256(static_cast<size_t>(D) * sizeof(ExtField)) +
                             align256(static_cast<size_t>(R_cap) * sizeof(ExtField));
-    BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow), 0ULL};
+    BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow, scratch_guard), 0ULL};
     ExtField* d_eqk = ba.take<ExtField>(D);
     ExtField* d_out = ba.take<ExtField>(R_cap);
 
@@ -4867,16 +5389,19 @@ static bool auth_fold_x_logit_t_device(const X* d_x_sub,
                             align256(static_cast<size_t>(T) * sizeof(ExtField));
     auto& ctx = pools_ctx();
     const size_t eff_free = cuda_pools_free_vram_bytes() +
-                            ((need_dev <= PoolsGpuContext::kMaxRetainScratchBytes) ? ctx.d_scratch_cap : 0ULL);
+                            ((ctx.scratch_in_use_depth == 0U && need_dev <= PoolsGpuContext::kMaxRetainScratchBytes)
+                                 ? ctx.d_scratch_cap
+                                 : 0ULL);
     if (eff_free < need_dev + (64ULL << 20)) {
         return false;
     }
 
     ctx.ensure_streams();
     DeviceBuf<uint8_t> overflow;
+    ScopedPoolsScratchGuard scratch_guard;
     PoolsStreamSyncGuard guard{ctx};
 
-    BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow), 0ULL};
+    BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow, scratch_guard), 0ULL};
     ExtField* d_eqbv = ba.take<ExtField>(B_V);
     ExtField* d_eqlc = ba.take<ExtField>(D);
     ExtField* d_out = ba.take<ExtField>(T);
@@ -4935,7 +5460,9 @@ bool cuda_auth_fold_x_logit_t(std::span<const int32_t> x_sub_btd,
 
     auto& ctx = pools_ctx();
     const size_t eff_free = cuda_pools_free_vram_bytes() +
-                            ((min_need <= PoolsGpuContext::kMaxRetainScratchBytes) ? ctx.d_scratch_cap : 0ULL);
+                            ((ctx.scratch_in_use_depth == 0U && min_need <= PoolsGpuContext::kMaxRetainScratchBytes)
+                                 ? ctx.d_scratch_cap
+                                 : 0ULL);
     if (eff_free < min_need + (256ULL << 20)) {
         return false;
     }
@@ -4966,13 +5493,14 @@ bool cuda_auth_fold_x_logit_t(std::span<const int32_t> x_sub_btd,
 
     ctx.ensure_streams();
     DeviceBuf<uint8_t> overflow;
+    ScopedPoolsScratchGuard scratch_guard;
     std::vector<ExtField> out1;
     PoolsStreamSyncGuard guard{ctx};
     if (use_pinned) {
         ctx.ensure_pin_in(chunk_bytes);
     }
 
-    BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow), 0ULL};
+    BumpAlloc ba{ctx.acquire_scratch(need_dev, overflow, scratch_guard), 0ULL};
     int32_t* d_x[2] = {ba.take<int32_t>(chunk_elems),
                        (eff_slots == 2U) ? ba.take<int32_t>(chunk_elems) : nullptr};
     ExtField* d_eqbv = ba.take<ExtField>(B_V);
@@ -5276,18 +5804,21 @@ static bool attn_qk_tri_fold(uint32_t H,
 
     auto& ctx = pools_ctx();
     const size_t eff_free = cuda_pools_free_vram_bytes() +
-                            ((need_bytes <= PoolsGpuContext::kMaxRetainScratchBytes) ? ctx.d_scratch_cap : 0ULL);
+                            ((ctx.scratch_in_use_depth == 0U && need_bytes <= PoolsGpuContext::kMaxRetainScratchBytes)
+                                 ? ctx.d_scratch_cap
+                                 : 0ULL);
     if (eff_free < need_bytes + (256ULL << 20)) {
         return false;
     }
 
     ctx.ensure_streams();
     DeviceBuf<uint8_t> overflow;
+    ScopedPoolsScratchGuard scratch_guard;
     std::array<ExtField, 4> round_evals{};
     PoolsStreamSyncGuard guard{ctx};
     cudaStream_t st = ctx.streams[0];
 
-    BumpAlloc ba{ctx.acquire_scratch(need_bytes, overflow), 0ULL};
+    BumpAlloc ba{ctx.acquire_scratch(need_bytes, overflow, scratch_guard), 0ULL};
     int32_t* d_qh = ba.take<int32_t>(htd);
     int32_t* d_ka = ba.take<int32_t>(htd);
     ExtField* d_eqh = ba.take<ExtField>(H);

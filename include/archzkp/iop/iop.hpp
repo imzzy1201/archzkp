@@ -861,7 +861,18 @@ void cuda_logup_gkr_round_evals(std::span<const ExtField> p0,
 void cuda_iop_release_device_scratch() noexcept;
 
 // Release reusable GPU scratch arena & pinned staging held by iop.cu (call before PCS finalize).
+// When the persistent IOP GPU arena is enabled (via cuda_set_iop_arena_enabled(true) or
+// ARCHZKP_GPU_ARENA=1), idle device scratch and 64 MiB pinned staging are retained across requests.
 void cuda_iop_release_scratch() noexcept;
+
+// Enable/disable persistent IOP GPU arena retention across consecutive requests (Batch = B).
+// Defaults to env ARCHZKP_GPU_ARENA=1 when not explicitly toggled.
+void cuda_set_iop_arena_enabled(bool enabled) noexcept;
+bool cuda_is_iop_arena_enabled() noexcept;
+
+// Unconditionally synchronize IOP CUDA streams and release all retained device scratch
+// and 64 MiB pinned staging buffers (explicit teardown regardless of arena toggle).
+void cuda_release_iop_arena() noexcept;
 
 // Query currently available VRAM including reusable IOP arena headroom.
 uint64_t cuda_iop_effective_free_vram_bytes() noexcept;

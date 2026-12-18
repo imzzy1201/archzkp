@@ -3391,6 +3391,483 @@ void test_cuda_rebuilt_gkr_and_streaming_jagged_parity() {
 #endif
 }
 
+void test_compact_jagged_imma_codecs_and_arena_parity() {
+    using Codec = CompactFpRowSource::Codec;
+
+    // ------------------------------------------------------------------------
+    // Part A: End-to-end JaggedReductionProof parity across U8, U16, U32,
+    //         I32_MOD_P (extreme signed bounds), FP64, IMPLICIT_ZERO, and
+    //         cross-segment multi-codec boundary slices (dense vs compact,
+    //         CPU == CUDA bit-for-bit when CUDA is active).
+    // ------------------------------------------------------------------------
+    {
+        const auto reg = RegimeParams::make_fast_test();
+        constexpr size_t kData = 512U;
+        constexpr size_t kSlice4K = 4096U;
+        constexpr size_t kZeroSlice = 1024U;
+        constexpr size_t kFp64Slice = 512U;
+        constexpr size_t kRows2D = 32U;
+        constexpr size_t kCols2D = 53U;
+        constexpr size_t kMixedSlice = 1793U;  // Odd length crossing multiple compact segments!
+
+        const std::array specs = {
+            JaggedTableSpec::make(0U, "u8_4k", kSlice4K, 12U),
+            JaggedTableSpec::make(1U, "u16_4k", kSlice4K, 12U),
+            JaggedTableSpec::make(2U, "u32_4k", kSlice4K, 12U),
+            JaggedTableSpec::make(3U, "i32_4k", kSlice4K, 12U),
+            JaggedTableSpec::make(4U, "zero_1k", kZeroSlice, 10U),
+            JaggedTableSpec::make(5U, "fp64_512", kFp64Slice, 9U),
+            JaggedTableSpec::make(6U, "i32_2d", kRows2D * kCols2D, 11U),
+            JaggedTableSpec::make(7U, "mixed_cross", kMixedSlice, 11U),
+        };
+        const auto plan = JaggedPackPlan::build(specs, kData);
+        const auto regs = build_jagged_row_block_registrations(plan.m_rows_packed, kData);
+        const auto layout = JointMatrixLayout::build(0U, false, regs, kData, 256U, reg, true, 4096U);
+        const size_t total_cells = static_cast<size_t>(layout.m_rows) * static_cast<size_t>(layout.k_data);
+        std::vector<Fp> dense(total_cells, Fp::zero());
+
+        std::vector<uint8_t> u8_data(kSlice4K);
+        std::vector<uint16_t> u16_data(kSlice4K);
+        std::vector<uint32_t> u32_data(kSlice4K);
+        std::vector<int32_t> i32_data(kSlice4K);
+        std::vector<Fp> fp64_data(kFp64Slice);
+        std::vector<int32_t> i32_2d_data(kRows2D * kCols2D);
+
+        constexpr std::array<uint8_t, 8> kU8Edges = {0U, 1U, 2U, 127U, 128U, 129U, 254U, 255U};
+        constexpr std::array<uint16_t, 8> kU16Edges = {0U, 1U, 255U, 256U, 32767U, 32768U, 65534U, 65535U};
+        constexpr std::array<uint32_t, 8> kU32Edges = {
+            0U, 1U, 65535U, 65536U, 0x7FFFFFFFU, 0x80000000U, 0xFFFFFFFEU, UINT32_MAX};
+        constexpr std::array<int32_t, 16> kI32Edges = {
+            -8388608,   // INT24_MIN
+            8388607,    // INT24_MAX
+            INT32_MIN,
+            INT32_MIN + 1,
+            -1,
+            0,
+            1,
+            INT32_MAX,
+            -256,
+            -255,
+            -65536,
+            65535,
+            -16777216,
+            16777215,
+            -128,
+            127,
+        };
+
+        for (size_t i = 0ULL; i < kSlice4K; ++i) {
+            u8_data[i] = (i < 64ULL) ? kU8Edges[i % kU8Edges.size()] : static_cast<uint8_t>((i * 73U + 19U) & 0xFFU);
+            u16_data[i] = (i < 64ULL) ? kU16Edges[i % kU16Edges.size()]
+                                      : static_cast<uint16_t>((i * 40507U + 131U) & 0xFFFFU);
+            u32_data[i] = (i < 64ULL) ? kU32Edges[i % kU32Edges.size()]
+                                      : static_cast<uint32_t>(i * 2654435761ULL + 0x9E3779B9ULL);
+            i32_data[i] = (i < 128ULL) ? kI32Edges[i % kI32Edges.size()]
+                                       : static_cast<int32_t>((i & 1ULL) ? -static_cast<int64_t>((i * 19937ULL) % 8388608ULL)
+                                                                         : static_cast<int64_t>((i * 31337ULL) % 8388607ULL));
+            dense[plan.slices[0].start_offset + i] = Fp::from_raw_unchecked(u8_data[i]);
+            dense[plan.slices[1].start_offset + i] = Fp::from_raw_unchecked(u16_data[i]);
+            dense[plan.slices[2].start_offset + i] = Fp::from_raw_unchecked(u32_data[i]);
+            dense[plan.slices[3].start_offset + i] = Fp::from_signed(i32_data[i]);
+        }
+        for (size_t i = 0ULL; i < kFp64Slice; ++i) {
+            fp64_data[i] = Fp::from_signed((i & 1ULL) ? -static_cast<int64_t>(i * 1000003ULL + 7ULL)
+                                                      : static_cast<int64_t>(i * 999983ULL + 13ULL));
+            dense[plan.slices[5].start_offset + i] = fp64_data[i];
+        }
+        for (size_t i = 0ULL; i < i32_2d_data.size(); ++i) {
+            i32_2d_data[i] = kI32Edges[i % kI32Edges.size()];
+            dense[plan.slices[6].start_offset + i] = Fp::from_signed(i32_2d_data[i]);
+        }
+
+        // Mixed slice 7 splits across U8, U16 (odd start), gap, I32_MOD_P (odd start), U32, IMPLICIT_ZERO, FP64!
+        const size_t mix_base = static_cast<size_t>(plan.slices[7].start_offset);
+        std::vector<uint8_t> mix_u8(317U);
+        std::vector<uint16_t> mix_u16(331U);
+        std::vector<int32_t> mix_i32(419U);
+        std::vector<uint32_t> mix_u32(311U);
+        std::vector<Fp> mix_fp64(200U);
+        for (size_t i = 0ULL; i < mix_u8.size(); ++i) {
+            mix_u8[i] = kU8Edges[i % kU8Edges.size()];
+            dense[mix_base + i] = Fp::from_raw_unchecked(mix_u8[i]);
+        }
+        const size_t off_mu16 = mix_base + 317U;  // Odd offset!
+        for (size_t i = 0ULL; i < mix_u16.size(); ++i) {
+            mix_u16[i] = kU16Edges[i % kU16Edges.size()];
+            dense[off_mu16 + i] = Fp::from_raw_unchecked(mix_u16[i]);
+        }
+        // Leave an unrepresented 17-element implicit-zero gap at [off_mu16 + 331, off_mu16 + 348)
+        const size_t off_mi32 = off_mu16 + 348U;
+        for (size_t i = 0ULL; i < mix_i32.size(); ++i) {
+            mix_i32[i] = kI32Edges[i % kI32Edges.size()];
+            dense[off_mi32 + i] = Fp::from_signed(mix_i32[i]);
+        }
+        const size_t off_mu32 = off_mi32 + 419U;  // Odd offset!
+        for (size_t i = 0ULL; i < mix_u32.size(); ++i) {
+            mix_u32[i] = kU32Edges[i % kU32Edges.size()];
+            dense[off_mu32 + i] = Fp::from_raw_unchecked(mix_u32[i]);
+        }
+        const size_t off_mzero = off_mu32 + 311U;  // Explicit 198-element IMPLICIT_ZERO
+        const size_t off_mfp64 = off_mzero + 198U;
+        ARCHZKP_CHECK(off_mfp64 + mix_fp64.size() == mix_base + kMixedSlice);
+        for (size_t i = 0ULL; i < mix_fp64.size(); ++i) {
+            mix_fp64[i] = Fp::from_raw_unchecked(GOLDILOCKS_P - 1ULL - i * 17ULL);
+            dense[off_mfp64 + i] = mix_fp64[i];
+        }
+
+        const auto as_bytes = []<typename T>(const std::vector<T>& v) {
+            return std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(v.data()), v.size() * sizeof(T));
+        };
+        std::vector<CompactFpRowSource::Segment> segs = {
+            {plan.slices[0].start_offset, u8_data.size(), Codec::U8, as_bytes(u8_data)},
+            {plan.slices[1].start_offset, u16_data.size(), Codec::U16, as_bytes(u16_data)},
+            {plan.slices[2].start_offset, u32_data.size(), Codec::U32, as_bytes(u32_data)},
+            {plan.slices[3].start_offset, i32_data.size(), Codec::I32_MOD_P, as_bytes(i32_data)},
+            {plan.slices[4].start_offset, kZeroSlice, Codec::IMPLICIT_ZERO, {}},
+            {plan.slices[5].start_offset, fp64_data.size(), Codec::FP64, as_bytes(fp64_data)},
+            {plan.slices[6].start_offset, i32_2d_data.size(), Codec::I32_MOD_P, as_bytes(i32_2d_data)},
+            {mix_base, mix_u8.size(), Codec::U8, as_bytes(mix_u8)},
+            {off_mu16, mix_u16.size(), Codec::U16, as_bytes(mix_u16)},
+            {off_mi32, mix_i32.size(), Codec::I32_MOD_P, as_bytes(mix_i32)},
+            {off_mu32, mix_u32.size(), Codec::U32, as_bytes(mix_u32)},
+            {off_mzero, 198U, Codec::IMPLICIT_ZERO, {}},
+            {off_mfp64, mix_fp64.size(), Codec::FP64, as_bytes(mix_fp64)},
+        };
+        const auto source = std::make_shared<CompactFpRowSource>(
+            layout.m_rows, layout.k_data, std::move(segs),
+            std::vector<std::shared_ptr<const void>>{}, std::span<const Fp>(dense));
+
+        std::vector<std::span<const Fp>> row_blocks;
+        size_t blk_off = 0ULL;
+        for (const auto& r : regs) {
+            row_blocks.push_back(std::span<const Fp>(dense).subspan(blk_off, r.num_elems));
+            blk_off += r.num_elems;
+        }
+        const auto dense_tree = JointMasterTree::commit_fp(layout, make_seed(241), row_blocks, false);
+        const auto compact_tree = JointMasterTree::commit_fp_compact(layout, make_seed(241), source, false);
+        ARCHZKP_CHECK(compact_tree.commitment().root == dense_tree.commitment().root);
+
+        auto make_sink = [&](const JointMasterTree* tree) {
+            auto sink = JaggedTreeClaimSink::create(0U, plan, tree);
+            sink.set_2d_strided(6U, kRows2D, kCols2D, 6U);
+            // Overlapping aligned subslice alias inside I32_MOD_P + cross-boundary odd subslice alias inside mixed!
+            const uint32_t al_i32 = sink.add_subslice_alias(3U, 128U, 2048U, 11U);
+            const uint32_t al_mix = sink.add_subslice_alias(7U, 13U, 1500U, 11U);
+            return std::tuple<JaggedTreeClaimSink, uint32_t, uint32_t>{std::move(sink), al_i32, al_mix};
+        };
+
+        Transcript pt_rng("COMPACT_JAGGED_IMMA_PTS");
+        const auto pt0 = pt_rng.squeeze_ext_vec("p0", 12U);
+        const auto pt1 = pt_rng.squeeze_ext_vec("p1", 12U);
+        const auto pt2 = pt_rng.squeeze_ext_vec("p2", 12U);
+        const auto pt3 = pt_rng.squeeze_ext_vec("p3", 12U);
+        const auto pt3_b = pt_rng.squeeze_ext_vec("p3b", 12U);
+        const auto pt4 = pt_rng.squeeze_ext_vec("p4", 10U);
+        const auto pt5 = pt_rng.squeeze_ext_vec("p5", 9U);
+        const auto pt6 = pt_rng.squeeze_ext_vec("p6", 11U);
+        const auto pt7 = pt_rng.squeeze_ext_vec("p7", 11U);
+        const auto pt_al_i32 = pt_rng.squeeze_ext_vec("pal3", 11U);
+        const auto pt_al_mix = pt_rng.squeeze_ext_vec("pal7", 11U);
+
+        auto run_e2e = [&](const JointMasterTree& tree, bool prefer_cuda) {
+            Transcript tp("COMPACT_JAGGED_IMMA_E2E");
+            ProverPcsSession pp(reg, make_seed(242), prefer_cuda);
+            pp.register_tree(&tree, &tp);
+            auto [psink, al_i32, al_mix] = make_sink(&tree);
+
+            auto add_claim_for = [&](uint32_t tid, std::span<const ExtField> pt, ExtField coeff) {
+                const ExtField val = psink.eval_logical_mle(tid, pt);
+                LinearForm cl;
+                cl.add_table_eval(0U, tid, std::vector<ExtField>(pt.begin(), pt.end()), coeff);
+                cl.add_const(-(coeff * val));
+                ARCHZKP_CHECK(psink.try_intercept_claim(cl));
+            };
+            add_claim_for(0U, pt0, ExtField::one());
+            add_claim_for(1U, pt1, ExtField(Fp::from_raw_unchecked(3ULL)));
+            add_claim_for(2U, pt2, ExtField(Fp::from_raw_unchecked(5ULL)));
+            add_claim_for(3U, pt3, ExtField(Fp::from_raw_unchecked(7ULL)));
+            add_claim_for(3U, pt3_b, ExtField(Fp::from_raw_unchecked(11ULL)));  // Second overlapping term on I32_MOD_P!
+            add_claim_for(4U, pt4, ExtField(Fp::from_raw_unchecked(13ULL)));
+            add_claim_for(5U, pt5, ExtField(Fp::from_raw_unchecked(17ULL)));
+            add_claim_for(6U, pt6, ExtField(Fp::from_raw_unchecked(19ULL)));
+            add_claim_for(7U, pt7, ExtField(Fp::from_raw_unchecked(23ULL)));
+            add_claim_for(al_i32, pt_al_i32, ExtField(Fp::from_raw_unchecked(29ULL)));
+            add_claim_for(al_mix, pt_al_mix, ExtField(Fp::from_raw_unchecked(31ULL)));
+
+            const auto jpf = prove_jagged_reduction("imma/jagged", psink, pp, tp);
+            const auto pcs_pf = pp.finalize_and_prove(tp);
+
+            Transcript tv("COMPACT_JAGGED_IMMA_E2E");
+            VerifierPcsSession pv(reg);
+            pv.register_tree(dense_tree.commitment(), &tv);
+            auto [vsink, val_i32, val_mix] = make_sink(nullptr);
+            auto add_vclaim = [&](uint32_t tid, std::span<const ExtField> pt, ExtField coeff) {
+                const ExtField val = psink.eval_logical_mle(tid, pt);
+                LinearForm cl;
+                cl.add_table_eval(0U, tid, std::vector<ExtField>(pt.begin(), pt.end()), coeff);
+                cl.add_const(-(coeff * val));
+                ARCHZKP_CHECK(vsink.try_intercept_claim(cl));
+            };
+            add_vclaim(0U, pt0, ExtField::one());
+            add_vclaim(1U, pt1, ExtField(Fp::from_raw_unchecked(3ULL)));
+            add_vclaim(2U, pt2, ExtField(Fp::from_raw_unchecked(5ULL)));
+            add_vclaim(3U, pt3, ExtField(Fp::from_raw_unchecked(7ULL)));
+            add_vclaim(3U, pt3_b, ExtField(Fp::from_raw_unchecked(11ULL)));
+            add_vclaim(4U, pt4, ExtField(Fp::from_raw_unchecked(13ULL)));
+            add_vclaim(5U, pt5, ExtField(Fp::from_raw_unchecked(17ULL)));
+            add_vclaim(6U, pt6, ExtField(Fp::from_raw_unchecked(19ULL)));
+            add_vclaim(7U, pt7, ExtField(Fp::from_raw_unchecked(23ULL)));
+            add_vclaim(val_i32, pt_al_i32, ExtField(Fp::from_raw_unchecked(29ULL)));
+            add_vclaim(val_mix, pt_al_mix, ExtField(Fp::from_raw_unchecked(31ULL)));
+
+            verify_jagged_reduction("imma/jagged", vsink, jpf, pv, tv);
+            pv.finalize_and_verify(pcs_pf, tv);
+            ARCHZKP_CHECK(tp.state() == tv.state());
+
+            BinaryWriter bw;
+            jpf.serialize(bw);
+            pcs_pf.serialize(bw);
+            return bw.data();
+        };
+
+        const auto cpu_dense_wire = run_e2e(dense_tree, false);
+        ARCHZKP_CHECK(run_e2e(compact_tree, false) == cpu_dense_wire);
+
+#if defined(ARCHZKP_CUDA_ENABLED)
+        if (is_cuda_available()) {
+            // Verify host-backed compact, device-promoted compact, and persistent IOP GPU arena toggle!
+            ARCHZKP_CHECK(run_e2e(dense_tree, true) == cpu_dense_wire);
+            ARCHZKP_CHECK(run_e2e(compact_tree, true) == cpu_dense_wire);
+
+            const bool prev_arena = cuda::cuda_is_iop_arena_enabled();
+            cuda::cuda_set_iop_arena_enabled(true);
+            ARCHZKP_CHECK(cuda::cuda_is_iop_arena_enabled());
+            ARCHZKP_CHECK(compact_tree.try_promote_compact_to_device(0U));
+            // Run two consecutive proofs with persistent IOP GPU arena enabled + cuda_iop_release_scratch() between.
+            ARCHZKP_CHECK(run_e2e(compact_tree, true) == cpu_dense_wire);
+            cuda::cuda_iop_release_scratch();
+            ARCHZKP_CHECK(run_e2e(compact_tree, true) == cpu_dense_wire);
+            cuda::cuda_release_iop_arena();
+            cuda::cuda_set_iop_arena_enabled(prev_arena);
+        }
+#endif
+    }
+
+    // ------------------------------------------------------------------------
+    // Part B (CUDA): Direct CudaJaggedReductionSession round-by-round IMMA
+    //                verification across r=0, r=1..4, and IMMA multi-round
+    //                folding (rs=5, 6) with multi-chunk double-buffered host
+    //                streaming, device-backed, and mixed host+device segments.
+    // ------------------------------------------------------------------------
+#if defined(ARCHZKP_CUDA_ENABLED)
+    if (is_cuda_available()) {
+        constexpr uint32_t kEll = 15U;
+        constexpr size_t kNPack = 22531ULL;  // Multi-chunk (> 20 x 1024) + odd tail!
+        Transcript rng("TEST_IMMA_JAGGED_DIRECT");
+
+        std::vector<Fp> d_dense(kNPack, Fp::zero());
+        std::vector<CompactFpRowSource::Segment> segments;
+        auto push_seg = [&]<typename T>(size_t beg, Codec codec, const std::vector<T>& vals) {
+            const auto bytes = std::span<const uint8_t>(
+                reinterpret_cast<const uint8_t*>(vals.data()), vals.size() * sizeof(T));
+            segments.push_back({beg, vals.size(), codec, bytes});
+            for (size_t i = 0ULL; i < vals.size(); ++i) {
+                if constexpr (std::is_same_v<T, Fp>) {
+                    d_dense[beg + i] = vals[i];
+                } else {
+                    d_dense[beg + i] = Fp::from_signed(vals[i]);
+                }
+            }
+        };
+
+        std::vector<uint8_t> s_u8(4096U);
+        std::vector<uint16_t> s_u16(4096U);
+        std::vector<uint32_t> s_u32(4096U);
+        std::vector<int32_t> s_i32(4608U);
+        std::vector<int32_t> s_i32_odd(2047U);  // Odd start & odd length!
+        std::vector<Fp> s_fp64(kNPack - 19584U);
+
+        for (size_t i = 0ULL; i < s_u8.size(); ++i) s_u8[i] = static_cast<uint8_t>((i * 251U + 13U) & 0xFFU);
+        for (size_t i = 0ULL; i < s_u16.size(); ++i) s_u16[i] = static_cast<uint16_t>((i * 65521U + 7U) & 0xFFFFU);
+        for (size_t i = 0ULL; i < s_u32.size(); ++i) s_u32[i] = static_cast<uint32_t>(i * 2654435761ULL + 0xDEADBEEFULL);
+        constexpr std::array<int32_t, 8> kSignedCorners = {
+            -8388608, 8388607, INT32_MIN, INT32_MIN + 1, -1, 0, 1, INT32_MAX};
+        for (size_t i = 0ULL; i < s_i32.size(); ++i) {
+            s_i32[i] = (i < 256ULL) ? kSignedCorners[i % kSignedCorners.size()]
+                                    : static_cast<int32_t>(static_cast<int64_t>((i * 1103515245ULL) & 0xFFFFFFFFULL) - (1LL << 31));
+        }
+        for (size_t i = 0ULL; i < s_i32_odd.size(); ++i) {
+            s_i32_odd[i] = kSignedCorners[(i * 3ULL + 1ULL) % kSignedCorners.size()];
+        }
+        for (size_t i = 0ULL; i < s_fp64.size(); ++i) {
+            s_fp64[i] = Fp::from_raw_unchecked(GOLDILOCKS_P - 1ULL - ((i * 97ULL) % 100000ULL));
+        }
+
+        push_seg(0U, Codec::U8, s_u8);                          // [0, 4096)
+        push_seg(4096U, Codec::U16, s_u16);                     // [4096, 8192)
+        push_seg(8192U, Codec::U32, s_u32);                     // [8192, 12288)
+        push_seg(12288U, Codec::I32_MOD_P, s_i32);              // [12288, 16896)
+        segments.push_back({16896U, 513U, Codec::IMPLICIT_ZERO, {}});  // [16896, 17409)
+        push_seg(17409U, Codec::I32_MOD_P, s_i32_odd);          // [17409, 19456) (odd start!)
+        // Gap [19456, 19584)
+        push_seg(19584U, Codec::FP64, s_fp64);                  // [19584, 22531)
+
+        cuda::GpuJaggedWeightPlan plan;
+        auto push_eq = [&](const std::vector<ExtField>& v) -> uint64_t {
+            const uint64_t off = static_cast<uint64_t>(plan.eq_slab.size());
+            plan.eq_slab.insert(plan.eq_slab.end(), v.begin(), v.end());
+            return off;
+        };
+        auto add_1d = [&](std::string tag, uint64_t start, uint64_t len, uint32_t ell_t, uint32_t m_lo) {
+            const auto pt = rng.squeeze_ext_vec(tag, ell_t);
+            const ExtField sc = rng.squeeze_ext(tag + "_sc");
+            const auto eq_lo = build_eq_table(std::span<const ExtField>(pt).first(m_lo));
+            auto eq_hi = build_eq_table(std::span<const ExtField>(pt).subspan(m_lo));
+            for (auto& e : eq_hi) e *= sc;
+            cuda::GpuJaggedTerm1D t{};
+            t.start_offset = start;
+            t.len = len;
+            t.eq_lo_off = push_eq(eq_lo);
+            t.eq_hi_off = push_eq(eq_hi);
+            t.lo_mask = (1ULL << m_lo) - 1ULL;
+            t.m_lo = m_lo;
+            plan.terms_1d.push_back(t);
+        };
+        // Aligned 1D terms hitting U8, U16, U32, I32_MOD_P with m_lo = 6 (L=64) and m_lo = 7 (L=128):
+        add_1d("t_all_low", 0ULL, 16384ULL, 14U, 7U);          // Spans U8+U16+U32+I32_MOD_P!
+        add_1d("t_overlap_i32", 12288ULL, 7168ULL, 13U, 6U);   // Overlaps I32_MOD_P + IMPLICIT_ZERO + odd-start I32!
+        add_1d("t_odd_start", 129ULL, 4096ULL, 12U, 6U);       // Odd start overlapping aligned U8+U16!
+        add_1d("t_tail_fp64", 19456ULL, kNPack - 19456ULL, 12U, 6U);
+        // Overlapping 2D strided term across U16/U32 boundary:
+        {
+            const auto ptr = rng.squeeze_ext_vec("t2r", 4U);
+            const auto ptc = rng.squeeze_ext_vec("t2c", 8U);
+            const ExtField sc = rng.squeeze_ext("t2sc");
+            auto eq_rows = build_eq_table(ptr);
+            for (auto& e : eq_rows) e *= sc;
+            cuda::GpuJaggedTerm2D t{};
+            t.start_offset = 7500ULL;
+            t.num_rows_2d = 13ULL;
+            t.row_len_2d = 173ULL;
+            t.eq_rows_off = push_eq(eq_rows);
+            t.eq_clo_off = push_eq(build_eq_table(std::span<const ExtField>(ptc).first(4U)));
+            t.eq_chi_off = push_eq(build_eq_table(std::span<const ExtField>(ptc).subspan(4U)));
+            t.clo_mask = 15ULL;
+            t.m_lo = 4U;
+            plan.terms_2d.push_back(t);
+        }
+
+        // Exact CPU reference W and SumCheck evals/endpoints
+        std::vector<ExtField> w_ref(kNPack, ExtField::zero());
+        for (const auto& t : plan.terms_1d) {
+            for (uint64_t u = 0ULL; u < t.len; ++u) {
+                w_ref[static_cast<size_t>(t.start_offset + u)] +=
+                    plan.eq_slab[static_cast<size_t>(t.eq_lo_off + (u & t.lo_mask))] *
+                    plan.eq_slab[static_cast<size_t>(t.eq_hi_off + (u >> t.m_lo))];
+            }
+        }
+        for (const auto& t : plan.terms_2d) {
+            for (uint64_t r = 0ULL; r < t.num_rows_2d; ++r) {
+                const ExtField rs = plan.eq_slab[static_cast<size_t>(t.eq_rows_off + r)];
+                for (uint64_t c = 0ULL; c < t.row_len_2d; ++c) {
+                    const ExtField cw =
+                        plan.eq_slab[static_cast<size_t>(t.eq_clo_off + (c & t.clo_mask))] *
+                        plan.eq_slab[static_cast<size_t>(t.eq_chi_off + (c >> t.m_lo))];
+                    w_ref[static_cast<size_t>(t.start_offset + r * t.row_len_2d + c)] += rs * cw;
+                }
+            }
+        }
+        const auto gammas = rng.squeeze_ext_vec("imma_gammas", kEll);
+        std::vector<ExtField> d_cur(kNPack), w_cur = w_ref;
+        for (size_t i = 0ULL; i < kNPack; ++i) d_cur[i] = ExtField(d_dense[i]);
+        std::vector<std::array<ExtField, 3>> cpu_evals(kEll);
+        for (uint32_t r = 0U; r < kEll; ++r) {
+            const size_t len = d_cur.size();
+            const size_t pairs = (len + 1ULL) >> 1;
+            ExtField f0 = ExtField::zero(), f1 = ExtField::zero(), f2 = ExtField::zero();
+            for (size_t i = 0ULL; i < pairs; ++i) {
+                const size_t i0 = 2ULL * i;
+                const size_t i1 = i0 + 1ULL;
+                const ExtField d0 = d_cur[i0];
+                const ExtField d1 = (i1 < len) ? d_cur[i1] : ExtField::zero();
+                const ExtField w0 = w_cur[i0];
+                const ExtField w1 = (i1 < len) ? w_cur[i1] : ExtField::zero();
+                f0 += d0 * w0;
+                f1 += d1 * w1;
+                f2 += ((d1 + d1) - d0) * ((w1 + w1) - w0);
+            }
+            cpu_evals[r] = {f0, f1, f2};
+            std::vector<ExtField> nd(pairs), nw(pairs);
+            const ExtField gr = gammas[r];
+            for (size_t i = 0ULL; i < pairs; ++i) {
+                const size_t i0 = 2ULL * i;
+                const size_t i1 = i0 + 1ULL;
+                const ExtField d0 = d_cur[i0];
+                const ExtField d1 = (i1 < len) ? d_cur[i1] : ExtField::zero();
+                const ExtField w0 = w_cur[i0];
+                const ExtField w1 = (i1 < len) ? w_cur[i1] : ExtField::zero();
+                nd[i] = d0 + gr * (d1 - d0);
+                nw[i] = w0 + gr * (w1 - w0);
+            }
+            d_cur = std::move(nd);
+            w_cur = std::move(nw);
+        }
+        const std::pair<ExtField, ExtField> cpu_end = {d_cur[0], w_cur[0]};
+
+        auto verify_session = [&](const CompactFpRowSource& src, uint32_t forced_rs) {
+            auto sess = cuda::CudaJaggedReductionSession::try_create(src, kNPack, kEll, plan, forced_rs);
+            ARCHZKP_CHECK(sess != nullptr);
+            ARCHZKP_CHECK(sess->stream_rounds() == forced_rs);
+            for (uint32_t r = 0U; r < kEll; ++r) {
+                std::array<ExtField, 3> ev{};
+                sess->eval_round(r, ev);
+                ARCHZKP_CHECK(ev == cpu_evals[r]);
+                sess->fold_round(r, gammas[r]);
+            }
+            ARCHZKP_CHECK(sess->fetch_endpoints() == cpu_end);
+        };
+
+        const size_t domain = size_t(1) << kEll;
+        // 1. Host-backed double-buffered compact streaming across rs = 1, 2, 5, 6!
+        CompactFpRowSource host_src(1U, domain, segments);
+        for (uint32_t rs : {1U, 2U, 5U, 6U}) {
+            verify_session(host_src, rs);
+        }
+        // 2. Device-promoted compact across rs = 1, 2, 5, 6!
+        ARCHZKP_CHECK(host_src.try_promote_compact_to_device(0U));
+        for (uint32_t rs : {1U, 2U, 5U, 6U}) {
+            verify_session(host_src, rs);
+        }
+        // 3. Mixed host + device compact segments!
+        std::vector<CompactFpRowSource::Segment> mixed_segs;
+        {
+            const auto read = host_src.lock_device_segments_in_range(0U, kNPack);
+            size_t idx = 0ULL;
+            for (const auto& s : read.segments()) {
+                CompactFpRowSource::Segment copy = s;
+                if ((idx & 1ULL) == 0ULL) {
+                    copy.device_bytes = nullptr;
+                    copy.device_owner.reset();
+                } else {
+                    copy.bytes = {};
+                }
+                mixed_segs.push_back(std::move(copy));
+                ++idx;
+            }
+        }
+        const CompactFpRowSource mixed_src(1U, domain, std::move(mixed_segs));
+        for (uint32_t rs : {1U, 5U, 6U}) {
+            verify_session(mixed_src, rs);
+        }
+        cuda::cuda_release_iop_arena();
+    }
+#endif
+
+    std::cout << "  [OK] Compact Jagged IMMA codecs (U8/U16/U32/I32_MOD_P/FP64/IMPLICIT_ZERO), "
+                 "mixed cross-boundary slices, double-buffered streaming & IOP arena parity\n"
+              << std::flush;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3433,6 +3910,7 @@ int main(int argc, char** argv) {
     test_round1_iop_audit_regressions();
     test_logup_star_and_jagged_reduction_v2();
     test_compact_iop_proof_parity();
+    test_compact_jagged_imma_codecs_and_arena_parity();
     test_cuda_logup_source_admission();
     test_cuda_rebuilt_gkr_and_streaming_jagged_parity();
 

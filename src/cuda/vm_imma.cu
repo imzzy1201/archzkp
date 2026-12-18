@@ -33,6 +33,7 @@ namespace {
 
 inline void cuda_check(cudaError_t err, const char* expr, const char* file, int line) {
     if (err != cudaSuccess) {
+        (void)cudaGetLastError();
         std::ostringstream oss;
         oss << "CUDA error (" << cudaGetErrorString(err) << ") at " << file << ":" << line << " in " << expr;
         throw std::runtime_error(oss.str());

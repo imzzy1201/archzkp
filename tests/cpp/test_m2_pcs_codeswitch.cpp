@@ -61,6 +61,52 @@ bool expect_throws(Fn&& fn) {
     }
 }
 
+template <typename T>
+void rs_encode_rows_folded_ref(std::span<const T> coeffs_kpoly,
+                               size_t num_rows,
+                               size_t k_msg,
+                               size_t b_tail,
+                               uint32_t rate_inv,
+                               std::span<T> cw_out) {
+    const size_t k_poly = k_msg + b_tail;
+    const size_t n_code = k_msg * static_cast<size_t>(rate_inv);
+    ARCHZKP_CHECK(coeffs_kpoly.size() == num_rows * k_poly);
+    ARCHZKP_CHECK(cw_out.size() == num_rows * n_code);
+    const uint32_t log_r = log2_exact_u64(rate_inv);
+    const uint32_t log_n = log2_exact_u64(n_code);
+    const Fp omega_r = (log_r > 0U) ? primitive_root_of_unity(log_r) : Fp::one();
+    const Fp omega_n = (log_n > 0U) ? primitive_root_of_unity(log_n) : Fp::one();
+
+    std::vector<T> buf(k_msg);
+    for (size_t r = 0; r < num_rows; ++r) {
+        const T* src = coeffs_kpoly.data() + r * k_poly;
+        T* dst = cw_out.data() + r * n_code;
+        for (uint32_t c = 0; c < rate_inv; ++c) {
+            const Fp shift = omega_r.pow(c);
+            const Fp coset_step = omega_n.pow(c);
+            Fp cur = Fp::one();
+            for (size_t i = 0; i < k_msg; ++i) {
+                T v = src[i];
+                if (i < b_tail) {
+                    v += src[k_msg + i] * shift;
+                }
+                buf[i] = v * cur;
+                cur *= coset_step;
+            }
+            if (k_msg > 1) {
+                if constexpr (std::is_same_v<T, Fp>) {
+                    ntt_forward_fp(buf);
+                } else {
+                    ntt_forward_ext(buf);
+                }
+            }
+            for (size_t q = 0; q < k_msg; ++q) {
+                dst[q * static_cast<size_t>(rate_inv) + c] = buf[q];
+            }
+        }
+    }
+}
+
 void test_compact_fp_ranges_and_residency() {
     using Codec = CompactFpRowSource::Codec;
     const auto reg = RegimeParams::make_fast_test(SecurityRegime::JOHNSON_OOD);
@@ -293,9 +339,9 @@ void test_b0_opening_parity(bool capped) {
     std::vector<ExtField> b1(lay.k_zk), b1_cw(lay.n_zk_code);
     for (size_t i = 0; i < b1.size(); ++i) b1[i] = prf.derive_ext_blinder(0x11000000U, i);
     rs_encode_rows_ext(b1, 1, lay.k_zk, lay.rate_inv, b1_cw, false);
-    std::vector<ExtField> b0(lay.k_msg), b0_cw(lay.n_code);
+    std::vector<ExtField> b0(lay.k_poly), b0_cw(lay.n_code);
     for (size_t i = 0; i < b0.size(); ++i) b0[i] = prf.derive_ext_blinder(kB0Stream, i);
-    rs_encode_rows_ext(b0, 1, lay.k_msg, lay.rate_inv, b0_cw, false);
+    rs_encode_rows_folded_ref<ExtField>(b0, 1, lay.k_msg, lay.b_tail, lay.rate_inv, b0_cw);
 
     const char* host_env = std::getenv("ARCHZKP_PCS_B0_HOST_MIB");
     const std::optional<std::string> saved_limit = host_env ? std::optional<std::string>(host_env) : std::nullopt;
@@ -341,6 +387,88 @@ void test_b0_opening_parity(bool capped) {
         std::array<ExtField, cols.size()> opened;
         tiled.open_b0_columns(xs, opened);
         for (size_t i = 0; i < cols.size(); ++i) ARCHZKP_CHECK(opened[i] == b0_cw[cols[i]]);
+    }
+
+    // Explicitly exercise BOTH TreeKeep Half-Merkle and HostMerkleTiles fallback on CUDA (n_code = 2^22).
+    if (!capped && cuda::cuda_query_free_vram_bytes() >= (2ULL << 30)) {
+        constexpr size_t kHalfData = 524288;  // rate_inv=8 -> n_code = 2^22 (full=256 MiB, half=128 MiB)
+        const std::array half_regs{TableRegistration::make("half_merkle_tbl", {2U, kHalfData})};
+        const auto half_lay = JointMatrixLayout::build(1, false, half_regs, kHalfData, 64, reg, false, 0, false);
+        ARCHZKP_CHECK(half_lay.n_code == (1ULL << 22) && half_lay.tree_depth == 22U);
+        const uint64_t full_tree_bytes = 2ULL * half_lay.n_code * 32ULL;
+        const uint64_t half_tree_bytes = half_lay.n_code * 32ULL;
+        const uint64_t margin_bytes = 64ULL << 20;
+
+        // 1. CudaCodeSwitchWorkspace B_0 commit: intermediate reserve -> Half-Merkle; tight reserve -> HostMerkleTiles
+        {
+            const uint64_t free_vram = static_cast<uint64_t>(cuda::cuda_query_free_vram_bytes());
+            const uint64_t inter_reserve =
+                (free_vram > full_tree_bytes) ? (free_vram - full_tree_bytes + margin_bytes) : 0ULL;
+            const uint64_t tight_reserve =
+                (free_vram > half_tree_bytes / 2ULL) ? (free_vram - half_tree_bytes / 2ULL) : UINT64_MAX;
+
+            cuda::CudaCodeSwitchWorkspace half_ws, tight_ws;
+            cuda::GpuCommitResult half_res, tight_res;
+            ExtField dot_half, dot_tight;
+            ARCHZKP_CHECK(half_ws.init_tree_b0_and_q(
+                half_lay, seed, kB0Stream, kTreeTag, {}, {}, {}, true, half_res, dot_half, inter_reserve));
+            ARCHZKP_CHECK(half_res.gpu_tree_nodes != nullptr && half_res.gpu_tree_is_half &&
+                          !half_res.host_merkle_tiles);
+            half_ws.release_all();
+            half_res.gpu_tree_nodes.reset();
+
+            ARCHZKP_CHECK(tight_ws.init_tree_b0_and_q(
+                half_lay, seed, kB0Stream, kTreeTag, {}, {}, {}, true, tight_res, dot_tight, tight_reserve));
+            ARCHZKP_CHECK(tight_res.host_merkle_tiles && !tight_res.gpu_tree_nodes && !tight_res.gpu_tree_is_half);
+            ARCHZKP_CHECK(half_res.root == tight_res.root);
+        }
+
+        // 2. JointMasterTree::commit_fp_compact: Half-Merkle commit + open_columns + VerifierPcsSession + HostMerkleTiles fallback
+        const uint64_t free_before_master = static_cast<uint64_t>(cuda::cuda_query_free_vram_bytes());
+        if (free_before_master >= (26ULL << 30)) {
+            auto half_data = std::make_shared<std::vector<Fp>>(make_random_fp(577, 2 * kHalfData));
+            const auto half_bytes = std::span<const uint8_t>(
+                reinterpret_cast<const uint8_t*>(half_data->data()), half_data->size() * sizeof(Fp));
+            std::vector<CompactFpRowSource::Segment> segs{
+                {0, half_data->size(), CompactFpRowSource::Codec::FP64, half_bytes}};
+            auto src = std::make_shared<CompactFpRowSource>(
+                half_lay.m_rows, half_lay.k_data, std::move(segs),
+                std::vector<std::shared_ptr<const void>>{half_data}, *half_data);
+
+            Digest256 half_root{};
+            {
+                const uint64_t inter_reserve = free_before_master - full_tree_bytes + margin_bytes;
+                const auto half_tree = JointMasterTree::commit_fp_compact(half_lay, seed, src, true, inter_reserve);
+                ARCHZKP_CHECK(half_tree.gpu_tree_is_half());
+                half_root = half_tree.root();
+                // M-2 guard: cap_layer / open_columns at cap_depth >= tree_depth must reject on half-tree
+                ARCHZKP_CHECK(expect_throws([&]() { (void)half_tree.cap_layer(half_lay.tree_depth); }));
+
+                // Full ProverPcsSession -> VerifierPcsSession round-trip exercising GPU Half-Merkle open_columns
+                Transcript tr_p("M2_TREEKEEP_HALF_MERKLE");
+                ProverPcsSession pcs_p(reg, make_seed(167), true);
+                const uint32_t tid = pcs_p.register_tree(&half_tree, &tr_p);
+                const auto pt = tr_p.squeeze_ext_vec("pt", half_lay.tables[0].log2_elems);
+                const ExtField val = half_tree.eval_table_mle(0U, pt);
+                pcs_p.add_open_public_claim(tid, 0U, pt, val);
+                const auto prf = pcs_p.finalize_and_prove(tr_p);
+
+                Transcript tr_v("M2_TREEKEEP_HALF_MERKLE");
+                VerifierPcsSession pcs_v(reg);
+                const uint32_t vtid = pcs_v.register_tree(half_tree.commitment(), &tr_v);
+                const auto vpt = tr_v.squeeze_ext_vec("pt", half_lay.tables[0].log2_elems);
+                pcs_v.add_open_public_claim(vtid, 0U, vpt, val);
+                pcs_v.finalize_and_verify(prf, tr_v);
+                ARCHZKP_CHECK(tr_v.state() == tr_p.state());
+            }
+
+            // Tight reserve leaves too little room even for Half-Merkle -> HostMerkleTiles fallback
+            const uint64_t free_before_tight = static_cast<uint64_t>(cuda::cuda_query_free_vram_bytes());
+            const uint64_t tight_reserve = free_before_tight - half_tree_bytes / 2ULL;
+            const auto tight_tree = JointMasterTree::commit_fp_compact(half_lay, seed, src, true, tight_reserve);
+            ARCHZKP_CHECK(!tight_tree.gpu_tree_is_half());
+            ARCHZKP_CHECK(tight_tree.root() == half_root);
+        }
     }
 
     const auto data = make_random_fp(566, 2 * kData);
@@ -461,9 +589,10 @@ void test_joint_packing_and_tensor_weights() {
 
         ExtField via_mat = ExtField::zero();
         const auto coeffs = tree.coeffs_fp();
+        ARCHZKP_CHECK(coeffs.size() == static_cast<size_t>(layout.m_rows * layout.k_poly));
         for (size_t r = 0; r < eq_row.size(); ++r) {
             ExtField row_ip = ExtField::zero();
-            const size_t roff = static_cast<size_t>(row_start + r) * static_cast<size_t>(layout.k_msg);
+            const size_t roff = static_cast<size_t>(row_start + r) * static_cast<size_t>(layout.k_poly);
             for (size_t c = 0; c < static_cast<size_t>(layout.k_msg); ++c) {
                 row_ip += eq_col[c] * coeffs[roff + c];
             }
@@ -495,7 +624,7 @@ void test_recursive_codeswitch_and_tamper(SecurityRegime regime_kind, uint32_t p
         /*tree_id=*/7, /*is_ext=*/false, regs, k_data, b_tail, reg,
         /*attach_periodic_mask=*/true, /*min_mask_slots=*/128);
 
-    const auto sched = compute_code_switch_schedule(layout.k_msg, reg);
+    const auto sched = compute_code_switch_schedule(layout, reg);
     ARCHZKP_CHECK(sched.size() == expected_rounds);
 
     std::vector<std::vector<Fp>> datas;
@@ -898,34 +1027,48 @@ void test_vandermonde_blinding_rank_audit() {
         ARCHZKP_CHECK(matrix_rank_ext(v_ood) == b_j);
     }
 
-    // 4. Verify JointMatrixLayout blinding budget strictly requires q_pcs + num_ood_samples (76 for johnson)
+    // 4. Verify JointMatrixLayout blinding budget strictly requires q_pcs + num_ood_samples (80 static / 120 online for johnson V3 m=8)
     {
         const auto jh_prod = RegimeParams::make_production(SecurityRegime::JOHNSON_OOD, 28U);
-        ARCHZKP_CHECK(jh_prod.q_pcs == 75U && jh_prod.num_ood_samples == 1U && jh_prod.cap_depth == 6U);
-        ARCHZKP_CHECK(jh_prod.per_opening_blinding_slots() == 76U);
-        const std::vector<TableRegistration> jregs = {TableRegistration::make("jtbl", {256})};
-        // b_tail = 75 (< 76) MUST be rejected!
+        ARCHZKP_CHECK(jh_prod.rs_rate_inv == 8U && jh_prod.q_pcs == 79U &&
+                      jh_prod.num_ood_samples == 1U && jh_prod.cap_depth == 6U);
+        ARCHZKP_CHECK(jh_prod.online_rs_rate_inv == 4U && jh_prod.online_q_pcs == 119U &&
+                      jh_prod.online_cap_depth == 6U);
+        ARCHZKP_CHECK(jh_prod.per_opening_blinding_slots() == 80U);
+        ARCHZKP_CHECK(jh_prod.per_opening_blinding_slots_for(true) == 120U);
+        ARCHZKP_CHECK(RegimeParams::johnson_algebraic_soundness_bits_rho(1ULL << 32, 0.30) > 128.0);
+        const std::vector<TableRegistration> jregs = {TableRegistration::make("jtbl", {4096})};
+        // Static b_tail = 79 (< 80) MUST be rejected!
         ARCHZKP_CHECK(expect_throws([&]() {
-            (void)JointMatrixLayout::build(0, false, jregs, 256, 75, jh_prod, false);
+            (void)JointMatrixLayout::build(0, false, jregs, 4096, 79, jh_prod, false);
         }));
-        // b_tail = 76 succeeds and periodic mask max_usable_mask_slots reserves 76 slots!
-        const auto jlay = JointMatrixLayout::build(0, false, jregs, 256, 76, jh_prod, true, 64);
-        ARCHZKP_CHECK(jlay.max_usable_mask_slots(jh_prod) == jlay.k_zk - 76ULL);
+        // Static b_tail = 80 succeeds with ZERO 2x doubling (k_msg == k_data == 4096)!
+        const auto jlay = JointMatrixLayout::build(0, false, jregs, 4096, 80, jh_prod, true, 64);
+        ARCHZKP_CHECK(jlay.max_usable_mask_slots(jh_prod) == jlay.k_zk - 80ULL);
         auto bad_jlay = jlay;
-        bad_jlay.b_tail = 75ULL;
+        bad_jlay.b_tail = 79ULL;
+        bad_jlay.k_poly = bad_jlay.k_msg + bad_jlay.b_tail;
         ARCHZKP_CHECK(expect_throws([&]() { bad_jlay.validate(jh_prod); }));
         auto bad_zk = jlay;
         bad_zk.k_zk = 64ULL;
         bad_zk.n_zk_code = 64ULL * bad_zk.rate_inv;
         ARCHZKP_CHECK(expect_throws([&]() { bad_zk.validate(jh_prod); }));
 
+        // Online rate_inv=4 requires b_tail >= 120 (119 + 1) and keeps k_msg == k_data == 4096!
+        ARCHZKP_CHECK(expect_throws([&]() {
+            (void)JointMatrixLayout::build(1, false, jregs, 4096, 119, jh_prod, false, 0, false, true);
+        }));
+        const auto onl_jlay = JointMatrixLayout::build(1, false, jregs, 4096, 120, jh_prod, false, 0, false, true);
+        ARCHZKP_CHECK(onl_jlay.is_online_rate && onl_jlay.rate_inv == 4U &&
+                      onl_jlay.k_msg == 4096ULL && onl_jlay.k_poly == 4216ULL && onl_jlay.n_code == 16384ULL);
+
         // 5. Exact Rank-(N+3) base-field Vandermonde + irreducible-cubic CRT rank check over F_P:
-        //    N = 2 * 75 = 150 distinct domain points in D_0 subset F_P* PLUS 1 static OOD point
-        //    z_static in F_{P^3} \ F_P (3 F_P-linear rows for c0, c1, c2) => exact rank 153 over F_P!
-        const uint32_t N_dom = 2U * jh_prod.q_pcs;  // 150
-        const uint32_t R_tot = N_dom + 3U;          // 153
+        //    N = 2 * 79 = 158 distinct domain points in D_0 subset F_P* PLUS 1 static OOD point
+        //    z_static in F_{P^3} \ F_P (3 F_P-linear rows for c0, c1, c2) => exact rank 161 over F_P!
+        const uint32_t N_dom = 2U * jh_prod.q_pcs;  // 158
+        const uint32_t R_tot = N_dom + 3U;          // 161
         const uint64_t kd_s = 1024ULL;
-        const uint64_t nc_s = 8ULL * 2048ULL;
+        const uint64_t nc_s = 8ULL * 1024ULL;
         const auto s_cols = tr.squeeze_distinct_indices("static_crt_cols", nc_s, N_dom);
         ExtField z_st = tr.squeeze_ext("static_crt_z");
         while (z_st.c1.is_zero() && z_st.c2.is_zero()) {
@@ -949,21 +1092,21 @@ void test_vandermonde_blinding_rank_audit() {
         }
         ARCHZKP_CHECK(matrix_rank_fp(v_crt) == R_tot);
 
-        // Anchored layout strictly enforces b_tail >= per_opening + 3 * num_ood_samples (79 for johnson)
+        // Anchored layout strictly enforces b_tail >= per_opening + 3 * num_ood_samples (83 for johnson V3 m=8)
         ARCHZKP_CHECK(expect_throws([&]() {
-            (void)JointMatrixLayout::build(0, false, jregs, 256, 78, jh_prod, false, 0, /*has_static_ood_anchor=*/true);
+            (void)JointMatrixLayout::build(0, false, jregs, 4096, 82, jh_prod, false, 0, /*has_static_ood_anchor=*/true);
         }));
         const auto slay =
-            JointMatrixLayout::build(0, false, jregs, 256, 79, jh_prod, false, 0, /*has_static_ood_anchor=*/true);
-        ARCHZKP_CHECK(slay.has_static_ood_anchor);
+            JointMatrixLayout::build(0, false, jregs, 4096, 83, jh_prod, false, 0, /*has_static_ood_anchor=*/true);
+        ARCHZKP_CHECK(slay.has_static_ood_anchor && slay.k_msg == 4096ULL && slay.k_poly == 4179ULL);
         // CA_D2 (num_ood_samples == 0) must reject has_static_ood_anchor == true
         const auto ca_prod = RegimeParams::make_production(SecurityRegime::CA_D2, 28U);
         ARCHZKP_CHECK(expect_throws([&]() {
-            (void)JointMatrixLayout::build(0, false, jregs, 256, 256, ca_prod, false, 0, /*has_static_ood_anchor=*/true);
+            (void)JointMatrixLayout::build(0, false, jregs, 4096, 256, ca_prod, false, 0, /*has_static_ood_anchor=*/true);
         }));
     }
     std::cout << "  [OK] Bounded-query Vandermonde blinding full-rank audit (ca=" << q << "/" << q
-              << ", johnson=76/76 + static CRT F_P-rank 153/153 + strict b_tail>=79 validation)\n";
+              << ", johnson=80/80 static & 120/120 online + static CRT F_P-rank 161/161 + strict b_tail>=83)\n";
 }
 
 void test_model_vault_atomic_quota_and_sealing() {
@@ -1426,6 +1569,8 @@ void test_audit_regressions_m2() {
             tr_copy.absorb_u64("pcs/num_trees", 1);
             tr_copy.absorb_u64("pcs/regime", static_cast<uint64_t>(reg.regime));
             tr_copy.absorb_u64("pcs/q_pcs", reg.q_pcs);
+            tr_copy.absorb_u64("pcs/online_rs_rate_inv", reg.online_rs_rate_inv);
+            tr_copy.absorb_u64("pcs/online_q_pcs", reg.online_q_pcs);
             tr_copy.absorb_u64("pcs/pow_bits", reg.pow_bits);
             tr_copy.absorb_u64("pcs/num_ood", reg.num_ood_samples);
             tr_copy.absorb_u64("pcs/num_claims", 1);
@@ -1549,12 +1694,13 @@ void test_streaming_1b_scale_on_h100() {
                 std::vector<ExtField> pm_cw(static_cast<size_t>(lay.n_zk_code));
                 rs_encode_rows_ext(pm_coeffs, 1, static_cast<size_t>(lay.k_zk), lay.rate_inv, pm_cw, false);
 
-                std::vector<Fp> full_coeffs(33ULL * lay.k_msg);
+                std::vector<Fp> full_coeffs(33ULL * lay.k_poly);
                 for (uint64_t r = 0; r < 33ULL; ++r) {
-                    t_cpu.materialize_row_fp(r, std::span<Fp>(full_coeffs.data() + r * lay.k_msg, lay.k_msg));
+                    t_cpu.materialize_row_fp(r, std::span<Fp>(full_coeffs.data() + r * lay.k_poly, lay.k_poly));
                 }
                 std::vector<Fp> full_cw(33ULL * lay.n_code);
-                rs_encode_rows_fp(full_coeffs, 33, static_cast<size_t>(lay.k_msg), lay.rate_inv, full_cw, false);
+                rs_encode_rows_folded_ref<Fp>(full_coeffs, 33, static_cast<size_t>(lay.k_msg),
+                                              static_cast<size_t>(lay.b_tail), lay.rate_inv, full_cw);
 
                 cuda::CudaMasterLeafHasher striped_fp(/*max_col_stripe=*/64ULL);
                 std::vector<Digest256> striped_leaves(static_cast<size_t>(lay.n_code));
@@ -1596,12 +1742,13 @@ void test_streaming_1b_scale_on_h100() {
                 std::vector<ExtField> epm_cw(static_cast<size_t>(lay_ext.n_zk_code));
                 rs_encode_rows_ext(epm_coeffs, 1, static_cast<size_t>(lay_ext.k_zk), lay_ext.rate_inv, epm_cw, false);
 
-                std::vector<ExtField> efull_coeffs(33ULL * lay_ext.k_msg);
+                std::vector<ExtField> efull_coeffs(33ULL * lay_ext.k_poly);
                 for (uint64_t r = 0; r < 33ULL; ++r) {
-                    te_cpu.materialize_row_ext(r, std::span<ExtField>(efull_coeffs.data() + r * lay_ext.k_msg, lay_ext.k_msg));
+                    te_cpu.materialize_row_ext(r, std::span<ExtField>(efull_coeffs.data() + r * lay_ext.k_poly, lay_ext.k_poly));
                 }
                 std::vector<ExtField> efull_cw(33ULL * lay_ext.n_code);
-                rs_encode_rows_ext(efull_coeffs, 33, static_cast<size_t>(lay_ext.k_msg), lay_ext.rate_inv, efull_cw, false);
+                rs_encode_rows_folded_ref<ExtField>(efull_coeffs, 33, static_cast<size_t>(lay_ext.k_msg),
+                                                    static_cast<size_t>(lay_ext.b_tail), lay_ext.rate_inv, efull_cw);
 
                 cuda::CudaMasterLeafHasher striped_ext(/*max_col_stripe=*/64ULL);
                 std::vector<Digest256> estriped_leaves(static_cast<size_t>(lay_ext.n_code));
@@ -1649,12 +1796,13 @@ void test_streaming_1b_scale_on_h100() {
                     for (uint64_t i = 0; i < lay_mcfp.k_zk; ++i) mpm[i] = prf_mc.derive_ext_blinder(0x80000000U | lay_mcfp.tree_id, i);
                     std::vector<ExtField> mpm_cw(static_cast<size_t>(lay_mcfp.n_zk_code));
                     rs_encode_rows_ext(mpm, 1, static_cast<size_t>(lay_mcfp.k_zk), lay_mcfp.rate_inv, mpm_cw, false);
-                    std::vector<Fp> mcoeffs(200ULL * lay_mcfp.k_msg);
+                    std::vector<Fp> mcoeffs(200ULL * lay_mcfp.k_poly);
                     for (uint64_t r = 0; r < 200ULL; ++r) {
-                        t_mcfp_cpu.materialize_row_fp(r, std::span<Fp>(mcoeffs.data() + r * lay_mcfp.k_msg, lay_mcfp.k_msg));
+                        t_mcfp_cpu.materialize_row_fp(r, std::span<Fp>(mcoeffs.data() + r * lay_mcfp.k_poly, lay_mcfp.k_poly));
                     }
                     std::vector<Fp> mcw(200ULL * lay_mcfp.n_code);
-                    rs_encode_rows_fp(mcoeffs, 200, static_cast<size_t>(lay_mcfp.k_msg), lay_mcfp.rate_inv, mcw, true);
+                    rs_encode_rows_folded_ref<Fp>(mcoeffs, 200, static_cast<size_t>(lay_mcfp.k_msg),
+                                                  static_cast<size_t>(lay_mcfp.b_tail), lay_mcfp.rate_inv, mcw);
 
                     cuda::CudaMasterLeafHasher mc_fp_hasher(/*max_col_stripe=*/64ULL);
                     std::vector<Digest256> mc_fp_leaves(static_cast<size_t>(lay_mcfp.n_code));
@@ -1694,12 +1842,13 @@ void test_streaming_1b_scale_on_h100() {
                     for (uint64_t i = 0; i < lay_mcext.k_zk; ++i) mepm[i] = prf_mce.derive_ext_blinder(0x80000000U | lay_mcext.tree_id, i);
                     std::vector<ExtField> mepm_cw(static_cast<size_t>(lay_mcext.n_zk_code));
                     rs_encode_rows_ext(mepm, 1, static_cast<size_t>(lay_mcext.k_zk), lay_mcext.rate_inv, mepm_cw, false);
-                    std::vector<ExtField> mecoeffs(60ULL * lay_mcext.k_msg);
+                    std::vector<ExtField> mecoeffs(60ULL * lay_mcext.k_poly);
                     for (uint64_t r = 0; r < 60ULL; ++r) {
-                        t_mcext_cpu.materialize_row_ext(r, std::span<ExtField>(mecoeffs.data() + r * lay_mcext.k_msg, lay_mcext.k_msg));
+                        t_mcext_cpu.materialize_row_ext(r, std::span<ExtField>(mecoeffs.data() + r * lay_mcext.k_poly, lay_mcext.k_poly));
                     }
                     std::vector<ExtField> mecw(60ULL * lay_mcext.n_code);
-                    rs_encode_rows_ext(mecoeffs, 60, static_cast<size_t>(lay_mcext.k_msg), lay_mcext.rate_inv, mecw, true);
+                    rs_encode_rows_folded_ref<ExtField>(mecoeffs, 60, static_cast<size_t>(lay_mcext.k_msg),
+                                                        static_cast<size_t>(lay_mcext.b_tail), lay_mcext.rate_inv, mecw);
 
                     cuda::CudaMasterLeafHasher mc_ext_hasher(/*max_col_stripe=*/64ULL);
                     std::vector<Digest256> mc_ext_leaves(static_cast<size_t>(lay_mcext.n_code));
@@ -1730,7 +1879,7 @@ void test_streaming_1b_scale_on_h100() {
             TableRegistration::make("W_1b_slice", {256U, static_cast<uint32_t>(k_data)}),
         };
         const auto lay = JointMatrixLayout::build(9, false, regs, k_data, 64, reg, true, 512);
-        ARCHZKP_CHECK(lay.m_rows == 256ULL && lay.k_msg == (1ULL << 21) && lay.n_code == (1ULL << 24));
+        ARCHZKP_CHECK(lay.m_rows == 256ULL && lay.k_msg == (1ULL << 20) && lay.n_code == (1ULL << 23));
 
         std::vector<Fp> big_data(256ULL * k_data);
         for (size_t i = 0; i < big_data.size(); ++i) {
@@ -1834,8 +1983,8 @@ void test_johnson_ood_zero_round_base_case() {
     const auto layout = JointMatrixLayout::build(
         /*tree_id=*/19, /*is_ext=*/false, regs, /*target_k_data=*/128,
         /*b_tail=*/32, reg, /*attach_periodic_mask=*/false);
-    ARCHZKP_CHECK(layout.k_msg == 256ULL);
-    ARCHZKP_CHECK(compute_code_switch_schedule(layout.k_msg, reg).empty());
+    ARCHZKP_CHECK(layout.k_msg == 128ULL && layout.k_poly == 160ULL);
+    ARCHZKP_CHECK(compute_code_switch_schedule(layout, reg).empty());
 
     const auto da = make_random_fp(401, 128);
     const auto db = make_random_fp(402, 64);
@@ -1893,7 +2042,7 @@ void test_static_ood_anchor_and_split_brain_equivocation() {
             /*tree_id=*/0U, /*is_ext=*/false, regs, /*target_k_data=*/2048ULL,
             /*b_tail=*/64ULL, reg, /*attach_periodic_mask=*/false, /*min_mask_slots=*/0ULL,
             /*has_static_ood_anchor=*/true);
-        ARCHZKP_CHECK(lay.has_static_ood_anchor && lay.m_rows == 4ULL && lay.k_msg == 4096ULL);
+        ARCHZKP_CHECK(lay.has_static_ood_anchor && lay.m_rows == 4ULL && lay.k_msg == 2048ULL && lay.k_poly == 2112ULL);
 
         const auto w0 = make_random_fp(501, 4ULL * 2048ULL);
         const std::array<std::span<const Fp>, 1> sp = {w0};
@@ -1978,7 +2127,7 @@ void test_static_ood_anchor_and_split_brain_equivocation() {
             /*tree_id=*/0U, /*is_ext=*/false, regs, /*target_k_data=*/128ULL,
             /*b_tail=*/64ULL, reg, /*attach_periodic_mask=*/false, /*min_mask_slots=*/0ULL,
             /*has_static_ood_anchor=*/true);
-        ARCHZKP_CHECK(lay.m_rows == 4ULL && lay.k_msg == 256ULL && lay.n_code == 2048ULL);
+        ARCHZKP_CHECK(lay.m_rows == 4ULL && lay.k_msg == 128ULL && lay.k_poly == 192ULL && lay.n_code == 1024ULL);
 
         const auto model_a1 = make_random_fp(601, 4ULL * 128ULL);
         auto model_a2 = model_a1;
@@ -1992,18 +2141,20 @@ void test_static_ood_anchor_and_split_brain_equivocation() {
         const auto tree2 = JointMasterTree::commit_fp(lay, seed, sp2, false);
         ARCHZKP_CHECK(tree1.root() != tree2.root());
 
-        // RS-encode both A^(1) and A^(2) full rows (data + PRF blinders + zero pad)
+        // RS-encode both A^(1) and A^(2) full coset-folded rows (length k_poly = k_msg + b_tail)
         const size_t m_rows = static_cast<size_t>(lay.m_rows);
         const size_t k_msg = static_cast<size_t>(lay.k_msg);
+        const size_t b_tail = static_cast<size_t>(lay.b_tail);
+        const size_t k_poly = static_cast<size_t>(lay.k_poly);
         const size_t n_code = static_cast<size_t>(lay.n_code);
-        std::vector<Fp> coeffs1(m_rows * k_msg), coeffs2(m_rows * k_msg);
+        std::vector<Fp> coeffs1(m_rows * k_poly), coeffs2(m_rows * k_poly);
         for (size_t r = 0; r < m_rows; ++r) {
-            tree1.materialize_row_fp(r, std::span<Fp>(coeffs1.data() + r * k_msg, k_msg));
-            tree2.materialize_row_fp(r, std::span<Fp>(coeffs2.data() + r * k_msg, k_msg));
+            tree1.materialize_row_fp(r, std::span<Fp>(coeffs1.data() + r * k_poly, k_poly));
+            tree2.materialize_row_fp(r, std::span<Fp>(coeffs2.data() + r * k_poly, k_poly));
         }
         std::vector<Fp> cw1(m_rows * n_code), cw2(m_rows * n_code);
-        rs_encode_rows_fp(coeffs1, m_rows, k_msg, lay.rate_inv, cw1, false);
-        rs_encode_rows_fp(coeffs2, m_rows, k_msg, lay.rate_inv, cw2, false);
+        rs_encode_rows_folded_ref<Fp>(coeffs1, m_rows, k_msg, b_tail, lay.rate_inv, cw1);
+        rs_encode_rows_folded_ref<Fp>(coeffs2, m_rows, k_msg, b_tail, lay.rate_inv, cw2);
 
         // Build Split-Brain Hybrid Merkle Tree: left half from A^(1), right half from A^(2)!
         const PrfDeriver prf(seed);
@@ -2049,8 +2200,8 @@ void test_static_ood_anchor_and_split_brain_equivocation() {
             std::vector<ExtField> out(m_rows);
             for (size_t r = 0; r < m_rows; ++r) {
                 ExtField acc = ExtField::zero();
-                for (int64_t c = static_cast<int64_t>(k_msg) - 1; c >= 0; --c) {
-                    acc = acc * z + ExtField(coeffs[r * k_msg + static_cast<size_t>(c)]);
+                for (int64_t c = static_cast<int64_t>(k_poly) - 1; c >= 0; --c) {
+                    acc = acc * z + ExtField(coeffs[r * k_poly + static_cast<size_t>(c)]);
                 }
                 out[r] = acc;
             }
@@ -2214,9 +2365,9 @@ void test_wave2_gpu_engines_parity() {
 
     // 2. Full Wave-2 4-engine end-to-end CPU == CUDA 100% bit-exact proof parity across ALL 3 regimes
     //    (JOHNSON_OOD with GPU eval_u0_ood + add_ood_pin, CA_D2, STRICT_D3):
-    //    - Tree 0: Fp uncached multi-chunk >1024B BLAKE3 CV-stack (m=129, k_data=65536, b_tail=384, k_msg=131072) ->
+    //    - Tree 0: Fp uncached-on-GPU multi-chunk >1024B BLAKE3 CV-stack (m=129, k_data=65536, b_tail=384, k_msg=65536, k_poly=65920) ->
     //      exercises Zero-Bounce BLAKE3 commit (<6,128>) + Factored TensorRowDots + IMMA.16832 + GPU CodeSwitch + OOD!
-    //    - Tree 1: ExtField periodic-mask (m=16, k_data=8192, b_tail=384, k_msg=16384) -> exercises
+    //    - Tree 1: ExtField periodic-mask (m=16, k_data=8192, b_tail=384, k_msg=8192, k_poly=8576) -> exercises
     //      Zero-Bounce Ext BLAKE3 commit + Factored Ext TensorRowDots + GPU CodeSwitch + B0/B1 + GPU OOD!
     for (SecurityRegime rk : {SecurityRegime::JOHNSON_OOD, SecurityRegime::CA_D2, SecurityRegime::STRICT_D3}) {
         const auto reg = RegimeParams::make_fast_test(rk);
@@ -2229,8 +2380,8 @@ void test_wave2_gpu_engines_parity() {
         };
         const auto fp_lay = JointMatrixLayout::build(10, false, fp_regs, 65536ULL, 384ULL, reg, false);
         const auto ext_lay = JointMatrixLayout::build(11, true, ext_regs, 8192ULL, 384ULL, reg, true, 128ULL);
-        ARCHZKP_CHECK(fp_lay.m_rows == 129ULL && fp_lay.k_msg == 131072ULL);
-        ARCHZKP_CHECK(ext_lay.m_rows == 16ULL && ext_lay.k_msg == 16384ULL);
+        ARCHZKP_CHECK(fp_lay.m_rows == 129ULL && fp_lay.k_msg == 65536ULL && fp_lay.k_poly == 65920ULL);
+        ARCHZKP_CHECK(ext_lay.m_rows == 16ULL && ext_lay.k_msg == 8192ULL && ext_lay.k_poly == 8576ULL);
 
         const auto fp_d0 = make_random_fp(901, 128ULL * 65536ULL);
         const auto fp_d1 = make_random_fp(902, 65536ULL);
@@ -2246,7 +2397,7 @@ void test_wave2_gpu_engines_parity() {
         auto run_wave2 = [&](bool prefer_cuda) {
             const auto t0_tree = JointMasterTree::commit_fp(fp_lay, make_seed(141), fp_sp, prefer_cuda);
             const auto t1_tree = JointMasterTree::commit_ext(ext_lay, make_seed(142), ext_sp, prefer_cuda);
-            ARCHZKP_CHECK(t0_tree.coeffs_fp().empty());
+            ARCHZKP_CHECK(!prefer_cuda || t0_tree.coeffs_fp().empty());
             Transcript tr(std::string("WAVE2_PARITY_") + regime_to_string(rk));
             ProverPcsSession pcs(reg, make_seed(143), prefer_cuda);
             const uint32_t tid0 = pcs.register_tree(&t0_tree, &tr);
@@ -2327,7 +2478,7 @@ void test_wave4_hbm_pcs_parity() {
     };
     const auto fp_lay = JointMatrixLayout::build(20, false, fp_regs, 4096ULL, 128ULL, reg, false, 0ULL,
                                                  /*has_static_ood_anchor=*/true);
-    ARCHZKP_CHECK(fp_lay.m_rows == 33ULL && fp_lay.k_data == 4096ULL && fp_lay.k_msg == 8192ULL);
+    ARCHZKP_CHECK(fp_lay.m_rows == 33ULL && fp_lay.k_data == 4096ULL && fp_lay.k_msg == 4096ULL && fp_lay.k_poly == 4224ULL);
 
     const auto fp_d0 = make_random_fp(411, 32ULL * 4096ULL);
     const auto fp_d1 = make_random_fp(412, 4096ULL);
@@ -2551,6 +2702,429 @@ void test_wave4_hbm_pcs_parity() {
     }
 }
 
+void test_protocol_v3_coset_folding_and_layered_rates() {
+    // 1. Protocol version, RegimeParams layered 1/8 static & 1/4 online rates, and GPU arena toggle API
+    ARCHZKP_CHECK(std::string_view(PROTOCOL_VERSION) == "ARCHZKP-PROD-V3");
+    {
+        const auto p_j = RegimeParams::make_production(SecurityRegime::JOHNSON_OOD, 28U);
+        ARCHZKP_CHECK(p_j.rs_rate_inv == 8U && p_j.q_pcs == 79U && p_j.cap_depth == 6U);
+        ARCHZKP_CHECK(p_j.online_rs_rate_inv == 4U && p_j.online_q_pcs == 119U && p_j.online_cap_depth == 6U);
+        ARCHZKP_CHECK(p_j.rate_inv_for(false) == 8U && p_j.rate_inv_for(true) == 4U);
+        ARCHZKP_CHECK(p_j.q_pcs_for(false) == 79U && p_j.q_pcs_for(true) == 119U);
+        ARCHZKP_CHECK(p_j.cap_depth_for(false) == 6U && p_j.cap_depth_for(true) == 6U);
+        ARCHZKP_CHECK(p_j.per_opening_blinding_slots_for(false) == 80U);
+        ARCHZKP_CHECK(p_j.per_opening_blinding_slots_for(true) == 120U);
+        ARCHZKP_CHECK(p_j.q_pcs_for_rate(8U) == 79U && p_j.q_pcs_for_rate(4U) == 119U);
+        ARCHZKP_CHECK(p_j.cap_depth_for_rate(8U) == 6U && p_j.cap_depth_for_rate(4U) == 6U);
+        ARCHZKP_CHECK(RegimeParams::johnson_algebraic_soundness_bits_rho(1ULL << 32, 0.30) > 128.0);
+
+        for (SecurityRegime rk : {SecurityRegime::CA_D2, SecurityRegime::STRICT_D3, SecurityRegime::JOHNSON_OOD}) {
+            const auto rp = RegimeParams::make_production(rk, 28U);
+            const double rho_onl = (static_cast<double>(rp.code_switch_base_limit) +
+                                    static_cast<double>(rp.online_q_pcs + rp.num_ood_samples)) /
+                                   (static_cast<double>(rp.online_rs_rate_inv) *
+                                    static_cast<double>(rp.code_switch_base_limit));
+            const double bits_onl =
+                static_cast<double>(rp.online_q_pcs) *
+                (-std::log2(1.0 - RegimeParams::proximity_delta_rho(rk, rho_onl)));
+            ARCHZKP_CHECK(bits_onl >= static_cast<double>(rp.needed_col_bits()) - 1e-9);
+
+            // L-1 invariant: NO production CodeSwitch fold round ever produces n_next < 4096!
+            for (uint64_t km : {8192ULL, 16384ULL, 131072ULL, 2097152ULL, 33554432ULL}) {
+                const auto sc = compute_code_switch_schedule(
+                    km, rp.per_opening_blinding_slots_for(true), rp.online_rs_rate_inv, rp);
+                for (const auto& st : sc) {
+                    ARCHZKP_CHECK(st.n_next >= 4096ULL);
+                }
+            }
+            ARCHZKP_CHECK(compute_code_switch_schedule(
+                              8192ULL, rp.per_opening_blinding_slots_for(true), rp.online_rs_rate_inv, rp)
+                              .empty());
+        }
+
+        const auto f_j = RegimeParams::make_fast_test(SecurityRegime::JOHNSON_OOD);
+        ARCHZKP_CHECK(f_j.target_security_bits == 0U);
+        ARCHZKP_CHECK(f_j.rs_rate_inv == 8U && f_j.q_pcs == 24U && f_j.cap_depth == 4U);
+        ARCHZKP_CHECK(f_j.online_rs_rate_inv == 4U && f_j.online_q_pcs == 28U && f_j.online_cap_depth == 4U);
+
+        // Exact fixed-point zero-doubling check on production online rate at k_data == 4096
+        const std::vector<TableRegistration> r4k = {TableRegistration::make("onl_4k", {4U, 4096U})};
+        const auto lay4k = JointMatrixLayout::build(
+            1U, false, r4k, 4096ULL, p_j.per_opening_blinding_slots_for(true), p_j,
+            /*attach_periodic_mask=*/false, 0ULL, false, /*use_online_rate=*/true);
+        ARCHZKP_CHECK(lay4k.is_online_rate && lay4k.rate_inv == 4U);
+        ARCHZKP_CHECK(lay4k.k_msg == 4096ULL && lay4k.k_poly == 4216ULL && lay4k.n_code == 16384ULL);
+
+        // GPU Arena toggle & release API smoke test
+        const bool prev_arena = is_gpu_arena_enabled();
+        set_gpu_arena_enabled(true);
+        ARCHZKP_CHECK(is_gpu_arena_enabled());
+        release_gpu_arena();
+        set_gpu_arena_enabled(false);
+        ARCHZKP_CHECK(!is_gpu_arena_enabled());
+        set_gpu_arena_enabled(prev_arena);
+    }
+
+    // 2. Fallback case b_tail > k_data (k_data=32, b_tail=64 -> k_msg=64 > k_data, k_poly=128)
+    //    for both static rate=1/8 (anchored) and online rate=1/4 (Fp & ExtField)
+    {
+        const auto reg = RegimeParams::make_fast_test(SecurityRegime::JOHNSON_OOD);
+        const std::vector<TableRegistration> regs = {TableRegistration::make("small_32", {4U, 32U})};
+        for (bool use_online : {false, true}) {
+            const bool anchored = !use_online;
+            const auto lay_fp = JointMatrixLayout::build(
+                use_online ? 11U : 10U, /*is_ext=*/false, regs, /*target_k_data=*/32ULL,
+                /*b_tail=*/64ULL, reg, /*attach_periodic_mask=*/false, 0ULL, anchored, use_online);
+            ARCHZKP_CHECK(lay_fp.k_data == 32ULL && lay_fp.b_tail == 64ULL);
+            ARCHZKP_CHECK(lay_fp.k_msg == 64ULL && lay_fp.k_poly == 128ULL);
+            ARCHZKP_CHECK(lay_fp.is_online_rate == use_online);
+            ARCHZKP_CHECK(lay_fp.rate_inv == (use_online ? 4U : 8U));
+            ARCHZKP_CHECK(lay_fp.n_code == lay_fp.k_msg * static_cast<uint64_t>(lay_fp.rate_inv));
+
+            const auto dat_fp = make_random_fp(810 + (use_online ? 1 : 0), 4ULL * 32ULL);
+            const std::array<std::span<const Fp>, 1> sp_fp = {dat_fp};
+            const auto t_cpu = JointMasterTree::commit_fp(lay_fp, make_seed(81), sp_fp, false);
+
+            Transcript tr_p("V3_BTAIL_GT_KDATA");
+            ProverPcsSession pcs_p(reg, make_seed(82), false);
+            const uint32_t tid = pcs_p.register_tree(&t_cpu, &tr_p);
+            const auto pt = tr_p.squeeze_ext_vec("pt", lay_fp.tables[0].log2_elems);
+            const ExtField val = t_cpu.eval_table_mle(0U, pt);
+            pcs_p.add_open_public_claim(tid, 0U, pt, val);
+            const auto prf = pcs_p.finalize_and_prove(tr_p);
+
+            const std::array<JointMatrixLayout, 1> lays = {lay_fp};
+            BinaryWriter bw;
+            prf.serialize(bw);
+            ARCHZKP_CHECK(bw.size() == BatSigmaPcsProof::exact_wire_bytes(lays, reg));
+            BinaryReader br(bw.data());
+            const auto parsed = BatSigmaPcsProof::deserialize(br, lays, reg);
+            ARCHZKP_CHECK(br.eof());
+            ARCHZKP_CHECK(parsed.tree_proofs[0].base_poly.size() == 128ULL);
+            ARCHZKP_CHECK(parsed.tree_proofs[0].master_merkle.col_salts.size() == reg.q_pcs_for(use_online));
+
+            Transcript tr_v("V3_BTAIL_GT_KDATA");
+            VerifierPcsSession pcs_v(reg);
+            const uint32_t vtid = pcs_v.register_tree(t_cpu.commitment(), &tr_v);
+            const auto vpt = tr_v.squeeze_ext_vec("pt", lay_fp.tables[0].log2_elems);
+            pcs_v.add_open_public_claim(vtid, 0U, vpt, val);
+            pcs_v.finalize_and_verify(parsed, tr_v);
+            ARCHZKP_CHECK(tr_v.state() == tr_p.state());
+
+            // Tampering with final tail entry base_poly[127] MUST fail!
+            auto bad = parsed;
+            bad.tree_proofs[0].base_poly.back() += ExtField::one();
+            ARCHZKP_CHECK(expect_throws([&]() {
+                Transcript tr_b("V3_BTAIL_GT_KDATA");
+                VerifierPcsSession pcs_b(reg);
+                const uint32_t btid = pcs_b.register_tree(t_cpu.commitment(), &tr_b);
+                const auto bpt = tr_b.squeeze_ext_vec("pt", lay_fp.tables[0].log2_elems);
+                pcs_b.add_open_public_claim(btid, 0U, bpt, val);
+                pcs_b.finalize_and_verify(bad, tr_b);
+            }));
+
+            if (is_cuda_available()) {
+                const auto t_gpu = JointMasterTree::commit_fp(lay_fp, make_seed(81), sp_fp, true);
+                ARCHZKP_CHECK(t_gpu.root() == t_cpu.root());
+                ARCHZKP_CHECK(t_gpu.static_ood_evals() == t_cpu.static_ood_evals());
+            }
+        }
+
+        // ExtField fallback with b_tail > k_data & online rate
+        const auto lay_ext = JointMatrixLayout::build(
+            12U, /*is_ext=*/true, regs, /*target_k_data=*/32ULL, /*b_tail=*/64ULL, reg,
+            /*attach_periodic_mask=*/false, 0ULL, false, /*use_online_rate=*/true);
+        ARCHZKP_CHECK(lay_ext.k_msg == 64ULL && lay_ext.k_poly == 128ULL && lay_ext.n_code == 256ULL);
+        std::vector<ExtField> dat_ext(4ULL * 32ULL);
+        for (size_t i = 0; i < dat_ext.size(); ++i) {
+            dat_ext[i] = ExtField(Fp(i * 17ULL + 3ULL), Fp(i * 31ULL + 5ULL), Fp(i * 61ULL + 7ULL));
+        }
+        const std::array<std::span<const ExtField>, 1> sp_ext = {dat_ext};
+        const auto te_cpu = JointMasterTree::commit_ext(lay_ext, make_seed(83), sp_ext, false);
+        Transcript tr_pe("V3_BTAIL_GT_KDATA_EXT");
+        ProverPcsSession pcs_pe(reg, make_seed(84), false);
+        const uint32_t tide = pcs_pe.register_tree(&te_cpu, &tr_pe);
+        const auto pte = tr_pe.squeeze_ext_vec("pt", lay_ext.tables[0].log2_elems);
+        const ExtField vale = te_cpu.eval_table_mle(0U, pte);
+        pcs_pe.add_open_public_claim(tide, 0U, pte, vale);
+        const auto prfe = pcs_pe.finalize_and_prove(tr_pe);
+        Transcript tr_ve("V3_BTAIL_GT_KDATA_EXT");
+        VerifierPcsSession pcs_ve(reg);
+        const uint32_t vtide = pcs_ve.register_tree(te_cpu.commitment(), &tr_ve);
+        const auto vpte = tr_ve.squeeze_ext_vec("pt", lay_ext.tables[0].log2_elems);
+        pcs_ve.add_open_public_claim(vtide, 0U, vpte, vale);
+        pcs_ve.finalize_and_verify(prfe, tr_ve);
+        ARCHZKP_CHECK(tr_ve.state() == tr_pe.state());
+    }
+
+    // 3. Mixed 4-tree ProverPcsSession / VerifierPcsSession across ALL 3 regimes:
+    //    Tree 0: static rate=1/8 (has_static_ood_anchor in JOHNSON_OOD), Fp, 1-round fold
+    //    Tree 1: online rate=1/4, Fp + periodic mask, 1-round fold
+    //    Tree 2: online rate=1/4, ExtField, 1-round fold
+    //    Tree 3: online rate=1/4, Fp, non-multiple-of-16 b_tail=33, 2-round fold (8192 -> 512 -> 32, l_base=33)
+    for (SecurityRegime rk : {SecurityRegime::CA_D2, SecurityRegime::STRICT_D3, SecurityRegime::JOHNSON_OOD}) {
+        const auto reg = RegimeParams::make_fast_test(rk);
+        const bool is_johnson = (rk == SecurityRegime::JOHNSON_OOD);
+
+        const std::vector<TableRegistration> r0 = {TableRegistration::make("T0_static_W", {4U, 4096U})};
+        const std::vector<TableRegistration> r1 = {TableRegistration::make("T1_online_X", {2U, 4096U}),
+                                                   TableRegistration::make("T1_online_S", {512U})};
+        const std::vector<TableRegistration> r2 = {TableRegistration::make("T2_online_E", {4U, 1024U})};
+        const std::vector<TableRegistration> r3 = {TableRegistration::make("T3_online_B", {2U, 8192U})};
+
+        const auto lay0 = JointMatrixLayout::build(
+            0U, false, r0, 4096ULL, 128ULL, reg, false, 0ULL, /*has_static_ood_anchor=*/is_johnson,
+            /*use_online_rate=*/false);
+        const auto lay1 = JointMatrixLayout::build(
+            1U, false, r1, 4096ULL, 64ULL, reg, true, 128ULL, false, /*use_online_rate=*/true);
+        const auto lay2 = JointMatrixLayout::build(
+            2U, true, r2, 1024ULL, 48ULL, reg, false, 0ULL, false, /*use_online_rate=*/true);
+        const auto lay3 = JointMatrixLayout::build(
+            3U, false, r3, 8192ULL, 33ULL, reg, false, 0ULL, false, /*use_online_rate=*/true);
+
+        // Verify ZERO 2x doubling and exact layered RS rates on all 4 trees!
+        ARCHZKP_CHECK(!lay0.is_online_rate && lay0.rate_inv == 8U && lay0.k_msg == 4096ULL &&
+                      lay0.k_poly == 4224ULL && lay0.n_code == 32768ULL);
+        ARCHZKP_CHECK(lay1.is_online_rate && lay1.rate_inv == 4U && lay1.k_msg == 4096ULL &&
+                      lay1.k_poly == 4160ULL && lay1.n_code == 16384ULL);
+        ARCHZKP_CHECK(lay2.is_online_rate && lay2.rate_inv == 4U && lay2.k_msg == 1024ULL &&
+                      lay2.k_poly == 1072ULL && lay2.n_code == 4096ULL);
+        ARCHZKP_CHECK(lay3.is_online_rate && lay3.rate_inv == 4U && lay3.k_msg == 8192ULL &&
+                      lay3.k_poly == 8225ULL && lay3.n_code == 32768ULL);
+
+        const auto d0 = make_random_fp(820, 4ULL * 4096ULL);
+        const auto d1a = make_random_fp(821, 2ULL * 4096ULL);
+        const auto d1b = make_random_fp(822, 512ULL);
+        std::vector<ExtField> d2(4ULL * 1024ULL);
+        for (size_t i = 0; i < d2.size(); ++i) {
+            d2[i] = ExtField(Fp((i * 1099511628211ULL + 11ULL) % GOLDILOCKS_P),
+                             Fp((i * 2654435761ULL + 17ULL) % GOLDILOCKS_P),
+                             Fp((i * 97531ULL + 23ULL) % GOLDILOCKS_P));
+        }
+        const auto d3 = make_random_fp(823, 2ULL * 8192ULL);
+
+        const std::array<std::span<const Fp>, 1> sp0 = {d0};
+        const std::array<std::span<const Fp>, 2> sp1 = {d1a, d1b};
+        const std::array<std::span<const ExtField>, 1> sp2 = {d2};
+        const std::array<std::span<const Fp>, 1> sp3 = {d3};
+
+        const bool use_cuda = is_cuda_available();
+        const auto t0 = JointMasterTree::commit_fp(lay0, make_seed(91), sp0, use_cuda);
+        const auto t1 = JointMasterTree::commit_fp(lay1, make_seed(92), sp1, use_cuda);
+        const auto t2 = JointMasterTree::commit_ext(lay2, make_seed(93), sp2, use_cuda);
+        const auto t3 = JointMasterTree::commit_fp(lay3, make_seed(94), sp3, use_cuda);
+
+        auto prove_4tree = [&](const JointMasterTree& m0, const JointMasterTree& m1,
+                               const JointMasterTree& m2, const JointMasterTree& m3) {
+            Transcript tr(std::string("V3_MIXED_4TREE_") + regime_to_string(rk));
+            ProverPcsSession pcs(reg, make_seed(95), use_cuda);
+            const uint32_t id0 = pcs.register_tree(&m0, &tr);
+            const uint32_t id1 = pcs.register_tree(&m1, &tr);
+            const uint32_t id2 = pcs.register_tree(&m2, &tr);
+            const uint32_t id3 = pcs.register_tree(&m3, &tr);
+
+            const auto p0 = tr.squeeze_ext_vec("p0", lay0.tables[0].log2_elems);
+            const auto p1a = tr.squeeze_ext_vec("p1a", lay1.tables[0].log2_elems);
+            const auto p1b = tr.squeeze_ext_vec("p1b", lay1.tables[1].log2_elems);
+            const auto p2 = tr.squeeze_ext_vec("p2", lay2.tables[0].log2_elems);
+            const auto p3 = tr.squeeze_ext_vec("p3", lay3.tables[0].log2_elems);
+
+            const ExtField v0 = m0.eval_table_mle(0U, p0);
+            const ExtField v1a = m1.eval_table_mle(0U, p1a);
+            const ExtField v1b = m1.eval_table_mle(1U, p1b);
+            const ExtField v2 = m2.eval_table_mle(0U, p2);
+            const ExtField v3 = m3.eval_table_mle(0U, p3);
+
+            const ExtField combo = v0 + v1a * Fp(3ULL) - v1b * Fp(5ULL) + v2 * Fp(7ULL) + v3 * Fp(11ULL);
+            const auto hr = pcs.mask_scalar(combo, ExtField::one());
+            tr.absorb_ext("combo_shown", hr.shown);
+
+            LinearForm cl;
+            cl.add_table_eval(id0, 0U, p0, ExtField::one());
+            cl.add_table_eval(id1, 0U, p1a, ExtField(Fp(3ULL)));
+            cl.add_table_eval(id1, 1U, p1b, -ExtField(Fp(5ULL)));
+            cl.add_table_eval(id2, 0U, p2, ExtField(Fp(7ULL)));
+            cl.add_table_eval(id3, 0U, p3, ExtField(Fp(11ULL)));
+            cl.add_hidden(hr, -ExtField::one());
+            pcs.add_claim(std::move(cl));
+
+            const auto prf = pcs.finalize_and_prove(tr);
+            return std::make_tuple(prf, hr.shown, tr.state());
+        };
+
+        const auto [prf, shown, p_state] = prove_4tree(t0, t1, t2, t3);
+
+        const std::array<JointMatrixLayout, 4> lays = {lay0, lay1, lay2, lay3};
+        BinaryWriter bw;
+        prf.serialize(bw);
+        ARCHZKP_CHECK(bw.size() == BatSigmaPcsProof::exact_wire_bytes(lays, reg));
+        BinaryReader br(bw.data());
+        const auto parsed = BatSigmaPcsProof::deserialize(br, lays, reg);
+        ARCHZKP_CHECK(br.eof());
+
+        // Check per-tree query counts and exact folded base_poly lengths (k_base + b_base)
+        ARCHZKP_CHECK(parsed.tree_proofs[0].master_merkle.col_salts.size() == reg.q_pcs);
+        ARCHZKP_CHECK(parsed.tree_proofs[1].master_merkle.col_salts.size() == reg.online_q_pcs);
+        ARCHZKP_CHECK(parsed.tree_proofs[2].master_merkle.col_salts.size() == reg.online_q_pcs);
+        ARCHZKP_CHECK(parsed.tree_proofs[3].master_merkle.col_salts.size() == reg.online_q_pcs);
+        ARCHZKP_CHECK(parsed.tree_proofs[0].base_poly.size() == 256ULL + 8ULL);
+        ARCHZKP_CHECK(parsed.tree_proofs[1].base_poly.size() == 256ULL + 4ULL);
+        ARCHZKP_CHECK(parsed.tree_proofs[2].base_poly.size() == 64ULL + 3ULL);
+        ARCHZKP_CHECK(parsed.tree_proofs[3].rounds.size() == 2U);
+        ARCHZKP_CHECK(parsed.tree_proofs[3].base_poly.size() == 32ULL + 1ULL);
+
+        auto verify_4tree = [&](const BatSigmaPcsProof& cand, ExtField cand_shown) {
+            Transcript tr_v(std::string("V3_MIXED_4TREE_") + regime_to_string(rk));
+            VerifierPcsSession pcs_v(reg);
+            const uint32_t id0 = pcs_v.register_tree(t0.commitment(), &tr_v);
+            const uint32_t id1 = pcs_v.register_tree(t1.commitment(), &tr_v);
+            const uint32_t id2 = pcs_v.register_tree(t2.commitment(), &tr_v);
+            const uint32_t id3 = pcs_v.register_tree(t3.commitment(), &tr_v);
+
+            const auto p0 = tr_v.squeeze_ext_vec("p0", lay0.tables[0].log2_elems);
+            const auto p1a = tr_v.squeeze_ext_vec("p1a", lay1.tables[0].log2_elems);
+            const auto p1b = tr_v.squeeze_ext_vec("p1b", lay1.tables[1].log2_elems);
+            const auto p2 = tr_v.squeeze_ext_vec("p2", lay2.tables[0].log2_elems);
+            const auto p3 = tr_v.squeeze_ext_vec("p3", lay3.tables[0].log2_elems);
+
+            const uint32_t slot = pcs_v.alloc_mask_slots(1U);
+            tr_v.absorb_ext("combo_shown", cand_shown);
+
+            LinearForm cl;
+            cl.add_table_eval(id0, 0U, p0, ExtField::one());
+            cl.add_table_eval(id1, 0U, p1a, ExtField(Fp(3ULL)));
+            cl.add_table_eval(id1, 1U, p1b, -ExtField(Fp(5ULL)));
+            cl.add_table_eval(id2, 0U, p2, ExtField(Fp(7ULL)));
+            cl.add_table_eval(id3, 0U, p3, ExtField(Fp(11ULL)));
+            cl.add_hidden(HiddenScalarRef{slot, cand_shown, ExtField::one()}, -ExtField::one());
+            pcs_v.add_claim(std::move(cl));
+            pcs_v.finalize_and_verify(cand, tr_v);
+            return tr_v.state();
+        };
+
+        ARCHZKP_CHECK(verify_4tree(parsed, shown) == p_state);
+
+        // 4. Explicit V3 Adversarial Tamper Suite on JOHNSON_OOD mixed 4-tree proof
+        if (is_johnson) {
+            // (a) Tamper a data coefficient (Tree 1 online) and try to verify against honest commitment
+            {
+                auto d1a_bad = d1a;
+                d1a_bad[17] += Fp::one();
+                const std::array<std::span<const Fp>, 2> sp1_bad = {d1a_bad, d1b};
+                const auto t1_bad_data = JointMasterTree::commit_fp(lay1, make_seed(92), sp1_bad, use_cuda);
+                const auto [prf_bad, shown_bad, st_bad] = prove_4tree(t0, t1_bad_data, t2, t3);
+                (void)st_bad;
+                ARCHZKP_CHECK(expect_throws([&]() { (void)verify_4tree(prf_bad, shown_bad); }));
+            }
+            // (b) Tamper tail blinder coefficients ONLY (identical data, different PRF seed on Tree 1 online)
+            {
+                const auto t1_bad_tail = JointMasterTree::commit_fp(lay1, make_seed(192), sp1, use_cuda);
+                ARCHZKP_CHECK(t1_bad_tail.root() != t1.root());
+                const auto [prf_bad, shown_bad, st_bad] = prove_4tree(t0, t1_bad_tail, t2, t3);
+                (void)st_bad;
+                ARCHZKP_CHECK(expect_throws([&]() { (void)verify_4tree(prf_bad, shown_bad); }));
+            }
+            // (c) Tamper final (l_base - 1)-th tail entry of base_poly on BOTH static Tree 0 & online Tree 3
+            for (size_t ti : {size_t{0}, size_t{3}}) {
+                auto bad = parsed;
+                bad.tree_proofs[ti].base_poly.back() += ExtField::one();
+                ARCHZKP_CHECK(expect_throws([&]() { (void)verify_4tree(bad, shown); }));
+            }
+            // (d) Tamper OOD evaluations (online ood_evals on Tree 0 & Tree 1, and b0_static_ood on Tree 0)
+            {
+                auto bad = parsed;
+                bad.tree_proofs[0].ood_evals[0] += ExtField::one();
+                ARCHZKP_CHECK(expect_throws([&]() { (void)verify_4tree(bad, shown); }));
+            }
+            {
+                auto bad = parsed;
+                bad.tree_proofs[1].ood_evals[0] += ExtField::one();
+                ARCHZKP_CHECK(expect_throws([&]() { (void)verify_4tree(bad, shown); }));
+            }
+            {
+                auto bad = parsed;
+                bad.tree_proofs[0].b0_static_ood[0] += ExtField::one();
+                ARCHZKP_CHECK(expect_throws([&]() { (void)verify_4tree(bad, shown); }));
+            }
+            // (e) Tamper Merkle sibling hashes (static master, online master, fold round, and B_0)
+            {
+                auto bad = parsed;
+                bad.tree_proofs[0].master_merkle.sibling_hashes[0][0] ^= 0x01U;
+                ARCHZKP_CHECK(expect_throws([&]() { (void)verify_4tree(bad, shown); }));
+            }
+            {
+                auto bad = parsed;
+                bad.tree_proofs[1].master_merkle.sibling_hashes[0][0] ^= 0x01U;
+                ARCHZKP_CHECK(expect_throws([&]() { (void)verify_4tree(bad, shown); }));
+            }
+            {
+                auto bad = parsed;
+                bad.tree_proofs[3].rounds[0].merkle.sibling_hashes[0][0] ^= 0x01U;
+                ARCHZKP_CHECK(expect_throws([&]() { (void)verify_4tree(bad, shown); }));
+            }
+            {
+                auto bad = parsed;
+                bad.tree_proofs[1].b0_merkle.sibling_hashes[0][0] ^= 0x01U;
+                ARCHZKP_CHECK(expect_throws([&]() { (void)verify_4tree(bad, shown); }));
+            }
+        }
+    }
+
+    // 5. Production JOHNSON_OOD l_base == 4097 exact boundary test:
+    //    k_data = 1048576 (2^20), b_tail = online per_opening_blinding_slots (~118..136, online rate 1/4) ->
+    //    2-round fold 1048576 -> 65536 -> 4096 with b_tail -> <=9 -> 1, exact l_base == 4097!
+    //    Verifies exact 4096-th (4097th element) tail entry base_poly[4096] is bound and tampering it throws!
+    {
+        const uint32_t prod_pow = is_cuda_available() ? 28U : 12U;
+        const auto prod_reg = RegimeParams::make_production(SecurityRegime::JOHNSON_OOD, prod_pow);
+        const uint64_t b_onl = static_cast<uint64_t>(prod_reg.per_opening_blinding_slots_for(true));
+        ARCHZKP_CHECK(b_onl >= 100ULL && b_onl <= 256ULL);
+        const std::vector<TableRegistration> r_big = {TableRegistration::make("prod_onl_1m", {2U, 1048576U})};
+        const auto lay_big = JointMatrixLayout::build(
+            1U, false, r_big, 1048576ULL, b_onl, prod_reg, false, 0ULL, false, /*use_online_rate=*/true);
+        ARCHZKP_CHECK(lay_big.k_msg == 1048576ULL && lay_big.k_poly == 1048576ULL + b_onl &&
+                      lay_big.n_code == 4194304ULL);
+        const auto sched = compute_code_switch_schedule(lay_big, prod_reg);
+        ARCHZKP_CHECK(sched.size() == 2U && sched.back().k_next == 4096ULL && sched.back().b_next == 1ULL &&
+                      sched.back().l_next() == 4097ULL);
+
+        const auto d_big = make_random_fp(830, 2ULL * 1048576ULL);
+        const std::array<std::span<const Fp>, 1> sp_big = {d_big};
+        const auto t_big = JointMasterTree::commit_fp(lay_big, make_seed(96), sp_big, is_cuda_available());
+
+        Transcript tr_p("V3_PROD_4097");
+        ProverPcsSession pcs_p(prod_reg, make_seed(97), is_cuda_available());
+        const uint32_t tid = pcs_p.register_tree(&t_big, &tr_p);
+        const auto pt = tr_p.squeeze_ext_vec("pt", lay_big.tables[0].log2_elems);
+        const ExtField val = t_big.eval_table_mle(0U, pt);
+        pcs_p.add_open_public_claim(tid, 0U, pt, val);
+        const auto prf = pcs_p.finalize_and_prove(tr_p);
+
+        ARCHZKP_CHECK(prf.tree_proofs[0].base_poly.size() == 4097ULL);
+        ARCHZKP_CHECK(prf.tree_proofs[0].master_merkle.col_salts.size() == prod_reg.online_q_pcs);
+
+        auto verify_big = [&](const BatSigmaPcsProof& cand) {
+            Transcript tr_v("V3_PROD_4097");
+            VerifierPcsSession pcs_v(prod_reg);
+            const uint32_t vtid = pcs_v.register_tree(t_big.commitment(), &tr_v);
+            const auto vpt = tr_v.squeeze_ext_vec("pt", lay_big.tables[0].log2_elems);
+            pcs_v.add_open_public_claim(vtid, 0U, vpt, val);
+            pcs_v.finalize_and_verify(cand, tr_v);
+            return tr_v.state();
+        };
+        ARCHZKP_CHECK(verify_big(prf) == tr_p.state());
+
+        // Tamper exact 4096-th (4097th element) tail entry of base_poly -> MUST throw!
+        auto bad_4096 = prf;
+        bad_4096.tree_proofs[0].base_poly[4096] += ExtField::one();
+        ARCHZKP_CHECK(expect_throws([&]() { (void)verify_big(bad_4096); }));
+    }
+
+    std::cout << "  [OK] Protocol V3 coset-folded tail blinding, layered 1/8+1/4 rates, b_tail>k_data fallback, "
+                 "l_base=4097 boundary, & tamper suite passed!\n"
+              << std::flush;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2583,16 +3157,17 @@ int main(int argc, char** argv) {
     test_recursive_codeswitch_and_tamper(SecurityRegime::STRICT_D3, 8, 8192, 2, false);
     test_recursive_codeswitch_and_tamper(SecurityRegime::JOHNSON_OOD, 8, 8192, 2, false);
 
-    // 3-round recursive 16x Fold + Code-Switch test (K_msg = 262144 -> 16384 -> 1024 -> 64)
+    // 3-round recursive 16x Fold + Code-Switch test (K_msg = 131072 -> 8192 -> 512 -> 32)
     test_recursive_codeswitch_and_tamper(SecurityRegime::CA_D2, 10, 131072, 3, false);
     test_recursive_codeswitch_and_tamper(SecurityRegime::JOHNSON_OOD, 10, 131072, 3, false);
 
-    // Production 128-bit regime presets (ca q=128, d3 q=214, johnson q=75 + ood=1 at pow_bits=28)
+    // Production 128-bit regime presets (static 1/8 + online 1/4 layered rates)
     const uint32_t prod_pow = is_cuda_available() ? 28U : 16U;
     test_recursive_codeswitch_and_tamper(SecurityRegime::CA_D2, prod_pow, 32768, 1, true);
     test_recursive_codeswitch_and_tamper(SecurityRegime::STRICT_D3, prod_pow, 32768, 1, true);
     test_recursive_codeswitch_and_tamper(SecurityRegime::JOHNSON_OOD, prod_pow, 32768, 1, true);
 
+    test_protocol_v3_coset_folding_and_layered_rates();
     test_multi_tree_and_cpu_cuda_parity();
     test_wave2_gpu_engines_parity();
     test_wave4_hbm_pcs_parity();

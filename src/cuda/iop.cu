@@ -3,9 +3,11 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <cuda_runtime.h>
 #include <map>
@@ -16,6 +18,9 @@
 #include <vector>
 
 namespace archzkp::cuda {
+
+// Cross-arena idle VRAM reclaim helper implemented in src/cuda/pools_stream.cu.
+void cuda_pools_release_device_scratch() noexcept;
 
 namespace {
 
@@ -69,6 +74,18 @@ inline uint64_t host_compact_bits_u64(uint64_t x, uint64_t mask) noexcept {
     return res;
 }
 
+cudaError_t iop_try_cuda_malloc(void** ptr, size_t bytes, bool allow_iop_scratch_reclaim = true) noexcept;
+
+template <typename T>
+inline cudaError_t iop_try_cuda_malloc_typed(T** ptr,
+                                             size_t bytes,
+                                             bool allow_iop_scratch_reclaim = true) noexcept {
+    void* raw = nullptr;
+    const cudaError_t err = iop_try_cuda_malloc(&raw, bytes, allow_iop_scratch_reclaim);
+    *ptr = static_cast<T*>(raw);
+    return err;
+}
+
 template <typename T>
 struct DeviceBuf {
     T* ptr = nullptr;
@@ -97,7 +114,7 @@ struct DeviceBuf {
     void alloc(size_t count, const char* what) {
         reset();
         if (count > 0) {
-            check_cuda(cudaMalloc(&ptr, count * sizeof(T)), what);
+            check_cuda(iop_try_cuda_malloc_typed(&ptr, count * sizeof(T)), what);
             cap = count;
         }
     }
@@ -143,20 +160,26 @@ struct CompactCachedRange {
 
 struct IopGpuContext {
     static constexpr size_t kStageBytes = 32ULL << 20;           // 32 MiB x 2 pinned staging = 64 MiB
+    static constexpr size_t kMetaStageBytes = 2ULL << 20;        // 2 MiB x 2 pinned metadata staging (non-blocking)
     static constexpr size_t kMaxRetainedArenaBytes = 20ULL << 30;  // Keep up to 20 GiB across IOP calls (freed pre-PCS)
     static constexpr size_t kArenaGranularity = 64ULL << 20;
     static constexpr unsigned kMaxReduceBlocks = 1056U;          // 8 * 132 SMs on Hopper H200
 
     bool initialized = false;
+    bool imma_supported = false;
     cudaStream_t stream = nullptr;
     cudaStream_t copy_stream = nullptr;
     cudaEvent_t ev_stage[2] = {nullptr, nullptr};
+    cudaEvent_t ev_meta_stage[2] = {nullptr, nullptr};
     cudaEvent_t ev_h2d_done[2] = {nullptr, nullptr};
     cudaEvent_t ev_comp_done[2] = {nullptr, nullptr};
     uint8_t* h_stage[2] = {nullptr, nullptr};
+    uint8_t* h_meta_stage[2] = {nullptr, nullptr};
     bool stage_pending[2] = {false, false};
+    bool meta_stage_pending[2] = {false, false};
     cudaStream_t stage_stream[2] = {nullptr, nullptr};
     uint32_t next_stage_slot = 0U;
+    uint32_t next_meta_slot = 0U;
     ExtField* h_scalar_out = nullptr;  // Pinned 16-ExtField readback buffer (384 B)
     uint32_t* h_pole_out = nullptr;    // Pinned 4 B pole/oob flag readback
 
@@ -179,9 +202,11 @@ struct IopGpuContext {
     size_t cap_tau = 0;
     ExtField* d_fold_w = nullptr;  // Multi-round eq weights for streamed folding
     uint32_t* d_pole = nullptr;
-    bool aux_in_use = false;
+    uint32_t aux_in_use_depth = 0U;
+    uint32_t tau_in_use_depth = 0U;
     static constexpr size_t kCompactPadElems = 1ULL << 20;
     DeviceBuf<Fp> compact_pad[2];
+    uint32_t compact_pad_in_use_depth[2] = {0U, 0U};
 
     // Active zero-copy HBM3e host->device cached ranges (from ScopedGpuTreeDataCache / ScopedGpuFpSpanCache)
     std::vector<CachedRange> cached_ranges;
@@ -196,21 +221,33 @@ struct IopGpuContext {
         check_cuda(cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking), "iop create copy_stream");
         for (int i = 0; i < 2; ++i) {
             check_cuda(cudaEventCreateWithFlags(&ev_stage[i], cudaEventDisableTiming), "iop create stage event");
+            check_cuda(cudaEventCreateWithFlags(&ev_meta_stage[i], cudaEventDisableTiming), "iop create meta event");
             check_cuda(cudaEventCreateWithFlags(&ev_h2d_done[i], cudaEventDisableTiming), "iop create h2d event");
             check_cuda(cudaEventCreateWithFlags(&ev_comp_done[i], cudaEventDisableTiming), "iop create comp event");
         }
         check_cuda(cudaMallocHost(&h_scalar_out, 16ULL * sizeof(ExtField)), "iop mallocHost h_scalar_out");
         check_cuda(cudaMallocHost(&h_pole_out, sizeof(uint32_t)), "iop mallocHost h_pole_out");
-        check_cuda(cudaMalloc(&d_out4, 4ULL * sizeof(ExtField)), "iop malloc d_out4");
-        check_cuda(cudaMalloc(&d_acc3, 3ULL * sizeof(ExtField)), "iop malloc d_acc3");
-        check_cuda(cudaMalloc(&d_acc4, 4ULL * sizeof(ExtField)), "iop malloc d_acc4");
-        check_cuda(cudaMalloc(&d_pole, sizeof(uint32_t)), "iop malloc d_pole");
+        check_cuda(iop_try_cuda_malloc_typed(&d_out4, 4ULL * sizeof(ExtField), false), "iop malloc d_out4");
+        check_cuda(iop_try_cuda_malloc_typed(&d_acc3, 3ULL * sizeof(ExtField), false), "iop malloc d_acc3");
+        check_cuda(iop_try_cuda_malloc_typed(&d_acc4, 4ULL * sizeof(ExtField), false), "iop malloc d_acc4");
+        check_cuda(iop_try_cuda_malloc_typed(&d_pole, sizeof(uint32_t), false), "iop malloc d_pole");
         cap_bout = 4ULL * kMaxReduceBlocks;
-        check_cuda(cudaMalloc(&d_bout, cap_bout * sizeof(ExtField)), "iop malloc d_bout");
+        check_cuda(iop_try_cuda_malloc_typed(&d_bout, cap_bout * sizeof(ExtField), false), "iop malloc d_bout");
         cap_tau = 64ULL;
-        check_cuda(cudaMalloc(&d_tau, cap_tau * sizeof(ExtField)), "iop malloc d_tau");
-        check_cuda(cudaMalloc(&d_fold_w, (1ULL << CudaJaggedReductionSession::kMaxStreamRounds) * sizeof(ExtField)),
-                   "iop malloc d_fold_w");
+        check_cuda(iop_try_cuda_malloc_typed(&d_tau, cap_tau * sizeof(ExtField), false), "iop malloc d_tau");
+        check_cuda(
+            iop_try_cuda_malloc_typed(&d_fold_w,
+                                      (1ULL << CudaJaggedReductionSession::kMaxStreamRounds) * sizeof(ExtField), false),
+            "iop malloc d_fold_w");
+        int dev = 0;
+        int cc_major = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) {
+            imma_supported = (cc_major >= 8);
+        } else {
+            (void)cudaGetLastError();
+            imma_supported = false;
+        }
         initialized = true;
     }
 
@@ -224,27 +261,50 @@ struct IopGpuContext {
 
     void ensure_eq_bufs(size_t n_lo, size_t n_hi) {
         ensure_init();
-        if (n_lo > cap_eq_lo) {
-            if (d_eq_lo != nullptr) (void)cudaFree(d_eq_lo);
+        if (n_lo > cap_eq_lo || (n_lo > 0ULL && d_eq_lo == nullptr)) {
+            if (d_eq_lo != nullptr) {
+                sync_streams_noexcept();
+                (void)cudaFree(d_eq_lo);
+                d_eq_lo = nullptr;
+                cap_eq_lo = 0;
+            }
             const size_t alloc_n = std::max<size_t>(n_lo, 1ULL << 16);
-            check_cuda(cudaMalloc(&d_eq_lo, alloc_n * sizeof(ExtField)), "iop malloc d_eq_lo");
+            check_cuda(iop_try_cuda_malloc_typed(&d_eq_lo, alloc_n * sizeof(ExtField), false), "iop malloc d_eq_lo");
             cap_eq_lo = alloc_n;
         }
-        if (n_hi > cap_eq_hi) {
-            if (d_eq_hi != nullptr) (void)cudaFree(d_eq_hi);
+        if (n_hi > cap_eq_hi || (n_hi > 0ULL && d_eq_hi == nullptr)) {
+            if (d_eq_hi != nullptr) {
+                sync_streams_noexcept();
+                (void)cudaFree(d_eq_hi);
+                d_eq_hi = nullptr;
+                cap_eq_hi = 0;
+            }
             const size_t alloc_n = std::max<size_t>(n_hi, 1ULL << 16);
-            check_cuda(cudaMalloc(&d_eq_hi, alloc_n * sizeof(ExtField)), "iop malloc d_eq_hi");
+            check_cuda(iop_try_cuda_malloc_typed(&d_eq_hi, alloc_n * sizeof(ExtField), false), "iop malloc d_eq_hi");
             cap_eq_hi = alloc_n;
         }
     }
 
     void ensure_tau_cap(size_t n) {
         ensure_init();
-        if (n > cap_tau) {
-            if (d_tau != nullptr) (void)cudaFree(d_tau);
+        if (n > cap_tau || (n > 0ULL && d_tau == nullptr)) {
+            if (d_tau != nullptr) {
+                sync_streams_noexcept();
+                (void)cudaFree(d_tau);
+                d_tau = nullptr;
+                cap_tau = 0;
+            }
             const size_t alloc_n = std::max<size_t>(n, 64ULL);
-            check_cuda(cudaMalloc(&d_tau, alloc_n * sizeof(ExtField)), "iop malloc d_tau");
+            check_cuda(iop_try_cuda_malloc_typed(&d_tau, alloc_n * sizeof(ExtField), false), "iop malloc d_tau");
             cap_tau = alloc_n;
+        }
+    }
+
+    void ensure_meta_staging() {
+        ensure_init();
+        if (h_meta_stage[0] == nullptr) {
+            check_cuda(cudaMallocHost(&h_meta_stage[0], kMetaStageBytes), "iop mallocHost meta_stage0");
+            check_cuda(cudaMallocHost(&h_meta_stage[1], kMetaStageBytes), "iop mallocHost meta_stage1");
         }
     }
 
@@ -253,6 +313,9 @@ struct IopGpuContext {
             if (stage_pending[s] && stage_stream[s] == synced_stream) {
                 stage_pending[s] = false;
                 stage_stream[s] = nullptr;
+            }
+            if (synced_stream == stream && meta_stage_pending[s]) {
+                meta_stage_pending[s] = false;
             }
         }
     }
@@ -298,6 +361,28 @@ struct IopGpuContext {
         upload_host_to_dev_on_stream(dst_dev, src_host, bytes, stream, sync_after);
     }
 
+    // Non-blocking compute-stream descriptor upload using dedicated pinned metadata staging so
+    // bulk H2D transfers on copy_stream never stall waiting on compute-stream kernels.
+    void upload_meta_to_dev(void* dst_dev, const void* src_host, size_t bytes) {
+        if (bytes == 0ULL) return;
+        if (bytes > kMetaStageBytes) {
+            upload_host_to_dev(dst_dev, src_host, bytes, false);
+            return;
+        }
+        ensure_meta_staging();
+        const uint32_t slot = next_meta_slot;
+        next_meta_slot ^= 1U;
+        if (meta_stage_pending[slot]) {
+            check_cuda(cudaEventSynchronize(ev_meta_stage[slot]), "iop upload meta sync");
+            meta_stage_pending[slot] = false;
+        }
+        std::memcpy(h_meta_stage[slot], src_host, bytes);
+        check_cuda(cudaMemcpyAsync(dst_dev, h_meta_stage[slot], bytes, cudaMemcpyHostToDevice, stream),
+                   "iop upload meta h2d");
+        check_cuda(cudaEventRecord(ev_meta_stage[slot], stream), "iop upload meta event");
+        meta_stage_pending[slot] = true;
+    }
+
     // Build LSB-first eq(gammas) on the host and upload it into d_fold_w.
     void upload_eq_weights_host(std::span<const ExtField> gammas) {
         constexpr auto max_rounds = CudaJaggedReductionSession::kMaxStreamRounds;
@@ -341,11 +426,11 @@ struct IopGpuContext {
                 const size_t gran = kArenaGranularity;
                 size_t alloc_bytes = ((aligned_need + gran - 1ULL) / gran) * gran;
                 if (alloc_bytes < aligned_need) alloc_bytes = aligned_need;
-                cudaError_t err = cudaMalloc(&d_arena, alloc_bytes);
+                cudaError_t err = iop_try_cuda_malloc_typed(&d_arena, alloc_bytes);
                 if (err != cudaSuccess) {
                     (void)cudaGetLastError();
                     alloc_bytes = aligned_need;
-                    check_cuda(cudaMalloc(&d_arena, alloc_bytes), "iop malloc d_arena");
+                    check_cuda(iop_try_cuda_malloc_typed(&d_arena, alloc_bytes), "iop malloc d_arena");
                 }
                 arena_cap = alloc_bytes;
             }
@@ -487,7 +572,7 @@ struct IopGpuContext {
             }
 
             void* d_ptr = nullptr;
-            if (cudaMalloc(&d_ptr, alloc_b) != cudaSuccess) {
+            if (iop_try_cuda_malloc(&d_ptr, alloc_b) != cudaSuccess) {
                 (void)cudaGetLastError();
                 continue;
             }
@@ -542,24 +627,30 @@ struct IopGpuContext {
         return false;
     }
 
-    // Reclaim idle GPU VRAM scratch (d_arena / d_eq_lo / d_eq_hi) WITHOUT churning pinned host staging!
+    void release_idle_arena() noexcept {
+        if (!initialized || arena_in_use || d_arena == nullptr) return;
+        sync_streams_noexcept();
+        (void)cudaFree(d_arena);
+        d_arena = nullptr;
+        arena_cap = 0;
+    }
+
+    // Reclaim idle GPU VRAM scratch (d_arena / compact_pad / d_eq_lo / d_eq_hi / d_tau)
+    // WITHOUT churning pinned host staging!
     void release_device_scratch() noexcept {
         if (!initialized) return;
-        if (copy_stream != nullptr) {
-            (void)cudaStreamSynchronize(copy_stream);
-            clear_stage_pending_for_stream(copy_stream);
-        }
-        if (stream != nullptr) {
-            (void)cudaStreamSynchronize(stream);
-            clear_stage_pending_for_stream(stream);
-        }
+        sync_streams_noexcept();
         if (!arena_in_use && d_arena != nullptr) {
             (void)cudaFree(d_arena);
             d_arena = nullptr;
             arena_cap = 0;
         }
-        for (auto& pad : compact_pad) pad.reset();
-        if (!aux_in_use) {
+        for (size_t slot = 0; slot < 2; ++slot) {
+            if (compact_pad_in_use_depth[slot] == 0U) {
+                compact_pad[slot].reset();
+            }
+        }
+        if (aux_in_use_depth == 0U) {
             if (d_eq_lo != nullptr) {
                 (void)cudaFree(d_eq_lo);
                 d_eq_lo = nullptr;
@@ -570,13 +661,34 @@ struct IopGpuContext {
                 d_eq_hi = nullptr;
                 cap_eq_hi = 0;
             }
+            if (tau_in_use_depth == 0U && d_tau != nullptr) {
+                (void)cudaFree(d_tau);
+                d_tau = nullptr;
+                cap_tau = 0;
+            }
         }
     }
 
     size_t idle_device_scratch_bytes() const noexcept {
         const size_t arena = arena_in_use ? 0 : arena_cap;
-        const size_t eq = aux_in_use ? 0 : (cap_eq_lo + cap_eq_hi) * sizeof(ExtField);
-        return arena + eq + (compact_pad[0].capacity() + compact_pad[1].capacity()) * sizeof(Fp);
+        const size_t eq = (aux_in_use_depth > 0U) ? 0 : (cap_eq_lo + cap_eq_hi) * sizeof(ExtField);
+        const size_t tau = (aux_in_use_depth > 0U || tau_in_use_depth > 0U) ? 0 : cap_tau * sizeof(ExtField);
+        const size_t pad0 = (compact_pad_in_use_depth[0] > 0U) ? 0 : compact_pad[0].capacity() * sizeof(Fp);
+        const size_t pad1 = (compact_pad_in_use_depth[1] > 0U) ? 0 : compact_pad[1].capacity() * sizeof(Fp);
+        return arena + eq + tau + pad0 + pad1;
+    }
+
+    void sync_streams_noexcept() noexcept {
+        if (!initialized) return;
+        if (copy_stream != nullptr) {
+            (void)cudaStreamSynchronize(copy_stream);
+            clear_stage_pending_for_stream(copy_stream);
+        }
+        if (stream != nullptr) {
+            (void)cudaStreamSynchronize(stream);
+            clear_stage_pending_for_stream(stream);
+        }
+        (void)cudaStreamSynchronize(nullptr);
     }
 
     void release_scratch() noexcept {
@@ -584,6 +696,8 @@ struct IopGpuContext {
         release_device_scratch();
         stage_pending[0] = false;
         stage_pending[1] = false;
+        meta_stage_pending[0] = false;
+        meta_stage_pending[1] = false;
         stage_stream[0] = nullptr;
         stage_stream[1] = nullptr;
         if (h_stage[0] != nullptr) {
@@ -594,8 +708,32 @@ struct IopGpuContext {
             (void)cudaFreeHost(h_stage[1]);
             h_stage[1] = nullptr;
         }
+        if (h_meta_stage[0] != nullptr) {
+            (void)cudaFreeHost(h_meta_stage[0]);
+            h_meta_stage[0] = nullptr;
+        }
+        if (h_meta_stage[1] != nullptr) {
+            (void)cudaFreeHost(h_meta_stage[1]);
+            h_meta_stage[1] = nullptr;
+        }
     }
 };
+
+std::atomic<int> g_iop_arena_mode{-1};  // -1: follow env ARCHZKP_GPU_ARENA, 0: off, 1: on
+
+bool iop_arena_enabled_flag() noexcept {
+    int mode = g_iop_arena_mode.load(std::memory_order_acquire);
+    if (mode < 0) {
+        const char* env = std::getenv("ARCHZKP_GPU_ARENA");
+        const bool env_on = (env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0 &&
+                             std::strcmp(env, "false") != 0 && std::strcmp(env, "FALSE") != 0);
+        const int resolved = env_on ? 1 : 0;
+        int expected = -1;
+        (void)g_iop_arena_mode.compare_exchange_strong(expected, resolved, std::memory_order_acq_rel);
+        mode = g_iop_arena_mode.load(std::memory_order_acquire);
+    }
+    return mode == 1;
+}
 
 struct DualStreamGuard {
     IopGpuContext& ctx;
@@ -614,10 +752,92 @@ struct DualStreamGuard {
     }
 };
 
+struct ScopedAuxInUseGuard {
+    IopGpuContext* ctx = nullptr;
+    explicit ScopedAuxInUseGuard(IopGpuContext& c, bool enable = true) noexcept
+        : ctx(enable ? &c : nullptr) {
+        if (ctx != nullptr) ++ctx->aux_in_use_depth;
+    }
+    ScopedAuxInUseGuard(const ScopedAuxInUseGuard&) = delete;
+    ScopedAuxInUseGuard& operator=(const ScopedAuxInUseGuard&) = delete;
+    ~ScopedAuxInUseGuard() noexcept {
+        if (ctx != nullptr) --ctx->aux_in_use_depth;
+    }
+};
+
+struct ScopedTauInUseGuard {
+    IopGpuContext* ctx = nullptr;
+    ScopedTauInUseGuard() = default;
+    explicit ScopedTauInUseGuard(IopGpuContext& c) noexcept : ctx(&c) {
+        ++ctx->tau_in_use_depth;
+    }
+    ScopedTauInUseGuard(const ScopedTauInUseGuard&) = delete;
+    ScopedTauInUseGuard& operator=(const ScopedTauInUseGuard&) = delete;
+    ScopedTauInUseGuard(ScopedTauInUseGuard&& o) noexcept : ctx(o.ctx) {
+        o.ctx = nullptr;
+    }
+    ScopedTauInUseGuard& operator=(ScopedTauInUseGuard&& o) noexcept {
+        if (this != &o) {
+            reset();
+            ctx = o.ctx;
+            o.ctx = nullptr;
+        }
+        return *this;
+    }
+    void reset() noexcept {
+        if (ctx != nullptr) {
+            --ctx->tau_in_use_depth;
+            ctx = nullptr;
+        }
+    }
+    ~ScopedTauInUseGuard() noexcept { reset(); }
+};
+
+struct ScopedCompactPadGuard {
+    IopGpuContext& ctx;
+    size_t slot;
+    ScopedCompactPadGuard(IopGpuContext& c, size_t s) noexcept : ctx(c), slot(s) {
+        ++ctx.compact_pad_in_use_depth[slot];
+    }
+    ScopedCompactPadGuard(const ScopedCompactPadGuard&) = delete;
+    ScopedCompactPadGuard& operator=(const ScopedCompactPadGuard&) = delete;
+    ~ScopedCompactPadGuard() noexcept {
+        --ctx.compact_pad_in_use_depth[slot];
+    }
+};
+
 // Intentionally leaked singleton pointer: avoids CUDA driver calls during static exit destruction.
 IopGpuContext& iop_ctx() {
     static IopGpuContext* g_ctx = new IopGpuContext();
     return *g_ctx;
+}
+
+cudaError_t iop_try_cuda_malloc(void** ptr, size_t bytes, bool allow_iop_scratch_reclaim) noexcept {
+    *ptr = nullptr;
+    if (bytes == 0ULL) return cudaSuccess;
+    cudaError_t err = cudaMalloc(ptr, bytes);
+    if (err == cudaErrorMemoryAllocation) {
+        (void)cudaGetLastError();
+        cuda_release_idle_compact_decode_scratch();
+        release_gpu_arena();
+        cuda_pools_release_device_scratch();
+        auto& ctx = iop_ctx();
+        if (ctx.initialized) {
+            if (allow_iop_scratch_reclaim) {
+                ctx.release_device_scratch();
+            } else if (!ctx.arena_in_use && ctx.d_arena != nullptr) {
+                ctx.sync_streams_noexcept();
+                (void)cudaFree(ctx.d_arena);
+                ctx.d_arena = nullptr;
+                ctx.arena_cap = 0;
+            }
+        }
+        err = cudaMalloc(ptr, bytes);
+    }
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+    }
+    return err;
 }
 
 // ============================================================================
@@ -971,6 +1191,7 @@ void launch_build_eq_table_gpu(const ExtField* d_pt,
     const uint32_t m_hi = m - m_lo;
     const size_t n_lo = size_t(1) << m_lo;
     const size_t n_hi = size_t(1) << m_hi;
+    ScopedAuxInUseGuard aux_guard(ctx);
     ctx.ensure_eq_bufs(n_lo, n_hi);
     launch_build_split_eq_pair(d_pt, m_lo, m_hi, ctx.d_eq_lo, ctx.d_eq_hi, ctx.stream);
     const size_t n_total = size_t(1) << m;
@@ -4869,7 +5090,9 @@ bool decode_projected_fp(const CompactFpRange& range, size_t first, size_t count
     const size_t end = packed_prefix(first + count);
     check_cuda(cudaMemsetAsync(out, 0, count * sizeof(Fp), stream), "compact column row padding");
     if (begin == end) return true;
-    auto& scratch = ctx.compact_pad[stream == ctx.copy_stream ? 1 : 0];
+    const size_t slot = (stream == ctx.copy_stream) ? 1ULL : 0ULL;
+    ScopedCompactPadGuard pad_guard(ctx, slot);
+    auto& scratch = ctx.compact_pad[slot];
     scratch.ensure(IopGpuContext::kCompactPadElems, "compact padded column scratch");
     for (size_t pos = begin; pos < end;) {
         const size_t take = std::min(end - pos, IopGpuContext::kCompactPadElems);
@@ -6736,6 +6959,1102 @@ __global__ __launch_bounds__(256) void jagged_sc_fold_ext_ext_kernel(
     }
 }
 
+// ============================================================================
+// Hopper sm_90a INT8 IMMA Byte-Plane Jagged SumCheck & Fold Kernels (0 B Spills)
+// ============================================================================
+
+constexpr uint32_t kJaggedImmaMaxTilePairs = 1024U;  // max |int32| = 33.4M, max |int64| = 1.45e17 << INT64_MAX
+
+struct GpuJaggedImmaJob {
+    const uint8_t* seg_bytes = nullptr;
+    uint64_t row_stride_elems = 0ULL;
+    uint64_t eq_lo_off = 0ULL;
+    uint64_t eq_hi_off = 0ULL;
+    uint64_t tile_prefix = 0ULL;
+    uint32_t num_hi_rows = 0U;
+    uint32_t num_m_tiles = 0U;
+    uint32_t k_tile_pairs = 0U;
+    uint32_t num_k_tiles = 0U;
+};
+
+struct GpuJaggedPairRange {
+    size_t beg = 0ULL;
+    size_t end = 0ULL;
+    size_t prefix = 0ULL;
+};
+
+struct GpuJaggedFoldEqTask {
+    uint64_t eq_lo_src_off = 0ULL;
+    uint64_t eq_dst_off = 0ULL;
+    uint64_t prefix = 0ULL;
+    uint32_t num_items = 0U;
+};
+
+struct GpuJaggedImmaFoldDJob {
+    const uint8_t* seg_bytes = nullptr;
+    uint64_t out_q_offset = 0ULL;
+    uint64_t tile_prefix = 0ULL;
+    uint32_t num_q = 0U;
+    uint32_t num_m_tiles = 0U;
+};
+
+struct GpuJaggedFoldW1DJob {
+    uint64_t out_q_beg = 0ULL;
+    uint64_t term_q_beg = 0ULL;
+    uint64_t eq_hi_off = 0ULL;
+    uint64_t eq_lo_folded_off = 0ULL;
+    uint64_t lo_mask_folded = 0ULL;
+    uint64_t prefix = 0ULL;
+    uint32_t count = 0U;
+    uint32_t m_lo_folded = 0U;
+};
+
+__device__ __forceinline__ size_t dev_map_pair_range(
+    const GpuJaggedPairRange* __restrict__ ranges,
+    uint32_t num_ranges,
+    size_t idx) {
+    uint32_t lo = 0U;
+    uint32_t hi = num_ranges - 1U;
+    while (lo < hi) {
+        const uint32_t mid = lo + ((hi - lo + 1U) >> 1U);
+        if (ranges[mid].prefix <= idx) {
+            lo = mid;
+        } else {
+            hi = mid - 1U;
+        }
+    }
+    return ranges[lo].beg + (idx - ranges[lo].prefix);
+}
+
+// Centered signed-byte decomposition: returns 8 signed bytes d_0..d_7 in [-128, 127]
+// such that sum_{b=0}^{7} d_b * 2^(8*b) == x (mod P) for every canonical x in [0, P).
+__device__ __forceinline__ uint64_t fp_to_signed_bytes_iop(uint64_t x) {
+    constexpr uint64_t kMost = 0x7F7F7F7F7F7F7F7FULL;
+    constexpr uint64_t kHalf = 0x8080808080808080ULL;
+    const uint64_t w = (x > kMost) ? (x + GOLDILOCKS_EPS) : x;
+    return (w + kHalf) ^ kHalf;
+}
+
+__device__ __forceinline__ void pack_4u64_to_8planes_iop(
+    uint64_t s0, uint64_t s1, uint64_t s2, uint64_t s3,
+    uint32_t& p0, uint32_t& p1, uint32_t& p2, uint32_t& p3,
+    uint32_t& p4, uint32_t& p5, uint32_t& p6, uint32_t& p7) {
+    const uint32_t l0 = static_cast<uint32_t>(s0);
+    const uint32_t l1 = static_cast<uint32_t>(s1);
+    const uint32_t l2 = static_cast<uint32_t>(s2);
+    const uint32_t l3 = static_cast<uint32_t>(s3);
+    const uint32_t t01_01 = __byte_perm(l0, l1, 0x5140U);
+    const uint32_t t23_01 = __byte_perm(l2, l3, 0x5140U);
+    p0 = __byte_perm(t01_01, t23_01, 0x5410U);
+    p1 = __byte_perm(t01_01, t23_01, 0x7632U);
+    const uint32_t t01_23 = __byte_perm(l0, l1, 0x7362U);
+    const uint32_t t23_23 = __byte_perm(l2, l3, 0x7362U);
+    p2 = __byte_perm(t01_23, t23_23, 0x5410U);
+    p3 = __byte_perm(t01_23, t23_23, 0x7632U);
+
+    const uint32_t h0 = static_cast<uint32_t>(s0 >> 32);
+    const uint32_t h1 = static_cast<uint32_t>(s1 >> 32);
+    const uint32_t h2 = static_cast<uint32_t>(s2 >> 32);
+    const uint32_t h3 = static_cast<uint32_t>(s3 >> 32);
+    const uint32_t u01_01 = __byte_perm(h0, h1, 0x5140U);
+    const uint32_t u23_01 = __byte_perm(h2, h3, 0x5140U);
+    p4 = __byte_perm(u01_01, u23_01, 0x5410U);
+    p5 = __byte_perm(u01_01, u23_01, 0x7632U);
+    const uint32_t u01_23 = __byte_perm(h0, h1, 0x7362U);
+    const uint32_t u23_23 = __byte_perm(h2, h3, 0x7362U);
+    p6 = __byte_perm(u01_23, u23_23, 0x5410U);
+    p7 = __byte_perm(u01_23, u23_23, 0x7632U);
+}
+
+__device__ __forceinline__ void pack_4u32_to_4planes_iop(
+    uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3,
+    uint32_t& p0, uint32_t& p1, uint32_t& p2, uint32_t& p3) {
+    const uint32_t t01_01 = __byte_perm(w0, w1, 0x5140U);
+    const uint32_t t23_01 = __byte_perm(w2, w3, 0x5140U);
+    p0 = __byte_perm(t01_01, t23_01, 0x5410U);
+    p1 = __byte_perm(t01_01, t23_01, 0x7632U);
+    const uint32_t t01_23 = __byte_perm(w0, w1, 0x7362U);
+    const uint32_t t23_23 = __byte_perm(w2, w3, 0x7362U);
+    p2 = __byte_perm(t01_23, t23_23, 0x5410U);
+    p3 = __byte_perm(t01_23, t23_23, 0x7632U);
+}
+
+__device__ __forceinline__ void pack_4u16_to_2planes_iop(
+    uint32_t u0, uint32_t u1, uint32_t& p0, uint32_t& p1) {
+    p0 = __byte_perm(u0, u1, 0x6420U);
+    p1 = __byte_perm(u0, u1, 0x7531U);
+}
+
+__device__ __forceinline__ uint32_t dev_load_u32_safe_iop(const uint8_t* p) {
+    if ((reinterpret_cast<uintptr_t>(p) & 3ULL) == 0ULL) {
+        return *reinterpret_cast<const uint32_t*>(p);
+    }
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8U) |
+           (static_cast<uint32_t>(p[2]) << 16U) |
+           (static_cast<uint32_t>(p[3]) << 24U);
+}
+
+__device__ __forceinline__ void dev_load_u32x2_safe_iop(
+    const uint8_t* p, uint32_t& w0, uint32_t& w1) {
+    if ((reinterpret_cast<uintptr_t>(p) & 7ULL) == 0ULL) {
+        const uint2 v = *reinterpret_cast<const uint2*>(p);
+        w0 = v.x;
+        w1 = v.y;
+    } else {
+        w0 = dev_load_u32_safe_iop(p);
+        w1 = dev_load_u32_safe_iop(p + 4);
+    }
+}
+
+__device__ __forceinline__ void dev_load_u32x4_safe_iop(
+    const uint8_t* p, uint32_t& w0, uint32_t& w1, uint32_t& w2, uint32_t& w3) {
+    if ((reinterpret_cast<uintptr_t>(p) & 15ULL) == 0ULL) {
+        const uint4 v = *reinterpret_cast<const uint4*>(p);
+        w0 = v.x;
+        w1 = v.y;
+        w2 = v.z;
+        w3 = v.w;
+    } else {
+        w0 = dev_load_u32_safe_iop(p);
+        w1 = dev_load_u32_safe_iop(p + 4);
+        w2 = dev_load_u32_safe_iop(p + 8);
+        w3 = dev_load_u32_safe_iop(p + 12);
+    }
+}
+
+__device__ __forceinline__ uint64_t dev_ext_comp_iop(const ExtField& e, uint32_t comp) {
+    return (comp == 0U) ? e.c0.v : ((comp == 1U) ? e.c1.v : e.c2.v);
+}
+
+__device__ __forceinline__ Fp dev_signed64_to_fp_iop(int64_t v) {
+    if (v >= 0LL) {
+        return Fp::from_raw_unchecked(static_cast<uint64_t>(v));
+    }
+    return Fp::from_raw_unchecked(GOLDILOCKS_P - static_cast<uint64_t>(-v));
+}
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+__device__ __forceinline__ void mma_acc_m16n8k32_u8_s8_iop(
+    int32_t& d0, int32_t& d1, int32_t& d2, int32_t& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ void mma_acc_m16n8k32_s8_s8_iop(
+    int32_t& d0, int32_t& d1, int32_t& d2, int32_t& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+#endif
+
+// Hopper IMMA.16832 byte-plane evaluator for narrow compact segments (U8/U16/U32/I32_MOD_P)
+// across Round 0 and all streamed Jagged SumCheck rounds r >= 0.
+// CodecTag: 0=U8 (1 plane u8), 1=U16 (2 planes u8), 2=U32 (4 planes u8), 3=I32_MOD_P (3 u8 + 1 s8).
+// Each 6-warp (192-thread) CTA computes 8 hi-rows (rows 0..7=left, rows 8..15=right -> M=16)
+// across all 6 Fp coordinates of (E0, E1) (1 warp per coordinate, N=8 = 8 signed-byte planes).
+template <int CodecTag>
+__global__ __launch_bounds__(192) void jagged_imma_eval_r_kernel(
+    const GpuJaggedImmaJob* __restrict__ jobs,
+    uint32_t num_jobs,
+    uint64_t total_tiles,
+    uint32_t round_r,
+    const ExtField* __restrict__ eq_eff_slab,
+    const ExtField* __restrict__ eq_hi_slab,
+    ExtField* __restrict__ block_out) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    constexpr int kNumPlanes = (CodecTag == 0) ? 1 : ((CodecTag == 1) ? 2 : 4);
+    [[maybe_unused]] constexpr int kP1 = (kNumPlanes >= 2) ? 1 : 0;
+    [[maybe_unused]] constexpr int kP2 = (kNumPlanes >= 4) ? 2 : 0;
+    [[maybe_unused]] constexpr int kP3 = (kNumPlanes >= 4) ? 3 : 0;
+    [[maybe_unused]] constexpr bool kTopSigned = (CodecTag == 3);
+    constexpr size_t kWidth = (CodecTag == 0) ? 1ULL : ((CodecTag == 1) ? 2ULL : 4ULL);
+
+    __shared__ uint32_t sA[kNumPlanes][16][9];
+    __shared__ uint32_t sB[6][8][9];
+    __shared__ uint64_t sRes[6][8][2];
+    __shared__ uint64_t sAcc[3][8 * 3];
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp_id = tid >> 5U;
+    const uint32_t lane = tid & 31U;
+    const uint32_t g_id = lane >> 2U;
+    const uint32_t t_grp = lane & 3U;
+
+    if (tid < 24U) {
+        sAcc[0][tid] = 0ULL;
+        sAcc[1][tid] = 0ULL;
+        sAcc[2][tid] = 0ULL;
+    }
+    __syncthreads();
+
+    for (uint64_t tile = static_cast<uint64_t>(blockIdx.x); tile < total_tiles;
+         tile += static_cast<uint64_t>(gridDim.x)) {
+        uint32_t lo = 0U;
+        uint32_t hi = num_jobs - 1U;
+        while (lo < hi) {
+            const uint32_t mid = lo + ((hi - lo + 1U) >> 1U);
+            if (jobs[mid].tile_prefix <= tile) {
+                lo = mid;
+            } else {
+                hi = mid - 1U;
+            }
+        }
+        const GpuJaggedImmaJob job = jobs[lo];
+        const uint64_t local_tile = tile - job.tile_prefix;
+        const uint32_t m_tile = static_cast<uint32_t>(local_tile / job.num_k_tiles);
+        const uint32_t k_tile = static_cast<uint32_t>(local_tile - static_cast<uint64_t>(m_tile) * job.num_k_tiles);
+        const uint32_t h_base = m_tile * 8U;
+        const uint64_t k_base = static_cast<uint64_t>(k_tile) * job.k_tile_pairs;
+        const uint32_t num_kt = job.k_tile_pairs >> 5U;
+
+        int32_t d0[4] = {0, 0, 0, 0};
+        [[maybe_unused]] int32_t d1[4] = {0, 0, 0, 0};
+        [[maybe_unused]] int32_t d2[4] = {0, 0, 0, 0};
+        [[maybe_unused]] int32_t d3[4] = {0, 0, 0, 0};
+
+        for (uint32_t kt = 0U; kt < num_kt; ++kt) {
+            const uint64_t k0 = k_base + static_cast<uint64_t>(kt) * 32ULL;
+
+            if (tid < 64U) {
+                const uint32_t load_r = tid >> 3U;
+                const uint32_t load_kg = tid & 7U;
+                const uint32_t h_local = h_base + load_r;
+                uint32_t pe0 = 0U;
+                [[maybe_unused]] uint32_t pe1 = 0U, pe2 = 0U, pe3 = 0U;
+                uint32_t po0 = 0U;
+                [[maybe_unused]] uint32_t po1 = 0U, po2 = 0U, po3 = 0U;
+                if (h_local < job.num_hi_rows) {
+                    const uint8_t* row_ptr =
+                        job.seg_bytes + static_cast<size_t>(h_local) * static_cast<size_t>(job.row_stride_elems) * kWidth;
+                    const uint64_t y0 = k0 + static_cast<uint64_t>(load_kg) * 4ULL;
+                    if (round_r == 0U) {
+                        const uint8_t* p = row_ptr + static_cast<size_t>(2ULL * y0) * kWidth;
+                        if constexpr (CodecTag == 0) {
+                            uint32_t u0, u1;
+                            dev_load_u32x2_safe_iop(p, u0, u1);
+                            pe0 = __byte_perm(u0, u1, 0x6420U);
+                            po0 = __byte_perm(u0, u1, 0x7531U);
+                        } else if constexpr (CodecTag == 1) {
+                            uint32_t v0, v1, v2, v3;
+                            dev_load_u32x4_safe_iop(p, v0, v1, v2, v3);
+                            const uint32_t e01 = __byte_perm(v0, v1, 0x5410U);
+                            const uint32_t e23 = __byte_perm(v2, v3, 0x5410U);
+                            pack_4u16_to_2planes_iop(e01, e23, pe0, pe1);
+                            const uint32_t o01 = __byte_perm(v0, v1, 0x7632U);
+                            const uint32_t o23 = __byte_perm(v2, v3, 0x7632U);
+                            pack_4u16_to_2planes_iop(o01, o23, po0, po1);
+                        } else {
+                            uint32_t a0, a1, a2, a3, b0, b1, b2, b3;
+                            dev_load_u32x4_safe_iop(p, a0, a1, a2, a3);
+                            dev_load_u32x4_safe_iop(p + 16, b0, b1, b2, b3);
+                            pack_4u32_to_4planes_iop(a0, a2, b0, b2, pe0, pe1, pe2, pe3);
+                            pack_4u32_to_4planes_iop(a1, a3, b1, b3, po0, po1, po2, po3);
+                        }
+                    } else if (round_r == 1U) {
+                        const uint8_t* p = row_ptr + static_cast<size_t>(2ULL * y0) * kWidth;
+                        if constexpr (CodecTag == 0) {
+                            uint32_t u0, u1;
+                            dev_load_u32x2_safe_iop(p, u0, u1);
+                            pe0 = __byte_perm(u0, u1, 0x5410U);
+                            po0 = __byte_perm(u0, u1, 0x7632U);
+                        } else if constexpr (CodecTag == 1) {
+                            uint32_t v0, v1, v2, v3;
+                            dev_load_u32x4_safe_iop(p, v0, v1, v2, v3);
+                            pack_4u16_to_2planes_iop(v0, v2, pe0, pe1);
+                            pack_4u16_to_2planes_iop(v1, v3, po0, po1);
+                        } else {
+                            uint32_t a0, a1, a2, a3, b0, b1, b2, b3;
+                            dev_load_u32x4_safe_iop(p, a0, a1, a2, a3);
+                            dev_load_u32x4_safe_iop(p + 16, b0, b1, b2, b3);
+                            pack_4u32_to_4planes_iop(a0, a1, b0, b1, pe0, pe1, pe2, pe3);
+                            pack_4u32_to_4planes_iop(a2, a3, b2, b3, po0, po1, po2, po3);
+                        }
+                    } else {
+                        const uint64_t m = 1ULL << round_r;
+                        const uint64_t elem_left = ((y0 >> round_r) << (round_r + 1U)) + (y0 & (m - 1ULL));
+                        const uint64_t elem_right = elem_left + m;
+                        const uint8_t* pl = row_ptr + static_cast<size_t>(elem_left) * kWidth;
+                        const uint8_t* pr = row_ptr + static_cast<size_t>(elem_right) * kWidth;
+                        if constexpr (CodecTag == 0) {
+                            pe0 = dev_load_u32_safe_iop(pl);
+                            po0 = dev_load_u32_safe_iop(pr);
+                        } else if constexpr (CodecTag == 1) {
+                            uint32_t u0, u1;
+                            dev_load_u32x2_safe_iop(pl, u0, u1);
+                            pack_4u16_to_2planes_iop(u0, u1, pe0, pe1);
+                            dev_load_u32x2_safe_iop(pr, u0, u1);
+                            pack_4u16_to_2planes_iop(u0, u1, po0, po1);
+                        } else {
+                            uint32_t w0, w1, w2, w3;
+                            dev_load_u32x4_safe_iop(pl, w0, w1, w2, w3);
+                            pack_4u32_to_4planes_iop(w0, w1, w2, w3, pe0, pe1, pe2, pe3);
+                            dev_load_u32x4_safe_iop(pr, w0, w1, w2, w3);
+                            pack_4u32_to_4planes_iop(w0, w1, w2, w3, po0, po1, po2, po3);
+                        }
+                    }
+                }
+                sA[0][load_r][load_kg] = pe0;
+                sA[0][load_r + 8U][load_kg] = po0;
+                if constexpr (kNumPlanes >= 2) {
+                    sA[kP1][load_r][load_kg] = pe1;
+                    sA[kP1][load_r + 8U][load_kg] = po1;
+                }
+                if constexpr (kNumPlanes >= 4) {
+                    sA[kP2][load_r][load_kg] = pe2;
+                    sA[kP2][load_r + 8U][load_kg] = po2;
+                    sA[kP3][load_r][load_kg] = pe3;
+                    sA[kP3][load_r + 8U][load_kg] = po3;
+                }
+            } else if (tid >= 128U && tid < 176U) {
+                const uint32_t b_idx = tid - 128U;
+                const uint32_t coord_id = b_idx >> 3U;
+                const uint32_t kg = b_idx & 7U;
+                const uint64_t is_odd = (coord_id >= 3U) ? 1ULL : 0ULL;
+                const uint32_t comp = (coord_id >= 3U) ? (coord_id - 3U) : coord_id;
+                const ExtField* ep =
+                    eq_eff_slab + job.eq_lo_off + 2ULL * (k0 + static_cast<uint64_t>(kg) * 4ULL) + is_odd;
+                const uint64_t s0 = fp_to_signed_bytes_iop(dev_ext_comp_iop(ep[0], comp));
+                const uint64_t s1 = fp_to_signed_bytes_iop(dev_ext_comp_iop(ep[2], comp));
+                const uint64_t s2 = fp_to_signed_bytes_iop(dev_ext_comp_iop(ep[4], comp));
+                const uint64_t s3 = fp_to_signed_bytes_iop(dev_ext_comp_iop(ep[6], comp));
+                uint32_t p0, p1, p2, p3, p4, p5, p6, p7;
+                pack_4u64_to_8planes_iop(s0, s1, s2, s3, p0, p1, p2, p3, p4, p5, p6, p7);
+                sB[coord_id][0][kg] = p0;
+                sB[coord_id][1][kg] = p1;
+                sB[coord_id][2][kg] = p2;
+                sB[coord_id][3][kg] = p3;
+                sB[coord_id][4][kg] = p4;
+                sB[coord_id][5][kg] = p5;
+                sB[coord_id][6][kg] = p6;
+                sB[coord_id][7][kg] = p7;
+            }
+            __syncthreads();
+
+            const uint32_t b0 = sB[warp_id][g_id][t_grp];
+            const uint32_t b1 = sB[warp_id][g_id][4U + t_grp];
+            {
+                const uint32_t a0 = sA[0][g_id][t_grp];
+                const uint32_t a1 = sA[0][g_id + 8U][t_grp];
+                const uint32_t a2 = sA[0][g_id][4U + t_grp];
+                const uint32_t a3 = sA[0][g_id + 8U][4U + t_grp];
+                mma_acc_m16n8k32_u8_s8_iop(d0[0], d0[1], d0[2], d0[3], a0, a1, a2, a3, b0, b1);
+            }
+            if constexpr (kNumPlanes >= 2) {
+                const uint32_t a0 = sA[kP1][g_id][t_grp];
+                const uint32_t a1 = sA[kP1][g_id + 8U][t_grp];
+                const uint32_t a2 = sA[kP1][g_id][4U + t_grp];
+                const uint32_t a3 = sA[kP1][g_id + 8U][4U + t_grp];
+                mma_acc_m16n8k32_u8_s8_iop(d1[0], d1[1], d1[2], d1[3], a0, a1, a2, a3, b0, b1);
+            }
+            if constexpr (kNumPlanes >= 4) {
+                const uint32_t a0 = sA[kP2][g_id][t_grp];
+                const uint32_t a1 = sA[kP2][g_id + 8U][t_grp];
+                const uint32_t a2 = sA[kP2][g_id][4U + t_grp];
+                const uint32_t a3 = sA[kP2][g_id + 8U][4U + t_grp];
+                mma_acc_m16n8k32_u8_s8_iop(d2[0], d2[1], d2[2], d2[3], a0, a1, a2, a3, b0, b1);
+
+                const uint32_t c0 = sA[kP3][g_id][t_grp];
+                const uint32_t c1 = sA[kP3][g_id + 8U][t_grp];
+                const uint32_t c2 = sA[kP3][g_id][4U + t_grp];
+                const uint32_t c3 = sA[kP3][g_id + 8U][4U + t_grp];
+                if constexpr (kTopSigned) {
+                    mma_acc_m16n8k32_s8_s8_iop(d3[0], d3[1], d3[2], d3[3], c0, c1, c2, c3, b0, b1);
+                } else {
+                    mma_acc_m16n8k32_u8_s8_iop(d3[0], d3[1], d3[2], d3[3], c0, c1, c2, c3, b0, b1);
+                }
+            }
+            __syncthreads();
+        }
+
+        int64_t q_even = static_cast<int64_t>(d0[0]) + static_cast<int64_t>(d0[1]) * 256LL;
+        int64_t q_odd = static_cast<int64_t>(d0[2]) + static_cast<int64_t>(d0[3]) * 256LL;
+        if constexpr (kNumPlanes >= 2) {
+            q_even += static_cast<int64_t>(d1[0]) * 256LL + static_cast<int64_t>(d1[1]) * 65536LL;
+            q_odd += static_cast<int64_t>(d1[2]) * 256LL + static_cast<int64_t>(d1[3]) * 65536LL;
+        }
+        if constexpr (kNumPlanes >= 4) {
+            q_even += static_cast<int64_t>(d2[0]) * 65536LL + static_cast<int64_t>(d2[1]) * 16777216LL +
+                      static_cast<int64_t>(d3[0]) * 16777216LL + static_cast<int64_t>(d3[1]) * 4294967296LL;
+            q_odd += static_cast<int64_t>(d2[2]) * 65536LL + static_cast<int64_t>(d2[3]) * 16777216LL +
+                     static_cast<int64_t>(d3[2]) * 16777216LL + static_cast<int64_t>(d3[3]) * 4294967296LL;
+        }
+
+        Fp v_even = dev_signed64_to_fp_iop(q_even).mul_pow2_mod192(16U * t_grp);
+        Fp v_odd = dev_signed64_to_fp_iop(q_odd).mul_pow2_mod192(16U * t_grp);
+        v_even += Fp::from_raw_unchecked(__shfl_xor_sync(0xFFFFFFFFU, v_even.v, 1));
+        v_even += Fp::from_raw_unchecked(__shfl_xor_sync(0xFFFFFFFFU, v_even.v, 2));
+        v_odd += Fp::from_raw_unchecked(__shfl_xor_sync(0xFFFFFFFFU, v_odd.v, 1));
+        v_odd += Fp::from_raw_unchecked(__shfl_xor_sync(0xFFFFFFFFU, v_odd.v, 2));
+
+        if (t_grp == 0U) {
+            sRes[warp_id][g_id][0] = v_even.v;
+            sRes[warp_id][g_id][1] = v_odd.v;
+        }
+        __syncthreads();
+
+        if (tid < 8U) {
+            const uint32_t h_local = h_base + tid;
+            if (h_local < job.num_hi_rows) {
+                const ExtField eh = eq_hi_slab[job.eq_hi_off + h_local];
+                if (!eh.is_zero()) {
+                    const ExtField s00(Fp::from_raw_unchecked(sRes[0][tid][0]),
+                                       Fp::from_raw_unchecked(sRes[1][tid][0]),
+                                       Fp::from_raw_unchecked(sRes[2][tid][0]));
+                    const ExtField s01(Fp::from_raw_unchecked(sRes[3][tid][0]),
+                                       Fp::from_raw_unchecked(sRes[4][tid][0]),
+                                       Fp::from_raw_unchecked(sRes[5][tid][0]));
+                    const ExtField s10(Fp::from_raw_unchecked(sRes[0][tid][1]),
+                                       Fp::from_raw_unchecked(sRes[1][tid][1]),
+                                       Fp::from_raw_unchecked(sRes[2][tid][1]));
+                    const ExtField s11(Fp::from_raw_unchecked(sRes[3][tid][1]),
+                                       Fp::from_raw_unchecked(sRes[4][tid][1]),
+                                       Fp::from_raw_unchecked(sRes[5][tid][1]));
+                    const ExtField s11_2 = s11 + s11;
+                    const ExtField cross = s01 + s10;
+                    const ExtField t2 = (s00 + (s11_2 + s11_2)) - (cross + cross);
+                    dev_store_smem_ext(sAcc[0], tid, dev_load_smem_ext(sAcc[0], tid) + eh * s00);
+                    dev_store_smem_ext(sAcc[1], tid, dev_load_smem_ext(sAcc[1], tid) + eh * s11);
+                    dev_store_smem_ext(sAcc[2], tid, dev_load_smem_ext(sAcc[2], tid) + eh * t2);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (warp_id == 0U) {
+        ExtField f0 = (lane < 8U) ? dev_load_smem_ext(sAcc[0], lane) : ExtField::zero();
+        ExtField f1 = (lane < 8U) ? dev_load_smem_ext(sAcc[1], lane) : ExtField::zero();
+        ExtField f2 = (lane < 8U) ? dev_load_smem_ext(sAcc[2], lane) : ExtField::zero();
+        f0 = dev_warp_reduce_ext(f0);
+        f1 = dev_warp_reduce_ext(f1);
+        f2 = dev_warp_reduce_ext(f2);
+        if (lane == 0U) {
+            block_out[3U * blockIdx.x + 0U] = f0;
+            block_out[3U * blockIdx.x + 1U] = f1;
+            block_out[3U * blockIdx.x + 2U] = f2;
+        }
+    }
+#else
+    (void)jobs; (void)num_jobs; (void)total_tiles; (void)round_r;
+    (void)eq_eff_slab; (void)eq_hi_slab; (void)block_out;
+#endif
+}
+
+// Precompute effective eq_lo basis for IMMA streamed round r >= 1:
+//   eq_eff[dst + 2*(k*m + j) + 0] = g[j] * sum_t g[t] * eq_lo[(2*k)*m + t]
+//   eq_eff[dst + 2*(k*m + j) + 1] = g[j] * sum_t g[t] * eq_lo[(2*k+1)*m + t]
+__global__ __launch_bounds__(256) void build_jagged_imma_eval_eq_kernel(
+    const GpuJaggedFoldEqTask* __restrict__ tasks,
+    uint32_t num_tasks,
+    uint64_t total_items,
+    uint32_t fold_bits,
+    const ExtField* __restrict__ d_fold_w,
+    const ExtField* __restrict__ eq_slab,
+    ExtField* __restrict__ eq_eff_out) {
+    extern __shared__ uint64_t s_w[];
+    const uint32_t m = 1U << fold_bits;
+    for (uint32_t j = threadIdx.x; j < m; j += blockDim.x) {
+        dev_store_smem_ext(s_w, j, d_fold_w[j]);
+    }
+    __syncthreads();
+
+    const uint64_t gid = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (uint64_t idx = gid; idx < total_items; idx += stride) {
+        uint32_t lo = 0U;
+        uint32_t hi = num_tasks - 1U;
+        while (lo < hi) {
+            const uint32_t mid = lo + ((hi - lo + 1U) >> 1U);
+            if (tasks[mid].prefix <= idx) {
+                lo = mid;
+            } else {
+                hi = mid - 1U;
+            }
+        }
+        const GpuJaggedFoldEqTask task = tasks[lo];
+        const uint64_t k = idx - task.prefix;
+        const uint64_t base0 = (2ULL * k) << fold_bits;
+        const uint64_t base1 = base0 + static_cast<uint64_t>(m);
+        ExtField e0 = ExtField::zero();
+        ExtField e1 = ExtField::zero();
+        for (uint32_t j = 0U; j < m; ++j) {
+            const ExtField g = dev_load_smem_ext(s_w, j);
+            e0 += g * eq_slab[task.eq_lo_src_off + base0 + j];
+            e1 += g * eq_slab[task.eq_lo_src_off + base1 + j];
+        }
+        const uint64_t y_base = k << fold_bits;
+        for (uint32_t j = 0U; j < m; ++j) {
+            const ExtField g = dev_load_smem_ext(s_w, j);
+            const uint64_t y = y_base + j;
+            eq_eff_out[task.eq_dst_off + 2ULL * y + 0ULL] = g * e0;
+            eq_eff_out[task.eq_dst_off + 2ULL * y + 1ULL] = g * e1;
+        }
+    }
+}
+
+// Pre-fold eq_lo by d_fold_w (length 2^fold_bits) for fast 1-mul-per-q W materialization in fold_round(rs - 1).
+__global__ __launch_bounds__(256) void build_jagged_fold_w_eq_kernel(
+    const GpuJaggedFoldEqTask* __restrict__ tasks,
+    uint32_t num_tasks,
+    uint64_t total_items,
+    uint32_t fold_bits,
+    const ExtField* __restrict__ d_fold_w,
+    const ExtField* __restrict__ eq_slab,
+    ExtField* __restrict__ eq_folded_out) {
+    extern __shared__ uint64_t s_w[];
+    const uint32_t m = 1U << fold_bits;
+    for (uint32_t j = threadIdx.x; j < m; j += blockDim.x) {
+        dev_store_smem_ext(s_w, j, d_fold_w[j]);
+    }
+    __syncthreads();
+
+    const uint64_t gid = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (uint64_t idx = gid; idx < total_items; idx += stride) {
+        uint32_t lo = 0U;
+        uint32_t hi = num_tasks - 1U;
+        while (lo < hi) {
+            const uint32_t mid = lo + ((hi - lo + 1U) >> 1U);
+            if (tasks[mid].prefix <= idx) {
+                lo = mid;
+            } else {
+                hi = mid - 1U;
+            }
+        }
+        const GpuJaggedFoldEqTask task = tasks[lo];
+        const uint64_t q = idx - task.prefix;
+        const uint64_t base = q << fold_bits;
+        ExtField acc = ExtField::zero();
+        for (uint32_t j = 0U; j < m; ++j) {
+            acc += dev_load_smem_ext(s_w, j) * eq_slab[task.eq_lo_src_off + base + j];
+        }
+        eq_folded_out[task.eq_dst_off + q] = acc;
+    }
+}
+
+// Hopper IMMA.16832 multi-round D folding kernel for rs >= 5 (m = 2^rs in {32, 64, 128, 256, 512}):
+// computes d_out[q] = sum_{j=0}^{m-1} D[q*m + j] * d_fold_w[j] across narrow compact segments.
+template <int CodecTag>
+__global__ __launch_bounds__(96) void jagged_imma_fold_d_kernel(
+    const GpuJaggedImmaFoldDJob* __restrict__ jobs,
+    uint32_t num_jobs,
+    uint64_t total_tiles,
+    uint32_t fold_bits,
+    const ExtField* __restrict__ d_fold_w,
+    ExtField* __restrict__ d_out) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    constexpr int kNumPlanes = (CodecTag == 0) ? 1 : ((CodecTag == 1) ? 2 : 4);
+    [[maybe_unused]] constexpr int kP1 = (kNumPlanes >= 2) ? 1 : 0;
+    [[maybe_unused]] constexpr int kP2 = (kNumPlanes >= 4) ? 2 : 0;
+    [[maybe_unused]] constexpr int kP3 = (kNumPlanes >= 4) ? 3 : 0;
+    [[maybe_unused]] constexpr bool kTopSigned = (CodecTag == 3);
+    constexpr size_t kWidth = (CodecTag == 0) ? 1ULL : ((CodecTag == 1) ? 2ULL : 4ULL);
+
+    __shared__ uint32_t sA[kNumPlanes][16][9];
+    __shared__ uint32_t sB[3][8][9];
+    __shared__ uint64_t sRes[3][16];
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp_id = tid >> 5U;
+    const uint32_t lane = tid & 31U;
+    const uint32_t g_id = lane >> 2U;
+    const uint32_t t_grp = lane & 3U;
+    const uint32_t m = 1U << fold_bits;
+    const uint32_t num_kt = m >> 5U;
+
+    for (uint64_t tile = static_cast<uint64_t>(blockIdx.x); tile < total_tiles;
+         tile += static_cast<uint64_t>(gridDim.x)) {
+        uint32_t lo = 0U;
+        uint32_t hi = num_jobs - 1U;
+        while (lo < hi) {
+            const uint32_t mid = lo + ((hi - lo + 1U) >> 1U);
+            if (jobs[mid].tile_prefix <= tile) {
+                lo = mid;
+            } else {
+                hi = mid - 1U;
+            }
+        }
+        const GpuJaggedImmaFoldDJob job = jobs[lo];
+        const uint32_t m_tile = static_cast<uint32_t>(tile - job.tile_prefix);
+        const uint32_t q_base = m_tile * 16U;
+
+        int32_t d0[4] = {0, 0, 0, 0};
+        [[maybe_unused]] int32_t d1[4] = {0, 0, 0, 0};
+        [[maybe_unused]] int32_t d2[4] = {0, 0, 0, 0};
+        [[maybe_unused]] int32_t d3[4] = {0, 0, 0, 0};
+
+        for (uint32_t kt = 0U; kt < num_kt; ++kt) {
+            const uint32_t k0 = kt * 32U;
+            if (tid < 64U) {
+                const uint32_t load_r0 = tid >> 3U;
+                const uint32_t load_kg = tid & 7U;
+                const uint32_t k_off = k0 + load_kg * 4U;
+#pragma unroll
+                for (uint32_t half = 0U; half < 2U; ++half) {
+                    const uint32_t r_slot = load_r0 + half * 8U;
+                    const uint32_t q_local = q_base + r_slot;
+                    uint32_t p0 = 0U;
+                    [[maybe_unused]] uint32_t p1 = 0U, p2 = 0U, p3 = 0U;
+                    if (q_local < job.num_q) {
+                        const uint8_t* p =
+                            job.seg_bytes + (static_cast<size_t>(q_local) * m + k_off) * kWidth;
+                        if constexpr (CodecTag == 0) {
+                            p0 = dev_load_u32_safe_iop(p);
+                        } else if constexpr (CodecTag == 1) {
+                            uint32_t u0, u1;
+                            dev_load_u32x2_safe_iop(p, u0, u1);
+                            pack_4u16_to_2planes_iop(u0, u1, p0, p1);
+                        } else {
+                            uint32_t w0, w1, w2, w3;
+                            dev_load_u32x4_safe_iop(p, w0, w1, w2, w3);
+                            pack_4u32_to_4planes_iop(w0, w1, w2, w3, p0, p1, p2, p3);
+                        }
+                    }
+                    sA[0][r_slot][load_kg] = p0;
+                    if constexpr (kNumPlanes >= 2) sA[kP1][r_slot][load_kg] = p1;
+                    if constexpr (kNumPlanes >= 4) {
+                        sA[kP2][r_slot][load_kg] = p2;
+                        sA[kP3][r_slot][load_kg] = p3;
+                    }
+                }
+            } else if (tid < 88U) {
+                const uint32_t b_idx = tid - 64U;
+                const uint32_t comp = b_idx >> 3U;
+                const uint32_t kg = b_idx & 7U;
+                const ExtField* ep = d_fold_w + k0 + kg * 4U;
+                uint32_t p0, p1, p2, p3, p4, p5, p6, p7;
+                pack_4u64_to_8planes_iop(
+                    fp_to_signed_bytes_iop(dev_ext_comp_iop(ep[0], comp)),
+                    fp_to_signed_bytes_iop(dev_ext_comp_iop(ep[1], comp)),
+                    fp_to_signed_bytes_iop(dev_ext_comp_iop(ep[2], comp)),
+                    fp_to_signed_bytes_iop(dev_ext_comp_iop(ep[3], comp)),
+                    p0, p1, p2, p3, p4, p5, p6, p7);
+                sB[comp][0][kg] = p0;
+                sB[comp][1][kg] = p1;
+                sB[comp][2][kg] = p2;
+                sB[comp][3][kg] = p3;
+                sB[comp][4][kg] = p4;
+                sB[comp][5][kg] = p5;
+                sB[comp][6][kg] = p6;
+                sB[comp][7][kg] = p7;
+            }
+            __syncthreads();
+
+            const uint32_t b0 = sB[warp_id][g_id][t_grp];
+            const uint32_t b1 = sB[warp_id][g_id][4U + t_grp];
+            {
+                const uint32_t a0 = sA[0][g_id][t_grp];
+                const uint32_t a1 = sA[0][g_id + 8U][t_grp];
+                const uint32_t a2 = sA[0][g_id][4U + t_grp];
+                const uint32_t a3 = sA[0][g_id + 8U][4U + t_grp];
+                mma_acc_m16n8k32_u8_s8_iop(d0[0], d0[1], d0[2], d0[3], a0, a1, a2, a3, b0, b1);
+            }
+            if constexpr (kNumPlanes >= 2) {
+                const uint32_t a0 = sA[kP1][g_id][t_grp];
+                const uint32_t a1 = sA[kP1][g_id + 8U][t_grp];
+                const uint32_t a2 = sA[kP1][g_id][4U + t_grp];
+                const uint32_t a3 = sA[kP1][g_id + 8U][4U + t_grp];
+                mma_acc_m16n8k32_u8_s8_iop(d1[0], d1[1], d1[2], d1[3], a0, a1, a2, a3, b0, b1);
+            }
+            if constexpr (kNumPlanes >= 4) {
+                const uint32_t a0 = sA[kP2][g_id][t_grp];
+                const uint32_t a1 = sA[kP2][g_id + 8U][t_grp];
+                const uint32_t a2 = sA[kP2][g_id][4U + t_grp];
+                const uint32_t a3 = sA[kP2][g_id + 8U][4U + t_grp];
+                mma_acc_m16n8k32_u8_s8_iop(d2[0], d2[1], d2[2], d2[3], a0, a1, a2, a3, b0, b1);
+
+                const uint32_t c0 = sA[kP3][g_id][t_grp];
+                const uint32_t c1 = sA[kP3][g_id + 8U][t_grp];
+                const uint32_t c2 = sA[kP3][g_id][4U + t_grp];
+                const uint32_t c3 = sA[kP3][g_id + 8U][4U + t_grp];
+                if constexpr (kTopSigned) {
+                    mma_acc_m16n8k32_s8_s8_iop(d3[0], d3[1], d3[2], d3[3], c0, c1, c2, c3, b0, b1);
+                } else {
+                    mma_acc_m16n8k32_u8_s8_iop(d3[0], d3[1], d3[2], d3[3], c0, c1, c2, c3, b0, b1);
+                }
+            }
+            __syncthreads();
+        }
+
+        int64_t q_r0 = static_cast<int64_t>(d0[0]) + static_cast<int64_t>(d0[1]) * 256LL;
+        int64_t q_r1 = static_cast<int64_t>(d0[2]) + static_cast<int64_t>(d0[3]) * 256LL;
+        if constexpr (kNumPlanes >= 2) {
+            q_r0 += static_cast<int64_t>(d1[0]) * 256LL + static_cast<int64_t>(d1[1]) * 65536LL;
+            q_r1 += static_cast<int64_t>(d1[2]) * 256LL + static_cast<int64_t>(d1[3]) * 65536LL;
+        }
+        if constexpr (kNumPlanes >= 4) {
+            q_r0 += static_cast<int64_t>(d2[0]) * 65536LL + static_cast<int64_t>(d2[1]) * 16777216LL +
+                    static_cast<int64_t>(d3[0]) * 16777216LL + static_cast<int64_t>(d3[1]) * 4294967296LL;
+            q_r1 += static_cast<int64_t>(d2[2]) * 65536LL + static_cast<int64_t>(d2[3]) * 16777216LL +
+                    static_cast<int64_t>(d3[2]) * 16777216LL + static_cast<int64_t>(d3[3]) * 4294967296LL;
+        }
+
+        Fp v0 = dev_signed64_to_fp_iop(q_r0).mul_pow2_mod192(16U * t_grp);
+        Fp v1 = dev_signed64_to_fp_iop(q_r1).mul_pow2_mod192(16U * t_grp);
+        v0 += Fp::from_raw_unchecked(__shfl_xor_sync(0xFFFFFFFFU, v0.v, 1));
+        v0 += Fp::from_raw_unchecked(__shfl_xor_sync(0xFFFFFFFFU, v0.v, 2));
+        v1 += Fp::from_raw_unchecked(__shfl_xor_sync(0xFFFFFFFFU, v1.v, 1));
+        v1 += Fp::from_raw_unchecked(__shfl_xor_sync(0xFFFFFFFFU, v1.v, 2));
+
+        if (t_grp == 0U) {
+            sRes[warp_id][g_id] = v0.v;
+            sRes[warp_id][g_id + 8U] = v1.v;
+        }
+        __syncthreads();
+
+        if (tid < 16U) {
+            const uint32_t q_local = q_base + tid;
+            if (q_local < job.num_q) {
+                d_out[job.out_q_offset + q_local] = ExtField(
+                    Fp::from_raw_unchecked(sRes[0][tid]),
+                    Fp::from_raw_unchecked(sRes[1][tid]),
+                    Fp::from_raw_unchecked(sRes[2][tid]));
+            }
+        }
+        __syncthreads();
+    }
+#else
+    (void)jobs; (void)num_jobs; (void)total_tiles; (void)fold_bits; (void)d_fold_w; (void)d_out;
+#endif
+}
+
+// Disjoint-wave pre-folded 1D W accumulator (1 ExtField mul per folded output q!).
+__global__ __launch_bounds__(256) void jagged_fold_w_prefolded_1d_kernel(
+    const GpuJaggedFoldW1DJob* __restrict__ jobs,
+    uint32_t num_jobs,
+    uint64_t total_q,
+    const ExtField* __restrict__ eq_slab,
+    const ExtField* __restrict__ eq_lo_folded,
+    ExtField* __restrict__ w_out) {
+    const uint64_t gid = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (uint64_t idx = gid; idx < total_q; idx += stride) {
+        uint32_t lo = 0U;
+        uint32_t hi = num_jobs - 1U;
+        while (lo < hi) {
+            const uint32_t mid = lo + ((hi - lo + 1U) >> 1U);
+            if (jobs[mid].prefix <= idx) {
+                lo = mid;
+            } else {
+                hi = mid - 1U;
+            }
+        }
+        const GpuJaggedFoldW1DJob job = jobs[lo];
+        const uint64_t local_q = idx - job.prefix;
+        const uint64_t q_term = job.term_q_beg + local_q;
+        const ExtField eh = eq_slab[job.eq_hi_off + (q_term >> job.m_lo_folded)];
+        if (!eh.is_zero()) {
+            w_out[job.out_q_beg + local_q] +=
+                eh * eq_lo_folded[job.eq_lo_folded_off + (q_term & job.lo_mask_folded)];
+        }
+    }
+}
+
+// Exact scalar residual D-fold over uncovered q-ranges (FP64, PACKED_INT20, boundary q's).
+__global__ __launch_bounds__(256) void jagged_sc_fold_d_scalar_ranges_kernel(
+    GpuJaggedCompactInput input,
+    uint64_t chunk_start,
+    size_t len,
+    uint32_t fold_bits,
+    const ExtField* __restrict__ d_fold_w,
+    const GpuJaggedPairRange* __restrict__ q_ranges,
+    uint32_t num_ranges,
+    size_t total_q,
+    ExtField* __restrict__ d_out) {
+    extern __shared__ uint64_t s_w[];
+    const uint32_t m = 1U << fold_bits;
+    for (uint32_t j = threadIdx.x; j < m; j += blockDim.x) {
+        dev_store_smem_ext(s_w, j, d_fold_w[j]);
+    }
+    __syncthreads();
+
+    const size_t gid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (size_t idx = gid; idx < total_q; idx += stride) {
+        const size_t q = dev_map_pair_range(q_ranges, num_ranges, idx);
+        const size_t base = q << fold_bits;
+        ExtField acc = ExtField::zero();
+#pragma unroll 1
+        for (uint32_t j = 0U; j < m; ++j) {
+            const size_t pos = base + j;
+            if (pos >= len) break;
+            const Fp dv = dev_read_jagged_fp(input, pos, chunk_start + pos);
+            if (dv.v != 0ULL) {
+                acc += dev_load_smem_ext(s_w, j) * dv;
+            }
+        }
+        d_out[q] = acc;
+    }
+}
+
+// Exact scalar residual W-fold over uncovered q-ranges (2D terms + unaligned/boundary 1D tails).
+__global__ __launch_bounds__(256, 1) void jagged_sc_fold_w_scalar_ranges_kernel(
+    uint64_t chunk_start,
+    size_t len,
+    uint32_t fold_bits,
+    const ExtField* __restrict__ d_fold_w,
+    const GpuJaggedSeg* __restrict__ segs,
+    uint32_t num_segs,
+    const uint32_t* __restrict__ seg_terms,
+    const GpuJaggedActiveTerm* __restrict__ terms,
+    const ExtField* __restrict__ eq_slab,
+    const GpuJaggedPairRange* __restrict__ q_ranges,
+    uint32_t num_ranges,
+    size_t total_q,
+    ExtField* __restrict__ w_out) {
+    extern __shared__ uint64_t s_w[];
+    const uint32_t m = 1U << fold_bits;
+    for (uint32_t j = threadIdx.x; j < m; j += blockDim.x) {
+        dev_store_smem_ext(s_w, j, d_fold_w[j]);
+    }
+    __syncthreads();
+
+    const size_t gid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (size_t idx = gid; idx < total_q; idx += stride) {
+        const size_t q = dev_map_pair_range(q_ranges, num_ranges, idx);
+        const size_t base = q << fold_bits;
+        if (base >= len) continue;
+        const size_t rem = len - base;
+        const uint32_t limit = (rem < static_cast<size_t>(m)) ? static_cast<uint32_t>(rem) : m;
+        const uint64_t g_base = chunk_start + static_cast<uint64_t>(base);
+        uint32_t seg_hint = dev_find_jagged_seg(segs, num_segs, g_base);
+        ExtField acc = ExtField::zero();
+#pragma unroll 1
+        for (uint32_t j = 0U; j < limit; ++j) {
+            const ExtField wv = dev_eval_jagged_w_hint(
+                g_base + static_cast<uint64_t>(j), seg_hint, segs, num_segs, seg_terms, terms, eq_slab);
+            if (!wv.is_zero()) {
+                acc += dev_load_smem_ext(s_w, j) * wv;
+            }
+        }
+        if (!acc.is_zero()) {
+            w_out[q] += acc;
+        }
+    }
+}
+
+// Range-restricted Round-0 scalar residual evaluator (touches ONLY pairs not covered by IMMA).
+template <typename Input>
+__global__ __launch_bounds__(256, 1) void jagged_sc_eval_fp_inline_ranges_kernel(
+    Input input,
+    uint64_t chunk_start,
+    size_t len,
+    const GpuJaggedPairRange* __restrict__ pair_ranges,
+    uint32_t num_ranges,
+    size_t total_pairs,
+    const GpuJaggedSeg* __restrict__ segs,
+    uint32_t num_segs,
+    const uint32_t* __restrict__ seg_terms,
+    const GpuJaggedActiveTerm* __restrict__ terms,
+    const ExtField* __restrict__ eq_slab,
+    ExtField* __restrict__ block_out) {
+    __shared__ uint64_t s_f0[8 * 3];
+    __shared__ uint64_t s_f1[8 * 3];
+    __shared__ uint64_t s_f2[8 * 3];
+
+    const unsigned tid = threadIdx.x;
+    const unsigned lane = tid & 31U;
+    const unsigned warp = tid >> 5U;
+    const size_t gid = static_cast<size_t>(blockIdx.x) * blockDim.x + tid;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+
+    ExtField acc0 = ExtField::zero();
+    ExtField acc1 = ExtField::zero();
+    ExtField acc2 = ExtField::zero();
+
+    for (size_t idx = gid; idx < total_pairs; idx += stride) {
+        const size_t i = dev_map_pair_range(pair_ranges, num_ranges, idx);
+        const size_t i0 = 2ULL * i;
+        const uint32_t b_end = (i0 + 1ULL < len) ? 2U : 1U;
+        const uint64_t g0 = chunk_start + static_cast<uint64_t>(i0);
+        Fp d0 = Fp::zero();
+        Fp d1 = Fp::zero();
+#pragma unroll 1
+        for (uint32_t b = 0U; b < b_end; ++b) {
+            const Fp dv = dev_read_jagged_fp(input, i0 + static_cast<size_t>(b), g0 + static_cast<uint64_t>(b));
+            if (b == 0U) {
+                d0 = dv;
+            } else {
+                d1 = dv;
+            }
+        }
+        uint32_t seg_hint = dev_find_jagged_seg(segs, num_segs, g0);
+
+#pragma unroll 1
+        for (uint32_t b = 0U; b < b_end; ++b) {
+            const ExtField wb = dev_eval_jagged_w_hint(
+                g0 + static_cast<uint64_t>(b), seg_hint, segs, num_segs, seg_terms, terms, eq_slab);
+            if (!wb.is_zero()) {
+                const Fp d2 = (d1 + d1) - d0;
+                if (b == 0U) {
+                    if (d0.v != 0ULL) acc0 += wb * d0;
+                    if (d2.v != 0ULL) acc2 -= wb * d2;
+                } else {
+                    if (d1.v != 0ULL) acc1 += wb * d1;
+                    const Fp two_d2 = d2 + d2;
+                    if (two_d2.v != 0ULL) acc2 += wb * two_d2;
+                }
+            }
+        }
+    }
+
+    acc0 = dev_warp_reduce_ext(acc0);
+    acc1 = dev_warp_reduce_ext(acc1);
+    acc2 = dev_warp_reduce_ext(acc2);
+    if (lane == 0U) {
+        dev_store_smem_ext(s_f0, warp, acc0);
+        dev_store_smem_ext(s_f1, warp, acc1);
+        dev_store_smem_ext(s_f2, warp, acc2);
+    }
+    __syncthreads();
+
+    if (warp == 0U) {
+        ExtField b0 = (lane < 8U) ? dev_load_smem_ext(s_f0, lane) : ExtField::zero();
+        ExtField b1 = (lane < 8U) ? dev_load_smem_ext(s_f1, lane) : ExtField::zero();
+        ExtField b2 = (lane < 8U) ? dev_load_smem_ext(s_f2, lane) : ExtField::zero();
+        b0 = dev_warp_reduce_ext(b0);
+        b1 = dev_warp_reduce_ext(b1);
+        b2 = dev_warp_reduce_ext(b2);
+        if (lane == 0U) {
+            block_out[3U * blockIdx.x + 0U] = b0;
+            block_out[3U * blockIdx.x + 1U] = b1;
+            block_out[3U * blockIdx.x + 2U] = b2;
+        }
+    }
+}
+
+// Range-restricted Round r >= 1 scalar residual evaluator (touches ONLY pairs not covered by IMMA).
+template <typename Input>
+__global__ __launch_bounds__(256) void jagged_sc_eval_folded_r_inline_ranges_kernel(
+    Input input,
+    uint64_t chunk_start,
+    size_t len,
+    const GpuJaggedPairRange* __restrict__ pair_ranges,
+    uint32_t num_ranges,
+    size_t total_pairs,
+    uint32_t fold_bits,
+    const ExtField* __restrict__ d_w,
+    const GpuJaggedSeg* __restrict__ segs,
+    uint32_t num_segs,
+    const uint32_t* __restrict__ seg_terms,
+    const GpuJaggedActiveTerm* __restrict__ terms,
+    const ExtField* __restrict__ eq_slab,
+    ExtField* __restrict__ block_out) {
+    extern __shared__ uint64_t s_w[];
+    __shared__ uint64_t s_f0[8 * 3];
+    __shared__ uint64_t s_f1[8 * 3];
+    __shared__ uint64_t s_f2[8 * 3];
+
+    const unsigned tid = threadIdx.x;
+    const unsigned lane = tid & 31U;
+    const unsigned warp = tid >> 5U;
+    const uint32_t m = 1U << fold_bits;
+    for (unsigned j = tid; j < m; j += blockDim.x) {
+        dev_store_smem_ext(s_w, j, d_w[j]);
+    }
+    __syncthreads();
+
+    const size_t gid = static_cast<size_t>(blockIdx.x) * blockDim.x + tid;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+
+    ExtField acc0 = ExtField::zero();
+    ExtField acc1 = ExtField::zero();
+    ExtField acc2 = ExtField::zero();
+
+    for (size_t idx = gid; idx < total_pairs; idx += stride) {
+        const size_t p = dev_map_pair_range(pair_ranges, num_ranges, idx);
+        const size_t base0 = (2ULL * p) << fold_bits;
+        const size_t base1 = base0 + static_cast<size_t>(m);
+
+        uint32_t seg_hint0 = dev_find_jagged_seg(segs, num_segs, chunk_start + static_cast<uint64_t>(base0));
+        uint32_t seg_hint1 =
+            (base1 < len) ? dev_find_jagged_seg(segs, num_segs, chunk_start + static_cast<uint64_t>(base1)) : num_segs;
+
+        ExtField d0 = ExtField::zero();
+        ExtField d1 = ExtField::zero();
+        ExtField w0 = ExtField::zero();
+        ExtField w1 = ExtField::zero();
+#pragma unroll 1
+        for (uint32_t j = 0U; j < m; ++j) {
+            const ExtField ew = dev_load_smem_ext(s_w, j);
+            const size_t idx0 = base0 + static_cast<size_t>(j);
+            if (idx0 < len) {
+                const Fp dv = dev_read_jagged_fp(input, idx0, chunk_start + idx0);
+                if (dv.v != 0ULL) d0 += ew * dv;
+                const ExtField wv = dev_eval_jagged_w_hint(
+                    chunk_start + static_cast<uint64_t>(idx0), seg_hint0, segs, num_segs, seg_terms, terms, eq_slab);
+                if (!wv.is_zero()) w0 += ew * wv;
+            }
+            const size_t idx1 = base1 + static_cast<size_t>(j);
+            if (idx1 < len) {
+                const Fp dv = dev_read_jagged_fp(input, idx1, chunk_start + idx1);
+                if (dv.v != 0ULL) d1 += ew * dv;
+                const ExtField wv = dev_eval_jagged_w_hint(
+                    chunk_start + static_cast<uint64_t>(idx1), seg_hint1, segs, num_segs, seg_terms, terms, eq_slab);
+                if (!wv.is_zero()) w1 += ew * wv;
+            }
+        }
+
+        acc0 += d0 * w0;
+        acc1 += d1 * w1;
+        const ExtField d2 = (d1 + d1) - d0;
+        const ExtField w2 = (w1 + w1) - w0;
+        acc2 += d2 * w2;
+    }
+
+    acc0 = dev_warp_reduce_ext(acc0);
+    acc1 = dev_warp_reduce_ext(acc1);
+    acc2 = dev_warp_reduce_ext(acc2);
+    if (lane == 0U) {
+        dev_store_smem_ext(s_f0, warp, acc0);
+        dev_store_smem_ext(s_f1, warp, acc1);
+        dev_store_smem_ext(s_f2, warp, acc2);
+    }
+    __syncthreads();
+
+    if (warp == 0U) {
+        ExtField b0 = (lane < 8U) ? dev_load_smem_ext(s_f0, lane) : ExtField::zero();
+        ExtField b1 = (lane < 8U) ? dev_load_smem_ext(s_f1, lane) : ExtField::zero();
+        ExtField b2 = (lane < 8U) ? dev_load_smem_ext(s_f2, lane) : ExtField::zero();
+        b0 = dev_warp_reduce_ext(b0);
+        b1 = dev_warp_reduce_ext(b1);
+        b2 = dev_warp_reduce_ext(b2);
+        if (lane == 0U) {
+            block_out[3U * blockIdx.x + 0U] = b0;
+            block_out[3U * blockIdx.x + 1U] = b1;
+            block_out[3U * blockIdx.x + 2U] = b2;
+        }
+    }
+}
+
+bool jagged_imma_binary_ready() noexcept {
+    static std::atomic<int> g_cached{-1};
+    int val = g_cached.load(std::memory_order_acquire);
+    if (val < 0) {
+        cudaFuncAttributes attr{};
+        const bool ok =
+            (cudaFuncGetAttributes(&attr, jagged_imma_eval_r_kernel<0>) == cudaSuccess) && (attr.binaryVersion >= 80);
+        if (!ok) (void)cudaGetLastError();
+        val = ok ? 1 : 0;
+        int expected = -1;
+        (void)g_cached.compare_exchange_strong(expected, val, std::memory_order_acq_rel);
+        val = g_cached.load(std::memory_order_acquire);
+    }
+    return val == 1;
+}
+
 }  // namespace
 
 // ============================================================================
@@ -6744,10 +8063,28 @@ __global__ __launch_bounds__(256) void jagged_sc_fold_ext_ext_kernel(
 
 void cuda_iop_release_device_scratch() noexcept {
     iop_ctx().release_device_scratch();
-    cuda_release_compact_decode_scratch();
+    cuda_release_idle_compact_decode_scratch();
 }
 
 void cuda_iop_release_scratch() noexcept {
+    if (iop_arena_enabled_flag()) {
+        // Retain d_arena, auxiliary scratch, and 64 MiB pinned h_stage[2] across consecutive Batch=B requests.
+        iop_ctx().sync_streams_noexcept();
+        return;
+    }
+    iop_ctx().release_scratch();
+    cuda_release_compact_decode_scratch();
+}
+
+void cuda_set_iop_arena_enabled(bool enabled) noexcept {
+    g_iop_arena_mode.store(enabled ? 1 : 0, std::memory_order_release);
+}
+
+bool cuda_is_iop_arena_enabled() noexcept {
+    return iop_arena_enabled_flag();
+}
+
+void cuda_release_iop_arena() noexcept {
     iop_ctx().release_scratch();
     cuda_release_compact_decode_scratch();
 }
@@ -6823,7 +8160,7 @@ bool ScopedGpuTreeDataCache::try_cache_fp(std::span<const Fp> host_data, uint64_
     }
 
     void* d_ptr = nullptr;
-    if (cudaMalloc(&d_ptr, bytes) != cudaSuccess) {
+    if (iop_try_cuda_malloc(&d_ptr, bytes) != cudaSuccess) {
         (void)cudaGetLastError();
         return false;
     }
@@ -6862,7 +8199,7 @@ bool ScopedGpuTreeDataCache::try_cache_ext(std::span<const ExtField> host_data, 
     }
 
     void* d_ptr = nullptr;
-    if (cudaMalloc(&d_ptr, bytes) != cudaSuccess) {
+    if (iop_try_cuda_malloc(&d_ptr, bytes) != cudaSuccess) {
         (void)cudaGetLastError();
         return false;
     }
@@ -7088,7 +8425,7 @@ ScopedGpuFpSpanCache::ScopedGpuFpSpanCache(std::span<const Fp> host_fp, const Fp
             }
         }
         void* ptr = nullptr;
-        if (cudaMalloc(&ptr, bytes) != cudaSuccess) {
+        if (iop_try_cuda_malloc(&ptr, bytes) != cudaSuccess) {
             (void)cudaGetLastError();
             return;
         }
@@ -7277,6 +8614,7 @@ void cuda_logup_gkr_round_evals(std::span<const ExtField> p0,
     DeviceBuf<ExtField> d_q0(cap_n, "malloc d_q0");
     DeviceBuf<ExtField> d_p1(cap_n, "malloc d_p1");
     DeviceBuf<ExtField> d_q1(cap_n, "malloc d_q1");
+    ScopedAuxInUseGuard aux_guard(ctx);
     ctx.ensure_eq_bufs(n_lo, hi_cap);
 
     ctx.upload_host_to_dev(ctx.d_eq_lo, eq_lo.data(), n_lo * sizeof(ExtField), false);
@@ -7330,27 +8668,196 @@ __global__ __launch_bounds__(256) void compact_row_dots_kernel(
     if (lane == 0) dots[row] = sum;
 }
 
+__global__ __launch_bounds__(256) void compact_row_dot_tile_kernel(
+    const Fp* __restrict__ data,
+    const ExtField* __restrict__ weights,
+    size_t count,
+    ExtField* __restrict__ block_out) {
+    __shared__ uint64_t s_sum[8 * 3];
+    const unsigned tid = threadIdx.x;
+    const unsigned lane = tid & 31U;
+    const unsigned warp = tid >> 5U;
+    const size_t gid = static_cast<size_t>(blockIdx.x) * blockDim.x + tid;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    ExtField acc = ExtField::zero();
+    for (size_t i = gid; i < count; i += stride) {
+        const Fp d = data[i];
+        if (d.v != 0ULL) acc += weights[i] * d;
+    }
+    acc = dev_warp_reduce_ext(acc);
+    if (lane == 0U) dev_store_smem_ext(s_sum, warp, acc);
+    __syncthreads();
+    if (warp == 0U) {
+        ExtField b = (lane < 8U) ? dev_load_smem_ext(s_sum, lane) : ExtField::zero();
+        b = dev_warp_reduce_ext(b);
+        if (lane == 0U) block_out[blockIdx.x] = b;
+    }
+}
+
+__global__ __launch_bounds__(256) void compact_row_dot_accum_kernel(
+    const ExtField* __restrict__ block_out,
+    unsigned num_blocks,
+    ExtField* __restrict__ dst_elem) {
+    __shared__ uint64_t s_sum[8 * 3];
+    const unsigned tid = threadIdx.x;
+    const unsigned lane = tid & 31U;
+    const unsigned warp = tid >> 5U;
+    ExtField acc = ExtField::zero();
+    for (unsigned b = tid; b < num_blocks; b += blockDim.x) {
+        acc += block_out[b];
+    }
+    acc = dev_warp_reduce_ext(acc);
+    if (lane == 0U) dev_store_smem_ext(s_sum, warp, acc);
+    __syncthreads();
+    if (warp == 0U) {
+        ExtField b = (lane < 8U) ? dev_load_smem_ext(s_sum, lane) : ExtField::zero();
+        b = dev_warp_reduce_ext(b);
+        if (lane == 0U) *dst_elem += b;
+    }
+}
+
 }  // namespace
 
 bool cuda_compact_fp_row_dots(const CompactFpRowSource& source, size_t offset, size_t row_stride,
                               std::span<const ExtField> weights, std::span<ExtField> row_dots) {
-    const size_t need = row_dots.size() * row_stride;
-    const size_t bytes = need * sizeof(Fp) + weights.size_bytes() + row_dots.size_bytes();
-    if (cuda_query_free_vram_bytes() < bytes + (128ULL << 20)) return false;
-    DeviceBuf<Fp> data(need, "compact row projection data");
-    DeviceBuf<ExtField> eq(weights.size(), "compact row projection weights");
-    DeviceBuf<ExtField> dots(row_dots.size(), "compact row projection output");
+    if (row_dots.empty()) return true;
+    if (weights.empty() || row_stride == 0ULL) {
+        std::fill(row_dots.begin(), row_dots.end(), ExtField::zero());
+        return true;
+    }
+    constexpr size_t kStripeElems = 1ULL << 22;  // 4M Fp = 32 MiB per double-buffer slot
     auto& ctx = iop_ctx();
     ctx.ensure_init();
+
+    const size_t num_rows = row_dots.size();
+    const size_t cols = weights.size();
+    const size_t need = num_rows * row_stride;
+
+    // Fast single-pass path when the whole slice fits inside one 32 MiB stripe.
+    if (need <= kStripeElems) {
+        const size_t bytes = need * sizeof(Fp) + weights.size_bytes() + row_dots.size_bytes();
+        if (cuda_query_free_vram_bytes() < bytes + (128ULL << 20)) return false;
+        DeviceBuf<Fp> data(need, "compact row projection data");
+        DeviceBuf<ExtField> eq(cols, "compact row projection weights");
+        DeviceBuf<ExtField> dots(num_rows, "compact row projection output");
+        DualStreamGuard guard{ctx};
+        if (!cuda_decode_compact_fp_range(source, offset, need, data.get(), ctx.stream)) return false;
+        ctx.upload_host_to_dev(eq.get(), weights.data(), weights.size_bytes(), false);
+        compact_row_dots_kernel<<<static_cast<unsigned>((num_rows + 7ULL) / 8ULL), 256, 0, ctx.stream>>>(
+            data.get(), num_rows, row_stride, eq.get(), cols, dots.get());
+        check_cuda(cudaGetLastError(), "compact row projection");
+        check_cuda(cudaMemcpyAsync(row_dots.data(), dots.get(), row_dots.size_bytes(), cudaMemcpyDeviceToHost, ctx.stream),
+                   "compact row projection D2H");
+        check_cuda(cudaStreamSynchronize(ctx.stream), "compact row projection finish");
+        ctx.clear_stage_pending_for_stream(ctx.stream);
+        guard.active = false;
+        return true;
+    }
+
+    // Multi-row double-buffered streaming when one row fits in a 32 MiB stripe.
+    if (row_stride <= kStripeElems) {
+        const size_t rows_per_chunk = std::max<size_t>(1ULL, kStripeElems / row_stride);
+        const size_t chunk_elems = rows_per_chunk * row_stride;
+        const size_t bytes = 2ULL * chunk_elems * sizeof(Fp) + weights.size_bytes() + row_dots.size_bytes();
+        if (cuda_query_free_vram_bytes() < bytes + (128ULL << 20)) return false;
+        DeviceBuf<Fp> data[2];
+        data[0].alloc(chunk_elems, "compact row projection data0");
+        data[1].alloc(chunk_elems, "compact row projection data1");
+        DeviceBuf<ExtField> eq(cols, "compact row projection weights");
+        DeviceBuf<ExtField> dots(num_rows, "compact row projection output");
+        DualStreamGuard guard{ctx};
+        ctx.upload_host_to_dev(eq.get(), weights.data(), weights.size_bytes(), false);
+        check_cuda(cudaEventRecord(ctx.ev_comp_done[0], ctx.stream), "row_dots init comp0");
+        check_cuda(cudaEventRecord(ctx.ev_comp_done[1], ctx.stream), "row_dots init comp1");
+        auto prefetch = [&](size_t r_off, uint32_t slot) -> bool {
+            const size_t r_take = std::min(rows_per_chunk, num_rows - r_off);
+            check_cuda(cudaStreamWaitEvent(ctx.copy_stream, ctx.ev_comp_done[slot], 0U), "row_dots wait comp");
+            if (!cuda_decode_compact_fp_range(source, offset + r_off * row_stride, r_take * row_stride,
+                                              data[slot].get(), ctx.copy_stream)) {
+                return false;
+            }
+            check_cuda(cudaEventRecord(ctx.ev_h2d_done[slot], ctx.copy_stream), "row_dots rec h2d");
+            return true;
+        };
+        if (!prefetch(0ULL, 0U)) return false;
+        uint32_t slot = 0U;
+        for (size_t r_off = 0ULL; r_off < num_rows; r_off += rows_per_chunk) {
+            const size_t r_take = std::min(rows_per_chunk, num_rows - r_off);
+            check_cuda(cudaStreamWaitEvent(ctx.stream, ctx.ev_h2d_done[slot], 0U), "row_dots wait h2d");
+            compact_row_dots_kernel<<<static_cast<unsigned>((r_take + 7ULL) / 8ULL), 256, 0, ctx.stream>>>(
+                data[slot].get(), r_take, row_stride, eq.get(), cols, dots.get() + r_off);
+            check_cuda(cudaGetLastError(), "compact row projection streamed");
+            check_cuda(cudaEventRecord(ctx.ev_comp_done[slot], ctx.stream), "row_dots rec comp");
+            if (r_off + rows_per_chunk < num_rows) {
+                if (!prefetch(r_off + rows_per_chunk, slot ^ 1U)) return false;
+            }
+            slot ^= 1U;
+        }
+        check_cuda(cudaMemcpyAsync(row_dots.data(), dots.get(), row_dots.size_bytes(), cudaMemcpyDeviceToHost, ctx.stream),
+                   "compact row projection streamed D2H");
+        check_cuda(cudaStreamSynchronize(ctx.copy_stream), "compact row projection streamed copy sync");
+        ctx.clear_stage_pending_for_stream(ctx.copy_stream);
+        check_cuda(cudaStreamSynchronize(ctx.stream), "compact row projection streamed finish");
+        ctx.clear_stage_pending_for_stream(ctx.stream);
+        guard.active = false;
+        return true;
+    }
+
+    // Column-tiled double-buffered streaming for giant rows (e.g. k_data = 2^26..2^28 on T=512/1024).
+    const size_t tile_cols = std::min(cols, kStripeElems);
+    const size_t bytes = 2ULL * tile_cols * (sizeof(Fp) + sizeof(ExtField)) + row_dots.size_bytes();
+    if (cuda_query_free_vram_bytes() < bytes + (128ULL << 20)) return false;
+    DeviceBuf<Fp> data[2];
+    DeviceBuf<ExtField> eq_tile[2];
+    data[0].alloc(tile_cols, "compact row dot tile data0");
+    data[1].alloc(tile_cols, "compact row dot tile data1");
+    eq_tile[0].alloc(tile_cols, "compact row dot tile eq0");
+    eq_tile[1].alloc(tile_cols, "compact row dot tile eq1");
+    DeviceBuf<ExtField> dots(num_rows, "compact row dot tile out");
     DualStreamGuard guard{ctx};
-    if (!cuda_decode_compact_fp_range(source, offset, need, data.get(), ctx.stream)) return false;
-    ctx.upload_host_to_dev(eq.get(), weights.data(), weights.size_bytes(), false);
-    compact_row_dots_kernel<<<(row_dots.size() + 7) / 8, 256, 0, ctx.stream>>>(
-        data.get(), row_dots.size(), row_stride, eq.get(), weights.size(), dots.get());
-    check_cuda(cudaGetLastError(), "compact row projection");
+    check_cuda(cudaMemsetAsync(dots.get(), 0, row_dots.size_bytes(), ctx.stream), "compact row dot zero");
+    check_cuda(cudaEventRecord(ctx.ev_comp_done[0], ctx.stream), "row_dot_tile init comp0");
+    check_cuda(cudaEventRecord(ctx.ev_comp_done[1], ctx.stream), "row_dot_tile init comp1");
+    const size_t num_col_tiles = (cols + tile_cols - 1ULL) / tile_cols;
+    const size_t total_steps = num_rows * num_col_tiles;
+    auto prefetch_step = [&](size_t step, uint32_t slot) -> bool {
+        const size_t r = step / num_col_tiles;
+        const size_t c_off = (step % num_col_tiles) * tile_cols;
+        const size_t c_take = std::min(tile_cols, cols - c_off);
+        check_cuda(cudaStreamWaitEvent(ctx.copy_stream, ctx.ev_comp_done[slot], 0U), "row_dot_tile wait comp");
+        if (!cuda_decode_compact_fp_range(source, offset + r * row_stride + c_off, c_take,
+                                          data[slot].get(), ctx.copy_stream)) {
+            return false;
+        }
+        ctx.upload_host_to_dev_on_stream(eq_tile[slot].get(), weights.data() + c_off,
+                                         c_take * sizeof(ExtField), ctx.copy_stream, false);
+        check_cuda(cudaEventRecord(ctx.ev_h2d_done[slot], ctx.copy_stream), "row_dot_tile rec h2d");
+        return true;
+    };
+    if (!prefetch_step(0ULL, 0U)) return false;
+    for (size_t step = 0ULL; step < total_steps; ++step) {
+        const uint32_t slot = static_cast<uint32_t>(step & 1ULL);
+        const size_t r = step / num_col_tiles;
+        const size_t c_off = (step % num_col_tiles) * tile_cols;
+        const size_t c_take = std::min(tile_cols, cols - c_off);
+        check_cuda(cudaStreamWaitEvent(ctx.stream, ctx.ev_h2d_done[slot], 0U), "row_dot_tile wait h2d");
+        const unsigned blocks = static_cast<unsigned>(
+            std::min<size_t>(IopGpuContext::kMaxReduceBlocks, (c_take + 255ULL) / 256ULL));
+        compact_row_dot_tile_kernel<<<blocks, 256, 0, ctx.stream>>>(
+            data[slot].get(), eq_tile[slot].get(), c_take, ctx.d_bout);
+        compact_row_dot_accum_kernel<<<1, 256, 0, ctx.stream>>>(ctx.d_bout, blocks, dots.get() + r);
+        check_cuda(cudaGetLastError(), "compact row dot tile");
+        check_cuda(cudaEventRecord(ctx.ev_comp_done[slot], ctx.stream), "row_dot_tile rec comp");
+        if (step + 1ULL < total_steps) {
+            if (!prefetch_step(step + 1ULL, slot ^ 1U)) return false;
+        }
+    }
     check_cuda(cudaMemcpyAsync(row_dots.data(), dots.get(), row_dots.size_bytes(), cudaMemcpyDeviceToHost, ctx.stream),
-               "compact row projection D2H");
-    check_cuda(cudaStreamSynchronize(ctx.stream), "compact row projection finish");
+               "compact row dot tile D2H");
+    check_cuda(cudaStreamSynchronize(ctx.copy_stream), "compact row dot tile copy sync");
+    ctx.clear_stage_pending_for_stream(ctx.copy_stream);
+    check_cuda(cudaStreamSynchronize(ctx.stream), "compact row dot tile finish");
+    ctx.clear_stage_pending_for_stream(ctx.stream);
     guard.active = false;
     return true;
 }
@@ -8357,6 +9864,7 @@ void CudaZeroCheckSession::eval_round(uint32_t r,
     uint32_t log2_n_lo = 0U;
     const ExtField* d_elo = nullptr;
     const ExtField* d_ehi = nullptr;
+    ScopedAuxInUseGuard aux_guard(ctx, impl_->is_eq_mode);
     if (impl_->is_eq_mode) {
         ARCHZKP_CHECK(is_pow2_u64(eq_lo.size()) && is_pow2_u64(eq_hi.size()));
         ARCHZKP_CHECK(eq_lo.size() * eq_hi.size() == half_dom);
@@ -8385,6 +9893,7 @@ void CudaZeroCheckSession::eval_round_gpu_eq(uint32_t r, std::array<ExtField, 4>
     uint32_t log2_n_lo = 0U;
     const ExtField* d_elo = nullptr;
     const ExtField* d_ehi = nullptr;
+    ScopedAuxInUseGuard aux_guard(ctx, impl_->is_eq_mode);
     if (impl_->is_eq_mode) {
         ARCHZKP_CHECK(impl_->has_tau && impl_->d_tau_local != nullptr);
         const uint32_t m_lo = rem / 2U;
@@ -8775,7 +10284,7 @@ std::pair<ExtField, ExtField> reduce_logup_root(const GpuLogUpSegmentSource& src
         if (cache_bytes <= cache_budget_bytes &&
             cuda_query_free_vram_bytes() >= cache_bytes + (4ULL << 30)) {
             uint8_t* slab = nullptr;
-            if (cudaMalloc(&slab, cache_bytes) == cudaSuccess) {
+            if (iop_try_cuda_malloc_typed(&slab, cache_bytes) == cudaSuccess) {
                 cached_slab.adopt(slab, cache_bytes);
                 cached_layer = top_layer;
                 auto* p = reinterpret_cast<ExtField*>(slab);
@@ -8911,6 +10420,7 @@ struct CudaLogUpGkrTree::Impl {
     bool bottom_cached_in_strip = false;
     bool cur_in_slab_or_strip = false;
     bool has_tau = false;
+    ScopedTauInUseGuard tau_guard;
     size_t cur_len = 0ULL;
     std::array<ExtField, kMaxLayerStreamRounds> saved_gammas{};
 
@@ -8938,9 +10448,11 @@ struct CudaLogUpGkrTree::Impl {
 
     ~Impl() {
         auto& ctx = iop_ctx();
-        if (!src_bundle.compact_device_owners.empty()) {
+        if (!src_bundle.compact_device_owners.empty() || has_tau) {
             const DualStreamGuard sync{ctx};
         }
+        tau_guard.reset();
+        has_tau = false;
         ctx.release_arena(borrowed_arena);
     }
 
@@ -9623,6 +11135,8 @@ void CudaLogUpGkrTree::copy_layer_to_host(uint32_t layer_idx,
 void CudaLogUpGkrTree::begin_layer(uint32_t k) {
     ARCHZKP_CHECK(k >= 1U && k < impl_->ell);
     auto& ctx = iop_ctx();
+    impl_->tau_guard.reset();
+    impl_->has_tau = false;
     if (impl_->deferred_source && k >= impl_->slab_max_layer) {
         // The upper slab is consumed in layer order. Release it before allocating
         // lower-layer scratch and binding any borrowed source columns.
@@ -9680,10 +11194,12 @@ void CudaLogUpGkrTree::begin_layer_with_tau(uint32_t k, std::span<const ExtField
     ARCHZKP_CHECK(r_cur.size() == k);
     begin_layer(k);
     auto& ctx = iop_ctx();
+    ScopedTauInUseGuard tau_guard(ctx);
     ctx.ensure_tau_cap(k);
     check_cuda(cudaMemcpyAsync(ctx.d_tau, r_cur.data(), k * sizeof(ExtField),
                                cudaMemcpyHostToDevice, ctx.stream),
                "memcpy gkr_tree d_tau");
+    impl_->tau_guard = std::move(tau_guard);
     impl_->has_tau = true;
 }
 
@@ -9699,6 +11215,7 @@ void CudaLogUpGkrTree::eval_layer_round(uint32_t r,
     const size_t n_hi = eq_hi.size();
     ARCHZKP_CHECK(is_pow2_u64(n_lo) && is_pow2_u64(n_hi) && n_lo * n_hi == half);
 
+    ScopedAuxInUseGuard aux_guard(ctx);
     ctx.ensure_eq_bufs(n_lo, n_hi);
     check_cuda(cudaMemcpyAsync(ctx.d_eq_lo, eq_lo.data(), n_lo * sizeof(ExtField),
                                cudaMemcpyHostToDevice, ctx.stream),
@@ -9721,6 +11238,7 @@ void CudaLogUpGkrTree::eval_layer_round_gpu_eq(uint32_t r,
     const size_t n_lo = size_t(1) << m_lo;
     const size_t n_hi = size_t(1) << m_hi;
 
+    ScopedAuxInUseGuard aux_guard(ctx);
     ctx.ensure_eq_bufs(n_lo, n_hi);
     launch_build_split_eq_pair(ctx.d_tau + (r + 1U), m_lo, m_hi, ctx.d_eq_lo, ctx.d_eq_hi, ctx.stream);
 
@@ -10029,6 +11547,8 @@ std::array<ExtField, 4> CudaLogUpGkrTree::finish_layer() {
                                    cudaMemcpyDeviceToHost, ctx.stream),
                    "memcpy fin q1");
         check_cuda(cudaStreamSynchronize(ctx.stream), "sync fin unit_p");
+        impl_->tau_guard.reset();
+        impl_->has_tau = false;
         return {ExtField::one(), ctx.h_scalar_out[1], ExtField::one(), ctx.h_scalar_out[3]};
     }
     check_cuda(cudaMemcpyAsync(&ctx.h_scalar_out[0], impl_->d_cur_p0, sizeof(ExtField),
@@ -10044,6 +11564,8 @@ std::array<ExtField, 4> CudaLogUpGkrTree::finish_layer() {
                                cudaMemcpyDeviceToHost, ctx.stream),
                "memcpy fin q1");
     check_cuda(cudaStreamSynchronize(ctx.stream), "sync fin");
+    impl_->tau_guard.reset();
+    impl_->has_tau = false;
     return {ctx.h_scalar_out[0], ctx.h_scalar_out[1], ctx.h_scalar_out[2], ctx.h_scalar_out[3]};
 }
 
@@ -10098,6 +11620,7 @@ void CudaLogUpGkrLayerSession::eval_round(std::span<const ExtField> eq_lo,
     const uint32_t log2_n_lo = log2_exact_u64(eq_lo.size());
     const size_t lo_mask = eq_lo.size() - 1ULL;
 
+    ScopedAuxInUseGuard aux_guard(ctx);
     ctx.ensure_eq_bufs(eq_lo.size(), eq_hi.size());
     check_cuda(cudaMemcpyAsync(ctx.d_eq_lo, eq_lo.data(), eq_lo.size() * sizeof(ExtField),
                                cudaMemcpyHostToDevice, ctx.stream),
@@ -10183,6 +11706,8 @@ static bool logup_star_accumulate_pushforward_batch(
 
     size_t total_n = 0ULL;
     size_t max_n = 0ULL;
+    size_t max_eq_lo = 0ULL;
+    size_t max_eq_hi = 0ULL;
     bool any_idx2 = false;
     for (size_t i = 0; i < inputs.size(); ++i) {
         const auto& inp = inputs[i];
@@ -10194,6 +11719,8 @@ static bool logup_star_accumulate_pushforward_batch(
         ARCHZKP_CHECK(inp.eq_lo.size() * inp.eq_hi.size() >= n);
         total_n += n;
         max_n = std::max(max_n, n);
+        max_eq_lo = std::max(max_eq_lo, inp.eq_lo.size());
+        max_eq_hi = std::max(max_eq_hi, inp.eq_hi.size());
         any_idx2 = any_idx2 || has_idx2;
     }
     if (total_n == 0ULL) return true;
@@ -10201,8 +11728,8 @@ static bool logup_star_accumulate_pushforward_batch(
     const size_t alloc_chunk = std::min<size_t>(max_n, 1ULL << (compact1.empty() ? 24U : 22U));
 
     const uint64_t free_vram = cuda_iop_effective_free_vram_bytes();
-    const uint64_t work_reserve = static_cast<uint64_t>(alloc_chunk) * sizeof(Fp) * (any_idx2 ? 2ULL : 1ULL) +
-                                  (256ULL << 20);
+    const uint64_t slot_work_bytes = static_cast<uint64_t>(alloc_chunk) * sizeof(Fp) * (any_idx2 ? 2ULL : 1ULL);
+    const uint64_t work_reserve = slot_work_bytes + (256ULL << 20);
 
     if (!compact1.empty() && free_vram < work_reserve + table_size * sizeof(ExtField)) return false;
 
@@ -10217,22 +11744,93 @@ static bool logup_star_accumulate_pushforward_batch(
     const uint64_t l2_total_bytes =
         static_cast<uint64_t>(num_replicas) * per_replica_bytes + static_cast<uint64_t>(table_size) * sizeof(ExtField);
     const bool use_l2_carry = (total_n <= 0xFFFFFFFEULL) && (free_vram >= l2_total_bytes + work_reserve);
+    const uint64_t base_table_bytes = use_l2_carry ? l2_total_bytes : (table_size * sizeof(ExtField));
+    const bool use_double_buf = (max_n > alloc_chunk) && (free_vram >= base_table_bytes + 2ULL * slot_work_bytes + (256ULL << 20));
+    const uint64_t planned_bytes =
+        base_table_bytes + (use_double_buf ? 2ULL : 1ULL) * slot_work_bytes + (256ULL << 20);
+    if (!ctx.arena_in_use && ctx.d_arena != nullptr &&
+        static_cast<uint64_t>(cuda_query_free_vram_bytes()) < planned_bytes) {
+        ctx.release_idle_arena();
+    }
 
-    check_cuda(cudaMemsetAsync(ctx.d_pole, 0, sizeof(uint32_t), ctx.stream), "memset lu_star d_oob");
-    DeviceBuf<Fp> d_idx1;
-    DeviceBuf<Fp> d_idx2;
+    ScopedAuxInUseGuard aux_guard(ctx);
+    ctx.ensure_eq_bufs(max_eq_lo, max_eq_hi);
+    DeviceBuf<Fp> d_idx1[2];
+    DeviceBuf<Fp> d_idx2[2];
     std::vector<ExtField> h_eq_scaled;
-    auto load = [&](Fp* dst, std::span<const Fp> dense, std::span<const CompactFpRange> compact,
-                    size_t i, size_t off, size_t take) {
+    auto load_on = [&](Fp* dst, std::span<const Fp> dense, std::span<const CompactFpRange> compact,
+                       size_t i, size_t off, size_t take, cudaStream_t target_stream) -> bool {
         if (!compact.empty() && compact[i].source != nullptr) {
             ARCHZKP_CHECK(compact[i].row_elems == 0);
             if (!cuda_decode_compact_fp_range(*compact[i].source, compact[i].elem_offset + off,
-                                              take, dst, ctx.stream)) {
-                check_cuda(cudaStreamSynchronize(ctx.stream), "logup star compact decode fallback");
+                                              take, dst, target_stream)) {
                 return false;
             }
         } else {
-            ctx.upload_host_to_dev(dst, dense.data() + off, take * sizeof(Fp), false);
+            ctx.upload_host_to_dev_on_stream(dst, dense.data() + off, take * sizeof(Fp), target_stream, false);
+        }
+        return true;
+    };
+
+    auto run_streamed_chunks = [&](size_t i, size_t n, bool has_idx2, const Fp* c1, const Fp* c2,
+                                   const GpuLogUpStarPushInput& inp, auto&& launch_chunk) -> bool {
+        const bool need_d1 = (c1 == nullptr);
+        const bool need_d2 = has_idx2 && (c2 == nullptr);
+        const bool dbl = use_double_buf && (n > alloc_chunk) && (need_d1 || need_d2);
+        if (need_d1) {
+            d_idx1[0].ensure(alloc_chunk, "malloc lu_star d_idx1_0");
+            if (dbl) d_idx1[1].ensure(alloc_chunk, "malloc lu_star d_idx1_1");
+        }
+        if (need_d2) {
+            d_idx2[0].ensure(alloc_chunk, "malloc lu_star d_idx2_0");
+            if (dbl) d_idx2[1].ensure(alloc_chunk, "malloc lu_star d_idx2_1");
+        }
+        if (!dbl) {
+            for (size_t off = 0ULL; off < n; off += alloc_chunk) {
+                const size_t take = std::min(alloc_chunk, n - off);
+                const Fp* p1 = need_d1 ? d_idx1[0].get() : (c1 + off);
+                if (need_d1 && !load_on(d_idx1[0].get(), inp.idx1_fp, compact1, i, off, take, ctx.stream)) {
+                    return false;
+                }
+                const Fp* p2 = nullptr;
+                if (has_idx2) {
+                    p2 = need_d2 ? d_idx2[0].get() : (c2 + off);
+                    if (need_d2 && !load_on(d_idx2[0].get(), inp.idx2_fp, compact2, i, off, take, ctx.stream)) {
+                        return false;
+                    }
+                }
+                launch_chunk(p1, p2, off, take);
+            }
+            return true;
+        }
+
+        check_cuda(cudaEventRecord(ctx.ev_comp_done[0], ctx.stream), "lu_star init comp0");
+        check_cuda(cudaEventRecord(ctx.ev_comp_done[1], ctx.stream), "lu_star init comp1");
+        auto prefetch = [&](size_t off, uint32_t slot) -> bool {
+            const size_t take = std::min(alloc_chunk, n - off);
+            check_cuda(cudaStreamWaitEvent(ctx.copy_stream, ctx.ev_comp_done[slot], 0U), "lu_star wait comp");
+            if (need_d1 && !load_on(d_idx1[slot].get(), inp.idx1_fp, compact1, i, off, take, ctx.copy_stream)) {
+                return false;
+            }
+            if (need_d2 && !load_on(d_idx2[slot].get(), inp.idx2_fp, compact2, i, off, take, ctx.copy_stream)) {
+                return false;
+            }
+            check_cuda(cudaEventRecord(ctx.ev_h2d_done[slot], ctx.copy_stream), "lu_star rec h2d");
+            return true;
+        };
+        if (!prefetch(0ULL, 0U)) return false;
+        uint32_t slot = 0U;
+        for (size_t off = 0ULL; off < n; off += alloc_chunk) {
+            const size_t take = std::min(alloc_chunk, n - off);
+            check_cuda(cudaStreamWaitEvent(ctx.stream, ctx.ev_h2d_done[slot], 0U), "lu_star wait h2d");
+            const Fp* p1 = need_d1 ? d_idx1[slot].get() : (c1 + off);
+            const Fp* p2 = has_idx2 ? (need_d2 ? d_idx2[slot].get() : (c2 + off)) : nullptr;
+            launch_chunk(p1, p2, off, take);
+            check_cuda(cudaEventRecord(ctx.ev_comp_done[slot], ctx.stream), "lu_star rec comp");
+            if (off + alloc_chunk < n) {
+                if (!prefetch(off + alloc_chunk, slot ^ 1U)) return false;
+            }
+            slot ^= 1U;
         }
         return true;
     };
@@ -10242,6 +11840,8 @@ static bool logup_star_accumulate_pushforward_batch(
         DeviceBuf<unsigned long long> d_lo(acc_elems, "malloc lu_star d_lo");
         DeviceBuf<unsigned int> d_hi(acc_elems, "malloc lu_star d_hi");
         DeviceBuf<ExtField> d_mpush(table_size, "malloc lu_star d_mpush_l2");
+        DualStreamGuard guard{ctx};
+        check_cuda(cudaMemsetAsync(ctx.d_pole, 0, sizeof(uint32_t), ctx.stream), "memset lu_star d_oob");
         check_cuda(cudaMemsetAsync(d_lo.get(), 0, acc_elems * sizeof(unsigned long long), ctx.stream),
                    "memset lu_star d_lo");
         check_cuda(cudaMemsetAsync(d_hi.get(), 0, acc_elems * sizeof(unsigned int), ctx.stream),
@@ -10257,7 +11857,6 @@ static bool logup_star_accumulate_pushforward_batch(
             const uint32_t log2_n_lo = log2_exact_u64(inp.eq_lo.size());
             const size_t lo_mask = inp.eq_lo.size() - 1ULL;
 
-            ctx.ensure_eq_bufs(inp.eq_lo.size(), inp.eq_hi.size());
             if (inp.eq_hi.size() <= inp.eq_lo.size()) {
                 h_eq_scaled.resize(inp.eq_hi.size());
                 for (size_t j = 0ULL; j < inp.eq_hi.size(); ++j) {
@@ -10284,28 +11883,18 @@ static bool logup_star_accumulate_pushforward_batch(
                     static_cast<uint64_t>(table_size), replica_mask, d_lo.get(), d_hi.get(), ctx.d_pole);
                 check_cuda(cudaGetLastError(), "logup_star_pushforward_l2_kernel");
             } else {
-                if (c1 == nullptr) d_idx1.ensure(alloc_chunk, "malloc lu_star d_idx1");
-                if (has_idx2 && c2 == nullptr) d_idx2.ensure(alloc_chunk, "malloc lu_star d_idx2");
-                for (size_t off = 0ULL; off < n; off += alloc_chunk) {
-                    const size_t take = std::min(alloc_chunk, n - off);
-                    const Fp* p1 = (c1 != nullptr) ? (c1 + off) : d_idx1.get();
-                    if (c1 == nullptr) {
-                        if (!load(d_idx1.get(), inp.idx1_fp, compact1, i, off, take)) return false;
-                    }
-                    const Fp* p2 = nullptr;
-                    if (has_idx2) {
-                        p2 = (c2 != nullptr) ? (c2 + off) : d_idx2.get();
-                        if (c2 == nullptr) {
-                            if (!load(d_idx2.get(), inp.idx2_fp, compact2, i, off, take)) return false;
-                        }
-                    }
-                    const unsigned blocks = static_cast<unsigned>(std::min<size_t>((take + 255ULL) / 256ULL, 4096ULL));
-                    logup_star_pushforward_l2_kernel<<<blocks, 256, 0, ctx.stream>>>(
-                        p1, inp.scale1, inp.shift, p2, inp.scale2,
-                        ctx.d_eq_lo, ctx.d_eq_hi, lo_mask, log2_n_lo, static_cast<uint64_t>(off), take,
-                        static_cast<uint64_t>(table_size), replica_mask, d_lo.get(), d_hi.get(), ctx.d_pole);
-                    check_cuda(cudaGetLastError(), "logup_star_pushforward_l2_kernel");
-                }
+                const bool ok = run_streamed_chunks(
+                    i, n, has_idx2, c1, c2, inp,
+                    [&](const Fp* p1, const Fp* p2, size_t off, size_t take) {
+                        const unsigned blocks =
+                            static_cast<unsigned>(std::min<size_t>((take + 255ULL) / 256ULL, 4096ULL));
+                        logup_star_pushforward_l2_kernel<<<blocks, 256, 0, ctx.stream>>>(
+                            p1, inp.scale1, inp.shift, p2, inp.scale2,
+                            ctx.d_eq_lo, ctx.d_eq_hi, lo_mask, log2_n_lo, static_cast<uint64_t>(off), take,
+                            static_cast<uint64_t>(table_size), replica_mask, d_lo.get(), d_hi.get(), ctx.d_pole);
+                        check_cuda(cudaGetLastError(), "logup_star_pushforward_l2_kernel");
+                    });
+                if (!ok) return false;
             }
         }
 
@@ -10320,7 +11909,11 @@ static bool logup_star_accumulate_pushforward_batch(
         check_cuda(cudaMemcpyAsync(m_push_inout.data(), d_mpush.get(),
                                    table_size * sizeof(ExtField), cudaMemcpyDeviceToHost, ctx.stream),
                    "memcpy lu_star D2H m_push");
+        check_cuda(cudaStreamSynchronize(ctx.copy_stream), "sync lu_star l2_carry copy");
+        ctx.clear_stage_pending_for_stream(ctx.copy_stream);
         check_cuda(cudaStreamSynchronize(ctx.stream), "sync lu_star l2_carry");
+        ctx.clear_stage_pending_for_stream(ctx.stream);
+        guard.active = false;
         if (*ctx.h_pole_out != 0U) {
             throw std::invalid_argument("cuda_logup_star_accumulate_pushforward_batch: lookup index out of table range");
         }
@@ -10329,6 +11922,8 @@ static bool logup_star_accumulate_pushforward_batch(
 
     // Low-VRAM fallback: single-table atomic accumulation
     DeviceBuf<ExtField> d_mpush(table_size, "malloc lu_star d_mpush");
+    DualStreamGuard guard{ctx};
+    check_cuda(cudaMemsetAsync(ctx.d_pole, 0, sizeof(uint32_t), ctx.stream), "memset lu_star d_oob");
     ctx.upload_host_to_dev(d_mpush.get(), m_push_inout.data(), table_size * sizeof(ExtField), false);
     for (size_t i = 0; i < inputs.size(); ++i) {
         const auto& inp = inputs[i];
@@ -10338,35 +11933,22 @@ static bool logup_star_accumulate_pushforward_batch(
         const uint32_t log2_n_lo = log2_exact_u64(inp.eq_lo.size());
         const size_t lo_mask = inp.eq_lo.size() - 1ULL;
 
-        ctx.ensure_eq_bufs(inp.eq_lo.size(), inp.eq_hi.size());
         ctx.upload_host_to_dev(ctx.d_eq_lo, inp.eq_lo.data(), inp.eq_lo.size() * sizeof(ExtField), false);
         ctx.upload_host_to_dev(ctx.d_eq_hi, inp.eq_hi.data(), inp.eq_hi.size() * sizeof(ExtField), false);
 
         const Fp* c1 = ctx.lookup_cached_dev_ptr(inp.idx1_fp.data(), inp.idx1_fp.size());
         const Fp* c2 = has_idx2 ? ctx.lookup_cached_dev_ptr(inp.idx2_fp.data(), inp.idx2_fp.size()) : nullptr;
-        if (c1 == nullptr) d_idx1.ensure(alloc_chunk, "malloc lu_star d_idx1");
-        if (has_idx2 && c2 == nullptr) d_idx2.ensure(alloc_chunk, "malloc lu_star d_idx2");
-
-        for (size_t off = 0ULL; off < n; off += alloc_chunk) {
-            const size_t take = std::min(alloc_chunk, n - off);
-            const Fp* p1 = (c1 != nullptr) ? (c1 + off) : d_idx1.get();
-            if (c1 == nullptr) {
-                if (!load(d_idx1.get(), inp.idx1_fp, compact1, i, off, take)) return false;
-            }
-            const Fp* p2 = nullptr;
-            if (has_idx2) {
-                p2 = (c2 != nullptr) ? (c2 + off) : d_idx2.get();
-                if (c2 == nullptr) {
-                    if (!load(d_idx2.get(), inp.idx2_fp, compact2, i, off, take)) return false;
-                }
-            }
-            const unsigned blocks = static_cast<unsigned>(std::min<size_t>((take + 255ULL) / 256ULL, 4096ULL));
-            logup_star_pushforward_kernel<<<blocks, 256, 0, ctx.stream>>>(
-                p1, inp.scale1, inp.shift, p2, inp.scale2,
-                ctx.d_eq_lo, ctx.d_eq_hi, lo_mask, log2_n_lo, static_cast<uint64_t>(off), take,
-                inp.beta, static_cast<uint64_t>(table_size), d_mpush.get(), ctx.d_pole);
-            check_cuda(cudaGetLastError(), "logup_star_pushforward_kernel");
-        }
+        const bool ok = run_streamed_chunks(
+            i, n, has_idx2, c1, c2, inp,
+            [&](const Fp* p1, const Fp* p2, size_t off, size_t take) {
+                const unsigned blocks = static_cast<unsigned>(std::min<size_t>((take + 255ULL) / 256ULL, 4096ULL));
+                logup_star_pushforward_kernel<<<blocks, 256, 0, ctx.stream>>>(
+                    p1, inp.scale1, inp.shift, p2, inp.scale2,
+                    ctx.d_eq_lo, ctx.d_eq_hi, lo_mask, log2_n_lo, static_cast<uint64_t>(off), take,
+                    inp.beta, static_cast<uint64_t>(table_size), d_mpush.get(), ctx.d_pole);
+                check_cuda(cudaGetLastError(), "logup_star_pushforward_kernel");
+            });
+        if (!ok) return false;
     }
 
     check_cuda(cudaMemcpyAsync(ctx.h_pole_out, ctx.d_pole, sizeof(uint32_t),
@@ -10375,7 +11957,11 @@ static bool logup_star_accumulate_pushforward_batch(
     check_cuda(cudaMemcpyAsync(m_push_inout.data(), d_mpush.get(),
                                table_size * sizeof(ExtField), cudaMemcpyDeviceToHost, ctx.stream),
                "memcpy lu_star D2H m_push");
+    check_cuda(cudaStreamSynchronize(ctx.copy_stream), "sync lu_star atomic copy");
+    ctx.clear_stage_pending_for_stream(ctx.copy_stream);
     check_cuda(cudaStreamSynchronize(ctx.stream), "sync lu_star atomic");
+    ctx.clear_stage_pending_for_stream(ctx.stream);
+    guard.active = false;
     if (*ctx.h_pole_out != 0U) {
         throw std::invalid_argument("cuda_logup_star_accumulate_pushforward_batch: lookup index out of table range");
     }
@@ -10574,7 +12160,7 @@ __global__ __launch_bounds__(256) void jagged_unpack_fp_kernel(
 
 struct CudaJaggedReductionSession::Impl {
     static constexpr size_t kChunkElems = 1ULL << 25;
-    static constexpr size_t kMinChunkElems = 1ULL << 20;
+    static constexpr size_t kMinChunkElems = 1ULL << 18;
     static constexpr size_t kCpuTailThresh = 2048ULL;
     static constexpr size_t kFoldPrefixElems = 1ULL << 18;
     static constexpr uint64_t kHeadroom = 256ULL << 20;
@@ -10590,6 +12176,7 @@ struct CudaJaggedReductionSession::Impl {
         size_t chunk_elems = kChunkElems;
         size_t resident_elems = 0;
         size_t next_elems = 0;
+        uint32_t compact_stage_slots = 0U;  // 0=all-device, 1=single-buffered, 2=double-buffered async
     };
 
     struct SweepTable {
@@ -10609,7 +12196,7 @@ struct CudaJaggedReductionSession::Impl {
         size_t num_host_segments = 0;
 
         size_t bytes_for(size_t chunk) const noexcept {
-            return std::min(host_bytes, chunk * max_width) + 7ULL * num_host_segments;
+            return std::min(host_bytes, chunk * max_width) + 15ULL * num_host_segments;
         }
     };
 
@@ -10620,6 +12207,7 @@ struct CudaJaggedReductionSession::Impl {
     const Fp* dense_fp_ptr = nullptr;
     const uint8_t* compact_fp_ptr = nullptr;
     uint8_t compact_mode = 0U;
+    uint32_t compact_stage_slots = 0U;
     bool dense_fp_cached = false;
     bool staged_tail_ready = false;
     size_t n_pack = 0ULL;
@@ -10632,6 +12220,10 @@ struct CudaJaggedReductionSession::Impl {
     bool cpu_tail_active = false;
     std::array<ExtField, CudaJaggedReductionSession::kMaxStreamRounds> saved_gammas{};
 
+    // Saved host-side weight terms for per-chunk IMMA + exact residual decomposition.
+    std::vector<GpuJaggedTerm1D> plan_terms_1d;
+    std::vector<GpuJaggedTerm2D> plan_terms_2d;
+
     // Fused next-round evaluation cache (populated during fold_round when r + 1 < ell)
     uint32_t cached_eval_round = UINT32_MAX;
     bool cached_eval_on_host = false;
@@ -10643,9 +12235,22 @@ struct CudaJaggedReductionSession::Impl {
     DeviceBuf<GpuJaggedSeg> d_segs;
     DeviceBuf<uint32_t> d_seg_terms;
     DeviceBuf<GpuJaggedActiveTerm> d_terms;
-    DeviceBuf<GpuJaggedSourceSeg> d_source_segs;
-    DeviceBuf<uint8_t> d_compact_stage;
-    std::vector<GpuJaggedSourceSeg> h_source_segs;
+    DeviceBuf<GpuJaggedSourceSeg> d_source_segs[2];
+    DeviceBuf<uint8_t> d_compact_stage[2];
+    std::vector<GpuJaggedSourceSeg> h_source_segs[2];
+
+    // Small reusable GPU descriptors for IMMA + residual range sweeps (freed after streamed rounds).
+    DeviceBuf<GpuJaggedImmaJob> d_imma_jobs;
+    DeviceBuf<GpuJaggedImmaFoldDJob> d_imma_fold_d_jobs;
+    DeviceBuf<GpuJaggedFoldW1DJob> d_fold_w_1d_jobs;
+    DeviceBuf<GpuJaggedFoldEqTask> d_fold_eq_tasks;
+    DeviceBuf<ExtField> d_r_eq_eff;
+    DeviceBuf<GpuJaggedSeg> d_res_segs;
+    DeviceBuf<uint32_t> d_res_seg_terms;
+    DeviceBuf<GpuJaggedActiveTerm> d_res_terms;
+    DeviceBuf<GpuJaggedPairRange> d_res_ranges;
+    std::vector<uint64_t> term_r_eq_off;
+    bool has_r_eq_eff = false;
 
     std::vector<ExtField> h_cur_d;
     std::vector<ExtField> h_cur_w;
@@ -10655,14 +12260,35 @@ struct CudaJaggedReductionSession::Impl {
     DeviceBuf<ExtField> d_eq_slab;
     DeviceBuf<Fp> d_dense_fp;
     DeviceBuf<Fp> d_chunk_d[2];
+
+    // Folded ExtField buffers (either sliced from persistent IopGpuContext::d_arena or owned DeviceBufs).
+    bool borrowed_folded_arena = false;
+    DeviceBuf<uint8_t> owned_folded_arena;
     DeviceBuf<ExtField> d_cur_d;
     DeviceBuf<ExtField> d_cur_w;
     DeviceBuf<ExtField> d_nxt_d;
     DeviceBuf<ExtField> d_nxt_w;
+    ExtField* cur_d_ptr = nullptr;
+    ExtField* cur_w_ptr = nullptr;
+    ExtField* nxt_d_ptr = nullptr;
+    ExtField* nxt_w_ptr = nullptr;
+    size_t cur_cap = 0ULL;
+    size_t nxt_cap = 0ULL;
 
     ~Impl() {
-        if (compact_source != nullptr) {
-            const DualStreamGuard sync{iop_ctx()};
+        auto& ctx = iop_ctx();
+        if (compact_source != nullptr || borrowed_folded_arena) {
+            ctx.sync_streams_noexcept();
+        }
+        cur_d_ptr = nullptr;
+        cur_w_ptr = nullptr;
+        nxt_d_ptr = nullptr;
+        nxt_w_ptr = nullptr;
+        cur_cap = 0ULL;
+        nxt_cap = 0ULL;
+        if (borrowed_folded_arena) {
+            ctx.release_arena(true);
+            borrowed_folded_arena = false;
         }
     }
 
@@ -10672,10 +12298,9 @@ struct CudaJaggedReductionSession::Impl {
         return ((resident / chunk) & 1U) == 0U ? std::array{first, second} : std::array{second, first};
     }
 
-    static ExecPlan select_plan(size_t n, uint32_t ell, uint64_t metadata_bytes, uint64_t free_vram,
-                                bool cached_fp, bool cached_compact, uint32_t forced_rounds = 0U,
-                                bool force_stream = false, const CompactStaging* compact = nullptr) noexcept {
-        if (n > kLargePackElems) free_vram = std::min(free_vram, kLargeDomainVram);
+    static ExecPlan select_plan_for_vram(size_t n, uint32_t ell, uint64_t metadata_bytes, uint64_t free_vram,
+                                         bool cached_fp, bool cached_compact, uint32_t forced_rounds,
+                                         bool force_stream, const CompactStaging* compact) noexcept {
         if (n == 0 || ell == 0U || ell >= sizeof(size_t) * 8U || n > (size_t(1) << ell) ||
             free_vram <= kHeadroom) return {};
         const uint64_t budget = free_vram - kHeadroom;
@@ -10700,20 +12325,33 @@ struct CudaJaggedReductionSession::Impl {
             const uint64_t source_budget = budget - folded_bytes - metadata_bytes;
             if (cached_fp || (!force_stream && !cached_compact && compact == nullptr &&
                               n <= source_budget / sizeof(Fp))) {
-                return {true, k, max_chunk, n, next};
+                return {true, k, max_chunk, n, next, 0U};
             }
 
             for (size_t chunk = max_chunk;;) {
-                if (compact != nullptr || cached_compact) {
-                    const size_t staged_bytes = compact != nullptr ? compact->bytes_for(chunk) : chunk * sizeof(Fp);
-                    if (staged_bytes <= source_budget) return {true, k, chunk, n, next};
+                if (compact != nullptr) {
+                    if (compact->num_host_segments == 0ULL) {
+                        return {true, k, chunk, n, next, 0U};
+                    }
+                    const size_t slot_bytes = compact->bytes_for(chunk);
+                    if (n <= chunk) {
+                        if (slot_bytes <= source_budget) return {true, k, chunk, n, next, 1U};
+                    } else {
+                        if (slot_bytes <= source_budget / 2ULL) return {true, k, chunk, n, next, 2U};
+                        if (chunk <= min_chunk && slot_bytes <= source_budget) {
+                            return {true, k, chunk, n, next, 1U};
+                        }
+                    }
+                } else if (cached_compact) {
+                    const size_t staged_bytes = chunk * sizeof(Fp);
+                    if (staged_bytes <= source_budget) return {true, k, chunk, n, next, 0U};
                 } else {
                     const auto slots = staging_elems(n, chunk, 0);
                     const uint64_t staged_bytes = (slots[0] + slots[1]) * sizeof(Fp);
                     if (staged_bytes <= source_budget) {
                         const size_t chunks = static_cast<size_t>((source_budget - staged_bytes) / (chunk * sizeof(Fp)));
                         const size_t resident = force_stream ? 0 : std::min(chunks, (n - 1) / chunk) * chunk;
-                        return {true, k, chunk, resident, next};
+                        return {true, k, chunk, resident, next, 0U};
                     }
                 }
                 if (chunk <= min_chunk) break;
@@ -10723,64 +12361,38 @@ struct CudaJaggedReductionSession::Impl {
         return {};
     }
 
-    SweepTable build_sweep_table(const GpuJaggedWeightPlan& plan) const {
-        struct Interval {
-            uint64_t beg = 0ULL;
-            uint64_t end = 0ULL;
-            uint32_t term_idx = 0U;
-        };
+    static ExecPlan select_plan(size_t n, uint32_t ell, uint64_t metadata_bytes, uint64_t free_vram,
+                                bool cached_fp, bool cached_compact, uint32_t forced_rounds = 0U,
+                                bool force_stream = false, const CompactStaging* compact = nullptr) noexcept {
+        if (n > kLargePackElems) {
+            // Soft VRAM preference: scale smoothly with available HBM instead of hard-clamping to 8 GiB,
+            // and fall back to full free_vram if even kMaxStreamRounds exceeds the soft cap.
+            const uint64_t soft_vram =
+                std::min<uint64_t>(free_vram, std::max<uint64_t>(kLargeDomainVram, free_vram / 2ULL));
+            ExecPlan plan = select_plan_for_vram(n, ell, metadata_bytes, soft_vram, cached_fp, cached_compact,
+                                                 forced_rounds, force_stream, compact);
+            if (plan.valid || free_vram <= soft_vram) return plan;
+        }
+        return select_plan_for_vram(n, ell, metadata_bytes, free_vram, cached_fp, cached_compact,
+                                    forced_rounds, force_stream, compact);
+    }
+
+    struct RawInterval {
+        uint64_t beg = 0ULL;
+        uint64_t end = 0ULL;
+        uint32_t term_idx = 0U;
+    };
+
+    static SweepTable build_sweep_from_intervals(std::vector<GpuJaggedActiveTerm> terms,
+                                                 const std::vector<RawInterval>& intervals) {
         SweepTable table;
-        auto& h_terms = table.terms;
-        std::vector<Interval> intervals;
+        table.terms = std::move(terms);
         std::vector<uint64_t> coords;
-        const size_t approx_n = plan.terms_1d.size() + plan.terms_2d.size();
-        h_terms.reserve(approx_n);
-        intervals.reserve(approx_n);
-        coords.reserve(2ULL * approx_n);
-
-        for (const auto& t : plan.terms_1d) {
-            if (t.len == 0ULL || t.start_offset >= n_pack) continue;
-            const uint64_t rem = static_cast<uint64_t>(n_pack) - t.start_offset;
-            const uint64_t end = t.start_offset + std::min<uint64_t>(rem, t.len);
-            if (end <= t.start_offset) continue;
-            const uint32_t tidx = static_cast<uint32_t>(h_terms.size());
-            GpuJaggedActiveTerm at{};
-            at.start_offset = t.start_offset;
-            at.row_len_2d = 0ULL;
-            at.lo_mask = t.lo_mask;
-            at.eq_off0 = t.eq_lo_off;
-            at.eq_off1 = t.eq_hi_off;
-            at.eq_off2 = 0ULL;
-            at.m_lo = t.m_lo;
-            at.is_2d = 0U;
-            h_terms.push_back(at);
-            intervals.push_back(Interval{t.start_offset, end, tidx});
-            coords.push_back(t.start_offset);
-            coords.push_back(end);
+        coords.reserve(2ULL * intervals.size());
+        for (const auto& iv : intervals) {
+            coords.push_back(iv.beg);
+            coords.push_back(iv.end);
         }
-        for (const auto& t : plan.terms_2d) {
-            if (t.num_rows_2d == 0ULL || t.row_len_2d == 0ULL || t.start_offset >= n_pack) continue;
-            const uint64_t rem = static_cast<uint64_t>(n_pack) - t.start_offset;
-            const uint64_t total_2d =
-                (t.num_rows_2d > (rem / t.row_len_2d)) ? rem : (t.num_rows_2d * t.row_len_2d);
-            const uint64_t end = t.start_offset + total_2d;
-            if (end <= t.start_offset) continue;
-            const uint32_t tidx = static_cast<uint32_t>(h_terms.size());
-            GpuJaggedActiveTerm at{};
-            at.start_offset = t.start_offset;
-            at.row_len_2d = t.row_len_2d;
-            at.lo_mask = t.clo_mask;
-            at.eq_off0 = t.eq_rows_off;
-            at.eq_off1 = t.eq_clo_off;
-            at.eq_off2 = t.eq_chi_off;
-            at.m_lo = t.m_lo;
-            at.is_2d = 1U;
-            h_terms.push_back(at);
-            intervals.push_back(Interval{t.start_offset, end, tidx});
-            coords.push_back(t.start_offset);
-            coords.push_back(end);
-        }
-
         std::sort(coords.begin(), coords.end());
         coords.erase(std::unique(coords.begin(), coords.end()), coords.end());
 
@@ -10803,8 +12415,55 @@ struct CudaJaggedReductionSession::Impl {
                 }
             }
         }
-
         return table;
+    }
+
+    SweepTable build_sweep_table(const GpuJaggedWeightPlan& plan) const {
+        std::vector<GpuJaggedActiveTerm> h_terms;
+        std::vector<RawInterval> intervals;
+        const size_t approx_n = plan.terms_1d.size() + plan.terms_2d.size();
+        h_terms.reserve(approx_n);
+        intervals.reserve(approx_n);
+
+        for (const auto& t : plan.terms_1d) {
+            if (t.len == 0ULL || t.start_offset >= n_pack) continue;
+            const uint64_t rem = static_cast<uint64_t>(n_pack) - t.start_offset;
+            const uint64_t end = t.start_offset + std::min<uint64_t>(rem, t.len);
+            if (end <= t.start_offset) continue;
+            const uint32_t tidx = static_cast<uint32_t>(h_terms.size());
+            GpuJaggedActiveTerm at{};
+            at.start_offset = t.start_offset;
+            at.row_len_2d = 0ULL;
+            at.lo_mask = t.lo_mask;
+            at.eq_off0 = t.eq_lo_off;
+            at.eq_off1 = t.eq_hi_off;
+            at.eq_off2 = 0ULL;
+            at.m_lo = t.m_lo;
+            at.is_2d = 0U;
+            h_terms.push_back(at);
+            intervals.push_back(RawInterval{t.start_offset, end, tidx});
+        }
+        for (const auto& t : plan.terms_2d) {
+            if (t.num_rows_2d == 0ULL || t.row_len_2d == 0ULL || t.start_offset >= n_pack) continue;
+            const uint64_t rem = static_cast<uint64_t>(n_pack) - t.start_offset;
+            const uint64_t total_2d =
+                (t.num_rows_2d > (rem / t.row_len_2d)) ? rem : (t.num_rows_2d * t.row_len_2d);
+            const uint64_t end = t.start_offset + total_2d;
+            if (end <= t.start_offset) continue;
+            const uint32_t tidx = static_cast<uint32_t>(h_terms.size());
+            GpuJaggedActiveTerm at{};
+            at.start_offset = t.start_offset;
+            at.row_len_2d = t.row_len_2d;
+            at.lo_mask = t.clo_mask;
+            at.eq_off0 = t.eq_rows_off;
+            at.eq_off1 = t.eq_clo_off;
+            at.eq_off2 = t.eq_chi_off;
+            at.m_lo = t.m_lo;
+            at.is_2d = 1U;
+            h_terms.push_back(at);
+            intervals.push_back(RawInterval{t.start_offset, end, tidx});
+        }
+        return build_sweep_from_intervals(std::move(h_terms), intervals);
     }
 
     void upload_sweep_table(const SweepTable& table, IopGpuContext& ctx) {
@@ -10819,20 +12478,737 @@ struct CudaJaggedReductionSession::Impl {
         upload(d_seg_terms, table.seg_terms, "malloc jag_red d_seg_terms");
     }
 
-    GpuJaggedCompactInput compact_chunk(size_t off, size_t take, IopGpuContext& ctx) {
+    template <typename T>
+    static void ensure_buf_synced(DeviceBuf<T>& buf, size_t need, cudaStream_t stream, const char* what) {
+        if (need <= buf.capacity()) return;
+        if (buf.capacity() != 0ULL) {
+            check_cuda(cudaStreamSynchronize(stream), "jag_red grow scratch sync");
+        }
+        buf.alloc(std::max<size_t>(need, 256ULL), what);
+    }
+
+    static int codec_to_imma_tag(CompactFpRowSource::Codec codec) noexcept {
+        using Codec = CompactFpRowSource::Codec;
+        switch (codec) {
+            case Codec::U8: return 0;
+            case Codec::U16: return 1;
+            case Codec::U32: return 2;
+            case Codec::I32_MOD_P: return 3;
+            default: return -1;
+        }
+    }
+
+    template <int Tag>
+    static void launch_imma_eval_codec(const GpuJaggedImmaJob* jobs_dev,
+                                       uint32_t job_cnt,
+                                       uint64_t tiles,
+                                       uint32_t round_r,
+                                       const ExtField* eq_eff_ptr,
+                                       const ExtField* eq_hi_ptr,
+                                       IopGpuContext& ctx) {
+        if (tiles == 0ULL) return;
+        const unsigned blocks = static_cast<unsigned>(
+            std::min<uint64_t>(IopGpuContext::kMaxReduceBlocks, tiles));
+        jagged_imma_eval_r_kernel<Tag><<<blocks, 192, 0, ctx.stream>>>(
+            jobs_dev, job_cnt, tiles, round_r, eq_eff_ptr, eq_hi_ptr, ctx.d_bout);
+        jagged_sc_accum_block_sums_kernel<<<1, 256, 0, ctx.stream>>>(ctx.d_bout, blocks, ctx.d_acc3);
+        check_cuda(cudaGetLastError(), "jagged_imma_eval_r_kernel");
+    }
+
+    template <int Tag>
+    static void launch_imma_fold_d_codec(const GpuJaggedImmaFoldDJob* jobs_dev,
+                                         uint32_t job_cnt,
+                                         uint64_t tiles,
+                                         uint32_t fold_bits,
+                                         const ExtField* d_fold_w,
+                                         ExtField* d_dst,
+                                         IopGpuContext& ctx) {
+        if (tiles == 0ULL) return;
+        const unsigned blocks = static_cast<unsigned>(std::min<uint64_t>(65535ULL, tiles));
+        jagged_imma_fold_d_kernel<Tag><<<blocks, 96, 0, ctx.stream>>>(
+            jobs_dev, job_cnt, tiles, fold_bits, d_fold_w, d_dst);
+        check_cuda(cudaGetLastError(), "jagged_imma_fold_d_kernel");
+    }
+
+    // Build pre-multiplied eq_lo basis on GPU for IMMA streamed evaluation round r >= 1.
+    void prepare_imma_eval_eq_for_round(uint32_t r, IopGpuContext& ctx) {
+        has_r_eq_eff = false;
+        term_r_eq_off.assign(plan_terms_1d.size(), UINT64_MAX);
+        if (r == 0U || plan_terms_1d.empty() || !ctx.imma_supported || !jagged_imma_binary_ready()) {
+            return;
+        }
+        const uint64_t pair_span = 1ULL << (r + 1U);
+        const uint32_t min_mlo = std::max<uint32_t>(6U, r + 1U);
+        std::vector<GpuJaggedFoldEqTask> tasks;
+        tasks.reserve(plan_terms_1d.size());
+        uint64_t total_eq_elems = 0ULL;
+        uint64_t total_items = 0ULL;
+        for (size_t ti = 0ULL; ti < plan_terms_1d.size(); ++ti) {
+            const auto& t = plan_terms_1d[ti];
+            if (t.len == 0ULL || t.start_offset >= n_pack) continue;
+            if (t.m_lo < min_mlo || (t.start_offset & (pair_span - 1ULL)) != 0ULL) continue;
+            const uint64_t L = 1ULL << t.m_lo;
+            const uint32_t num_k = static_cast<uint32_t>(L >> (r + 1U));
+            if (num_k == 0U) continue;
+            term_r_eq_off[ti] = total_eq_elems;
+            tasks.push_back(GpuJaggedFoldEqTask{t.eq_lo_off, total_eq_elems, total_items, num_k});
+            total_eq_elems += L;
+            total_items += num_k;
+        }
+        if (tasks.empty()) return;
+        const size_t need_bytes = total_eq_elems * sizeof(ExtField) + tasks.size() * sizeof(GpuJaggedFoldEqTask);
+        const size_t needed = need_bytes + (64ULL << 20);
+        if (total_eq_elems > d_r_eq_eff.capacity()) {
+            if (cuda_iop_effective_free_vram_bytes() < needed) {
+                return;
+            }
+            if (cuda_query_free_vram_bytes() < needed) {
+                ctx.release_idle_arena();
+            }
+            if (cuda_query_free_vram_bytes() < needed) {
+                return;
+            }
+        }
+        ensure_buf_synced(d_r_eq_eff, static_cast<size_t>(total_eq_elems), ctx.stream, "jag_red d_r_eq_eff");
+        ensure_buf_synced(d_fold_eq_tasks, tasks.size(), ctx.stream, "jag_red d_fold_eq_tasks");
+        ctx.upload_host_to_dev(d_fold_eq_tasks.get(), tasks.data(), tasks.size() * sizeof(GpuJaggedFoldEqTask), false);
+        const size_t smem = (1ULL << r) * sizeof(ExtField);
+        const unsigned blocks = static_cast<unsigned>(std::min<uint64_t>(4096ULL, (total_items + 255ULL) / 256ULL));
+        build_jagged_imma_eval_eq_kernel<<<blocks, 256, smem, ctx.stream>>>(
+            d_fold_eq_tasks.get(), static_cast<uint32_t>(tasks.size()), total_items, r,
+            ctx.d_fold_w, d_eq_slab.get(), d_r_eq_eff.get());
+        check_cuda(cudaGetLastError(), "build_jagged_imma_eval_eq_kernel");
+        has_r_eq_eff = true;
+    }
+
+    // Build pre-folded eq_lo table on GPU for fast 1-mul-per-q W folding in fold_round(rs - 1).
+    void prepare_fold_w_eq_for_round(uint32_t rs, IopGpuContext& ctx) {
+        has_r_eq_eff = false;
+        term_r_eq_off.assign(plan_terms_1d.size(), UINT64_MAX);
+        if (rs < 5U || plan_terms_1d.empty() || !ctx.imma_supported || !jagged_imma_binary_ready()) {
+            return;
+        }
+        const uint64_t m = 1ULL << rs;
+        std::vector<GpuJaggedFoldEqTask> tasks;
+        tasks.reserve(plan_terms_1d.size());
+        uint64_t total_items = 0ULL;
+        for (size_t ti = 0ULL; ti < plan_terms_1d.size(); ++ti) {
+            const auto& t = plan_terms_1d[ti];
+            if (t.len == 0ULL || t.start_offset >= n_pack) continue;
+            if (t.m_lo < rs || (t.start_offset & (m - 1ULL)) != 0ULL) continue;
+            const uint32_t folded_len = static_cast<uint32_t>(1ULL << (t.m_lo - rs));
+            term_r_eq_off[ti] = total_items;
+            tasks.push_back(GpuJaggedFoldEqTask{t.eq_lo_off, total_items, total_items, folded_len});
+            total_items += folded_len;
+        }
+        if (tasks.empty()) return;
+        const size_t need_bytes = total_items * sizeof(ExtField) + tasks.size() * sizeof(GpuJaggedFoldEqTask);
+        const size_t needed = need_bytes + (64ULL << 20);
+        if (total_items > d_r_eq_eff.capacity()) {
+            if (cuda_iop_effective_free_vram_bytes() < needed) {
+                return;
+            }
+            if (cuda_query_free_vram_bytes() < needed) {
+                ctx.release_idle_arena();
+            }
+            if (cuda_query_free_vram_bytes() < needed) {
+                return;
+            }
+        }
+        ensure_buf_synced(d_r_eq_eff, static_cast<size_t>(total_items), ctx.stream, "jag_red d_fold_w_eq");
+        ensure_buf_synced(d_fold_eq_tasks, tasks.size(), ctx.stream, "jag_red d_fold_w_tasks");
+        ctx.upload_host_to_dev(d_fold_eq_tasks.get(), tasks.data(), tasks.size() * sizeof(GpuJaggedFoldEqTask), false);
+        const size_t smem = (1ULL << rs) * sizeof(ExtField);
+        const unsigned blocks = static_cast<unsigned>(std::min<uint64_t>(4096ULL, (total_items + 255ULL) / 256ULL));
+        build_jagged_fold_w_eq_kernel<<<blocks, 256, smem, ctx.stream>>>(
+            d_fold_eq_tasks.get(), static_cast<uint32_t>(tasks.size()), total_items, rs,
+            ctx.d_fold_w, d_eq_slab.get(), d_r_eq_eff.get());
+        check_cuda(cudaGetLastError(), "build_jagged_fold_w_eq_kernel");
+        has_r_eq_eff = true;
+    }
+
+    // Evaluate chunk [off, off + take) of round r (r < stream_rounds) on compact_source using
+    // Hopper sm_90a INT8 IMMA for aligned narrow (U8/U16/U32/I32_MOD_P) 1D blocks + exact scalar residual!
+    void eval_compact_chunk_imma_or_scalar(uint32_t r,
+                                           size_t off,
+                                           size_t take,
+                                           GpuJaggedCompactInput input,
+                                           std::span<const GpuJaggedSourceSeg> chunk_segs,
+                                           IopGpuContext& ctx) {
+        const size_t pair_mask = (size_t(1) << (r + 1U)) - 1ULL;
+        const size_t pairs = (take + pair_mask) >> (r + 1U);
+        const bool can_imma =
+            ctx.imma_supported && jagged_imma_binary_ready() && !chunk_segs.empty() &&
+            !plan_terms_1d.empty() && (r == 0U || has_r_eq_eff);
+
+        auto run_full_scalar = [&]() {
+            if (r == 0U) {
+                const unsigned blocks = static_cast<unsigned>(
+                    std::min<size_t>(IopGpuContext::kMaxReduceBlocks, (pairs + 255ULL) / 256ULL));
+                jagged_sc_eval_fp_inline_kernel<<<blocks, 256, 0, ctx.stream>>>(
+                    input, static_cast<uint64_t>(off), take, pairs,
+                    d_segs.get(), num_segs, d_seg_terms.get(), d_terms.get(),
+                    d_eq_slab.get(), ctx.d_bout);
+                jagged_sc_accum_block_sums_kernel<<<1, 256, 0, ctx.stream>>>(ctx.d_bout, blocks, ctx.d_acc3);
+                check_cuda(cudaGetLastError(), "jag_red stream eval0 inline");
+            } else {
+                const unsigned blocks = static_cast<unsigned>(
+                    std::min<size_t>(IopGpuContext::kMaxReduceBlocks, (pairs + 255ULL) / 256ULL));
+                const size_t smem = (1ULL << r) * sizeof(ExtField);
+                jagged_sc_eval_folded_r_inline_kernel<<<blocks, 256, smem, ctx.stream>>>(
+                    input, static_cast<uint64_t>(off), take, pairs, r, ctx.d_fold_w,
+                    d_segs.get(), num_segs, d_seg_terms.get(), d_terms.get(),
+                    d_eq_slab.get(), ctx.d_bout);
+                jagged_sc_accum_block_sums_kernel<<<1, 256, 0, ctx.stream>>>(ctx.d_bout, blocks, ctx.d_acc3);
+                check_cuda(cudaGetLastError(), "jag_red stream eval_folded_r inline");
+            }
+        };
+
+        if (!can_imma) {
+            run_full_scalar();
+            return;
+        }
+
+        const uint64_t chunk_beg = static_cast<uint64_t>(off);
+        const uint64_t chunk_end = chunk_beg + static_cast<uint64_t>(take);
+        const uint64_t pair_span = 1ULL << (r + 1U);
+        const uint32_t min_mlo = std::max<uint32_t>(6U, r + 1U);
+
+        std::array<std::vector<GpuJaggedImmaJob>, 4> imma_jobs;
+        std::vector<GpuJaggedActiveTerm> res_terms;
+        std::vector<RawInterval> res_intervals;
+
+        for (size_t ti = 0ULL; ti < plan_terms_1d.size(); ++ti) {
+            const auto& t = plan_terms_1d[ti];
+            if (t.len == 0ULL || t.start_offset >= n_pack) continue;
+            const uint64_t t_end = t.start_offset + std::min<uint64_t>(static_cast<uint64_t>(n_pack) - t.start_offset, t.len);
+            const uint64_t tc_beg = std::max(chunk_beg, t.start_offset);
+            const uint64_t tc_end = std::min(chunk_end, t_end);
+            if (tc_beg >= tc_end) continue;
+
+            uint32_t res_tidx = UINT32_MAX;
+            auto push_res = [&](uint64_t a, uint64_t b) {
+                if (a >= b) return;
+                if (res_tidx == UINT32_MAX) {
+                    res_tidx = static_cast<uint32_t>(res_terms.size());
+                    GpuJaggedActiveTerm at{};
+                    at.start_offset = t.start_offset;
+                    at.row_len_2d = 0ULL;
+                    at.lo_mask = t.lo_mask;
+                    at.eq_off0 = t.eq_lo_off;
+                    at.eq_off1 = t.eq_hi_off;
+                    at.eq_off2 = 0ULL;
+                    at.m_lo = t.m_lo;
+                    at.is_2d = 0U;
+                    res_terms.push_back(at);
+                }
+                res_intervals.push_back(RawInterval{a, b, res_tidx});
+            };
+
+            const bool term_ok = (t.m_lo >= min_mlo) && ((t.start_offset & (pair_span - 1ULL)) == 0ULL) &&
+                                 (r == 0U || term_r_eq_off[ti] != UINT64_MAX);
+            if (!term_ok) {
+                push_res(tc_beg, tc_end);
+                continue;
+            }
+
+            const uint64_t L = 1ULL << t.m_lo;
+            const uint64_t L_pairs = L >> 1U;
+            const uint32_t k_tile_pairs = static_cast<uint32_t>(std::min<uint64_t>(L_pairs, kJaggedImmaMaxTilePairs));
+            const uint32_t num_k_tiles = static_cast<uint32_t>(L_pairs / k_tile_pairs);
+            const uint64_t eq_lo_base = (r == 0U) ? t.eq_lo_off : term_r_eq_off[ti];
+
+            const auto seg_first = std::partition_point(chunk_segs.begin(), chunk_segs.end(), [&](const auto& s) {
+                return s.end <= tc_beg;
+            });
+            const auto seg_last = std::partition_point(seg_first, chunk_segs.end(), [&](const auto& s) {
+                return s.begin < tc_end;
+            });
+
+            uint64_t unc_pos = tc_beg;
+            for (auto it = seg_first; it != seg_last; ++it) {
+                const auto& seg = *it;
+                const uint64_t sb = std::max(tc_beg, seg.begin);
+                const uint64_t se = std::min(tc_end, seg.end);
+                if (sb >= se) continue;
+
+                if (seg.codec == CompactFpRowSource::Codec::IMPLICIT_ZERO) {
+                    const uint64_t zb = (sb + pair_span - 1ULL) & ~(pair_span - 1ULL);
+                    const uint64_t ze = se & ~(pair_span - 1ULL);
+                    if (zb < ze) {
+                        push_res(unc_pos, zb);
+                        unc_pos = ze;
+                    }
+                    continue;
+                }
+                const int tag = codec_to_imma_tag(seg.codec);
+                if (tag < 0 || seg.bytes == nullptr) continue;
+
+                const uint64_t u_lo = sb - t.start_offset;
+                const uint64_t u_hi = se - t.start_offset;
+                const uint64_t h_beg = (u_lo + L - 1ULL) >> t.m_lo;
+                const uint64_t h_end = u_hi >> t.m_lo;
+                if (h_beg < h_end) {
+                    const uint64_t g_beg = t.start_offset + (h_beg << t.m_lo);
+                    const uint64_t g_end = t.start_offset + (h_end << t.m_lo);
+                    push_res(unc_pos, g_beg);
+                    const size_t width = CompactFpRowSource::bytes_per_element(seg.codec);
+                    const uint32_t num_hi = static_cast<uint32_t>(h_end - h_beg);
+                    const uint32_t num_m = (num_hi + 7U) >> 3U;
+                    imma_jobs[static_cast<size_t>(tag)].push_back(GpuJaggedImmaJob{
+                        seg.bytes + static_cast<size_t>(g_beg - seg.begin) * width,
+                        L,
+                        eq_lo_base,
+                        t.eq_hi_off + h_beg,
+                        0ULL,
+                        num_hi,
+                        num_m,
+                        k_tile_pairs,
+                        num_k_tiles});
+                    unc_pos = g_end;
+                }
+            }
+            push_res(unc_pos, tc_end);
+        }
+
+        const size_t total_imma_jobs =
+            imma_jobs[0].size() + imma_jobs[1].size() + imma_jobs[2].size() + imma_jobs[3].size();
+        if (total_imma_jobs == 0ULL) {
+            run_full_scalar();
+            return;
+        }
+
+        // Add all 2D terms overlapping [chunk_beg, chunk_end) to the residual table.
+        for (const auto& t : plan_terms_2d) {
+            if (t.num_rows_2d == 0ULL || t.row_len_2d == 0ULL || t.start_offset >= n_pack) continue;
+            const uint64_t rem = static_cast<uint64_t>(n_pack) - t.start_offset;
+            const uint64_t total_2d =
+                (t.num_rows_2d > (rem / t.row_len_2d)) ? rem : (t.num_rows_2d * t.row_len_2d);
+            const uint64_t tc_beg = std::max(chunk_beg, t.start_offset);
+            const uint64_t tc_end = std::min(chunk_end, t.start_offset + total_2d);
+            if (tc_beg >= tc_end) continue;
+            const uint32_t tidx = static_cast<uint32_t>(res_terms.size());
+            GpuJaggedActiveTerm at{};
+            at.start_offset = t.start_offset;
+            at.row_len_2d = t.row_len_2d;
+            at.lo_mask = t.clo_mask;
+            at.eq_off0 = t.eq_rows_off;
+            at.eq_off1 = t.eq_clo_off;
+            at.eq_off2 = t.eq_chi_off;
+            at.m_lo = t.m_lo;
+            at.is_2d = 1U;
+            res_terms.push_back(at);
+            res_intervals.push_back(RawInterval{tc_beg, tc_end, tidx});
+        }
+
+        // Concatenate and upload all 4 codec IMMA job lists in 1 single H2D transfer.
+        std::vector<GpuJaggedImmaJob> all_jobs;
+        all_jobs.reserve(total_imma_jobs);
+        std::array<size_t, 4> tag_off{};
+        std::array<uint32_t, 4> tag_cnt{};
+        std::array<uint64_t, 4> tag_tiles{};
+        for (size_t tag = 0ULL; tag < 4ULL; ++tag) {
+            tag_off[tag] = all_jobs.size();
+            tag_cnt[tag] = static_cast<uint32_t>(imma_jobs[tag].size());
+            uint64_t pref = 0ULL;
+            for (auto& j : imma_jobs[tag]) {
+                j.tile_prefix = pref;
+                pref += static_cast<uint64_t>(j.num_m_tiles) * static_cast<uint64_t>(j.num_k_tiles);
+                all_jobs.push_back(j);
+            }
+            tag_tiles[tag] = pref;
+        }
+        ensure_buf_synced(d_imma_jobs, all_jobs.size(), ctx.stream, "jag_red d_imma_jobs");
+        ctx.upload_meta_to_dev(d_imma_jobs.get(), all_jobs.data(), all_jobs.size() * sizeof(GpuJaggedImmaJob));
+
+        // Build & upload residual descriptor tables BEFORE launching IMMA kernels so all tiny
+        // compute-stream DMA transfers complete ahead of compute without stalling copy_stream.
+        SweepTable res_sweep;
+        std::vector<GpuJaggedPairRange> h_ranges;
+        size_t total_res_pairs = 0ULL;
+        if (!res_intervals.empty()) {
+            res_sweep = build_sweep_from_intervals(std::move(res_terms), res_intervals);
+            if (!res_sweep.segs.empty()) {
+                h_ranges.reserve(res_sweep.segs.size());
+                for (const auto& seg : res_sweep.segs) {
+                    const size_t pb = static_cast<size_t>((seg.start - chunk_beg) >> (r + 1U));
+                    const size_t pe =
+                        std::min(pairs, static_cast<size_t>(((seg.end - chunk_beg) + pair_span - 1ULL) >> (r + 1U)));
+                    if (pb >= pe) continue;
+                    if (!h_ranges.empty() && pb <= h_ranges.back().end) {
+                        h_ranges.back().end = std::max(h_ranges.back().end, pe);
+                    } else {
+                        h_ranges.push_back(GpuJaggedPairRange{pb, pe, 0ULL});
+                    }
+                }
+                for (auto& rg : h_ranges) {
+                    rg.prefix = total_res_pairs;
+                    total_res_pairs += (rg.end - rg.beg);
+                }
+                if (total_res_pairs > 0ULL) {
+                    ensure_buf_synced(d_res_terms, res_sweep.terms.size(), ctx.stream, "jag_red d_res_terms");
+                    ensure_buf_synced(d_res_segs, res_sweep.segs.size(), ctx.stream, "jag_red d_res_segs");
+                    ensure_buf_synced(d_res_seg_terms, res_sweep.seg_terms.size(), ctx.stream, "jag_red d_res_seg_terms");
+                    ensure_buf_synced(d_res_ranges, h_ranges.size(), ctx.stream, "jag_red d_res_ranges");
+                    ctx.upload_meta_to_dev(d_res_terms.get(), res_sweep.terms.data(),
+                                           res_sweep.terms.size() * sizeof(GpuJaggedActiveTerm));
+                    ctx.upload_meta_to_dev(d_res_segs.get(), res_sweep.segs.data(),
+                                           res_sweep.segs.size() * sizeof(GpuJaggedSeg));
+                    ctx.upload_meta_to_dev(d_res_seg_terms.get(), res_sweep.seg_terms.data(),
+                                           res_sweep.seg_terms.size() * sizeof(uint32_t));
+                    ctx.upload_meta_to_dev(d_res_ranges.get(), h_ranges.data(),
+                                           h_ranges.size() * sizeof(GpuJaggedPairRange));
+                }
+            }
+        }
+
+        const ExtField* eq_eff_ptr = (r == 0U) ? d_eq_slab.get() : d_r_eq_eff.get();
+        launch_imma_eval_codec<0>(d_imma_jobs.get() + tag_off[0], tag_cnt[0], tag_tiles[0], r, eq_eff_ptr, d_eq_slab.get(), ctx);
+        launch_imma_eval_codec<1>(d_imma_jobs.get() + tag_off[1], tag_cnt[1], tag_tiles[1], r, eq_eff_ptr, d_eq_slab.get(), ctx);
+        launch_imma_eval_codec<2>(d_imma_jobs.get() + tag_off[2], tag_cnt[2], tag_tiles[2], r, eq_eff_ptr, d_eq_slab.get(), ctx);
+        launch_imma_eval_codec<3>(d_imma_jobs.get() + tag_off[3], tag_cnt[3], tag_tiles[3], r, eq_eff_ptr, d_eq_slab.get(), ctx);
+
+        if (total_res_pairs == 0ULL) return;
+
+        const unsigned blocks = static_cast<unsigned>(
+            std::min<size_t>(IopGpuContext::kMaxReduceBlocks, (total_res_pairs + 255ULL) / 256ULL));
+        if (r == 0U) {
+            jagged_sc_eval_fp_inline_ranges_kernel<<<blocks, 256, 0, ctx.stream>>>(
+                input, chunk_beg, take,
+                d_res_ranges.get(), static_cast<uint32_t>(h_ranges.size()), total_res_pairs,
+                d_res_segs.get(), static_cast<uint32_t>(res_sweep.segs.size()),
+                d_res_seg_terms.get(), d_res_terms.get(), d_eq_slab.get(), ctx.d_bout);
+            jagged_sc_accum_block_sums_kernel<<<1, 256, 0, ctx.stream>>>(ctx.d_bout, blocks, ctx.d_acc3);
+            check_cuda(cudaGetLastError(), "jagged_sc_eval_fp_inline_ranges_kernel");
+        } else {
+            const size_t smem = (1ULL << r) * sizeof(ExtField);
+            jagged_sc_eval_folded_r_inline_ranges_kernel<<<blocks, 256, smem, ctx.stream>>>(
+                input, chunk_beg, take,
+                d_res_ranges.get(), static_cast<uint32_t>(h_ranges.size()), total_res_pairs,
+                r, ctx.d_fold_w,
+                d_res_segs.get(), static_cast<uint32_t>(res_sweep.segs.size()),
+                d_res_seg_terms.get(), d_res_terms.get(), d_eq_slab.get(), ctx.d_bout);
+            jagged_sc_accum_block_sums_kernel<<<1, 256, 0, ctx.stream>>>(ctx.d_bout, blocks, ctx.d_acc3);
+            check_cuda(cudaGetLastError(), "jagged_sc_eval_folded_r_inline_ranges_kernel");
+        }
+    }
+
+    // Fold chunk [off, off + take) of round rs - 1 (rs >= 5) using Hopper IMMA for narrow D segments
+    // + disjoint-wave pre-folded 1D W + exact scalar residuals.
+    bool try_fold_compact_chunk_imma(uint32_t rs,
+                                     size_t off,
+                                     size_t take,
+                                     size_t out_off,
+                                     size_t out_count,
+                                     bool fuse_next_eval,
+                                     GpuJaggedCompactInput input,
+                                     std::span<const GpuJaggedSourceSeg> chunk_segs,
+                                     IopGpuContext& ctx) {
+        if (rs < 5U || !ctx.imma_supported || !jagged_imma_binary_ready()) return false;
+
+        const uint64_t chunk_beg = static_cast<uint64_t>(off);
+        const uint64_t chunk_end = chunk_beg + static_cast<uint64_t>(take);
+        const uint64_t m = 1ULL << rs;
+
+        // 1. Partition D output q in [0, out_count) into IMMA narrow jobs + scalar q-ranges.
+        std::array<std::vector<GpuJaggedImmaFoldDJob>, 4> d_jobs;
+        std::vector<std::pair<size_t, size_t>> d_scalar_raw;
+        for (const auto& seg : chunk_segs) {
+            if (seg.codec == CompactFpRowSource::Codec::IMPLICIT_ZERO) continue;
+            const uint64_t sb = std::max(chunk_beg, seg.begin);
+            const uint64_t se = std::min(chunk_end, seg.end);
+            if (sb >= se) continue;
+            const size_t q_touch_beg = static_cast<size_t>((sb - chunk_beg) >> rs);
+            const size_t q_touch_end =
+                std::min(out_count, static_cast<size_t>(((se - chunk_beg) + m - 1ULL) >> rs));
+            const size_t qb = static_cast<size_t>(((sb - chunk_beg) + m - 1ULL) >> rs);
+            const size_t qe = static_cast<size_t>((se - chunk_beg) >> rs);
+            const int tag = codec_to_imma_tag(seg.codec);
+            if (tag >= 0 && seg.bytes != nullptr && qb < qe) {
+                const size_t width = CompactFpRowSource::bytes_per_element(seg.codec);
+                const uint32_t num_q = static_cast<uint32_t>(qe - qb);
+                const uint32_t num_m = (num_q + 15U) >> 4U;
+                d_jobs[static_cast<size_t>(tag)].push_back(GpuJaggedImmaFoldDJob{
+                    seg.bytes + static_cast<size_t>((chunk_beg + (static_cast<uint64_t>(qb) << rs)) - seg.begin) * width,
+                    static_cast<uint64_t>(qb),
+                    0ULL,
+                    num_q,
+                    num_m});
+                if (q_touch_beg < qb) d_scalar_raw.emplace_back(q_touch_beg, qb);
+                if (qe < q_touch_end) d_scalar_raw.emplace_back(qe, q_touch_end);
+            } else if (q_touch_beg < q_touch_end) {
+                d_scalar_raw.emplace_back(q_touch_beg, q_touch_end);
+            }
+        }
+
+        const size_t total_d_jobs = d_jobs[0].size() + d_jobs[1].size() + d_jobs[2].size() + d_jobs[3].size();
+        if (total_d_jobs == 0ULL && !has_r_eq_eff) return false;
+
+        // Zero output slices (handles all IMPLICIT_ZERO & gap rows automatically).
+        ExtField* d_dst = cur_d_ptr + out_off;
+        ExtField* w_dst = cur_w_ptr + out_off;
+        check_cuda(cudaMemsetAsync(d_dst, 0, out_count * sizeof(ExtField), ctx.stream), "jag_red imma fold_d zero");
+        check_cuda(cudaMemsetAsync(w_dst, 0, out_count * sizeof(ExtField), ctx.stream), "jag_red imma fold_w zero");
+
+        // Launch IMMA D-fold jobs (1 H2D + up to 4 codec launches).
+        if (total_d_jobs > 0ULL) {
+            std::vector<GpuJaggedImmaFoldDJob> all_d_jobs;
+            all_d_jobs.reserve(total_d_jobs);
+            std::array<size_t, 4> tag_off{};
+            std::array<uint32_t, 4> tag_cnt{};
+            std::array<uint64_t, 4> tag_tiles{};
+            for (size_t tag = 0ULL; tag < 4ULL; ++tag) {
+                tag_off[tag] = all_d_jobs.size();
+                tag_cnt[tag] = static_cast<uint32_t>(d_jobs[tag].size());
+                uint64_t pref = 0ULL;
+                for (auto& j : d_jobs[tag]) {
+                    j.tile_prefix = pref;
+                    pref += j.num_m_tiles;
+                    all_d_jobs.push_back(j);
+                }
+                tag_tiles[tag] = pref;
+            }
+            ensure_buf_synced(d_imma_fold_d_jobs, all_d_jobs.size(), ctx.stream, "jag_red d_imma_fold_d_jobs");
+            ctx.upload_meta_to_dev(d_imma_fold_d_jobs.get(), all_d_jobs.data(),
+                                   all_d_jobs.size() * sizeof(GpuJaggedImmaFoldDJob));
+            launch_imma_fold_d_codec<0>(d_imma_fold_d_jobs.get() + tag_off[0], tag_cnt[0], tag_tiles[0], rs, ctx.d_fold_w, d_dst, ctx);
+            launch_imma_fold_d_codec<1>(d_imma_fold_d_jobs.get() + tag_off[1], tag_cnt[1], tag_tiles[1], rs, ctx.d_fold_w, d_dst, ctx);
+            launch_imma_fold_d_codec<2>(d_imma_fold_d_jobs.get() + tag_off[2], tag_cnt[2], tag_tiles[2], rs, ctx.d_fold_w, d_dst, ctx);
+            launch_imma_fold_d_codec<3>(d_imma_fold_d_jobs.get() + tag_off[3], tag_cnt[3], tag_tiles[3], rs, ctx.d_fold_w, d_dst, ctx);
+        }
+
+        // Launch scalar D-fold residual ranges (if any).
+        if (!d_scalar_raw.empty()) {
+            std::sort(d_scalar_raw.begin(), d_scalar_raw.end());
+            std::vector<GpuJaggedPairRange> h_q_ranges;
+            h_q_ranges.reserve(d_scalar_raw.size());
+            for (const auto& [a, b] : d_scalar_raw) {
+                if (a >= b) continue;
+                if (!h_q_ranges.empty() && a <= h_q_ranges.back().end) {
+                    h_q_ranges.back().end = std::max(h_q_ranges.back().end, b);
+                } else {
+                    h_q_ranges.push_back(GpuJaggedPairRange{a, b, 0ULL});
+                }
+            }
+            size_t total_sq = 0ULL;
+            for (auto& rg : h_q_ranges) {
+                rg.prefix = total_sq;
+                total_sq += (rg.end - rg.beg);
+            }
+            if (total_sq > 0ULL) {
+                ensure_buf_synced(d_res_ranges, h_q_ranges.size(), ctx.stream, "jag_red d_fold_d_res_ranges");
+                ctx.upload_meta_to_dev(d_res_ranges.get(), h_q_ranges.data(),
+                                       h_q_ranges.size() * sizeof(GpuJaggedPairRange));
+                const size_t smem = (1ULL << rs) * sizeof(ExtField);
+                const unsigned blocks = static_cast<unsigned>(std::min<size_t>(65535ULL, (total_sq + 255ULL) / 256ULL));
+                jagged_sc_fold_d_scalar_ranges_kernel<<<blocks, 256, smem, ctx.stream>>>(
+                    input, chunk_beg, take, rs, ctx.d_fold_w,
+                    d_res_ranges.get(), static_cast<uint32_t>(h_q_ranges.size()), total_sq, d_dst);
+                check_cuda(cudaGetLastError(), "jagged_sc_fold_d_scalar_ranges_kernel");
+            }
+        }
+
+        // 2. Fold W using disjoint-wave pre-folded 1D terms + scalar residual for unaligned / 2D terms.
+        std::vector<GpuJaggedFoldW1DJob> w1d_jobs;
+        std::vector<GpuJaggedActiveTerm> w_res_terms;
+        std::vector<RawInterval> w_res_intervals;
+        for (size_t ti = 0ULL; ti < plan_terms_1d.size(); ++ti) {
+            const auto& t = plan_terms_1d[ti];
+            if (t.len == 0ULL || t.start_offset >= n_pack) continue;
+            const uint64_t t_end =
+                t.start_offset + std::min<uint64_t>(static_cast<uint64_t>(n_pack) - t.start_offset, t.len);
+            const uint64_t tc_beg = std::max(chunk_beg, t.start_offset);
+            const uint64_t tc_end = std::min(chunk_end, t_end);
+            if (tc_beg >= tc_end) continue;
+
+            uint32_t res_tidx = UINT32_MAX;
+            auto push_w_res = [&](uint64_t a, uint64_t b) {
+                if (a >= b) return;
+                if (res_tidx == UINT32_MAX) {
+                    res_tidx = static_cast<uint32_t>(w_res_terms.size());
+                    GpuJaggedActiveTerm at{};
+                    at.start_offset = t.start_offset;
+                    at.row_len_2d = 0ULL;
+                    at.lo_mask = t.lo_mask;
+                    at.eq_off0 = t.eq_lo_off;
+                    at.eq_off1 = t.eq_hi_off;
+                    at.eq_off2 = 0ULL;
+                    at.m_lo = t.m_lo;
+                    at.is_2d = 0U;
+                    w_res_terms.push_back(at);
+                }
+                w_res_intervals.push_back(RawInterval{a, b, res_tidx});
+            };
+
+            if (has_r_eq_eff && term_r_eq_off[ti] != UINT64_MAX &&
+                t.m_lo >= rs && (t.start_offset & (m - 1ULL)) == 0ULL) {
+                const uint64_t gb = (tc_beg + m - 1ULL) & ~(m - 1ULL);
+                const uint64_t ge = tc_end & ~(m - 1ULL);
+                if (gb < ge) {
+                    push_w_res(tc_beg, gb);
+                    const uint32_t m_lo_f = t.m_lo - rs;
+                    w1d_jobs.push_back(GpuJaggedFoldW1DJob{
+                        (gb - chunk_beg) >> rs,
+                        (gb - t.start_offset) >> rs,
+                        t.eq_hi_off,
+                        term_r_eq_off[ti],
+                        (1ULL << m_lo_f) - 1ULL,
+                        0ULL,
+                        static_cast<uint32_t>((ge - gb) >> rs),
+                        m_lo_f});
+                    push_w_res(ge, tc_end);
+                    continue;
+                }
+            }
+            push_w_res(tc_beg, tc_end);
+        }
+        for (const auto& t : plan_terms_2d) {
+            if (t.num_rows_2d == 0ULL || t.row_len_2d == 0ULL || t.start_offset >= n_pack) continue;
+            const uint64_t rem = static_cast<uint64_t>(n_pack) - t.start_offset;
+            const uint64_t total_2d =
+                (t.num_rows_2d > (rem / t.row_len_2d)) ? rem : (t.num_rows_2d * t.row_len_2d);
+            const uint64_t tc_beg = std::max(chunk_beg, t.start_offset);
+            const uint64_t tc_end = std::min(chunk_end, t.start_offset + total_2d);
+            if (tc_beg >= tc_end) continue;
+            const uint32_t tidx = static_cast<uint32_t>(w_res_terms.size());
+            GpuJaggedActiveTerm at{};
+            at.start_offset = t.start_offset;
+            at.row_len_2d = t.row_len_2d;
+            at.lo_mask = t.clo_mask;
+            at.eq_off0 = t.eq_rows_off;
+            at.eq_off1 = t.eq_clo_off;
+            at.eq_off2 = t.eq_chi_off;
+            at.m_lo = t.m_lo;
+            at.is_2d = 1U;
+            w_res_terms.push_back(at);
+            w_res_intervals.push_back(RawInterval{tc_beg, tc_end, tidx});
+        }
+
+        if (!w1d_jobs.empty()) {
+            std::sort(w1d_jobs.begin(), w1d_jobs.end(),
+                      [](const auto& a, const auto& b) { return a.out_q_beg < b.out_q_beg; });
+            std::vector<std::vector<GpuJaggedFoldW1DJob>> waves;
+            std::vector<uint64_t> wave_ends;
+            for (const auto& j : w1d_jobs) {
+                size_t wi = 0ULL;
+                for (; wi < waves.size(); ++wi) {
+                    if (wave_ends[wi] <= j.out_q_beg) break;
+                }
+                if (wi == waves.size()) {
+                    waves.emplace_back();
+                    wave_ends.push_back(0ULL);
+                }
+                waves[wi].push_back(j);
+                wave_ends[wi] = j.out_q_beg + j.count;
+            }
+            std::vector<GpuJaggedFoldW1DJob> flat_waves;
+            flat_waves.reserve(w1d_jobs.size());
+            std::vector<std::tuple<size_t, uint32_t, uint64_t>> wave_spans;
+            wave_spans.reserve(waves.size());
+            for (auto& w : waves) {
+                const size_t woff = flat_waves.size();
+                uint64_t pref = 0ULL;
+                for (auto& j : w) {
+                    j.prefix = pref;
+                    pref += j.count;
+                    flat_waves.push_back(j);
+                }
+                wave_spans.emplace_back(woff, static_cast<uint32_t>(w.size()), pref);
+            }
+            ensure_buf_synced(d_fold_w_1d_jobs, flat_waves.size(), ctx.stream, "jag_red d_fold_w_1d_jobs");
+            ctx.upload_meta_to_dev(d_fold_w_1d_jobs.get(), flat_waves.data(),
+                                   flat_waves.size() * sizeof(GpuJaggedFoldW1DJob));
+            for (const auto& [woff, wcnt, total_wq] : wave_spans) {
+                const unsigned blocks =
+                    static_cast<unsigned>(std::min<uint64_t>(65535ULL, (total_wq + 255ULL) / 256ULL));
+                jagged_fold_w_prefolded_1d_kernel<<<blocks, 256, 0, ctx.stream>>>(
+                    d_fold_w_1d_jobs.get() + woff, wcnt, total_wq,
+                    d_eq_slab.get(), d_r_eq_eff.get(), w_dst);
+                check_cuda(cudaGetLastError(), "jagged_fold_w_prefolded_1d_kernel");
+            }
+        }
+
+        if (!w_res_intervals.empty()) {
+            const SweepTable w_res_sweep = build_sweep_from_intervals(std::move(w_res_terms), w_res_intervals);
+            if (!w_res_sweep.segs.empty()) {
+                std::vector<GpuJaggedPairRange> h_wq_ranges;
+                h_wq_ranges.reserve(w_res_sweep.segs.size());
+                for (const auto& seg : w_res_sweep.segs) {
+                    const size_t qb = static_cast<size_t>((seg.start - chunk_beg) >> rs);
+                    const size_t qe = std::min(out_count, static_cast<size_t>(((seg.end - chunk_beg) + m - 1ULL) >> rs));
+                    if (qb >= qe) continue;
+                    if (!h_wq_ranges.empty() && qb <= h_wq_ranges.back().end) {
+                        h_wq_ranges.back().end = std::max(h_wq_ranges.back().end, qe);
+                    } else {
+                        h_wq_ranges.push_back(GpuJaggedPairRange{qb, qe, 0ULL});
+                    }
+                }
+                size_t total_wq = 0ULL;
+                for (auto& rg : h_wq_ranges) {
+                    rg.prefix = total_wq;
+                    total_wq += (rg.end - rg.beg);
+                }
+                if (total_wq > 0ULL) {
+                    ensure_buf_synced(d_res_terms, w_res_sweep.terms.size(), ctx.stream, "jag_red w_res_terms");
+                    ensure_buf_synced(d_res_segs, w_res_sweep.segs.size(), ctx.stream, "jag_red w_res_segs");
+                    ensure_buf_synced(d_res_seg_terms, w_res_sweep.seg_terms.size(), ctx.stream, "jag_red w_res_st");
+                    ensure_buf_synced(d_res_ranges, h_wq_ranges.size(), ctx.stream, "jag_red w_res_ranges");
+                    ctx.upload_meta_to_dev(d_res_terms.get(), w_res_sweep.terms.data(),
+                                           w_res_sweep.terms.size() * sizeof(GpuJaggedActiveTerm));
+                    ctx.upload_meta_to_dev(d_res_segs.get(), w_res_sweep.segs.data(),
+                                           w_res_sweep.segs.size() * sizeof(GpuJaggedSeg));
+                    ctx.upload_meta_to_dev(d_res_seg_terms.get(), w_res_sweep.seg_terms.data(),
+                                           w_res_sweep.seg_terms.size() * sizeof(uint32_t));
+                    ctx.upload_meta_to_dev(d_res_ranges.get(), h_wq_ranges.data(),
+                                           h_wq_ranges.size() * sizeof(GpuJaggedPairRange));
+                    const size_t smem = (1ULL << rs) * sizeof(ExtField);
+                    const unsigned blocks =
+                        static_cast<unsigned>(std::min<size_t>(65535ULL, (total_wq + 255ULL) / 256ULL));
+                    jagged_sc_fold_w_scalar_ranges_kernel<<<blocks, 256, smem, ctx.stream>>>(
+                        chunk_beg, take, rs, ctx.d_fold_w,
+                        d_res_segs.get(), static_cast<uint32_t>(w_res_sweep.segs.size()),
+                        d_res_seg_terms.get(), d_res_terms.get(), d_eq_slab.get(),
+                        d_res_ranges.get(), static_cast<uint32_t>(h_wq_ranges.size()), total_wq, w_dst);
+                    check_cuda(cudaGetLastError(), "jagged_sc_fold_w_scalar_ranges_kernel");
+                }
+            }
+        }
+
+        // 3. Optional fused next-round evaluation on the materialized folded chunk!
+        if (fuse_next_eval) {
+            const size_t nxt_pairs = (out_count + 1ULL) >> 1;
+            const unsigned blocks = static_cast<unsigned>(
+                std::min<size_t>(IopGpuContext::kMaxReduceBlocks, (nxt_pairs + 255ULL) / 256ULL));
+            jagged_sc_eval_ext_ext_kernel<<<blocks, 256, 0, ctx.stream>>>(
+                d_dst, w_dst, out_count, nxt_pairs, ctx.d_bout);
+            jagged_sc_accum_block_sums_kernel<<<1, 256, 0, ctx.stream>>>(ctx.d_bout, blocks, ctx.d_acc3);
+            check_cuda(cudaGetLastError(), "jag_red imma fold fused next_eval");
+        }
+        return true;
+    }
+
+    GpuJaggedCompactInput stage_compact_chunk_on_stream(size_t off,
+                                                        size_t take,
+                                                        uint32_t slot,
+                                                        cudaStream_t target_stream,
+                                                        IopGpuContext& ctx) {
         const auto first = std::partition_point(compact_segments.begin(), compact_segments.end(), [&](const auto& seg) {
             return seg.offset + seg.count <= off;
         });
         const auto last = std::partition_point(first, compact_segments.end(), [&](const auto& seg) {
             return seg.offset < off + take;
         });
-        if (first == last) return {nullptr, 0U};
-        if (d_compact_stage.capacity() == 0) {
-            return {d_source_segs.get() + (first - compact_segments.begin()), static_cast<uint32_t>(last - first)};
+        if (first == last) {
+            h_source_segs[slot].clear();
+            return {nullptr, 0U};
+        }
+        if (compact_stage_slots == 0U) {
+            return {d_source_segs[0].get() + (first - compact_segments.begin()), static_cast<uint32_t>(last - first)};
         }
 
-        h_source_segs.clear();
-        size_t stage_off = 0;
+        auto& h_segs = h_source_segs[slot];
+        h_segs.clear();
+        size_t stage_off = 0ULL;
         for (const auto& seg : std::span(first, last)) {
             const size_t begin = std::max(off, seg.offset);
             const size_t end = std::min(off + take, seg.offset + seg.count);
@@ -10841,20 +13217,21 @@ struct CudaJaggedReductionSession::Impl {
             const uint8_t* bytes = nullptr;
             if (seg.device_bytes != nullptr) {
                 bytes = static_cast<const uint8_t*>(seg.device_bytes) + byte_off;
-            } else if (width != 0) {
-                stage_off = (stage_off + 7ULL) & ~size_t(7ULL);
+            } else if (width != 0ULL) {
+                stage_off = (stage_off + 15ULL) & ~size_t(15ULL);
                 const size_t byte_count = (end - begin) * width;
-                ARCHZKP_CHECK(stage_off + byte_count <= d_compact_stage.capacity());
-                bytes = d_compact_stage.get() + stage_off;
-                ctx.upload_host_to_dev(d_compact_stage.get() + stage_off, seg.bytes.data() + byte_off,
-                                       byte_count, false);
+                ARCHZKP_CHECK(stage_off + byte_count <= d_compact_stage[slot].capacity());
+                bytes = d_compact_stage[slot].get() + stage_off;
+                ctx.upload_host_to_dev_on_stream(d_compact_stage[slot].get() + stage_off,
+                                                 seg.bytes.data() + byte_off,
+                                                 byte_count, target_stream, false);
                 stage_off += byte_count;
             }
-            h_source_segs.push_back({begin, end, bytes, seg.codec});
+            h_segs.push_back({begin, end, bytes, seg.codec});
         }
-        ctx.upload_host_to_dev(d_source_segs.get(), h_source_segs.data(),
-                               h_source_segs.size() * sizeof(GpuJaggedSourceSeg), false);
-        return {d_source_segs.get(), static_cast<uint32_t>(h_source_segs.size())};
+        ctx.upload_host_to_dev_on_stream(d_source_segs[slot].get(), h_segs.data(),
+                                         h_segs.size() * sizeof(GpuJaggedSourceSeg), target_stream, false);
+        return {d_source_segs[slot].get(), static_cast<uint32_t>(h_segs.size())};
     }
 
     const Fp* prefetch_chunk_d_fp(size_t off,
@@ -10887,9 +13264,58 @@ struct CudaJaggedReductionSession::Impl {
                 read.emplace(compact_source->lock_device_segments_in_range(0, n_pack));
                 read->mark_cuda_work();
             }
-            for (size_t off = 0; off < n_pack; off += chunk_elems) {
+            const size_t num_chunks = (n_pack - 1ULL) / chunk_elems + 1ULL;
+            if (compact_stage_slots == 0U) {
+                for (size_t off = 0ULL; off < n_pack; off += chunk_elems) {
+                    const size_t take = std::min(chunk_elems, n_pack - off);
+                    const auto first = std::partition_point(compact_segments.begin(), compact_segments.end(),
+                                                            [&](const auto& seg) { return seg.offset + seg.count <= off; });
+                    const auto last = std::partition_point(first, compact_segments.end(),
+                                                           [&](const auto& seg) { return seg.offset < off + take; });
+                    const size_t idx0 = static_cast<size_t>(first - compact_segments.begin());
+                    const size_t cnt = static_cast<size_t>(last - first);
+                    const GpuJaggedCompactInput inp =
+                        cnt == 0ULL ? GpuJaggedCompactInput{nullptr, 0U}
+                                    : GpuJaggedCompactInput{d_source_segs[0].get() + idx0, static_cast<uint32_t>(cnt)};
+                    const std::span<const GpuJaggedSourceSeg> seg_sp =
+                        cnt == 0ULL ? std::span<const GpuJaggedSourceSeg>{}
+                                    : std::span<const GpuJaggedSourceSeg>(h_source_segs[0]).subspan(idx0, cnt);
+                    launch_fn(off, take, inp, seg_sp);
+                }
+                ds_guard.active = false;
+                return;
+            }
+            if (compact_stage_slots == 1U || num_chunks <= 1ULL) {
+                for (size_t off = 0ULL; off < n_pack; off += chunk_elems) {
+                    const size_t take = std::min(chunk_elems, n_pack - off);
+                    const auto inp = stage_compact_chunk_on_stream(off, take, 0U, ctx.stream, ctx);
+                    launch_fn(off, take, inp, std::span<const GpuJaggedSourceSeg>(h_source_segs[0]));
+                }
+                ds_guard.active = false;
+                return;
+            }
+
+            // Double-buffered async host->device streaming overlapped on copy_stream vs stream!
+            check_cuda(cudaEventRecord(ctx.ev_comp_done[0], ctx.stream), "jag compact init comp0");
+            check_cuda(cudaEventRecord(ctx.ev_comp_done[1], ctx.stream), "jag compact init comp1");
+            GpuJaggedCompactInput slot_inp[2] = {};
+            auto prefetch_compact = [&](size_t c) {
+                const uint32_t slot = static_cast<uint32_t>(c & 1ULL);
+                const size_t off = c * chunk_elems;
                 const size_t take = std::min(chunk_elems, n_pack - off);
-                launch_fn(off, take, compact_chunk(off, take, ctx));
+                check_cuda(cudaStreamWaitEvent(ctx.copy_stream, ctx.ev_comp_done[slot], 0U), "jag compact wait comp");
+                slot_inp[slot] = stage_compact_chunk_on_stream(off, take, slot, ctx.copy_stream, ctx);
+                check_cuda(cudaEventRecord(ctx.ev_h2d_done[slot], ctx.copy_stream), "jag compact rec h2d");
+            };
+            prefetch_compact(0ULL);
+            for (size_t c = 0ULL; c < num_chunks; ++c) {
+                const uint32_t cur = static_cast<uint32_t>(c & 1ULL);
+                const size_t off = c * chunk_elems;
+                const size_t take = std::min(chunk_elems, n_pack - off);
+                check_cuda(cudaStreamWaitEvent(ctx.stream, ctx.ev_h2d_done[cur], 0U), "jag compact wait h2d");
+                launch_fn(off, take, slot_inp[cur], std::span<const GpuJaggedSourceSeg>(h_source_segs[cur]));
+                check_cuda(cudaEventRecord(ctx.ev_comp_done[cur], ctx.stream), "jag compact rec comp");
+                if (c + 1ULL < num_chunks) prefetch_compact(c + 1ULL);
             }
             ds_guard.active = false;
             return;
@@ -10902,7 +13328,8 @@ struct CudaJaggedReductionSession::Impl {
                 jagged_unpack_fp_kernel<<<blocks, 256, 0, ctx.stream>>>(
                     compact_fp_ptr + off * stride, compact_mode, take, d_chunk_d[0].get());
                 check_cuda(cudaGetLastError(), "jag_red unpack fp");
-                launch_fn(off, take, static_cast<const Fp*>(d_chunk_d[0].get()));
+                launch_fn(off, take, static_cast<const Fp*>(d_chunk_d[0].get()),
+                          std::span<const GpuJaggedSourceSeg>{});
             }
             ds_guard.active = false;
             return;
@@ -10916,7 +13343,8 @@ struct CudaJaggedReductionSession::Impl {
             end = num_chunks - std::min<size_t>(2, num_chunks - resident_chunks);
             for (size_t c = end; c < num_chunks; ++c) {
                 const size_t off = c * chunk_elems;
-                launch_fn(off, std::min(chunk_elems, n_pack - off), static_cast<const Fp*>(d_chunk_d[c & 1U].get()));
+                launch_fn(off, std::min(chunk_elems, n_pack - off), static_cast<const Fp*>(d_chunk_d[c & 1U].get()),
+                          std::span<const GpuJaggedSourceSeg>{});
             }
         }
 
@@ -10924,7 +13352,8 @@ struct CudaJaggedReductionSession::Impl {
         auto launch_direct = [&] {
             for (size_t c = 0; c < direct_end; ++c) {
                 const size_t off = c * chunk_elems;
-                launch_fn(off, std::min(chunk_elems, n_pack - off), dense_fp_ptr + off);
+                launch_fn(off, std::min(chunk_elems, n_pack - off), dense_fp_ptr + off,
+                          std::span<const GpuJaggedSourceSeg>{});
             }
         };
         if (end - direct_end <= 1) {
@@ -10933,7 +13362,7 @@ struct CudaJaggedReductionSession::Impl {
                 const size_t off = direct_end * chunk_elems;
                 const size_t take = std::min(chunk_elems, n_pack - off);
                 const auto* p = prefetch_chunk_d_fp(off, take, is_first_pass, direct_end & 1U, ctx.stream, ctx);
-                launch_fn(off, take, p);
+                launch_fn(off, take, p, std::span<const GpuJaggedSourceSeg>{});
             }
             ds_guard.active = false;
             return;
@@ -10957,7 +13386,8 @@ struct CudaJaggedReductionSession::Impl {
             const size_t off = c * chunk_elems;
 
             check_cuda(cudaStreamWaitEvent(ctx.stream, ctx.ev_h2d_done[cur], 0U), "jag wait h2d");
-            launch_fn(off, std::min(chunk_elems, n_pack - off), slot_ptr[cur]);
+            launch_fn(off, std::min(chunk_elems, n_pack - off), slot_ptr[cur],
+                      std::span<const GpuJaggedSourceSeg>{});
             check_cuda(cudaEventRecord(ctx.ev_comp_done[cur], ctx.stream), "jag rec comp");
             if (c + 1 < end) prefetch(c + 1);
         }
@@ -10969,17 +13399,28 @@ struct CudaJaggedReductionSession::Impl {
         auto& ctx = iop_ctx();
         h_cur_d.resize(cur_len);
         h_cur_w.resize(cur_len);
-        check_cuda(cudaMemcpyAsync(h_cur_d.data(), d_cur_d.get(), cur_len * sizeof(ExtField),
+        check_cuda(cudaMemcpyAsync(h_cur_d.data(), cur_d_ptr, cur_len * sizeof(ExtField),
                                    cudaMemcpyDeviceToHost, ctx.stream),
                    "d2h jag cpu_tail d");
-        check_cuda(cudaMemcpyAsync(h_cur_w.data(), d_cur_w.get(), cur_len * sizeof(ExtField),
+        check_cuda(cudaMemcpyAsync(h_cur_w.data(), cur_w_ptr, cur_len * sizeof(ExtField),
                                    cudaMemcpyDeviceToHost, ctx.stream),
                    "d2h jag cpu_tail w");
         check_cuda(cudaStreamSynchronize(ctx.stream), "sync jag cpu_tail");
+        cur_d_ptr = nullptr;
+        cur_w_ptr = nullptr;
+        nxt_d_ptr = nullptr;
+        nxt_w_ptr = nullptr;
+        cur_cap = 0ULL;
+        nxt_cap = 0ULL;
         d_cur_d.reset();
         d_cur_w.reset();
         d_nxt_d.reset();
         d_nxt_w.reset();
+        owned_folded_arena.reset();
+        if (borrowed_folded_arena) {
+            ctx.release_arena(true);
+            borrowed_folded_arena = false;
+        }
         d_cached_eval3.reset();
         cached_eval_round = UINT32_MAX;
         cached_eval_on_host = false;
@@ -10991,7 +13432,10 @@ struct CudaJaggedReductionSession::Impl {
         check_cuda(cudaMemcpyAsync(ctx.h_scalar_out, dev_src, 3ULL * sizeof(ExtField),
                                    cudaMemcpyDeviceToHost, ctx.stream),
                    "d2h jag acc3");
+        check_cuda(cudaStreamSynchronize(ctx.copy_stream), "sync jag copy acc3");
+        ctx.clear_stage_pending_for_stream(ctx.copy_stream);
         check_cuda(cudaStreamSynchronize(ctx.stream), "sync jag acc3");
+        ctx.clear_stage_pending_for_stream(ctx.stream);
         evals_out = {ctx.h_scalar_out[0], ctx.h_scalar_out[1], ctx.h_scalar_out[2]};
     }
 
@@ -11045,6 +13489,8 @@ std::unique_ptr<CudaJaggedReductionSession> CudaJaggedReductionSession::try_crea
     auto impl = std::make_unique<Impl>();
     impl->n_pack = n_pack;
     impl->ell = ell;
+    impl->plan_terms_1d = plan.terms_1d;
+    impl->plan_terms_2d = plan.terms_2d;
     const auto sweep = impl->build_sweep_table(plan);
     {
         const auto read = source.lock_device_segments_in_range(0, n_pack);
@@ -11054,7 +13500,7 @@ std::unique_ptr<CudaJaggedReductionSession> CudaJaggedReductionSession::try_crea
     }
     const auto& segments = impl->compact_segments;
     const uint64_t metadata_bytes = sweep.size_bytes() + plan.eq_slab.size() * sizeof(ExtField) +
-        segments.size() * sizeof(GpuJaggedSourceSeg);
+        2ULL * segments.size() * sizeof(GpuJaggedSourceSeg);
     Impl::CompactStaging staging;
     for (const auto& seg : segments) {
         const size_t width = CompactFpRowSource::bytes_per_element(seg.codec);
@@ -11066,17 +13512,35 @@ std::unique_ptr<CudaJaggedReductionSession> CudaJaggedReductionSession::try_crea
     }
 
     auto& ctx = iop_ctx();
-    if (ctx.idle_device_scratch_bytes() != 0) ctx.release_device_scratch();
-    const auto exec = Impl::select_plan(n_pack, ell, metadata_bytes, cuda_query_free_vram_bytes(),
-                                        false, false, forced_stream_rounds, false, &staging);
+    ctx.ensure_init();
+    const size_t cur_free = cuda_query_free_vram_bytes();
+    const size_t idle_reclaim = ctx.idle_device_scratch_bytes();
+    Impl::ExecPlan exec = Impl::select_plan(n_pack, ell, metadata_bytes, cur_free,
+                                            false, false, forced_stream_rounds, false, &staging);
+    if (idle_reclaim != 0ULL) {
+        const Impl::ExecPlan exec_reclaimed = Impl::select_plan(
+            n_pack, ell, metadata_bytes, cuda_query_free_vram_bytes_with_reclaim(idle_reclaim),
+            false, false, forced_stream_rounds, false, &staging);
+        const bool need_reclaim =
+            !exec.valid ||
+            (!iop_arena_enabled_flag() && exec_reclaimed.valid) ||
+            (exec_reclaimed.valid &&
+             (exec_reclaimed.stream_rounds < exec.stream_rounds ||
+              exec_reclaimed.compact_stage_slots > exec.compact_stage_slots));
+        if (need_reclaim) {
+            ctx.release_device_scratch();
+            exec = Impl::select_plan(n_pack, ell, metadata_bytes, cuda_query_free_vram_bytes(),
+                                     false, false, forced_stream_rounds, false, &staging);
+        }
+    }
     if (!exec.valid) return nullptr;
 
-    ctx.ensure_init();
     impl->compact_source = &source;
     impl->stream_rounds = exec.stream_rounds;
     impl->chunk_elems = exec.chunk_elems;
     impl->resident_elems = exec.resident_elems;
     impl->next_elems = exec.next_elems;
+    impl->compact_stage_slots = exec.compact_stage_slots;
     DualStreamGuard guard{ctx};
     if (!plan.eq_slab.empty()) {
         impl->d_eq_slab.alloc(plan.eq_slab.size(), "compact Jagged weights");
@@ -11084,16 +13548,25 @@ std::unique_ptr<CudaJaggedReductionSession> CudaJaggedReductionSession::try_crea
                                plan.eq_slab.size() * sizeof(ExtField), false);
     }
     impl->upload_sweep_table(sweep, ctx);
-    impl->d_source_segs.alloc(segments.size(), "compact Jagged segment descriptors");
-    impl->d_compact_stage.alloc(staging.bytes_for(exec.chunk_elems), "compact Jagged host staging");
-    impl->h_source_segs.reserve(segments.size());
-    if (staging.num_host_segments == 0) {
+    impl->d_source_segs[0].alloc(segments.size(), "compact Jagged segment descriptors 0");
+    impl->h_source_segs[0].reserve(segments.size());
+    if (exec.compact_stage_slots >= 2U) {
+        impl->d_source_segs[1].alloc(segments.size(), "compact Jagged segment descriptors 1");
+        impl->h_source_segs[1].reserve(segments.size());
+    }
+    const size_t stage_bytes = staging.bytes_for(exec.chunk_elems);
+    for (uint32_t s = 0U; s < exec.compact_stage_slots; ++s) {
+        impl->d_compact_stage[s].alloc(stage_bytes, "compact Jagged host staging");
+    }
+    if (exec.compact_stage_slots == 0U) {
         for (const auto& seg : segments) {
-            impl->h_source_segs.push_back({seg.offset, seg.offset + seg.count,
-                                          static_cast<const uint8_t*>(seg.device_bytes), seg.codec});
+            impl->h_source_segs[0].push_back({seg.offset, seg.offset + seg.count,
+                                              static_cast<const uint8_t*>(seg.device_bytes), seg.codec});
         }
-        ctx.upload_host_to_dev(impl->d_source_segs.get(), impl->h_source_segs.data(),
-                               segments.size() * sizeof(GpuJaggedSourceSeg), false);
+        if (!impl->h_source_segs[0].empty()) {
+            ctx.upload_host_to_dev(impl->d_source_segs[0].get(), impl->h_source_segs[0].data(),
+                                   impl->h_source_segs[0].size() * sizeof(GpuJaggedSourceSeg), false);
+        }
     }
     guard.active = false;
     return std::unique_ptr<CudaJaggedReductionSession>(new CudaJaggedReductionSession(std::move(impl)));
@@ -11121,9 +13594,20 @@ CudaJaggedReductionSession::CudaJaggedReductionSession(std::span<const Fp> d_den
         ctx.lookup_compact_dev_ptr(d_dense_fp.data(), d_dense_fp.size(), compact_ptr, compact_mode);
     const auto sweep_table = impl_->build_sweep_table(plan);
     const uint64_t metadata_bytes = sweep_table.size_bytes() + plan.eq_slab.size() * sizeof(ExtField);
-    if (ctx.idle_device_scratch_bytes() != 0) ctx.release_device_scratch();
-    const auto exec = Impl::select_plan(impl_->n_pack, ell, metadata_bytes, cuda_query_free_vram_bytes(),
-                                        cached_d != nullptr, cached_compact, forced_stream_rounds, force_stream_d_fp);
+    const size_t idle_reclaim = ctx.idle_device_scratch_bytes();
+    Impl::ExecPlan exec = Impl::select_plan(impl_->n_pack, ell, metadata_bytes, cuda_query_free_vram_bytes(),
+                                            cached_d != nullptr, cached_compact, forced_stream_rounds, force_stream_d_fp);
+    if (idle_reclaim != 0ULL) {
+        const Impl::ExecPlan exec_reclaimed = Impl::select_plan(
+            impl_->n_pack, ell, metadata_bytes, cuda_query_free_vram_bytes_with_reclaim(idle_reclaim),
+            cached_d != nullptr, cached_compact, forced_stream_rounds, force_stream_d_fp);
+        if (!exec.valid || (!iop_arena_enabled_flag() && exec_reclaimed.valid) ||
+            (exec_reclaimed.valid && exec_reclaimed.stream_rounds < exec.stream_rounds)) {
+            ctx.release_device_scratch();
+            exec = Impl::select_plan(impl_->n_pack, ell, metadata_bytes, cuda_query_free_vram_bytes(),
+                                     cached_d != nullptr, cached_compact, forced_stream_rounds, force_stream_d_fp);
+        }
+    }
     if (!exec.valid) {
         ARCHZKP_CHECK(allow_no_plan);
         impl_.reset();
@@ -11210,33 +13694,42 @@ void CudaJaggedReductionSession::eval_round(uint32_t r, std::array<ExtField, 3>&
 
         if (r >= 1U) {
             ctx.upload_eq_weights_host(std::span<const ExtField>(impl_->saved_gammas.data(), r));
+            if (impl_->compact_source != nullptr) {
+                impl_->prepare_imma_eval_eq_for_round(r, ctx);
+            }
         }
 
         const size_t pair_mask = (size_t(1) << (r + 1U)) - 1ULL;
-        impl_->for_each_chunk_pipelined(r == 0U, false, ctx, [&](size_t off, size_t take, auto input) {
-            if (r == 0U) {
-                const size_t pairs = (take + 1ULL) >> 1;
-                const unsigned blocks = static_cast<unsigned>(
-                    std::min<size_t>(IopGpuContext::kMaxReduceBlocks, (pairs + 255ULL) / 256ULL));
-                jagged_sc_eval_fp_inline_kernel<<<blocks, 256, 0, ctx.stream>>>(
-                    input, static_cast<uint64_t>(off), take, pairs,
-                    impl_->d_segs.get(), impl_->num_segs, impl_->d_seg_terms.get(), impl_->d_terms.get(),
-                    impl_->d_eq_slab.get(), ctx.d_bout);
-                jagged_sc_accum_block_sums_kernel<<<1, 256, 0, ctx.stream>>>(ctx.d_bout, blocks, ctx.d_acc3);
-                check_cuda(cudaGetLastError(), "jag_red stream eval0 inline");
-            } else {
-                const size_t pairs = (take + pair_mask) >> (r + 1U);
-                const unsigned blocks = static_cast<unsigned>(
-                    std::min<size_t>(IopGpuContext::kMaxReduceBlocks, (pairs + 255ULL) / 256ULL));
-                const size_t smem = (1ULL << r) * sizeof(ExtField);
-                jagged_sc_eval_folded_r_inline_kernel<<<blocks, 256, smem, ctx.stream>>>(
-                    input, static_cast<uint64_t>(off), take, pairs, r, ctx.d_fold_w,
-                    impl_->d_segs.get(), impl_->num_segs, impl_->d_seg_terms.get(), impl_->d_terms.get(),
-                    impl_->d_eq_slab.get(), ctx.d_bout);
-                jagged_sc_accum_block_sums_kernel<<<1, 256, 0, ctx.stream>>>(ctx.d_bout, blocks, ctx.d_acc3);
-                check_cuda(cudaGetLastError(), "jag_red stream eval_folded_r inline");
-            }
-        });
+        impl_->for_each_chunk_pipelined(
+            r == 0U, false, ctx,
+            [&](size_t off, size_t take, auto input, std::span<const GpuJaggedSourceSeg> chunk_segs) {
+                if constexpr (std::is_same_v<decltype(input), GpuJaggedCompactInput>) {
+                    impl_->eval_compact_chunk_imma_or_scalar(r, off, take, input, chunk_segs, ctx);
+                } else {
+                    if (r == 0U) {
+                        const size_t pairs = (take + 1ULL) >> 1;
+                        const unsigned blocks = static_cast<unsigned>(
+                            std::min<size_t>(IopGpuContext::kMaxReduceBlocks, (pairs + 255ULL) / 256ULL));
+                        jagged_sc_eval_fp_inline_kernel<<<blocks, 256, 0, ctx.stream>>>(
+                            input, static_cast<uint64_t>(off), take, pairs,
+                            impl_->d_segs.get(), impl_->num_segs, impl_->d_seg_terms.get(), impl_->d_terms.get(),
+                            impl_->d_eq_slab.get(), ctx.d_bout);
+                        jagged_sc_accum_block_sums_kernel<<<1, 256, 0, ctx.stream>>>(ctx.d_bout, blocks, ctx.d_acc3);
+                        check_cuda(cudaGetLastError(), "jag_red stream eval0 inline");
+                    } else {
+                        const size_t pairs = (take + pair_mask) >> (r + 1U);
+                        const unsigned blocks = static_cast<unsigned>(
+                            std::min<size_t>(IopGpuContext::kMaxReduceBlocks, (pairs + 255ULL) / 256ULL));
+                        const size_t smem = (1ULL << r) * sizeof(ExtField);
+                        jagged_sc_eval_folded_r_inline_kernel<<<blocks, 256, smem, ctx.stream>>>(
+                            input, static_cast<uint64_t>(off), take, pairs, r, ctx.d_fold_w,
+                            impl_->d_segs.get(), impl_->num_segs, impl_->d_seg_terms.get(), impl_->d_terms.get(),
+                            impl_->d_eq_slab.get(), ctx.d_bout);
+                        jagged_sc_accum_block_sums_kernel<<<1, 256, 0, ctx.stream>>>(ctx.d_bout, blocks, ctx.d_acc3);
+                        check_cuda(cudaGetLastError(), "jag_red stream eval_folded_r inline");
+                    }
+                }
+            });
         impl_->fetch_acc3(evals_out);
         impl_->staged_tail_ready = r + 1U == impl_->stream_rounds;
         return;
@@ -11247,7 +13740,7 @@ void CudaJaggedReductionSession::eval_round(uint32_t r, std::array<ExtField, 3>&
     const unsigned blocks = static_cast<unsigned>(
         std::min<size_t>(IopGpuContext::kMaxReduceBlocks, (pairs + 255ULL) / 256ULL));
     jagged_sc_eval_ext_ext_kernel<<<blocks, 256, 0, ctx.stream>>>(
-        impl_->d_cur_d.get(), impl_->d_cur_w.get(), impl_->cur_len, pairs, ctx.d_bout);
+        impl_->cur_d_ptr, impl_->cur_w_ptr, impl_->cur_len, pairs, ctx.d_bout);
     reduce_block_sums_ext_k_kernel<3><<<1, 256, 0, ctx.stream>>>(ctx.d_bout, blocks, ctx.d_out4);
     check_cuda(cudaGetLastError(), "jag_red resident eval");
     check_cuda(cudaMemcpyAsync(ctx.h_scalar_out, ctx.d_out4, 3ULL * sizeof(ExtField),
@@ -11291,64 +13784,104 @@ void CudaJaggedReductionSession::fold_round(uint32_t r, ExtField gamma_r) {
         const uint32_t rs = impl_->stream_rounds;
         const size_t rs_mask = (size_t(1) << rs) - 1ULL;
         const size_t n_res = (impl_->n_pack + rs_mask) >> rs;
-        impl_->d_cur_d.alloc(n_res, "malloc jag_red d_cur_d");
-        impl_->d_cur_w.alloc(n_res, "malloc jag_red d_cur_w");
+        const size_t cur_plane_bytes = align_up_256(n_res * sizeof(ExtField));
+        const size_t nxt_plane_bytes = align_up_256(impl_->next_elems * sizeof(ExtField));
+        const size_t all4_bytes = 2ULL * cur_plane_bytes + 2ULL * nxt_plane_bytes;
+        const size_t cur2_bytes = 2ULL * cur_plane_bytes;
+
+        if (!ctx.arena_in_use && ctx.d_arena != nullptr && ctx.arena_cap >= all4_bytes) {
+            uint8_t* base = ctx.acquire_arena(all4_bytes, impl_->owned_folded_arena, impl_->borrowed_folded_arena);
+            impl_->cur_d_ptr = reinterpret_cast<ExtField*>(base);
+            impl_->cur_w_ptr = reinterpret_cast<ExtField*>(base + cur_plane_bytes);
+            impl_->nxt_d_ptr =
+                (impl_->next_elems > 0ULL) ? reinterpret_cast<ExtField*>(base + 2ULL * cur_plane_bytes) : nullptr;
+            impl_->nxt_w_ptr = (impl_->next_elems > 0ULL)
+                                   ? reinterpret_cast<ExtField*>(base + 2ULL * cur_plane_bytes + nxt_plane_bytes)
+                                   : nullptr;
+            impl_->cur_cap = n_res;
+            impl_->nxt_cap = impl_->next_elems;
+        } else if (!ctx.arena_in_use && (iop_arena_enabled_flag() || ctx.arena_cap >= cur2_bytes) &&
+                   (ctx.arena_cap >= cur2_bytes ||
+                    cuda_query_free_vram_bytes_with_reclaim(ctx.arena_cap) >=
+                        cur2_bytes + Impl::kHeadroom)) {
+            uint8_t* base = ctx.acquire_arena(cur2_bytes, impl_->owned_folded_arena, impl_->borrowed_folded_arena);
+            impl_->cur_d_ptr = reinterpret_cast<ExtField*>(base);
+            impl_->cur_w_ptr = reinterpret_cast<ExtField*>(base + cur_plane_bytes);
+            impl_->cur_cap = n_res;
+        } else {
+            impl_->d_cur_d.alloc(n_res, "malloc jag_red d_cur_d");
+            impl_->d_cur_w.alloc(n_res, "malloc jag_red d_cur_w");
+            impl_->cur_d_ptr = impl_->d_cur_d.get();
+            impl_->cur_w_ptr = impl_->d_cur_w.get();
+            impl_->cur_cap = n_res;
+        }
 
         const bool fuse_next_eval = (r + 1U < impl_->ell) && (n_res > Impl::kCpuTailThresh);
         if (fuse_next_eval) {
             check_cuda(cudaMemsetAsync(ctx.d_acc3, 0, 3ULL * sizeof(ExtField), ctx.stream), "memset jag_red fold acc3");
         }
 
-        auto launch_stream_fold_chunk = [&](size_t off, size_t take, auto input) {
-            const size_t out_off = off >> rs;
-            ARCHZKP_CHECK((out_off & 1ULL) == 0ULL);
-            const size_t out_count = (take + rs_mask) >> rs;
-            const size_t work = (out_count + 1ULL) >> 1;
-            const unsigned blocks = static_cast<unsigned>(
-                std::min<size_t>(fuse_next_eval ? IopGpuContext::kMaxReduceBlocks : 65535ULL,
-                                 (work + 255ULL) / 256ULL));
+        auto launch_stream_fold_chunk =
+            [&](size_t off, size_t take, auto input, std::span<const GpuJaggedSourceSeg> chunk_segs) {
+                const size_t out_off = off >> rs;
+                ARCHZKP_CHECK((out_off & 1ULL) == 0ULL);
+                const size_t out_count = (take + rs_mask) >> rs;
+                if constexpr (std::is_same_v<decltype(input), GpuJaggedCompactInput>) {
+                    if (rs >= 5U &&
+                        impl_->try_fold_compact_chunk_imma(rs, off, take, out_off, out_count, fuse_next_eval,
+                                                           input, chunk_segs, ctx)) {
+                        return;
+                    }
+                }
+                const size_t work = (out_count + 1ULL) >> 1;
+                const unsigned blocks = static_cast<unsigned>(
+                    std::min<size_t>(fuse_next_eval ? IopGpuContext::kMaxReduceBlocks : 65535ULL,
+                                     (work + 255ULL) / 256ULL));
 
-            if (rs == 1U) {
-                if (fuse_next_eval) {
-                    jagged_sc_fold1_eval_inline_kernel<true><<<blocks, 256, 0, ctx.stream>>>(
-                        input, static_cast<uint64_t>(off), take, out_count, gamma_r,
-                        impl_->d_segs.get(), impl_->num_segs, impl_->d_seg_terms.get(), impl_->d_terms.get(),
-                        impl_->d_eq_slab.get(), impl_->d_cur_d.get() + out_off, impl_->d_cur_w.get() + out_off,
-                        ctx.d_bout);
-                    jagged_sc_accum_block_sums_kernel<<<1, 256, 0, ctx.stream>>>(ctx.d_bout, blocks, ctx.d_acc3);
-                    check_cuda(cudaGetLastError(), "jag_red stream fold1_eval inline");
+                if (rs == 1U) {
+                    if (fuse_next_eval) {
+                        jagged_sc_fold1_eval_inline_kernel<true><<<blocks, 256, 0, ctx.stream>>>(
+                            input, static_cast<uint64_t>(off), take, out_count, gamma_r,
+                            impl_->d_segs.get(), impl_->num_segs, impl_->d_seg_terms.get(), impl_->d_terms.get(),
+                            impl_->d_eq_slab.get(), impl_->cur_d_ptr + out_off, impl_->cur_w_ptr + out_off,
+                            ctx.d_bout);
+                        jagged_sc_accum_block_sums_kernel<<<1, 256, 0, ctx.stream>>>(ctx.d_bout, blocks, ctx.d_acc3);
+                        check_cuda(cudaGetLastError(), "jag_red stream fold1_eval inline");
+                    } else {
+                        const unsigned fold_blocks = static_cast<unsigned>((out_count + 255ULL) / 256ULL);
+                        jagged_sc_fold1_eval_inline_kernel<false><<<fold_blocks, 256, 0, ctx.stream>>>(
+                            input, static_cast<uint64_t>(off), take, out_count, gamma_r,
+                            impl_->d_segs.get(), impl_->num_segs, impl_->d_seg_terms.get(), impl_->d_terms.get(),
+                            impl_->d_eq_slab.get(), impl_->cur_d_ptr + out_off, impl_->cur_w_ptr + out_off,
+                            nullptr);
+                        check_cuda(cudaGetLastError(), "jag_red stream fold1 inline");
+                    }
                 } else {
-                    const unsigned fold_blocks = static_cast<unsigned>((out_count + 255ULL) / 256ULL);
-                    jagged_sc_fold1_eval_inline_kernel<false><<<fold_blocks, 256, 0, ctx.stream>>>(
-                        input, static_cast<uint64_t>(off), take, out_count, gamma_r,
-                        impl_->d_segs.get(), impl_->num_segs, impl_->d_seg_terms.get(), impl_->d_terms.get(),
-                        impl_->d_eq_slab.get(), impl_->d_cur_d.get() + out_off, impl_->d_cur_w.get() + out_off,
-                        nullptr);
-                    check_cuda(cudaGetLastError(), "jag_red stream fold1 inline");
+                    const size_t smem = (1ULL << rs) * sizeof(ExtField);
+                    if (fuse_next_eval) {
+                        jagged_sc_fold_r_eval_inline_kernel<true><<<blocks, 256, smem, ctx.stream>>>(
+                            input, static_cast<uint64_t>(off), take, out_count, rs, ctx.d_fold_w,
+                            impl_->d_segs.get(), impl_->num_segs, impl_->d_seg_terms.get(), impl_->d_terms.get(),
+                            impl_->d_eq_slab.get(), impl_->cur_d_ptr + out_off, impl_->cur_w_ptr + out_off,
+                            ctx.d_bout);
+                        jagged_sc_accum_block_sums_kernel<<<1, 256, 0, ctx.stream>>>(ctx.d_bout, blocks, ctx.d_acc3);
+                        check_cuda(cudaGetLastError(), "jag_red stream fold_r_eval inline");
+                    } else {
+                        jagged_sc_fold_r_eval_inline_kernel<false><<<blocks, 256, smem, ctx.stream>>>(
+                            input, static_cast<uint64_t>(off), take, out_count, rs, ctx.d_fold_w,
+                            impl_->d_segs.get(), impl_->num_segs, impl_->d_seg_terms.get(), impl_->d_terms.get(),
+                            impl_->d_eq_slab.get(), impl_->cur_d_ptr + out_off, impl_->cur_w_ptr + out_off,
+                            nullptr);
+                        check_cuda(cudaGetLastError(), "jag_red stream fold_r inline");
+                    }
                 }
-            } else {
-                const size_t smem = (1ULL << rs) * sizeof(ExtField);
-                if (fuse_next_eval) {
-                    jagged_sc_fold_r_eval_inline_kernel<true><<<blocks, 256, smem, ctx.stream>>>(
-                        input, static_cast<uint64_t>(off), take, out_count, rs, ctx.d_fold_w,
-                        impl_->d_segs.get(), impl_->num_segs, impl_->d_seg_terms.get(), impl_->d_terms.get(),
-                        impl_->d_eq_slab.get(), impl_->d_cur_d.get() + out_off, impl_->d_cur_w.get() + out_off,
-                        ctx.d_bout);
-                    jagged_sc_accum_block_sums_kernel<<<1, 256, 0, ctx.stream>>>(ctx.d_bout, blocks, ctx.d_acc3);
-                    check_cuda(cudaGetLastError(), "jag_red stream fold_r_eval inline");
-                } else {
-                    jagged_sc_fold_r_eval_inline_kernel<false><<<blocks, 256, smem, ctx.stream>>>(
-                        input, static_cast<uint64_t>(off), take, out_count, rs, ctx.d_fold_w,
-                        impl_->d_segs.get(), impl_->num_segs, impl_->d_seg_terms.get(), impl_->d_terms.get(),
-                        impl_->d_eq_slab.get(), impl_->d_cur_d.get() + out_off, impl_->d_cur_w.get() + out_off,
-                        nullptr);
-                    check_cuda(cudaGetLastError(), "jag_red stream fold_r inline");
-                }
-            }
-        };
+            };
 
         if (rs >= 2U) {
             ctx.upload_eq_weights_host(std::span<const ExtField>(impl_->saved_gammas.data(), rs));
+            if (rs >= 5U && impl_->compact_source != nullptr) {
+                impl_->prepare_fold_w_eq_for_round(rs, ctx);
+            }
         }
         // Materialize both tables and evaluate round rs using the same reads.
         impl_->for_each_chunk_pipelined(false, impl_->staged_tail_ready, ctx, launch_stream_fold_chunk);
@@ -11358,7 +13891,10 @@ void CudaJaggedReductionSession::fold_round(uint32_t r, ExtField gamma_r) {
                                        cudaMemcpyDeviceToHost, ctx.stream),
                        "d2h jag_red fused fold acc3");
         }
+        check_cuda(cudaStreamSynchronize(ctx.copy_stream), "sync jag_red stream fold copy");
+        ctx.clear_stage_pending_for_stream(ctx.copy_stream);
         check_cuda(cudaStreamSynchronize(ctx.stream), "sync jag_red stream fold");
+        ctx.clear_stage_pending_for_stream(ctx.stream);
         if (fuse_next_eval) {
             impl_->cached_eval_host = {ctx.h_scalar_out[0], ctx.h_scalar_out[1], ctx.h_scalar_out[2]};
             impl_->cached_eval_round = r + 1U;
@@ -11368,8 +13904,19 @@ void CudaJaggedReductionSession::fold_round(uint32_t r, ExtField gamma_r) {
         impl_->d_dense_fp.reset();
         impl_->d_chunk_d[0].reset();
         impl_->d_chunk_d[1].reset();
-        impl_->d_source_segs.reset();
-        impl_->d_compact_stage.reset();
+        impl_->d_source_segs[0].reset();
+        impl_->d_source_segs[1].reset();
+        impl_->d_compact_stage[0].reset();
+        impl_->d_compact_stage[1].reset();
+        impl_->d_imma_jobs.reset();
+        impl_->d_imma_fold_d_jobs.reset();
+        impl_->d_fold_w_1d_jobs.reset();
+        impl_->d_fold_eq_tasks.reset();
+        impl_->d_r_eq_eff.reset();
+        impl_->d_res_segs.reset();
+        impl_->d_res_seg_terms.reset();
+        impl_->d_res_terms.reset();
+        impl_->d_res_ranges.reset();
         impl_->compact_segments.clear();
         impl_->compact_source = nullptr;
         impl_->d_eq_slab.reset();
@@ -11379,15 +13926,20 @@ void CudaJaggedReductionSession::fold_round(uint32_t r, ExtField gamma_r) {
         impl_->num_segs = 0U;
         impl_->cur_len = n_res;
         impl_->maybe_enter_cpu_tail();
-        impl_->d_nxt_d.alloc(impl_->next_elems, "malloc jag_red d_nxt_d");
-        impl_->d_nxt_w.alloc(impl_->next_elems, "malloc jag_red d_nxt_w");
+        if (!impl_->cpu_tail_active && impl_->nxt_d_ptr == nullptr && impl_->next_elems > 0ULL) {
+            impl_->d_nxt_d.alloc(impl_->next_elems, "malloc jag_red d_nxt_d");
+            impl_->d_nxt_w.alloc(impl_->next_elems, "malloc jag_red d_nxt_w");
+            impl_->nxt_d_ptr = impl_->d_nxt_d.get();
+            impl_->nxt_w_ptr = impl_->d_nxt_w.get();
+            impl_->nxt_cap = impl_->next_elems;
+        }
         return;
     }
 
     // Resident HBM3 fold (fusing next-round evaluation when staying on GPU!)
     const size_t pairs = (impl_->cur_len + 1ULL) >> 1;
     const bool fuse_next_eval = (r + 1U < impl_->ell) && (pairs > Impl::kCpuTailThresh);
-    const size_t prefix = std::min(pairs, impl_->d_nxt_d.capacity());
+    const size_t prefix = std::min(pairs, impl_->nxt_cap);
     const bool in_place = prefix < pairs;
     if (fuse_next_eval) {
         impl_->d_cached_eval3.ensure(3ULL, "malloc jag_red d_cached_eval3");
@@ -11402,8 +13954,8 @@ void CudaJaggedReductionSession::fold_round(uint32_t r, ExtField gamma_r) {
     auto launch_fold = [&](size_t off, size_t count, ExtField* d_out, ExtField* w_out) {
         const size_t input = 2 * off;
         const size_t len = std::min(2 * count, impl_->cur_len - input);
-        const ExtField* d = impl_->d_cur_d.get() + input;
-        const ExtField* w = impl_->d_cur_w.get() + input;
+        const ExtField* d = impl_->cur_d_ptr + input;
+        const ExtField* w = impl_->cur_w_ptr + input;
         if (fuse_next_eval) {
             const size_t nxt_pairs = (count + 1) / 2;
             const unsigned blocks = static_cast<unsigned>(
@@ -11424,22 +13976,23 @@ void CudaJaggedReductionSession::fold_round(uint32_t r, ExtField gamma_r) {
             check_cuda(cudaGetLastError(), "jag_red resident fold");
         }
     };
-    launch_fold(0, prefix, impl_->d_nxt_d.get(), impl_->d_nxt_w.get());
+    launch_fold(0, prefix, impl_->nxt_d_ptr, impl_->nxt_w_ptr);
     if (in_place) {
         // Output [off, off + count) is below its input [2*off, 2*(off + count)).
         // The scratch prefix is even, so only the final slice can end on a partial evaluation pair.
         for (size_t off = prefix; off < pairs;) {
             const size_t count = std::min(off, pairs - off);
-            launch_fold(off, count, impl_->d_cur_d.get() + off, impl_->d_cur_w.get() + off);
+            launch_fold(off, count, impl_->cur_d_ptr + off, impl_->cur_w_ptr + off);
             off += count;
         }
-        check_cuda(cudaMemcpyAsync(impl_->d_cur_d.get(), impl_->d_nxt_d.get(), prefix * sizeof(ExtField),
+        check_cuda(cudaMemcpyAsync(impl_->cur_d_ptr, impl_->nxt_d_ptr, prefix * sizeof(ExtField),
                                    cudaMemcpyDeviceToDevice, ctx.stream), "jag_red copy folded d prefix");
-        check_cuda(cudaMemcpyAsync(impl_->d_cur_w.get(), impl_->d_nxt_w.get(), prefix * sizeof(ExtField),
+        check_cuda(cudaMemcpyAsync(impl_->cur_w_ptr, impl_->nxt_w_ptr, prefix * sizeof(ExtField),
                                    cudaMemcpyDeviceToDevice, ctx.stream), "jag_red copy folded w prefix");
     } else {
-        std::swap(impl_->d_cur_d, impl_->d_nxt_d);
-        std::swap(impl_->d_cur_w, impl_->d_nxt_w);
+        std::swap(impl_->cur_d_ptr, impl_->nxt_d_ptr);
+        std::swap(impl_->cur_w_ptr, impl_->nxt_w_ptr);
+        std::swap(impl_->cur_cap, impl_->nxt_cap);
     }
     impl_->cur_len = pairs;
     impl_->maybe_enter_cpu_tail();
@@ -11452,10 +14005,10 @@ std::pair<ExtField, ExtField> CudaJaggedReductionSession::fetch_endpoints() {
         return {impl_->h_cur_d[0], impl_->h_cur_w[0]};
     }
     auto& ctx = iop_ctx();
-    check_cuda(cudaMemcpyAsync(&ctx.h_scalar_out[0], impl_->d_cur_d.get(), sizeof(ExtField),
+    check_cuda(cudaMemcpyAsync(&ctx.h_scalar_out[0], impl_->cur_d_ptr, sizeof(ExtField),
                                cudaMemcpyDeviceToHost, ctx.stream),
                "d2h jag_red d_end");
-    check_cuda(cudaMemcpyAsync(&ctx.h_scalar_out[1], impl_->d_cur_w.get(), sizeof(ExtField),
+    check_cuda(cudaMemcpyAsync(&ctx.h_scalar_out[1], impl_->cur_w_ptr, sizeof(ExtField),
                                cudaMemcpyDeviceToHost, ctx.stream),
                "d2h jag_red w_end");
     check_cuda(cudaStreamSynchronize(ctx.stream), "sync jag_red endpoints");

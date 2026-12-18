@@ -23,8 +23,17 @@
 
 namespace archzkp {
 
-// Binary container magic header for serialized InferenceProof payloads
-inline constexpr char AZKP_INFER_MAGIC[8] = {'A', 'Z', 'K', 'P', 'I', 'N', '0', '1'};
+// Binary container magic headers for serialized InferenceProof (AZKPIN03) and BatchInferenceProof (AZKPBT03)
+inline constexpr char AZKP_INFER_MAGIC[8] = {'A', 'Z', 'K', 'P', 'I', 'N', '0', '3'};
+inline constexpr char AZKP_BATCH_INFER_MAGIC[8] = {'A', 'Z', 'K', 'P', 'B', 'T', '0', '3'};
+inline constexpr uint32_t MAX_BATCH_INFER_SIZE = 65536U;
+inline constexpr uint32_t MAX_BATCH_INFER_SIZE_JOHNSON = 256U;
+
+inline constexpr uint32_t max_batch_infer_size_for_regime(const RegimeParams& regime) noexcept {
+    return (regime.regime == SecurityRegime::JOHNSON_OOD && regime.target_security_bits >= 128U)
+               ? MAX_BATCH_INFER_SIZE_JOHNSON
+               : MAX_BATCH_INFER_SIZE;
+}
 
 // Fixed count of Gruen ZeroChecks & LogUp-GKRs in the online 4-pool protocol (V2: LU[0..8] + unified LU[9] T_u16; lu_fn via LogUp*)
 inline constexpr size_t NUM_ONLINE_ZEROCHECKS = 24;
@@ -429,6 +438,52 @@ struct OnlinePoolsProof {
 };
 
 // ============================================================================
+// Direct Batch = B Aggregated Proving Layouts & Per-Request Stage-A Proof (AZKPBT03)
+// ============================================================================
+
+// Deterministic public-parameter-only layout of the 1-row ExtField bridge tree T_bridge
+// (tree_id=4, online_rs_rate_inv=4, has_static_ood_anchor=(regime.num_ood_samples > 0),
+// b_tail=(B+1)*per_opening_blinding_slots_for(true) + (has_static_ood_anchor ? 3*num_ood_samples : 0)).
+JointMatrixLayout build_batch_bridge_layout(uint32_t batch_size, const RegimeParams& regime);
+
+// Deterministic public-parameter-only layout of the tiny 1-element periodic-mask carrier tree
+// used in Stage B (tree_id=5, online_rs_rate_inv=4, attach_periodic_mask=true) for 0-bit ZK
+// of Tree 0's Row-Merge SumCheck and partial tree sum.
+JointMatrixLayout build_batch_stage_b_mask_layout(const RegimeParams& regime);
+
+struct BatchStageAProof {
+    Digest256 tree1_root{};
+    Digest256 tree2_root{};
+    Digest256 tree3_root{};
+
+    ExtField s_logit_bridge_shown = ExtField::zero();
+    ExtField s_attn_diag_shown = ExtField::zero();
+
+    std::vector<ZeroCheckProof> zc_proofs;    // Exactly NUM_ONLINE_ZEROCHECKS (24)
+    std::vector<LogUpGkrProof> logup_proofs;  // Exactly NUM_ONLINE_LOGUPS (10)
+    LogUpStarProof lu_fn_proof;               // LogUp* pushforward evaluation proof for T_fn (2^19)
+    JaggedReductionProof tree1_jagged_proof;  // Public-shape Jagged PCS reduction proof for Tree 1^(b)
+    ExtField shown_0 = ExtField::zero();      // Bridge-masked static scalar S_0^(b) + M_bridge[b]
+    BatSigmaPcsProof online_pcs_proof;        // 4-tree PCS over (Tree 1^(b), Tree 2^(b), Tree 3^(b), T_bridge)
+
+    static size_t exact_wire_bytes(const TierConfig& tier,
+                                   const TokenizerDims& tok_dims,
+                                   const SessionDims& sdims,
+                                   uint64_t replica_max_openings,
+                                   const JointMatrixLayout& bridge_layout,
+                                   const RegimeParams& regime);
+
+    void serialize(BinaryWriter& w) const;
+    static BatchStageAProof deserialize(BinaryReader& r,
+                                        const TierConfig& tier,
+                                        const TokenizerDims& tok_dims,
+                                        const SessionDims& sdims,
+                                        uint64_t replica_max_openings,
+                                        const JointMatrixLayout& bridge_layout,
+                                        const RegimeParams& regime);
+};
+
+// ============================================================================
 // Prover & Standalone CPU Verifier Entrypoints
 // ============================================================================
 
@@ -513,6 +568,47 @@ void verify_online_pools_authenticated(const PublicStaticCommitment& replica_cm,
                                        const RegimeParams& regime,
                                        Transcript& tr,
                                        std::optional<uint32_t> max_new_tokens_opt = std::nullopt);
+
+struct BatchStageAProverOutput {
+    BatchStageAProof proof;
+    std::vector<TableEvalClaimTerm> static_terms;  // Compact Tree 0 terms scaled by beta_fold^m for Stage B
+    Digest256 end_digest{};                        // tr_b.squeeze_digest("bat_a/end")
+};
+
+struct BatchStageAVerifierOutput {
+    std::vector<TableEvalClaimTerm> static_terms;
+    Digest256 end_digest{};
+};
+
+BatchStageAProverOutput prove_online_pools_batch_stage_a(
+    const StaticModelBundle& model,
+    const AuthenticatedTokenizerRef& auth_tok,
+    const JointMasterTree& static_tree,
+    const PublicStaticCommitment& replica_cm,
+    const JointMasterTree& bridge_tree,
+    ExtField m_bridge_b,
+    uint32_t batch_idx,
+    const BatchWitnessBus& bus,
+    const std::vector<uint32_t>& prompt,
+    const std::vector<uint32_t>& response,
+    const RegimeParams& regime,
+    const Seed256& online_prf_seed_b,
+    const Seed256& session_seed_b,
+    Transcript& tr_b,
+    bool prefer_cuda = true,
+    BatchWitnessBus* disposable_bus_opt = nullptr);
+
+BatchStageAVerifierOutput verify_online_pools_batch_stage_a(
+    const PublicStaticCommitment& replica_cm,
+    const AuthenticatedTokenizerRef& auth_tok,
+    const MasterTreeCommitment& bridge_comm,
+    uint32_t batch_idx,
+    const std::vector<uint32_t>& prompt,
+    const std::vector<uint32_t>& response,
+    const BatchStageAProof& proof,
+    const RegimeParams& regime,
+    Transcript& tr_b,
+    std::optional<uint32_t> max_new_tokens_opt = std::nullopt);
 
 }  // namespace detail
 
@@ -747,8 +843,15 @@ void cuda_accumulate_histogram_fp(std::span<const Fp> values,
                                   std::span<uint64_t> counts_in_out);
 
 // Release reusable GPU scratch & pinned staging buffers held by pools_stream.cu.
+// When persistent pools GPU arena retention is enabled (cuda_set_pools_arena_enabled(true) or
+// ARCHZKP_GPU_ARENA=1), cuda_pools_release_scratch() syncs streams without freeing retained buffers.
 void cuda_pools_release_scratch() noexcept;
 void cuda_pools_release_device_scratch() noexcept;
+
+// Enable/disable persistent GPU arena retention in pools_stream.cu (honors ARCHZKP_GPU_ARENA=1).
+void cuda_set_pools_arena_enabled(bool enabled) noexcept;
+bool cuda_is_pools_arena_enabled() noexcept;
+void cuda_release_pools_arena() noexcept;
 
 // Optional GPU-resident cache for LinearPool Round-1 folded x_bar[S_cap, D] & w_bar[R_cap, D],
 // enabling sub-millisecond GPU T2_P_MM and Tree-3 T3_X_TILDE / T3_WB_TILDE without re-uploading W_packed.
@@ -976,6 +1079,7 @@ struct Tree1ResidencyPlan {
     size_t device_budget = 0;
     size_t iop_workspace = 0;
     size_t post_fold_workspace = 0;
+    size_t merkle_keep_bytes = 0;
     bool evict_weights_before_pack = false;
 };
 

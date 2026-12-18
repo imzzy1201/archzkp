@@ -293,8 +293,8 @@ void test_jagged_qwen3_savings_and_red_line_1_invariance() {
 int main() {
     using namespace archzkp;
 
-    // 0. ARCHZKP-PROD-V2 protocol version & domain-separation tag checks
-    ARCHZKP_CHECK(std::strcmp(PROTOCOL_VERSION, "ARCHZKP-PROD-V2") == 0);
+    // 0. ARCHZKP-PROD-V3 protocol version & domain-separation tag checks
+    ARCHZKP_CHECK(std::strcmp(PROTOCOL_VERSION, "ARCHZKP-PROD-V3") == 0);
     ARCHZKP_CHECK(std::strcmp(DOMAIN_SETUP_TRANSCRIPT, "AZKP_PROD_SU2") == 0);
     ARCHZKP_CHECK(std::strcmp(DOMAIN_LINK_TRANSCRIPT, "AZKP_PROD_LK2") == 0);
     ARCHZKP_CHECK(std::strcmp(DOMAIN_INFER_TRANSCRIPT, "AZKP_PROD_IN2") == 0);
@@ -324,11 +324,15 @@ int main() {
         ARCHZKP_CHECK(tier.G_norm >= tier.B_norm);
     }
 
-    // 3. Tri-regime security checks (ca, d3, johnson):
-    //    rho = 1/8, 28-bit PoW, 6-bit 46-domain union/discrete slack ->
-    //      CA_D2:       q=128, h=7, ood=0, blinding=128/opening
-    //      STRICT_D3:   q=214, h=7, ood=0, blinding=214/opening
-    //      JOHNSON_OOD: q=75,  h=6, ood=1, blinding=76/opening (1.68x quota headroom!)
+    // 3. Tri-regime V3 layered security checks (ca, d3, johnson with m=8):
+    //    Static trees: rs_rate_inv = 8 (worst-case rho_eff <= 1.08/8 = 0.135), 28-bit PoW, 6-bit 46-domain slack ->
+    //      CA_D2:       q=130, h=7, ood=0, blinding=130/opening
+    //      STRICT_D3:   q=217, h=7, ood=0, blinding=217/opening
+    //      JOHNSON_OOD: q=79,  h=6, ood=1, blinding=80/opening
+    //    Online trees: online_rs_rate_inv = 4 (fixed point at k_min = 4096), 28-bit PoW ->
+    //      CA_D2:       online_q=159, online_h=7, ood=0, blinding=159/opening
+    //      STRICT_D3:   online_q=262, online_h=8, ood=0, blinding=262/opening
+    //      JOHNSON_OOD: online_q=119, online_h=6, ood=1, blinding=120/opening
     ARCHZKP_CHECK(static_cast<uint8_t>(SecurityRegime::CA_D2) == 0U);
     ARCHZKP_CHECK(static_cast<uint8_t>(SecurityRegime::STRICT_D3) == 1U);
     ARCHZKP_CHECK(static_cast<uint8_t>(SecurityRegime::JOHNSON_OOD) == 2U);
@@ -346,54 +350,117 @@ int main() {
     const auto ca = RegimeParams::make_production(SecurityRegime::CA_D2, 28);
     const auto d3 = RegimeParams::make_production(SecurityRegime::STRICT_D3, 28);
     const auto jh = RegimeParams::make_production(SecurityRegime::JOHNSON_OOD, 28);
-    ARCHZKP_CHECK(ca.q_pcs == 128U && ca.cap_depth == 7U && ca.num_ood_samples == 0U);
-    ARCHZKP_CHECK(d3.q_pcs == 214U && d3.cap_depth == 7U && d3.num_ood_samples == 0U);
-    ARCHZKP_CHECK(jh.q_pcs == 75U && jh.cap_depth == 6U && jh.num_ood_samples == 1U);
-    ARCHZKP_CHECK(ca.per_opening_blinding_slots() == 128U);
-    ARCHZKP_CHECK(d3.per_opening_blinding_slots() == 214U);
-    ARCHZKP_CHECK(jh.per_opening_blinding_slots() == 76U);
+    ARCHZKP_CHECK(ca.rs_rate_inv == 8U && ca.q_pcs == 130U && ca.cap_depth == 7U && ca.num_ood_samples == 0U);
+    ARCHZKP_CHECK(d3.rs_rate_inv == 8U && d3.q_pcs == 217U && d3.cap_depth == 7U && d3.num_ood_samples == 0U);
+    ARCHZKP_CHECK(jh.rs_rate_inv == 8U && jh.q_pcs == 79U && jh.cap_depth == 6U && jh.num_ood_samples == 1U);
+    ARCHZKP_CHECK(ca.online_rs_rate_inv == 4U && ca.online_q_pcs == 159U && ca.online_cap_depth == 7U);
+    ARCHZKP_CHECK(d3.online_rs_rate_inv == 4U && d3.online_q_pcs == 262U && d3.online_cap_depth == 8U);
+    ARCHZKP_CHECK(jh.online_rs_rate_inv == 4U && jh.online_q_pcs == 119U && jh.online_cap_depth == 6U);
+    ARCHZKP_CHECK(ca.per_opening_blinding_slots() == 130U);
+    ARCHZKP_CHECK(d3.per_opening_blinding_slots() == 217U);
+    ARCHZKP_CHECK(jh.per_opening_blinding_slots() == 80U);
+
+    // Layered rate/query/cap/blinding helpers
+    ARCHZKP_CHECK(ca.rate_inv_for(false) == 8U && ca.rate_inv_for(true) == 4U);
+    ARCHZKP_CHECK(d3.rate_inv_for(false) == 8U && d3.rate_inv_for(true) == 4U);
+    ARCHZKP_CHECK(jh.rate_inv_for(false) == 8U && jh.rate_inv_for(true) == 4U);
+    ARCHZKP_CHECK(ca.q_pcs_for(false) == 130U && ca.q_pcs_for(true) == 159U);
+    ARCHZKP_CHECK(d3.q_pcs_for(false) == 217U && d3.q_pcs_for(true) == 262U);
+    ARCHZKP_CHECK(jh.q_pcs_for(false) == 79U && jh.q_pcs_for(true) == 119U);
+    ARCHZKP_CHECK(ca.cap_depth_for(false) == 7U && ca.cap_depth_for(true) == 7U);
+    ARCHZKP_CHECK(d3.cap_depth_for(false) == 7U && d3.cap_depth_for(true) == 8U);
+    ARCHZKP_CHECK(jh.cap_depth_for(false) == 6U && jh.cap_depth_for(true) == 6U);
+    ARCHZKP_CHECK(ca.per_opening_blinding_slots_for(false) == 130U && ca.per_opening_blinding_slots_for(true) == 159U);
+    ARCHZKP_CHECK(d3.per_opening_blinding_slots_for(false) == 217U && d3.per_opening_blinding_slots_for(true) == 262U);
+    ARCHZKP_CHECK(jh.per_opening_blinding_slots_for(false) == 80U && jh.per_opening_blinding_slots_for(true) == 120U);
+    ARCHZKP_CHECK(jh.q_pcs_for_rate(8U) == 79U && jh.q_pcs_for_rate(4U) == 119U);
+    ARCHZKP_CHECK(d3.cap_depth_for_rate(8U) == 7U && d3.cap_depth_for_rate(4U) == 8U);
+    ARCHZKP_CHECK(jh.per_opening_blinding_slots_for_rate(8U) == 80U &&
+                  jh.per_opening_blinding_slots_for_rate(4U) == 120U);
+
     // Exact rank-(N+3) base-field blinding tail for reusable static commitments with static OOD anchor:
-    ARCHZKP_CHECK(jh.static_blinding_tail_for_openings(1ULL) == 79ULL);
-    ARCHZKP_CHECK(jh.static_blinding_tail_for_openings(2ULL) == 155ULL);
-    ARCHZKP_CHECK(jh.static_blinding_tail_for_openings(4097ULL) == 311375ULL);
-    ARCHZKP_CHECK(jh.static_blinding_tail_for_openings(6900ULL) == 524403ULL);
-    ARCHZKP_CHECK(ca.static_blinding_tail_for_openings(4097ULL) == 524416ULL);
-    ARCHZKP_CHECK(jh.static_blinding_tail_for_openings(6900ULL) <= ca.static_blinding_tail_for_openings(4097ULL));
-    ARCHZKP_CHECK(RegimeParams::effective_q_rep_for_budget(4096U, jh) == 6899U);
+    ARCHZKP_CHECK(jh.static_blinding_tail_for_openings(1ULL) == 83ULL);
+    ARCHZKP_CHECK(jh.static_blinding_tail_for_openings(2ULL) == 163ULL);
+    ARCHZKP_CHECK(jh.static_blinding_tail_for_openings(4097ULL) == 327763ULL);
+    ARCHZKP_CHECK(jh.static_blinding_tail_for_openings(6555ULL) == 524403ULL);
+    ARCHZKP_CHECK(ca.static_blinding_tail_for_openings(4097ULL) == 532610ULL);
+    ARCHZKP_CHECK(jh.static_blinding_tail_for_openings(6555ULL) <= ca.static_blinding_tail_for_openings(4097ULL));
+    ARCHZKP_CHECK(RegimeParams::effective_q_rep_for_budget(4096U, jh) == 6554U);
 
-    // Fast-test presets preserve num_ood_samples per regime
-    ARCHZKP_CHECK(RegimeParams::make_fast_test(SecurityRegime::CA_D2).num_ood_samples == 0U);
-    ARCHZKP_CHECK(RegimeParams::make_fast_test(SecurityRegime::STRICT_D3).num_ood_samples == 0U);
-    ARCHZKP_CHECK(RegimeParams::make_fast_test(SecurityRegime::JOHNSON_OOD).num_ood_samples == 1U);
+    // Fast-test presets preserve num_ood_samples and layered rates per regime
+    const auto ft_ca = RegimeParams::make_fast_test(SecurityRegime::CA_D2);
+    const auto ft_d3 = RegimeParams::make_fast_test(SecurityRegime::STRICT_D3);
+    const auto ft_jh = RegimeParams::make_fast_test(SecurityRegime::JOHNSON_OOD);
+    ARCHZKP_CHECK(ft_ca.num_ood_samples == 0U && ft_ca.rate_inv_for(false) == 8U && ft_ca.rate_inv_for(true) == 4U);
+    ARCHZKP_CHECK(ft_d3.num_ood_samples == 0U && ft_d3.q_pcs_for(false) == 24U && ft_d3.q_pcs_for(true) == 28U);
+    ARCHZKP_CHECK(ft_jh.num_ood_samples == 1U && ft_jh.per_opening_blinding_slots_for(false) == 25U &&
+                  ft_jh.per_opening_blinding_slots_for(true) == 29U);
 
-    // Verify exact [BCHKS25] Theorem 4.6 Johnson numerical parameters at rho = 1/8
+    // Verify exact [BCHKS25] Theorem 4.6 Johnson (m=8) numerical parameters at rho = 1/8 and effective rho_eff
     const double jh_delta = RegimeParams::proximity_delta(SecurityRegime::JOHNSON_OOD, 8U);
     const double jh_eta = RegimeParams::johnson_eta(SecurityRegime::JOHNSON_OOD, 8U);
     const double jh_bpc = -std::log2(1.0 - jh_delta);
-    ARCHZKP_CHECK(std::fabs(jh_eta - (std::sqrt(0.125) / 20.0)) < 1e-12);
-    ARCHZKP_CHECK(std::fabs(jh_delta - 0.628768939877) < 1e-9);
-    ARCHZKP_CHECK(std::fabs(jh_bpc - 1.429610672109) < 1e-9);
-    ARCHZKP_CHECK(RegimeParams::johnson_list_size_bound(SecurityRegime::JOHNSON_OOD, 8U) == 80U);
+    ARCHZKP_CHECK(std::fabs(jh_eta - (std::sqrt(0.125) / 16.0)) < 1e-12);
+    ARCHZKP_CHECK(std::fabs(jh_delta - 0.624349522495) < 1e-9);
+    ARCHZKP_CHECK(std::fabs(jh_bpc - 1.412537158750) < 1e-9);
+    ARCHZKP_CHECK(RegimeParams::johnson_list_size_bound(SecurityRegime::JOHNSON_OOD, 8U) == 64U);
+
+    // Verify proximity_delta_rho and johnson_algebraic_soundness_bits_rho across static/online rho_eff
+    constexpr double kRhoStaticEff = 1.08 / 8.0;  // 0.135
+    const double kRhoOnlineEffJh = (4096.0 + 120.0) / (4.0 * 4096.0);
+    ARCHZKP_CHECK(std::fabs(RegimeParams::proximity_delta_rho(SecurityRegime::CA_D2, kRhoStaticEff) -
+                            (1.0 - kRhoStaticEff) / 2.0) < 1e-12);
+    ARCHZKP_CHECK(std::fabs(RegimeParams::proximity_delta_rho(SecurityRegime::STRICT_D3, kRhoStaticEff) -
+                            (1.0 - kRhoStaticEff) / 3.0) < 1e-12);
+    ARCHZKP_CHECK(std::fabs(RegimeParams::proximity_delta_rho(SecurityRegime::JOHNSON_OOD, kRhoStaticEff) -
+                            (1.0 - (17.0 / 16.0) * std::sqrt(kRhoStaticEff))) < 1e-12);
+    ARCHZKP_CHECK(std::fabs(RegimeParams::proximity_delta_rho(SecurityRegime::JOHNSON_OOD, kRhoOnlineEffJh) -
+                            (1.0 - (17.0 / 16.0) * std::sqrt(kRhoOnlineEffJh))) < 1e-12);
+    bool threw_bad_rho = false;
+    try { (void)RegimeParams::proximity_delta_rho(SecurityRegime::JOHNSON_OOD, 0.0); }
+    catch (const std::invalid_argument&) { threw_bad_rho = true; }
+    ARCHZKP_CHECK(threw_bad_rho);
+
     // [BCIKS20] Thm 4.1 / [BCHKS25] Thm 4.6 MCA + 1 masked/static OOD collision soundness at max domain n = 2^32
     const double jh_alg_bits = RegimeParams::johnson_algebraic_soundness_bits(1ULL << 32, 8U);
-    ARCHZKP_CHECK(jh_alg_bits > 133.0 && jh_alg_bits < 134.0);
+    const double jh_alg_bits_static = RegimeParams::johnson_algebraic_soundness_bits_rho(1ULL << 32, kRhoStaticEff);
+    const double jh_alg_bits_online = RegimeParams::johnson_algebraic_soundness_bits_rho(1ULL << 32, kRhoOnlineEffJh);
+    const double jh_alg_bits_max_rho = RegimeParams::johnson_algebraic_soundness_bits_rho(1ULL << 32, 0.30);
+    ARCHZKP_CHECK(jh_alg_bits > 135.0 && jh_alg_bits < 136.0);
+    ARCHZKP_CHECK(jh_alg_bits_static > 128.0);
+    ARCHZKP_CHECK(jh_alg_bits_online > 128.0);
+    ARCHZKP_CHECK(jh_alg_bits_max_rho > 128.0);
+    // Batch = 256 algebraic MCA union bound at n <= 2^30 (m = 8 clears >= 128.0 bits!)
+    ARCHZKP_CHECK(RegimeParams::johnson_algebraic_soundness_bits_rho(1ULL << 30, 0.2576) - std::log2(256.0 * 8.0) >=
+                  128.0);
 
-    // Verify johnson at pow_bits = 28 clears 129.70 continuous / 129.62 discrete 46-domain bits
-    const double jh_cont_46 = 28.0 + 75.0 * jh_bpc - std::log2(46.0);
-    const double jh_disc_46 = 28.0 + 75.0 * (-std::log2(1.0 - (jh_delta - 1.0 / 4096.0))) - std::log2(46.0);
-    ARCHZKP_CHECK(jh_cont_46 > 129.69 && jh_disc_46 > 129.62);
+    // Verify johnson at pow_bits = 28 clears > 128.00 continuous & discrete 46-domain bits on both static & online rates
+    const double jh_delta_static = RegimeParams::proximity_delta_rho(SecurityRegime::JOHNSON_OOD, kRhoStaticEff);
+    const double jh_cont_46 = 28.0 + 79.0 * (-std::log2(1.0 - jh_delta_static)) - std::log2(46.0);
+    const double jh_disc_46 = 28.0 + 79.0 * (-std::log2(1.0 - (jh_delta_static - 1.0 / 4096.0))) - std::log2(46.0);
+    ARCHZKP_CHECK(jh_cont_46 > 128.0 && jh_disc_46 > 128.0);
 
     // Exhaustive sweep: ALL 33 pow_bits in [0..32] across ALL 3 regimes MUST clear > 128.00 discrete bits
-    // across all 46 RS domains (11 Setup + 15 Link + 20 Online) at min_n = 4096!
+    // across all 46 RS domains (11 Setup + 15 Link + 20 Online) at min_n = 4096 on BOTH static and online rates!
     for (uint32_t pb = 0U; pb <= 32U; ++pb) {
         for (const auto reg_enum : {SecurityRegime::CA_D2, SecurityRegime::STRICT_D3, SecurityRegime::JOHNSON_OOD}) {
             const auto rp = RegimeParams::make_production(reg_enum, pb);
-            const double delta_cont = RegimeParams::proximity_delta(reg_enum, rp.rs_rate_inv);
-            const double delta_disc = delta_cont - (1.0 / 4096.0);
-            const double disc_bits_46 =
-                static_cast<double>(rp.q_pcs) * (-std::log2(1.0 - delta_disc)) +
+            const double rho_st = 1.08 / static_cast<double>(rp.rs_rate_inv);
+            const double delta_st_disc = RegimeParams::proximity_delta_rho(reg_enum, rho_st) - (1.0 / 4096.0);
+            const double disc_bits_st_46 =
+                static_cast<double>(rp.q_pcs) * (-std::log2(1.0 - delta_st_disc)) +
                 static_cast<double>(pb) - std::log2(46.0);
-            ARCHZKP_CHECK(disc_bits_46 > 128.0);
+            ARCHZKP_CHECK(disc_bits_st_46 > 128.0);
+
+            const double rho_on =
+                (static_cast<double>(rp.code_switch_base_limit) +
+                 static_cast<double>(rp.online_q_pcs + rp.num_ood_samples)) /
+                (static_cast<double>(rp.online_rs_rate_inv) * static_cast<double>(rp.code_switch_base_limit));
+            const double delta_on_disc = RegimeParams::proximity_delta_rho(reg_enum, rho_on) - (1.0 / 4096.0);
+            const double disc_bits_on_46 =
+                static_cast<double>(rp.online_q_pcs) * (-std::log2(1.0 - delta_on_disc)) +
+                static_cast<double>(pb) - std::log2(46.0);
+            ARCHZKP_CHECK(disc_bits_on_46 > 128.0);
         }
     }
 
@@ -469,7 +536,7 @@ int main() {
     test_jagged_pack_projection_and_2d_strided();
     test_jagged_qwen3_savings_and_red_line_1_invariance();
 
-    std::cout << "[PASS] test_m0_foundation (ARCHZKP-PROD-V2, tri-regimes q=128/214/75, "
-                 "46-domain >=128b, II.3 Jagged PCS O(log N) MLE & Qwen3 Red-Line-1 invariance)\n";
+    std::cout << "[PASS] test_m0_foundation (ARCHZKP-PROD-V3, tri-regimes static q=130/217/79 "
+                 "online q=159/262/119, 46-domain >=128b, Batch<=256 MCA >=128b, II.3 Jagged PCS O(log N) MLE & Qwen3 Red-Line-1 invariance)\n";
     return 0;
 }

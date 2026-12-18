@@ -584,7 +584,8 @@ void test_tokenizer_and_commitment_wire() {
     ARCHZKP_CHECK(r.eof());
     ARCHZKP_CHECK(parsed.commitment_digest() == cm.commitment_digest());
 
-    // V2 BLAKE3-256 commitment_digest & JOHNSON_OOD wire round-trip
+    // V3 BLAKE3-256 commitment_digest & JOHNSON_OOD wire round-trip
+    ARCHZKP_CHECK(std::string_view(PROTOCOL_VERSION) == "ARCHZKP-PROD-V3");
     {
         Blake3State bh;
         bh.init();
@@ -1401,6 +1402,10 @@ void test_audit_m4_regressions(const StaticModelBundle& good_model,
                 const auto tier = TierConfig::get(tid);
                 const auto sm_lay = build_static_master_layout(tier, 2ULL, reg_p);
                 ARCHZKP_CHECK(static_master_m_rows(tier) == sm_lay.m_rows);
+                ARCHZKP_CHECK(sm_lay.rate_inv == 8U);
+                if (sm_lay.b_tail <= sm_lay.k_data && sm_lay.k_zk <= sm_lay.k_data) {
+                    ARCHZKP_CHECK(sm_lay.k_msg == sm_lay.k_data);
+                }
                 const size_t su_bytes = SetupProof::exact_wire_bytes(tier, 2ULL, reg_p);
                 const size_t lk_bytes = ReplicaLinkProof::exact_wire_bytes(tier, 2ULL, tier.Q_rep_default + 1ULL, reg_p);
                 ARCHZKP_CHECK(su_bytes > 0 && lk_bytes > 0);

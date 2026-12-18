@@ -33,8 +33,8 @@ inline constexpr uint64_t GOLDILOCKS_EPS = 0xFFFFFFFFULL;
 inline constexpr uint64_t GOLDILOCKS_GEN = 7ULL;
 inline constexpr uint64_t GOLDILOCKS_TWO_ADICITY = 32ULL;
 
-// Protocol domain-separation & container format tags (ARCHZKP-PROD-V2)
-inline constexpr const char* PROTOCOL_VERSION = "ARCHZKP-PROD-V2";
+// Protocol domain-separation & container format tags (ARCHZKP-PROD-V3)
+inline constexpr const char* PROTOCOL_VERSION = "ARCHZKP-PROD-V3";
 inline constexpr const char* DOMAIN_SETUP_TRANSCRIPT = "AZKP_PROD_SU2";
 inline constexpr const char* DOMAIN_LINK_TRANSCRIPT  = "AZKP_PROD_LK2";
 inline constexpr const char* DOMAIN_INFER_TRANSCRIPT = "AZKP_PROD_IN2";

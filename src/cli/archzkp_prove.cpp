@@ -8,6 +8,8 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <memory>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -24,11 +26,49 @@ void print_usage(const char* prog) {
     std::cerr
         << "Usage: " << prog << " --model <file.azkp_model> --tokenizer <file.azkp_tok>\n"
         << "       --replica-cm <replica.azkp_cm> --replica-vault <replica_vault_dir>\n"
-        << "       --prompt-ids <id0,id1,...> [--response-ids <id0,id1,...>]\n"
-        << "       [--max-new-tokens <N>] [--nonce-hex <64-hex>]\n"
-        << "       --out-proof <infer.azkp_infer> [--out-response <resp.txt>]\n"
-        << "       [--regime ca|d3|johnson] [--pow-bits <N>] [--fast-test] [--verify] [--cpu-only]\n"
-        << "       [--seed-hex <64-hex>] [--session-seed-hex <64-hex>]\n";
+        << "       --out-proof <infer.azkp_infer|batch.azkp_batch> [mode options]\n"
+        << "  single-request mode (AZKPIN03):\n"
+        << "    --prompt-ids <id0,id1,...> [--response-ids <id0,id1,...>]\n"
+        << "    [--max-new-tokens <N>] [--nonce-hex <64-hex>] [--out-response <resp.txt>]\n"
+        << "  batch mode (AZKPBT03):\n"
+        << "    --batch-manifest <manifest.tsv>  (lines: <prompt_csv> <response_csv|AUTO|-> <max_new_tokens> <nonce_64hex>)\n"
+        << "    OR --batch-repeat <B> --prompt-ids <id0,id1,...> [--response-ids <id0,id1,...>]\n"
+        << "       [--max-new-tokens <N>] [--nonce-hex <base-64-hex>]\n"
+        << "    [--out-response <resps.txt>] [--out-manifest <resolved_manifest.tsv>]\n"
+        << "  common flags:\n"
+        << "    [--regime ca|d3|johnson] [--pow-bits <N>] [--fast-test] [--verify]\n"
+        << "    [--cpu-only] [--gpu-arena|--no-gpu-arena] [--seed-hex <64-hex>] [--session-seed-hex <64-hex>]\n";
+}
+
+struct GpuArenaScope {
+    bool prev = archzkp::is_prover_gpu_arena_enabled();
+
+    explicit GpuArenaScope(bool requested) noexcept {
+        archzkp::set_prover_gpu_arena_enabled(requested);
+    }
+
+    ~GpuArenaScope() {
+        archzkp::release_prover_gpu_arena();
+        archzkp::set_prover_gpu_arena_enabled(prev);
+    }
+};
+
+struct BatchManifestRow {
+    std::vector<uint32_t> prompt;
+    std::vector<uint32_t> response;
+    bool auto_response = false;
+    uint32_t max_new_tokens = 0U;
+    archzkp::Digest256 client_nonce{};
+};
+
+archzkp::Digest256 derive_batch_repeat_nonce(const archzkp::Digest256& base_nonce, uint32_t idx) {
+    archzkp::Blake3State st;
+    st.init();
+    constexpr char kTag[] = "AZKP_CLI_BATCH_REPEAT_NONCE_V3";
+    st.update(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(kTag), sizeof(kTag) - 1U));
+    st.update(base_nonce);
+    st.update_u32_le(idx);
+    return st.finalize_256();
 }
 
 uint64_t parse_u64_strict(const std::string& s, const char* flag) {
@@ -78,6 +118,73 @@ std::string format_id_list(const std::vector<uint32_t>& ids) {
         oss << ids[i];
     }
     return oss.str();
+}
+
+std::vector<BatchManifestRow> parse_batch_manifest(const std::string& path) {
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec) || ec) {
+        throw std::invalid_argument("Batch manifest does not exist: " + path);
+    }
+    if (std::filesystem::is_directory(path, ec) && !ec) {
+        throw std::invalid_argument("Batch manifest path is a directory: " + path);
+    }
+    std::ifstream ifs(path);
+    if (!ifs) {
+        throw std::runtime_error("Failed to open --batch-manifest: " + path);
+    }
+
+    std::vector<BatchManifestRow> rows;
+    std::string raw_line;
+    size_t line_no = 0;
+    while (std::getline(ifs, raw_line)) {
+        ++line_no;
+        if (!raw_line.empty() && raw_line.back() == '\r') {
+            raw_line.pop_back();
+        }
+        const size_t first = raw_line.find_first_not_of(" \t\v\f");
+        if (first == std::string::npos || raw_line[first] == '#') {
+            continue;
+        }
+        std::istringstream iss(raw_line.substr(first));
+        std::vector<std::string> fields;
+        std::string tok;
+        while (iss >> tok) {
+            fields.push_back(std::move(tok));
+        }
+        if (fields.size() != 4U) {
+            throw std::invalid_argument(
+                "Malformed --batch-manifest line " + std::to_string(line_no) +
+                ": expected 4 fields (<prompt_csv> <response_csv|AUTO|-> <max_new_tokens> <nonce_64hex>), got " +
+                std::to_string(fields.size()));
+        }
+        if (rows.size() >= archzkp::MAX_BATCH_INFER_SIZE) {
+            throw std::invalid_argument(
+                "Batch manifest exceeds MAX_BATCH_INFER_SIZE (" +
+                std::to_string(archzkp::MAX_BATCH_INFER_SIZE) + ")");
+        }
+
+        BatchManifestRow row;
+        row.prompt = parse_id_list(fields[0], "--batch-manifest prompt_csv");
+        if (fields[1] == "AUTO" || fields[1] == "auto" || fields[1] == "-") {
+            row.auto_response = true;
+        } else {
+            row.response = parse_id_list(fields[1], "--batch-manifest response_csv");
+        }
+        const uint64_t mnt = parse_u64_strict(fields[2], "--batch-manifest max_new_tokens");
+        if (mnt == 0ULL || mnt > 0xFFFFFFFFULL) {
+            throw std::invalid_argument(
+                "Invalid max_new_tokens on --batch-manifest line " + std::to_string(line_no) +
+                " (must be in [1, 2^32-1])");
+        }
+        row.max_new_tokens = static_cast<uint32_t>(mnt);
+        row.client_nonce = archzkp::hex_to_digest256(fields[3]);
+        rows.push_back(std::move(row));
+    }
+
+    if (rows.empty()) {
+        throw std::invalid_argument("Batch manifest contains no request lines: " + path);
+    }
+    return rows;
 }
 
 std::filesystem::path normalize_cli_path(const std::string& raw) {
@@ -193,8 +300,12 @@ int main(int argc, char** argv) {
         std::string replica_vault_dir;
         std::string prompt_csv;
         std::string response_csv;
+        std::string batch_manifest_path;
+        bool has_batch_repeat = false;
+        uint32_t batch_repeat = 0U;
         std::string out_proof_path;
         std::string out_resp_path;
+        std::string out_manifest_path;
         bool has_max_new = false;
         uint32_t max_new_tokens = 16U;
         bool has_nonce = false;
@@ -206,6 +317,7 @@ int main(int argc, char** argv) {
         bool fast_test = false;
         bool do_verify = false;
         bool prefer_cuda = true;
+        std::optional<bool> gpu_arena_opt;
         bool has_seed = false;
         bool has_session_seed = false;
         archzkp::Seed256 online_seed{};
@@ -235,6 +347,17 @@ int main(int argc, char** argv) {
                 prompt_csv = need_arg(i, "--prompt-ids");
             } else if (arg == "--response-ids") {
                 response_csv = need_arg(i, "--response-ids");
+            } else if (arg == "--batch-manifest") {
+                batch_manifest_path = need_arg(i, "--batch-manifest");
+            } else if (arg == "--batch-repeat") {
+                const uint64_t b = parse_u64_strict(need_arg(i, "--batch-repeat"), "--batch-repeat");
+                if (b == 0ULL || b > archzkp::MAX_BATCH_INFER_SIZE) {
+                    throw std::invalid_argument(
+                        "--batch-repeat must be in [1, " +
+                        std::to_string(archzkp::MAX_BATCH_INFER_SIZE) + "]");
+                }
+                batch_repeat = static_cast<uint32_t>(b);
+                has_batch_repeat = true;
             } else if (arg == "--max-new-tokens") {
                 const uint64_t v = parse_u64_strict(need_arg(i, "--max-new-tokens"), "--max-new-tokens");
                 if (v == 0ULL || v > 0xFFFFFFFFULL) {
@@ -249,6 +372,8 @@ int main(int argc, char** argv) {
                 out_proof_path = need_arg(i, "--out-proof");
             } else if (arg == "--out-response") {
                 out_resp_path = need_arg(i, "--out-response");
+            } else if (arg == "--out-manifest") {
+                out_manifest_path = need_arg(i, "--out-manifest");
             } else if (arg == "--regime") {
                 regime_str = need_arg(i, "--regime");
                 has_regime = true;
@@ -266,6 +391,10 @@ int main(int argc, char** argv) {
                 do_verify = true;
             } else if (arg == "--cpu-only") {
                 prefer_cuda = false;
+            } else if (arg == "--gpu-arena") {
+                gpu_arena_opt = true;
+            } else if (arg == "--no-gpu-arena") {
+                gpu_arena_opt = false;
             } else if (arg == "--seed-hex") {
                 online_seed = archzkp::hex_to_digest256(need_arg(i, "--seed-hex"));
                 has_seed = true;
@@ -277,27 +406,52 @@ int main(int argc, char** argv) {
             }
         }
 
+        const bool batch_mode = !batch_manifest_path.empty() || has_batch_repeat;
+        if (!batch_manifest_path.empty() && has_batch_repeat) {
+            throw std::invalid_argument("--batch-manifest and --batch-repeat are mutually exclusive");
+        }
+        if (!batch_manifest_path.empty() &&
+            (!prompt_csv.empty() || !response_csv.empty() || has_max_new || has_nonce)) {
+            throw std::invalid_argument(
+                "--batch-manifest cannot be combined with --prompt-ids, --response-ids, --max-new-tokens, or --nonce-hex");
+        }
+        if (!batch_mode && !out_manifest_path.empty()) {
+            throw std::invalid_argument(
+                "--out-manifest is only valid in batch mode (--batch-manifest or --batch-repeat)");
+        }
+
         if (model_path.empty() || tok_path.empty() || replica_cm_path.empty() ||
-            replica_vault_dir.empty() || prompt_csv.empty() || out_proof_path.empty()) {
+            replica_vault_dir.empty() || out_proof_path.empty() ||
+            (batch_manifest_path.empty() && prompt_csv.empty())) {
             print_usage(argv[0]);
             return 2;
         }
 
+        const GpuArenaScope arena_scope(
+            gpu_arena_opt.value_or(archzkp::is_prover_gpu_arena_enabled()));
+
         {
+            std::vector<std::pair<const char*, std::string>> inputs = {
+                {"--model", model_path},
+                {"--tokenizer", tok_path},
+                {"--replica-cm", replica_cm_path},
+            };
+            if (!batch_manifest_path.empty()) {
+                inputs.emplace_back("--batch-manifest", batch_manifest_path);
+            }
             std::vector<std::pair<const char*, std::string>> outputs = {{"--out-proof", out_proof_path}};
             if (!out_resp_path.empty()) {
                 outputs.emplace_back("--out-response", out_resp_path);
             }
-            validate_cli_io_paths(
-                {{"--model", model_path}, {"--tokenizer", tok_path}, {"--replica-cm", replica_cm_path}},
-                outputs,
-                {{"--replica-vault", replica_vault_dir}});
+            if (!out_manifest_path.empty()) {
+                outputs.emplace_back("--out-manifest", out_manifest_path);
+            }
+            validate_cli_io_paths(inputs, outputs, {{"--replica-vault", replica_vault_dir}});
         }
 
         const auto tok = archzkp::TokenizerSpec::load_from_file(tok_path);
         const auto model = archzkp::StaticModelBundle::load_from_file(model_path, /*use_mmap=*/true);
         const auto replica_cm = archzkp::PublicStaticCommitment::load_from_file(replica_cm_path);
-        const auto prompt = parse_id_list(prompt_csv, "--prompt-ids");
 
         const archzkp::SecurityRegime reg_enum =
             has_regime ? archzkp::parse_regime(regime_str) : replica_cm.regime;
@@ -306,7 +460,7 @@ int main(int argc, char** argv) {
             fast_test ? archzkp::RegimeParams::make_fast_test(reg_enum)
                       : archzkp::RegimeParams::make_production(reg_enum, eff_pow);
 
-        // Pre-validate replica commitment, tokenizer, vault, and prompt bounds BEFORE any generation or file writes!
+        // Pre-validate replica commitment, tokenizer, and vault bounds BEFORE any generation or file writes!
         replica_cm.validate();
         if (!replica_cm.is_replica) {
             throw std::invalid_argument(
@@ -340,6 +494,226 @@ int main(int argc, char** argv) {
                 throw archzkp::QuotaExhaustedError("archzkp_prove: replica query quota exhausted");
             }
         }
+
+        if (batch_mode) {
+            std::vector<BatchManifestRow> rows;
+            if (!batch_manifest_path.empty()) {
+                rows = parse_batch_manifest(batch_manifest_path);
+            } else {
+                const auto base_prompt = parse_id_list(prompt_csv, "--prompt-ids");
+                std::vector<uint32_t> base_response;
+                bool base_auto = response_csv.empty();
+                uint32_t eff_mnt = max_new_tokens;
+                if (!base_auto) {
+                    base_response = parse_id_list(response_csv, "--response-ids");
+                    if (!has_max_new) {
+                        eff_mnt = static_cast<uint32_t>(base_response.size());
+                    }
+                }
+                const archzkp::Digest256 base_nonce =
+                    has_nonce ? client_nonce : archzkp::generate_csprng_seed();
+                rows.reserve(batch_repeat);
+                for (uint32_t b = 0; b < batch_repeat; ++b) {
+                    BatchManifestRow row;
+                    row.prompt = base_prompt;
+                    row.response = base_response;
+                    row.auto_response = base_auto;
+                    row.max_new_tokens = eff_mnt;
+                    row.client_nonce = derive_batch_repeat_nonce(base_nonce, b);
+                    rows.push_back(std::move(row));
+                }
+            }
+
+            // Pre-validate every batch row's prompt & explicit response bounds before model/VM work.
+            bool any_auto = false;
+            uint32_t max_gen_len = 2U;
+            for (size_t b = 0; b < rows.size(); ++b) {
+                const auto& row = rows[b];
+                if (row.prompt.empty() || row.prompt.size() >= model.tier.T_max) {
+                    throw std::invalid_argument(
+                        "archzkp_prove: batch row " + std::to_string(b) +
+                        " prompt length must be in [1, T_max - 1]");
+                }
+                for (uint32_t tid : row.prompt) {
+                    if (tid >= tok.V_tok || tok.valid_vocab[tid] != 1U) {
+                        throw std::invalid_argument(
+                            "archzkp_prove: batch row " + std::to_string(b) + " has invalid prompt token ID");
+                    }
+                }
+                if (row.auto_response) {
+                    if (row.max_new_tokens < 1U) {
+                        throw std::invalid_argument(
+                            "archzkp_prove: batch row " + std::to_string(b) + " max_new_tokens must be >= 1");
+                    }
+                    any_auto = true;
+                    const uint64_t avail =
+                        static_cast<uint64_t>(model.tier.T_max) - static_cast<uint64_t>(row.prompt.size());
+                    const uint32_t eff_max_new =
+                        static_cast<uint32_t>(std::min<uint64_t>(row.max_new_tokens, avail));
+                    const uint64_t need_len = std::max<uint64_t>(
+                        2ULL, static_cast<uint64_t>(row.prompt.size()) + static_cast<uint64_t>(eff_max_new));
+                    const uint32_t req_len = static_cast<uint32_t>(std::min<uint64_t>(
+                        archzkp::next_pow2_u64(need_len), static_cast<uint64_t>(model.tier.T_max)));
+                    if (req_len > max_gen_len) {
+                        max_gen_len = req_len;
+                    }
+                } else {
+                    tok.validate_online_io(row.prompt, row.response, row.max_new_tokens, model.tier);
+                }
+            }
+
+            // 1. Validate model bundle upfront before any VM or tree work.
+            (void)model.validate_and_compute_static_digest(tok);
+
+            // 2. Resolve any AUTO greedy responses BEFORE committing Tree 0 / running batch prover,
+            //    and destroy CudaVmEngine immediately afterwards so VRAM never overlaps with Tree 0.
+            if (any_auto) {
+                std::unique_ptr<archzkp::CudaVmEngine> cuda_eng;
+                const auto kmode = (model.tier.D == 128U)
+                                       ? archzkp::CudaLinearKernelMode::PTX_IMMA_3X3
+                                       : archzkp::CudaLinearKernelMode::DENSE_SCALAR;
+                if (prefer_cuda && archzkp::cuda_vm_available() &&
+                    archzkp::detail::cuda_vm_fits_free_vram(model, max_gen_len)) {
+                    try {
+                        cuda_eng = std::make_unique<archzkp::CudaVmEngine>(model, tok, max_gen_len);
+                    } catch (const std::exception& ex) {
+                        if (std::strstr(ex.what(), "cuda") == nullptr &&
+                            std::strstr(ex.what(), "CUDA") == nullptr) {
+                            throw;
+                        }
+                    }
+                }
+
+                auto run_greedy_one = [&](const std::vector<uint32_t>& p, uint32_t mnt) {
+                    const uint64_t avail =
+                        static_cast<uint64_t>(model.tier.T_max) - static_cast<uint64_t>(p.size());
+                    const uint32_t eff_max_new =
+                        static_cast<uint32_t>(std::min<uint64_t>(mnt, avail));
+                    if (cuda_eng) {
+                        try {
+                            return cuda_eng
+                                ->generate_greedy(p, eff_max_new, kmode, /*return_checked_logits=*/false)
+                                .response_tokens;
+                        } catch (const std::exception& ex) {
+                            if (std::strstr(ex.what(), "cuda") == nullptr &&
+                                std::strstr(ex.what(), "CUDA") == nullptr) {
+                                throw;
+                            }
+                            cuda_eng.reset();
+                        }
+                    }
+                    return archzkp::generate_greedy_cpu(model, tok, p, eff_max_new).response_tokens;
+                };
+
+                if (has_batch_repeat) {
+                    const auto shared_resp = run_greedy_one(rows[0].prompt, rows[0].max_new_tokens);
+                    for (auto& row : rows) {
+                        row.response = shared_resp;
+                        row.auto_response = false;
+                    }
+                } else {
+                    for (auto& row : rows) {
+                        if (row.auto_response) {
+                            row.response = run_greedy_one(row.prompt, row.max_new_tokens);
+                            row.auto_response = false;
+                        }
+                    }
+                }
+            }
+
+            std::vector<archzkp::BatchRequestSpec> requests;
+            requests.reserve(rows.size());
+            uint64_t total_tokens = 0ULL;
+            uint64_t total_T = 0ULL;
+            for (const auto& row : rows) {
+                tok.validate_online_io(row.prompt, row.response, row.max_new_tokens, model.tier);
+                const auto sdims = archzkp::SessionDims::compute(
+                    static_cast<uint32_t>(row.prompt.size()),
+                    static_cast<uint32_t>(row.response.size()),
+                    model.tier.T_max);
+                total_tokens += static_cast<uint64_t>(row.prompt.size()) +
+                                static_cast<uint64_t>(row.response.size());
+                total_T += static_cast<uint64_t>(sdims.T);
+                archzkp::BatchRequestSpec req;
+                req.prompt = row.prompt;
+                req.response = row.response;
+                req.max_new_tokens = row.max_new_tokens;
+                req.client_nonce = row.client_nonce;
+                requests.push_back(std::move(req));
+            }
+
+            if (!has_seed) online_seed = archzkp::generate_csprng_seed();
+            if (!has_session_seed) session_seed = archzkp::generate_csprng_seed();
+
+            const auto res = archzkp::prove_inference_batch(
+                model, tok, replica_cm, replica_vault_dir, requests, regime,
+                online_seed, session_seed, prefer_cuda);
+
+            res.proof.save_to_file(out_proof_path);
+            if (!out_resp_path.empty()) {
+                std::ofstream ofs(out_resp_path, std::ios::trunc);
+                if (!ofs) throw std::runtime_error("Failed to open --out-response: " + out_resp_path);
+                for (const auto& req : requests) {
+                    ofs << format_id_list(req.response) << "\n";
+                }
+            }
+            if (!out_manifest_path.empty()) {
+                std::ofstream ofs(out_manifest_path, std::ios::trunc);
+                if (!ofs) throw std::runtime_error("Failed to open --out-manifest: " + out_manifest_path);
+                for (const auto& req : requests) {
+                    ofs << format_id_list(req.prompt) << '\t'
+                        << format_id_list(req.response) << '\t'
+                        << req.max_new_tokens << '\t'
+                        << archzkp::digest256_to_hex(req.client_nonce) << "\n";
+                }
+            }
+
+            const double tok_per_s =
+                (res.prove_ms > 0.0) ? (static_cast<double>(total_tokens) / (res.prove_ms * 1e-3)) : 0.0;
+            const double avg_proof_bytes_per_req =
+                static_cast<double>(res.proof_bytes) / static_cast<double>(requests.size());
+            const auto rep_digest = replica_cm.commitment_digest();
+            std::cout << std::fixed << std::setprecision(3)
+                      << "[archzkp_prove] mode=batch tier=" << model.tier.tier_id
+                      << " regime=" << archzkp::regime_to_string(regime.regime)
+                      << " ood=" << regime.num_ood_samples
+                      << " pow=" << regime.pow_bits
+                      << " batch_size=" << requests.size()
+                      << " total_tokens=" << total_tokens
+                      << " total_T=" << total_T
+                      << " query_index=" << res.query_index
+                      << " proof_bytes=" << res.proof_bytes
+                      << " avg_proof_bytes_per_req=" << avg_proof_bytes_per_req
+                      << " vm_ms=" << res.vm_witness_ms
+                      << " stage_a_ms=" << res.stage_a_ms
+                      << " stage_b_ms=" << res.stage_b_ms
+                      << " prove_ms=" << res.prove_ms
+                      << " tok_per_s=" << tok_per_s << "\n"
+                      << "  replica_digest=" << archzkp::digest256_to_hex(rep_digest) << "\n"
+                      << "  metrics_json={\"batch_size\":" << requests.size()
+                      << ",\"total_tokens\":" << total_tokens
+                      << ",\"total_T\":" << total_T
+                      << ",\"prove_ms\":" << res.prove_ms
+                      << ",\"stage_a_ms\":" << res.stage_a_ms
+                      << ",\"stage_b_ms\":" << res.stage_b_ms
+                      << ",\"vm_witness_ms\":" << res.vm_witness_ms
+                      << ",\"tok_per_s\":" << tok_per_s
+                      << ",\"proof_bytes\":" << res.proof_bytes
+                      << ",\"avg_proof_bytes_per_req\":" << avg_proof_bytes_per_req
+                      << ",\"query_index\":" << res.query_index << "}\n";
+
+            if (do_verify) {
+                const auto t0 = std::chrono::steady_clock::now();
+                archzkp::verify_inference_batch(
+                    rep_digest, replica_cm, tok, requests, res.proof, regime);
+                const auto t1 = std::chrono::steady_clock::now();
+                const double v_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                std::cout << "[archzkp_prove] self-verify batch PASS (" << v_ms << " ms)\n";
+            }
+            return 0;
+        }
+
+        const auto prompt = parse_id_list(prompt_csv, "--prompt-ids");
         if (prompt.empty() || prompt.size() >= model.tier.T_max) {
             throw std::invalid_argument("archzkp_prove: prompt length must be in [1, T_max - 1]");
         }
