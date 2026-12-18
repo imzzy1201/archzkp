@@ -4374,9 +4374,11 @@ Tree2And3BuildOutput build_and_commit_tree2_and_tree3(const StaticModelBundle& m
                 const size_t rd = static_cast<size_t>(r) * D;
                 const uint32_t i = first_op[static_cast<size_t>(r)];
                 if (!nz_mask.empty() && nz_mask[static_cast<size_t>(r)] == 0U) {
-                    std::fill_n(t2_w_star_emb.data() + rd, D, ExtField::zero());
+                    std::memset(static_cast<void*>(t2_w_star_emb.data() + rd), 0,
+                                static_cast<size_t>(D) * sizeof(ExtField));
                     if (i != tier.I_mm) {
-                        std::fill_n(t2_w_bar.data() + static_cast<size_t>(i) * D, D, ExtField::zero());
+                        std::memset(static_cast<void*>(t2_w_bar.data() + static_cast<size_t>(i) * D), 0,
+                                    static_cast<size_t>(D) * sizeof(ExtField));
                     }
                     continue;
                 }
@@ -4589,7 +4591,19 @@ Tree2And3BuildOutput build_and_commit_tree2_and_tree3(const StaticModelBundle& m
         af_sub_t0 = now_t;
     }
 
-    // Gather U_BAR and fill repeated weight rows in operation order (zero-read memset for idle zero rows!).
+    // Overlap GPU T2_P_MM computation with CPU U_BAR / W_BAR / G_SLOT gather!
+    t2[T2_P_MM].assign(tier.I_mm, ExtField::zero());
+    t2[T2_G_SLOT].resize(tier.I_mm);
+    bool did_gpu_pmm = false;
+#if defined(ARCHZKP_CUDA_ENABLED)
+    cuda::GpuLinPmmAsyncState pmm_async;
+    if (use_cuda && tier.I_mm >= 256U && lin_bar_cache.has_x_bar() && lin_bar_cache.has_w_bar()) {
+        did_gpu_pmm = cuda::cuda_compute_lin_p_mm_from_cache_begin(
+            lin_bar_cache, tier.I_mm, D, model.src_X, model.wid, t2[T2_P_MM], pmm_async, desc.active_mm_ids);
+    }
+#endif
+
+    // Gather U_BAR, fill repeated weight rows, and populate G_SLOT in one fused OpenMP pass!
     {
         const size_t row_bytes = static_cast<size_t>(D) * sizeof(ExtField);
         const bool x0_zero = std::all_of(
@@ -4598,53 +4612,61 @@ Tree2And3BuildOutput build_and_commit_tree2_and_tree3(const StaticModelBundle& m
             t2_w_bar.data() + static_cast<size_t>(first_op[0]) * D,
             t2_w_bar.data() + static_cast<size_t>(first_op[0] + 1U) * D,
             [](const ExtField& e) { return e.is_zero(); });
+        ExtField* __restrict__ u_bar_ptr = t2_u_bar.data();
+        ExtField* __restrict__ w_bar_ptr = t2_w_bar.data();
+        const ExtField* __restrict__ x_bar_ptr = x_bar_tmp.data();
+        ExtField* __restrict__ g_slot_ptr = t2[T2_G_SLOT].data();
+        const uint32_t* __restrict__ src_x_ptr = model.src_X.data();
+        const uint32_t* __restrict__ wid_ptr = model.wid.data();
+        const uint32_t* __restrict__ acc_slot_ptr = model.acc_slot.data();
+        const uint32_t* __restrict__ first_op_ptr = first_op.data();
+        const ExtField* __restrict__ eq_rho_ptr = eq_rho_u.data();
+        const size_t imm_n = static_cast<size_t>(tier.I_mm);
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) if (tier.I_mm >= 1024U)
 #endif
-        for (int64_t i = 0; i < static_cast<int64_t>(tier.I_mm); ++i) {
+        for (int64_t i = 0; i < static_cast<int64_t>(imm_n); ++i) {
             const size_t ui = static_cast<size_t>(i);
-            const uint32_t sx = model.src_X[ui];
-            if (sx == 0U && x0_zero) {
-                std::fill_n(t2_u_bar.data() + ui * D, D, ExtField::zero());
-            } else {
-                std::memcpy(t2_u_bar.data() + ui * D, x_bar_tmp.data() + static_cast<size_t>(sx) * D, row_bytes);
+#if defined(__GNUC__) || defined(__clang__)
+            if (ui + 2ULL < imm_n) {
+                const uint32_t next_sx = src_x_ptr[ui + 2ULL];
+                if (next_sx != 0U) {
+                    __builtin_prefetch(x_bar_ptr + static_cast<size_t>(next_sx) * D, 0, 1);
+                }
             }
-            const uint32_t w_id = model.wid[ui];
-            const uint32_t first = first_op[w_id];
+#endif
+            g_slot_ptr[ui] = eq_rho_ptr[acc_slot_ptr[ui]];
+            const uint32_t sx = src_x_ptr[ui];
+            if (sx == 0U && x0_zero) {
+                std::memset(static_cast<void*>(u_bar_ptr + ui * D), 0, row_bytes);
+            } else {
+                std::memcpy(static_cast<void*>(u_bar_ptr + ui * D),
+                            static_cast<const void*>(x_bar_ptr + static_cast<size_t>(sx) * D), row_bytes);
+            }
+            const uint32_t w_id = wid_ptr[ui];
+            const uint32_t first = first_op_ptr[w_id];
             if (ui != first) {
                 if (w_id == 0U && w0_zero) {
-                    std::fill_n(t2_w_bar.data() + ui * D, D, ExtField::zero());
+                    std::memset(static_cast<void*>(w_bar_ptr + ui * D), 0, row_bytes);
                 } else {
-                    std::memcpy(t2_w_bar.data() + ui * D, t2_w_bar.data() + static_cast<size_t>(first) * D, row_bytes);
+                    std::memcpy(static_cast<void*>(w_bar_ptr + ui * D),
+                                static_cast<const void*>(w_bar_ptr + static_cast<size_t>(first) * D), row_bytes);
                 }
             }
         }
     }
 
-    t2[T2_P_MM].assign(tier.I_mm, ExtField::zero());
-    t2[T2_G_SLOT].resize(tier.I_mm);
-    bool did_gpu_pmm = false;
 #if defined(ARCHZKP_CUDA_ENABLED)
-    if (use_cuda && tier.I_mm >= 256U && lin_bar_cache.has_x_bar() && lin_bar_cache.has_w_bar()) {
-        did_gpu_pmm = cuda::cuda_compute_lin_p_mm_from_cache(
-            lin_bar_cache, tier.I_mm, D, model.src_X, model.wid, t2[T2_P_MM], desc.active_mm_ids);
+    if (did_gpu_pmm) {
+        cuda::cuda_compute_lin_p_mm_from_cache_end(pmm_async);
     }
 #endif
-    if (did_gpu_pmm) {
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (tier.I_mm >= 16384U)
-#endif
-        for (int64_t i = 0; i < static_cast<int64_t>(tier.I_mm); ++i) {
-            const size_t ui = static_cast<size_t>(i);
-            t2[T2_G_SLOT][ui] = eq_rho_u[model.acc_slot[ui]];
-        }
-    } else {
+    if (!did_gpu_pmm) {
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) if (tier.I_mm >= 1024U)
 #endif
         for (int64_t i = 0; i < static_cast<int64_t>(tier.I_mm); ++i) {
             const size_t ui = static_cast<size_t>(i);
-            t2[T2_G_SLOT][ui] = eq_rho_u[model.acc_slot[ui]];
             if (model.is_real_mm[ui] == 0U) continue;
             const ExtField* ub = t2_u_bar.data() + ui * D;
             const ExtField* wb = t2_w_bar.data() + ui * D;
@@ -8099,7 +8121,13 @@ ExtField eval_static_terms_on_tree0(const JointMasterTree& static_tree,
             std::vector<ExtField> row_weights;
             std::vector<ExtField> out_dots;
         };
+        struct SmallStaticEval {
+            uint32_t table_id = 0U;
+            std::vector<ExtField> point;
+            ExtField coeff = ExtField::zero();
+        };
         std::vector<StaticColGroup> groups;
+        std::vector<SmallStaticEval> small_dedup;
         const size_t m_rows = static_cast<size_t>(lay.m_rows);
 
         for (const auto& tm : static_terms) {
@@ -8107,12 +8135,24 @@ ExtField eval_static_terms_on_tree0(const JointMasterTree& static_tree,
             if (tm.coeff.is_zero()) continue;
             const auto& ent = lay.tables[tm.table_id];
             ARCHZKP_CHECK(tm.point.size() == ent.log2_elems);
-            const size_t col_off = (ent.num_elems >= lay.k_data) ? 0ULL : static_cast<size_t>(ent.col_start);
-            const uint32_t active_bits = (ent.num_elems >= lay.k_data) ? lay.log2_k_data : ent.log2_elems;
-            if (active_bits == 0U) {
-                total += tm.coeff * static_tree.eval_table_mle(tm.table_id, tm.point);
+            // Single-row small static tables (< k_data) live in row 0..1: evaluate directly via
+            // deduped parallel eval_table_mle (< 0.5 ms) instead of sweeping all 1,024 ST_W rows on GPU!
+            if (ent.num_elems < lay.k_data) {
+                bool merged = false;
+                for (auto& e : small_dedup) {
+                    if (e.table_id == tm.table_id && e.point == tm.point) {
+                        e.coeff += tm.coeff;
+                        merged = true;
+                        break;
+                    }
+                }
+                if (!merged) {
+                    small_dedup.push_back(SmallStaticEval{tm.table_id, tm.point, tm.coeff});
+                }
                 continue;
             }
+            const size_t col_off = 0ULL;
+            const uint32_t active_bits = lay.log2_k_data;
             const std::span<const ExtField> apt(tm.point.data(), active_bits);
             size_t g_idx = groups.size();
             for (size_t gi = 0; gi < groups.size(); ++gi) {
@@ -8133,15 +8173,18 @@ ExtField eval_static_terms_on_tree0(const JointMasterTree& static_tree,
                 groups.push_back(std::move(g));
             }
             auto& rw = groups[g_idx].row_weights;
-            if (ent.num_elems >= lay.k_data) {
-                const auto eq_row = build_eq_table_local(std::span<const ExtField>(tm.point).subspan(lay.log2_k_data));
-                ARCHZKP_CHECK(eq_row.size() == ent.num_rows && ent.row_start + ent.num_rows <= m_rows);
-                for (size_t r = 0; r < eq_row.size(); ++r) {
-                    rw[static_cast<size_t>(ent.row_start) + r] += tm.coeff * eq_row[r];
+            const auto eq_row = build_eq_table_local(std::span<const ExtField>(tm.point).subspan(lay.log2_k_data));
+            ARCHZKP_CHECK(eq_row.size() == ent.num_rows && ent.row_start + ent.num_rows <= m_rows);
+            for (size_t r = 0; r < eq_row.size(); ++r) {
+                rw[static_cast<size_t>(ent.row_start) + r] += tm.coeff * eq_row[r];
+            }
+        }
+
+        if (!small_dedup.empty()) {
+            for (const auto& e : small_dedup) {
+                if (!e.coeff.is_zero()) {
+                    total += e.coeff * static_tree.eval_table_mle(e.table_id, e.point);
                 }
-            } else {
-                ARCHZKP_CHECK(ent.row_start < m_rows);
-                rw[static_cast<size_t>(ent.row_start)] += tm.coeff;
             }
         }
 
@@ -8323,19 +8366,39 @@ OnlinePoolsProof prove_online_pools_authenticated(const StaticModelBundle& model
         std::chrono::steady_clock::time_point r0{};
         if (prof_on) r0 = std::chrono::steady_clock::now();
         size_t reclaimable_st_w_bytes = 0;
-        if (const auto* source = static_tree.compact_source()) {
-            const auto& layout = static_tree.layout();
-            if (ST_W < layout.tables.size()) {
-                const auto& weight = layout.tables[ST_W];
-                const size_t off = weight.row_start * layout.k_data + weight.col_start;
-                const auto read = source->lock_device_segments_in_range(off, weight.num_elems);
-                const auto segments = read.segments();
-                if (segments.size() == 1 && segments.front().device_bytes != nullptr) {
-                    reclaimable_st_w_bytes = segments.front().bytes.size();
+        size_t st_w_host_bytes = 0;
+        auto inspect_st_w_residency = [&]() {
+            reclaimable_st_w_bytes = 0;
+            st_w_host_bytes = 0;
+            if (const auto* source = static_tree.compact_source()) {
+                const auto& layout = static_tree.layout();
+                if (ST_W < layout.tables.size()) {
+                    const auto& weight = layout.tables[ST_W];
+                    const size_t off = weight.row_start * layout.k_data + weight.col_start;
+                    const auto read = source->lock_device_segments_in_range(off, weight.num_elems);
+                    const auto segments = read.segments();
+                    if (segments.size() == 1) {
+                        st_w_host_bytes = segments.front().bytes.size();
+                        if (segments.front().device_bytes != nullptr) {
+                            reclaimable_st_w_bytes = st_w_host_bytes;
+                        }
+                    }
                 }
             }
-        }
+        };
+        inspect_st_w_residency();
         auto residency = cuda::cuda_plan_tree1_residency(model.tier, sdims.T, plan, regime, reclaimable_st_w_bytes);
+        // Self-healing safety net: if ST_W was evicted by an earlier tighter workload and free VRAM
+        // now comfortably fits ST_W + Tree 1 + post-fold workspace + Tree 1 Half-Merkle, re-promote once.
+        if (reclaimable_st_w_bytes == 0 && st_w_host_bytes != 0) {
+            const size_t co_headroom = residency.native_bytes + residency.post_fold_workspace +
+                                       residency.merkle_keep_bytes + (2ULL << 30U);
+            if (cuda::cuda_pools_free_vram_bytes() >= st_w_host_bytes + co_headroom &&
+                static_tree.try_promote_compact_to_device(co_headroom)) {
+                inspect_st_w_residency();
+                residency = cuda::cuda_plan_tree1_residency(model.tier, sdims.T, plan, regime, reclaimable_st_w_bytes);
+            }
+        }
         if (residency.device_budget < residency.native_bytes || residency.evict_weights_before_pack) {
             release_gpu_arena();
             cuda::cuda_iop_release_device_scratch();
@@ -8679,19 +8742,39 @@ BatchStageAProverOutput prove_online_pools_batch_stage_a(
         std::chrono::steady_clock::time_point r0{};
         if (prof_on) r0 = std::chrono::steady_clock::now();
         size_t reclaimable_st_w_bytes = 0;
-        if (const auto* source = static_tree.compact_source()) {
-            const auto& layout = static_tree.layout();
-            if (ST_W < layout.tables.size()) {
-                const auto& weight = layout.tables[ST_W];
-                const size_t off = weight.row_start * layout.k_data + weight.col_start;
-                const auto read = source->lock_device_segments_in_range(off, weight.num_elems);
-                const auto segments = read.segments();
-                if (segments.size() == 1 && segments.front().device_bytes != nullptr) {
-                    reclaimable_st_w_bytes = segments.front().bytes.size();
+        size_t st_w_host_bytes = 0;
+        auto inspect_st_w_residency = [&]() {
+            reclaimable_st_w_bytes = 0;
+            st_w_host_bytes = 0;
+            if (const auto* source = static_tree.compact_source()) {
+                const auto& layout = static_tree.layout();
+                if (ST_W < layout.tables.size()) {
+                    const auto& weight = layout.tables[ST_W];
+                    const size_t off = weight.row_start * layout.k_data + weight.col_start;
+                    const auto read = source->lock_device_segments_in_range(off, weight.num_elems);
+                    const auto segments = read.segments();
+                    if (segments.size() == 1) {
+                        st_w_host_bytes = segments.front().bytes.size();
+                        if (segments.front().device_bytes != nullptr) {
+                            reclaimable_st_w_bytes = st_w_host_bytes;
+                        }
+                    }
                 }
             }
-        }
+        };
+        inspect_st_w_residency();
         auto residency = cuda::cuda_plan_tree1_residency(model.tier, sdims.T, plan, regime, reclaimable_st_w_bytes);
+        // Self-healing safety net: if ST_W was evicted by an earlier tighter workload and free VRAM
+        // now comfortably fits ST_W + Tree 1 + post-fold workspace + Tree 1 Half-Merkle, re-promote once.
+        if (reclaimable_st_w_bytes == 0 && st_w_host_bytes != 0) {
+            const size_t co_headroom = residency.native_bytes + residency.post_fold_workspace +
+                                       residency.merkle_keep_bytes + (2ULL << 30U);
+            if (cuda::cuda_pools_free_vram_bytes() >= st_w_host_bytes + co_headroom &&
+                static_tree.try_promote_compact_to_device(co_headroom)) {
+                inspect_st_w_residency();
+                residency = cuda::cuda_plan_tree1_residency(model.tier, sdims.T, plan, regime, reclaimable_st_w_bytes);
+            }
+        }
         if (residency.device_budget < residency.native_bytes || residency.evict_weights_before_pack) {
             release_gpu_arena();
             cuda::cuda_iop_release_device_scratch();

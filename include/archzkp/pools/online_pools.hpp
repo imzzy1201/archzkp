@@ -1102,6 +1102,26 @@ bool cuda_compute_lin_p_mm_from_cache(const GpuLinBarCache& cache,
                                       std::span<ExtField> out_p_mm,
                                       std::span<const uint32_t> active_mm_ids = {});
 
+// Async handle for overlapping GPU T2_P_MM computation with CPU U_BAR / W_BAR / G_SLOT gather.
+struct GpuLinPmmAsyncState {
+    void* impl = nullptr;
+    GpuLinPmmAsyncState() = default;
+    GpuLinPmmAsyncState(const GpuLinPmmAsyncState&) = delete;
+    GpuLinPmmAsyncState& operator=(const GpuLinPmmAsyncState&) = delete;
+    ~GpuLinPmmAsyncState();
+    void release() noexcept;
+};
+
+bool cuda_compute_lin_p_mm_from_cache_begin(const GpuLinBarCache& cache,
+                                            uint32_t I_mm,
+                                            uint32_t D,
+                                            std::span<const uint32_t> src_X,
+                                            std::span<const uint32_t> wid,
+                                            std::span<ExtField> out_p_mm,
+                                            GpuLinPmmAsyncState& state_out,
+                                            std::span<const uint32_t> active_mm_ids = {});
+void cuda_compute_lin_p_mm_from_cache_end(GpuLinPmmAsyncState& state);
+
 // Fold GPU-cached x_bar[S_cap, D] over axis 1 with eq_k[D] -> out_x_tilde[S_cap].
 bool cuda_fold_x_tilde_from_cache(const GpuLinBarCache& cache,
                                   uint32_t S_cap,

@@ -594,7 +594,8 @@ public:
                       std::vector<Fp>& fp_cols_out,
                       std::vector<ExtField>& ext_cols_out,
                       std::vector<ExtField>& periodic_mask_out,
-                      int prefer_cuda_override = -1) const;
+                      int prefer_cuda_override = -1,
+                      const ExtField* d_ext_override = nullptr) const;
 
     bool has_cached_codeword() const noexcept { return !codeword_fp_.empty() || !codeword_ext_.empty(); }
 
@@ -1543,6 +1544,10 @@ void cuda_matrix_row_dots_tensor_batch_ext(std::span<const ExtField> data_row_ma
                                            size_t row_stride,
                                            std::span<const TensorDotQuery> queries,
                                            const ExtField* d_data_opt = nullptr);
+
+// Upload a host ExtField matrix once into temporary VRAM (returns empty shared_ptr if VRAM headroom is insufficient).
+std::shared_ptr<void> cuda_upload_temp_ext_buffer(std::span<const ExtField> host_data,
+                                                  uint64_t min_free_after_bytes);
 
 struct FoldedTensorTerm {
     size_t col_offset = 0;

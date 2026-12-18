@@ -579,8 +579,9 @@ uint32_t detail::choose_batch_wave_end(const TierConfig& tier,
     }
 
     const std::optional<uint64_t> avail_ram_opt = query_available_host_ram_bytes();
-    constexpr uint64_t kDefaultWaveCapBytes = 32ULL << 30;  // Safe 32 GiB cap when host RAM is unknown
-    constexpr uint64_t kMinHeadroomBytes = 8ULL << 30;      // Minimum 8 GiB OS/Stage-A reserve
+    constexpr uint64_t kDefaultWaveCapBytes = 32ULL << 30;     // Safe 32 GiB cap when host RAM is unknown
+    constexpr uint64_t kMaxDefaultWaveBusBytes = 48ULL << 30;  // Cap default wave buses <= 48 GiB (K=4 on 8B T=128)
+    constexpr uint64_t kMinHeadroomBytes = 8ULL << 30;         // Minimum 8 GiB OS/Stage-A reserve
 
     uint64_t wave_bytes = 0ULL;
     uint64_t wave_max_item = 0ULL;
@@ -597,6 +598,7 @@ uint32_t detail::choose_batch_wave_end(const TierConfig& tier,
             } else {
                 eff_budget = 0ULL;
             }
+            eff_budget = std::min<uint64_t>(eff_budget, kMaxDefaultWaveBusBytes);
         }
         if (w_end > w_begin && sat_add_u64(wave_bytes, item_bytes) > eff_budget) {
             break;

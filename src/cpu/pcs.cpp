@@ -2091,7 +2091,8 @@ TreeClaimCache build_tree_claim_cache(const JointMasterTree& tree,
                                       std::span<const DenseMatrixTerm> dense_terms,
                                       bool need_a_proj,
                                       bool prefer_cuda,
-                                      SharedRowDotsCache* shared_cache_opt = nullptr) {
+                                      SharedRowDotsCache* shared_cache_opt = nullptr,
+                                      const ExtField* d_ext_override = nullptr) {
     const auto& layout = tree.layout();
     const size_t m_pow2 = static_cast<size_t>(layout.m_rows_pow2);
     const size_t m_act = static_cast<size_t>(layout.m_rows);
@@ -2370,9 +2371,12 @@ TreeClaimCache build_tree_claim_cache(const JointMasterTree& tree,
     };
 
 #if defined(ARCHZKP_CUDA_ENABLED)
+    const ExtField* eff_d_ext = (d_ext_override != nullptr) ? d_ext_override : tree.device_data_ext();
     const bool allow_gpu_dots =
         prefer_cuda && is_cuda_available() && (cuda::cuda_query_free_vram_bytes() >= (768ULL << 20));
-    const bool resident_input = allow_gpu_dots && tree.compact_source() && tree.compact_source()->has_device_segments();
+    const bool resident_input = allow_gpu_dots &&
+        ((tree.compact_source() && tree.compact_source()->has_device_segments()) ||
+         (layout.is_ext && eff_d_ext != nullptr));
     std::vector<cuda::TensorDotQuery> gpu_tensor_queries;
     std::vector<cuda::RowDotQuery> gpu_dense_queries;
     if (allow_gpu_dots) {
@@ -2381,6 +2385,7 @@ TreeClaimCache build_tree_claim_cache(const JointMasterTree& tree,
     }
 #else
     (void)prefer_cuda;
+    (void)d_ext_override;
 #endif
 
     const void* tree_data_ptr = tree_row_source_identity(tree);
@@ -2461,7 +2466,7 @@ TreeClaimCache build_tree_claim_cache(const JointMasterTree& tree,
                 tree.data_fp(), m_act, k_data, gpu_tensor_queries, tree.device_data_fp(), tree.compact_source());
         } else {
             cuda::cuda_matrix_row_dots_tensor_batch_ext(
-                tree.data_ext(), m_act, k_data, gpu_tensor_queries, tree.device_data_ext());
+                tree.data_ext(), m_act, k_data, gpu_tensor_queries, eff_d_ext);
         }
     }
     if (!gpu_dense_queries.empty()) {
@@ -2470,7 +2475,7 @@ TreeClaimCache build_tree_claim_cache(const JointMasterTree& tree,
                 tree.data_fp(), m_act, k_data, gpu_dense_queries, tree.device_data_fp(), tree.compact_source());
         } else {
             cuda::cuda_matrix_row_dots_batch_ext(
-                tree.data_ext(), m_act, k_data, gpu_dense_queries, tree.device_data_ext());
+                tree.data_ext(), m_act, k_data, gpu_dense_queries, eff_d_ext);
         }
     }
 #endif
@@ -6705,7 +6710,8 @@ void JointMasterTree::open_columns(std::span<const uint64_t> col_indices,
                                    std::vector<Fp>& fp_cols_out,
                                    std::vector<ExtField>& ext_cols_out,
                                    std::vector<ExtField>& periodic_mask_out,
-                                   int prefer_cuda_override) const {
+                                   int prefer_cuda_override,
+                                   const ExtField* d_ext_override) const {
     const size_t q = col_indices.size();
     const size_t m_rows = static_cast<size_t>(layout_.m_rows);
     const size_t k_data = static_cast<size_t>(layout_.k_data);
@@ -6858,13 +6864,16 @@ void JointMasterTree::open_columns(std::span<const uint64_t> col_indices,
         }
         const auto dext = data_ext();
 #if defined(ARCHZKP_CUDA_ENABLED)
+        const ExtField* eff_d_ext = (d_ext_override != nullptr) ? d_ext_override : device_data_ext();
         if (use_cuda && nq > 0 && static_cast<uint64_t>(m_rows) * static_cast<uint64_t>(active_len) >= 16384ULL &&
             is_cuda_available() && cuda::cuda_query_free_vram_bytes() >= (768ULL << 20) &&
             cuda::cuda_open_columns_ext(prf_seed_, layout_.tree_id, dext,
                                         layout_.m_rows, layout_.k_data, layout_.b_tail,
-                                        xs, dst, device_data_ext(), layout_.k_msg)) {
+                                        xs, dst, eff_d_ext, layout_.k_msg)) {
             return;
         }
+#else
+        (void)d_ext_override;
 #endif
         std::vector<Fp> x_k_msg(nq);
         for (size_t k = 0; k < nq; ++k) {
@@ -7868,6 +7877,49 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
 
     // Step 1: Per-tree Row-Merge ZK Sum-Check (single-pass deduplicated GPU/OpenMP row projections!)
     if (prof_on) prof_t_s1_0 = std::chrono::steady_clock::now();
+#if defined(ARCHZKP_CUDA_ENABLED)
+    // Re-promote evicted compact master trees (e.g., Tree 0 ST_W = 25.8 GiB in Batch Stage B or after
+    // IOPs finish) and upload host-backed ExtField trees (e.g., Tree 2, 5.23 GiB) ONCE before Step 1
+    // RowMerge so RowMerge, CodeSwitch::form_u0, and Step-4 open_columns share 1 PCIe sweep instead of 3!
+    // Auto-evicted via evict_compact_if_needed if downstream Step-2/3 PCS workspace ever tightens.
+    std::vector<std::shared_ptr<void>> temp_ext_gpu(num_trees);
+    if (prefer_cuda_ && is_cuda_available()) {
+        cuda::cuda_release_compact_decode_scratch();
+        for (size_t t = 0; t < num_trees; ++t) {
+            const auto& lay = trees_[t]->layout();
+            if (lay.is_ext) continue;
+            const auto* cs = trees_[t]->compact_source();
+            if (cs == nullptr) continue;
+            const size_t total_elems = static_cast<size_t>(lay.m_rows * lay.k_data);
+            if (total_elems == 0) continue;
+            size_t host_bytes = 0;
+            {
+                const auto read = cs->lock_device_segments_in_range(0, total_elems);
+                for (const auto& seg : read.segments()) {
+                    if (seg.codec != CompactFpRowSource::Codec::IMPLICIT_ZERO &&
+                        seg.device_bytes == nullptr && !seg.bytes.empty()) {
+                        host_bytes += seg.bytes.size();
+                    }
+                }
+            }
+            if (host_bytes < (16ULL << 20)) continue;
+            // try_promote_compact_range_to_device coalesces overlapping host segments and atomically
+            // checks >= 16 GiB post-upload VRAM headroom before allocating a single byte.
+            (void)cs->try_promote_compact_range_to_device(0, total_elems, 16ULL << 30);
+        }
+        for (size_t t = 0; t < num_trees; ++t) {
+            const auto& lay = trees_[t]->layout();
+            if (!lay.is_ext || trees_[t]->device_data_ext() != nullptr) continue;
+            const auto dext = trees_[t]->data_ext();
+            if (dext.size() * sizeof(ExtField) < (1ULL << 20)) continue;
+            temp_ext_gpu[t] = cuda::cuda_upload_temp_ext_buffer(dext, 12ULL << 30);
+        }
+    }
+    const auto eff_d_ext_for = [&](size_t t) noexcept -> const ExtField* {
+        if (const ExtField* d = trees_[t]->device_data_ext()) return d;
+        return static_cast<const ExtField*>(temp_ext_gpu[t].get());
+    };
+#endif
     // Detect shared backing data matrices (e.g. Replica Link master + replica) to deduplicate a_proj RowDots!
     bool has_shared_backing_trees = false;
     for (size_t t1 = 0; t1 < num_trees && !has_shared_backing_trees; ++t1) {
@@ -7898,7 +7950,11 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
         const bool need_a_proj = is_non_last || (lay.log2_m_rows > 0U);
         tree_caches[t] = build_tree_claim_cache(
             *trees_[t], tree_tensors[t], tree_denses[t], need_a_proj, prefer_cuda_,
-            has_shared_backing_trees ? &shared_dots_cache : nullptr);
+            has_shared_backing_trees ? &shared_dots_cache : nullptr
+#if defined(ARCHZKP_CUDA_ENABLED)
+            , eff_d_ext_for(t)
+#endif
+        );
 
         ExtField pub_c_t = ExtField::zero();
         ExtField diff_pub_minus_c_t = ExtField::zero();
@@ -8021,6 +8077,12 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
     if (cuda_available) cuda::cuda_release_compact_decode_scratch();
     const auto evict_compact_if_needed = [&](uint64_t need) {
         if (cuda::cuda_query_free_vram_bytes() >= need) return;
+        for (auto& te : temp_ext_gpu) {
+            if (te) {
+                te.reset();
+                if (cuda::cuda_query_free_vram_bytes() >= need) return;
+            }
+        }
         for (const auto* tree : trees_) {
             if (tree->compact_source()) {
                 // This releases only mutable device caches, including on const trees.
@@ -8538,7 +8600,7 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
                 v_cur = cs_ws[t].form_u0_ext(
                     trees_[t]->prf_seed(), lay.tree_id, trees_[t]->data_ext(),
                     lay.m_rows, lay.k_data, lay.b_tail, rm_outcomes[t].w_row, lambda_init,
-                    trees_[t]->device_data_ext());
+                    eff_d_ext_for(t));
             }
             if (tp.has_explicit_v0) {
                 tp.v0_claim = v_cur;
@@ -8931,7 +8993,14 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
             if (prof_on) tm0 = std::chrono::steady_clock::now();
             trees_[t]->open_columns(all_col0[t], tree_cap[t], tp.master_merkle,
                                     tp.master_opened_fp, tp.master_opened_ext, tp.master_opened_periodic,
-                                    prefer_cuda_ ? 1 : 0);
+                                    prefer_cuda_ ? 1 : 0
+#if defined(ARCHZKP_CUDA_ENABLED)
+                                    , eff_d_ext_for(t)
+#endif
+            );
+#if defined(ARCHZKP_CUDA_ENABLED)
+            temp_ext_gpu[t].reset();
+#endif
             if (prof_on) {
                 prof_mopen_t[t] = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - tm0).count();

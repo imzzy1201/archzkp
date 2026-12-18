@@ -5,12 +5,15 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <cuda_runtime.h>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -32,6 +35,79 @@ inline void check_cuda(cudaError_t err, const char* what) {
 
 inline size_t align_up_256(size_t n) noexcept {
     return (n + 255ULL) & ~size_t(255ULL);
+}
+
+inline bool iop_profile_enabled() noexcept {
+    static const bool enabled = []() noexcept {
+        const char* env = std::getenv("ARCHZKP_PROFILE");
+        return env != nullptr && env[0] != '\0' && env[0] != '0';
+    }();
+    return enabled;
+}
+
+inline double iop_now_ms() noexcept {
+    using Clock = std::chrono::steady_clock;
+    return std::chrono::duration<double, std::milli>(Clock::now().time_since_epoch()).count();
+}
+
+struct EqHiTaskGrid {
+    size_t n_lo = 1ULL;
+    size_t n_hi = 1ULL;
+    size_t chunk_len = 1ULL;
+    uint32_t log2_chunks = 0U;
+    uint32_t log2_n_lo = 0U;
+    size_t num_tasks = 1ULL;
+    unsigned num_blocks = 1U;
+};
+
+inline EqHiTaskGrid make_eq_hi_task_grid(size_t n_lo,
+                                         size_t n_hi,
+                                         uint32_t log2_n_lo,
+                                         unsigned max_blocks,
+                                         size_t min_chunk = 512ULL) noexcept {
+    EqHiTaskGrid g{};
+    g.n_lo = n_lo;
+    g.n_hi = n_hi;
+    g.log2_n_lo = log2_n_lo;
+    uint32_t lc = 0U;
+    while ((n_hi << lc) < 512ULL && (n_lo >> (lc + 1U)) >= min_chunk) {
+        ++lc;
+    }
+    g.log2_chunks = lc;
+    g.chunk_len = n_lo >> lc;
+    g.num_tasks = n_hi << lc;
+    g.num_blocks = static_cast<unsigned>(std::min<size_t>(max_blocks, std::max<size_t>(1ULL, g.num_tasks)));
+    return g;
+}
+
+// Exact evaluation of degree-2 univariate polynomial f(X) passing through (0,e0), (1,e1), (2,e2) at gamma.
+inline ExtField eval_quad_at_gamma(const std::array<ExtField, 3>& e, ExtField gamma) noexcept {
+    static const Fp kInv2 = Fp::from_raw_unchecked((GOLDILOCKS_P + 1ULL) >> 1U);
+    const ExtField c2 = (e[2] - (e[1] + e[1]) + e[0]) * kInv2;
+    const ExtField c1 = (e[1] - e[0]) - c2;
+    return e[0] + gamma * (c1 + gamma * c2);
+}
+
+// Exact evaluation of degree-d (d in {1,2,3}) univariate polynomial passing through (0..d, e[0..d]) at gamma.
+inline ExtField eval_poly_deg_at_gamma(uint32_t deg, const std::array<ExtField, 4>& e, ExtField gamma) noexcept {
+    if (deg == 1U) {
+        return e[0] + gamma * (e[1] - e[0]);
+    }
+    if (deg == 2U) {
+        return eval_quad_at_gamma({e[0], e[1], e[2]}, gamma);
+    }
+    // deg == 3: Newton forward differences at 0, 1, 2, 3
+    static const Fp kInv2 = Fp::from_raw_unchecked((GOLDILOCKS_P + 1ULL) >> 1U);
+    static const Fp kInv6 = Fp::from_raw_unchecked(6ULL).inv();
+    const ExtField d1_0 = e[1] - e[0];
+    const ExtField d1_1 = e[2] - e[1];
+    const ExtField d1_2 = e[3] - e[2];
+    const ExtField d2_0 = d1_1 - d1_0;
+    const ExtField d2_1 = d1_2 - d1_1;
+    const ExtField d3_0 = d2_1 - d2_0;
+    const ExtField g1 = gamma - ExtField::one();
+    const ExtField g2 = g1 - ExtField::one();
+    return e[0] + gamma * (d1_0 + g1 * (d2_0 * kInv2 + g2 * (d3_0 * kInv6)));
 }
 
 inline uint32_t host_ctz_u64(uint64_t x) noexcept {
@@ -160,7 +236,8 @@ struct CompactCachedRange {
 
 struct IopGpuContext {
     static constexpr size_t kStageBytes = 32ULL << 20;           // 32 MiB x 2 pinned staging = 64 MiB
-    static constexpr size_t kMetaStageBytes = 2ULL << 20;        // 2 MiB x 2 pinned metadata staging (non-blocking)
+    static constexpr uint32_t kMetaStageSlots = 16U;             // 16-slot ring (eliminates Jagged intra-chunk sync stalls!)
+    static constexpr size_t kMetaStageBytes = 256ULL << 10;      // 256 KiB x 16 = 4 MiB total pinned metadata staging
     static constexpr size_t kMaxRetainedArenaBytes = 20ULL << 30;  // Keep up to 20 GiB across IOP calls (freed pre-PCS)
     static constexpr size_t kArenaGranularity = 64ULL << 20;
     static constexpr unsigned kMaxReduceBlocks = 1056U;          // 8 * 132 SMs on Hopper H200
@@ -170,13 +247,13 @@ struct IopGpuContext {
     cudaStream_t stream = nullptr;
     cudaStream_t copy_stream = nullptr;
     cudaEvent_t ev_stage[2] = {nullptr, nullptr};
-    cudaEvent_t ev_meta_stage[2] = {nullptr, nullptr};
+    cudaEvent_t ev_meta_stage[kMetaStageSlots] = {};
     cudaEvent_t ev_h2d_done[2] = {nullptr, nullptr};
     cudaEvent_t ev_comp_done[2] = {nullptr, nullptr};
     uint8_t* h_stage[2] = {nullptr, nullptr};
-    uint8_t* h_meta_stage[2] = {nullptr, nullptr};
+    uint8_t* h_meta_stage_slab = nullptr;
     bool stage_pending[2] = {false, false};
-    bool meta_stage_pending[2] = {false, false};
+    bool meta_stage_pending[kMetaStageSlots] = {};
     cudaStream_t stage_stream[2] = {nullptr, nullptr};
     uint32_t next_stage_slot = 0U;
     uint32_t next_meta_slot = 0U;
@@ -221,9 +298,11 @@ struct IopGpuContext {
         check_cuda(cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking), "iop create copy_stream");
         for (int i = 0; i < 2; ++i) {
             check_cuda(cudaEventCreateWithFlags(&ev_stage[i], cudaEventDisableTiming), "iop create stage event");
-            check_cuda(cudaEventCreateWithFlags(&ev_meta_stage[i], cudaEventDisableTiming), "iop create meta event");
             check_cuda(cudaEventCreateWithFlags(&ev_h2d_done[i], cudaEventDisableTiming), "iop create h2d event");
             check_cuda(cudaEventCreateWithFlags(&ev_comp_done[i], cudaEventDisableTiming), "iop create comp event");
+        }
+        for (uint32_t i = 0U; i < kMetaStageSlots; ++i) {
+            check_cuda(cudaEventCreateWithFlags(&ev_meta_stage[i], cudaEventDisableTiming), "iop create meta event");
         }
         check_cuda(cudaMallocHost(&h_scalar_out, 16ULL * sizeof(ExtField)), "iop mallocHost h_scalar_out");
         check_cuda(cudaMallocHost(&h_pole_out, sizeof(uint32_t)), "iop mallocHost h_pole_out");
@@ -302,9 +381,9 @@ struct IopGpuContext {
 
     void ensure_meta_staging() {
         ensure_init();
-        if (h_meta_stage[0] == nullptr) {
-            check_cuda(cudaMallocHost(&h_meta_stage[0], kMetaStageBytes), "iop mallocHost meta_stage0");
-            check_cuda(cudaMallocHost(&h_meta_stage[1], kMetaStageBytes), "iop mallocHost meta_stage1");
+        if (h_meta_stage_slab == nullptr) {
+            check_cuda(cudaMallocHost(&h_meta_stage_slab, static_cast<size_t>(kMetaStageSlots) * kMetaStageBytes),
+                       "iop mallocHost meta_stage_slab");
         }
     }
 
@@ -314,7 +393,9 @@ struct IopGpuContext {
                 stage_pending[s] = false;
                 stage_stream[s] = nullptr;
             }
-            if (synced_stream == stream && meta_stage_pending[s]) {
+        }
+        if (synced_stream == stream) {
+            for (uint32_t s = 0U; s < kMetaStageSlots; ++s) {
                 meta_stage_pending[s] = false;
             }
         }
@@ -371,13 +452,14 @@ struct IopGpuContext {
         }
         ensure_meta_staging();
         const uint32_t slot = next_meta_slot;
-        next_meta_slot ^= 1U;
+        next_meta_slot = (slot + 1U) & (kMetaStageSlots - 1U);
         if (meta_stage_pending[slot]) {
             check_cuda(cudaEventSynchronize(ev_meta_stage[slot]), "iop upload meta sync");
             meta_stage_pending[slot] = false;
         }
-        std::memcpy(h_meta_stage[slot], src_host, bytes);
-        check_cuda(cudaMemcpyAsync(dst_dev, h_meta_stage[slot], bytes, cudaMemcpyHostToDevice, stream),
+        uint8_t* const host_slot = h_meta_stage_slab + static_cast<size_t>(slot) * kMetaStageBytes;
+        std::memcpy(host_slot, src_host, bytes);
+        check_cuda(cudaMemcpyAsync(dst_dev, host_slot, bytes, cudaMemcpyHostToDevice, stream),
                    "iop upload meta h2d");
         check_cuda(cudaEventRecord(ev_meta_stage[slot], stream), "iop upload meta event");
         meta_stage_pending[slot] = true;
@@ -696,8 +778,9 @@ struct IopGpuContext {
         release_device_scratch();
         stage_pending[0] = false;
         stage_pending[1] = false;
-        meta_stage_pending[0] = false;
-        meta_stage_pending[1] = false;
+        for (uint32_t s = 0U; s < kMetaStageSlots; ++s) {
+            meta_stage_pending[s] = false;
+        }
         stage_stream[0] = nullptr;
         stage_stream[1] = nullptr;
         if (h_stage[0] != nullptr) {
@@ -708,16 +791,21 @@ struct IopGpuContext {
             (void)cudaFreeHost(h_stage[1]);
             h_stage[1] = nullptr;
         }
-        if (h_meta_stage[0] != nullptr) {
-            (void)cudaFreeHost(h_meta_stage[0]);
-            h_meta_stage[0] = nullptr;
-        }
-        if (h_meta_stage[1] != nullptr) {
-            (void)cudaFreeHost(h_meta_stage[1]);
-            h_meta_stage[1] = nullptr;
+        if (h_meta_stage_slab != nullptr) {
+            (void)cudaFreeHost(h_meta_stage_slab);
+            h_meta_stage_slab = nullptr;
         }
     }
 };
+
+template <typename KernelPtr>
+inline void set_iop_smem_carveout_once(std::atomic<bool>& done, KernelPtr kernel, int pct) noexcept {
+    if (!done.exchange(true, std::memory_order_relaxed)) {
+        if (cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, pct) != cudaSuccess) {
+            (void)cudaGetLastError();
+        }
+    }
+}
 
 std::atomic<int> g_iop_arena_mode{-1};  // -1: follow env ARCHZKP_GPU_ARENA, 0: off, 1: on
 
@@ -876,16 +964,6 @@ __device__ __forceinline__ ExtField dev_load_smem_ext(const uint64_t* base, unsi
     return ExtField(Fp::from_raw_unchecked(base[3U * slot + 0U]),
                     Fp::from_raw_unchecked(base[3U * slot + 1U]),
                     Fp::from_raw_unchecked(base[3U * slot + 2U]));
-}
-
-__device__ __forceinline__ void dev_store_smem_ext_slot(uint64_t* s_buf,
-                                                        uint32_t k,
-                                                        unsigned tid,
-                                                        const ExtField& e) {
-    const uint32_t base = (k * 3U) << 8U;
-    s_buf[base + (0U << 8U) + tid] = e.c0.v;
-    s_buf[base + (1U << 8U) + tid] = e.c1.v;
-    s_buf[base + (2U << 8U) + tid] = e.c2.v;
 }
 
 __device__ __forceinline__ ExtField dev_load_smem_ext_slot(const uint64_t* s_buf,
@@ -1406,6 +1484,34 @@ __global__ __launch_bounds__(256) void zc_fold_multi_fp_kernel(const void* __res
 
     const size_t gid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    if (fold_bits == 2U) {
+        for (size_t i = gid; i < out_len; i += stride) {
+            const uint64_t base = static_cast<uint64_t>(i) << 2U;
+            Fp v0 = Fp::zero(), v1 = Fp::zero(), v2 = Fp::zero(), v3 = Fp::zero();
+            dev_load_zc_pair_fp_mode(in_raw, compact_mode, valid_len, base, true, v0, v1);
+            dev_load_zc_pair_fp_mode(in_raw, compact_mode, valid_len, base + 2ULL, true, v2, v3);
+            if (v0 == v1 && v0 == v2 && v0 == v3) {
+                out_ext[i] = ExtField(v0);
+                continue;
+            }
+            // Sum of eq weights w0+w1+w2+w3 == 1 => w0*v0 + w1*v1 + w2*v2 + w3*v3 == v0 + sum_{k=1}^3 w_k*(v_k - v0)
+            ExtField acc(v0);
+            if (v1 != v0) acc += dev_load_smem_ext(s_w, 1U) * (v1 - v0);
+            if (v2 != v0) acc += dev_load_smem_ext(s_w, 2U) * (v2 - v0);
+            if (v3 != v0) acc += dev_load_smem_ext(s_w, 3U) * (v3 - v0);
+            out_ext[i] = acc;
+        }
+        return;
+    }
+    if (fold_bits == 1U) {
+        for (size_t i = gid; i < out_len; i += stride) {
+            const uint64_t base = static_cast<uint64_t>(i) << 1U;
+            Fp v0 = Fp::zero(), v1 = Fp::zero();
+            dev_load_zc_pair_fp_mode(in_raw, compact_mode, valid_len, base, true, v0, v1);
+            out_ext[i] = (v0 == v1) ? ExtField(v0) : (ExtField(v0) + dev_load_smem_ext(s_w, 1U) * (v1 - v0));
+        }
+        return;
+    }
     for (size_t i = gid; i < out_len; i += stride) {
         const uint64_t base = static_cast<uint64_t>(i) << fold_bits;
         const Fp first = dev_load_zc_raw_fp_mode(in_raw, compact_mode, valid_len, base);
@@ -1440,8 +1546,8 @@ __global__ __launch_bounds__(256) void zc_lift_fold_compact_fp_kernel(const void
     const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
     for (size_t i = idx; i < half; i += stride) {
         const uint64_t i0 = 2ULL * static_cast<uint64_t>(i);
-        const Fp v0 = dev_load_zc_raw_fp_mode(in_raw, compact_mode, valid_len, i0);
-        const Fp v1 = dev_load_zc_raw_fp_mode(in_raw, compact_mode, valid_len, i0 + 1ULL);
+        Fp v0, v1;
+        dev_load_zc_pair_fp_mode(in_raw, compact_mode, valid_len, i0, true, v0, v1);
         out_vals[i] = (v0 == v1) ? ExtField(v0) : (ExtField(v0) + challenge * (v1 - v0));
     }
 }
@@ -1629,183 +1735,818 @@ __global__ void logup_gkr_reduce_layer_kernel(const ExtField* __restrict__ p_in,
     }
 }
 
-// Algebraic linear-X factoring cuts Ext*Ext muls from 16 down to 12 per pair and drops register pressure!
-//   t(X) = p0(X) + lambda * q0(X)  =>  t(2) = 2*t(1) - t(0)
-//   F(X) = t(X) * q1(X) + p1(X) * q0(X)
-__global__ __launch_bounds__(256) void logup_gkr_round_evals_kernel(const ExtField* __restrict__ p0,
-                                                                    const ExtField* __restrict__ q0,
-                                                                    const ExtField* __restrict__ p1,
-                                                                    const ExtField* __restrict__ q1,
-                                                                    const ExtField* __restrict__ eq_lo,
-                                                                    const ExtField* __restrict__ eq_hi,
-                                                                    size_t lo_mask,
-                                                                    uint32_t log2_n_lo,
-                                                                    size_t half,
-                                                                    ExtField lambda_k,
-                                                                    ExtField* __restrict__ block_out) {
-    __shared__ uint64_t s_f0[8 * 3];
-    __shared__ uint64_t s_f1[8 * 3];
-    __shared__ uint64_t s_f2[8 * 3];
+__device__ __forceinline__ ExtField dev_fold_pair_ext(const ExtField& a,
+                                                      const ExtField& b,
+                                                      const ExtField& g) {
+    return dev_ext_eq(a, b) ? a : (a + g * (b - a));
+}
+
+__device__ __forceinline__ ExtField dev_ext_pow(ExtField base, uint64_t exp) {
+    ExtField res = ExtField::one();
+    while (exp != 0ULL) {
+        if ((exp & 1ULL) != 0ULL) {
+            res = res * base;
+        }
+        exp >>= 1U;
+        if (exp != 0ULL) {
+            base = base * base;
+        }
+    }
+    return res;
+}
+
+// eq_hi[hi]-factored + optional (f0, c2) claim-recovery 4-array LogUp-GKR round evaluator (0 B spills!).
+//   UseC2 == false: computes (f0, f1, f2) in 11 Ext*Ext muls/pair (eq_hi factored out!).
+//   UseC2 == true:  computes (f0, c2, 0) in  8 Ext*Ext muls/pair (host recovers f1, f2 via cur_claim!).
+template <bool UseC2>
+__global__ __launch_bounds__(256, 1) void logup_gkr_round_evals_kernel(const ExtField* __restrict__ p0,
+                                                                       const ExtField* __restrict__ q0,
+                                                                       const ExtField* __restrict__ p1,
+                                                                       const ExtField* __restrict__ q1,
+                                                                       const ExtField* __restrict__ eq_lo,
+                                                                       const ExtField* __restrict__ eq_hi,
+                                                                       uint32_t log2_n_lo,
+                                                                       uint32_t log2_chunks,
+                                                                       size_t chunk_len,
+                                                                       size_t num_tasks,
+                                                                       ExtField lambda_k,
+                                                                       ExtField* __restrict__ block_out) {
+    constexpr uint32_t kSlots = UseC2 ? 2U : 3U;
+    __shared__ uint64_t s_acc[kSlots * 3U * 256U];
+    __shared__ uint64_t s_wred[8 * 3];
+    __shared__ uint64_t s_tot[3 * 3];
 
     const unsigned tid = threadIdx.x;
     const unsigned lane = tid & 31U;
     const unsigned warp = tid >> 5U;
-    const size_t gid = static_cast<size_t>(blockIdx.x) * blockDim.x + tid;
-    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
-
-    ExtField acc0 = ExtField::zero();
-    ExtField acc1 = ExtField::zero();
-    ExtField acc2 = ExtField::zero();
-
-    for (size_t idx = gid; idx < half; idx += stride) {
-        const ExtField w = eq_lo[idx & lo_mask] * eq_hi[idx >> log2_n_lo];
-        const size_t i0 = 2 * idx;
-        const size_t i1 = i0 + 1;
-
-        const ExtField p0_0 = p0[i0];
-        const ExtField p0_1 = p0[i1];
-        const ExtField q0_0 = q0[i0];
-        const ExtField q0_1 = q0[i1];
-        const ExtField q1_0 = q1[i0];
-        const ExtField q1_1 = q1[i1];
-        const ExtField p1_0 = p1[i0];
-        const ExtField p1_1 = p1[i1];
-
-        const ExtField t0 = p0_0 + lambda_k * q0_0;
-        const ExtField v0 = w * (t0 * q1_0 + p1_0 * q0_0);
-        acc0 += v0;
-        if (dev_ext_eq(p0_0, p0_1) && dev_ext_eq(q0_0, q0_1) &&
-            dev_ext_eq(p1_0, p1_1) && dev_ext_eq(q1_0, q1_1)) {
-            acc1 += v0;
-            acc2 += v0;
-        } else {
-            const ExtField t1 = p0_1 + lambda_k * q0_1;
-            acc1 += w * (t1 * q1_1 + p1_1 * q0_1);
-
-            const ExtField t2 = (t1 + t1) - t0;
-            const ExtField q0_2 = (q0_1 + q0_1) - q0_0;
-            const ExtField q1_2 = (q1_1 + q1_1) - q1_0;
-            const ExtField p1_2 = (p1_1 + p1_1) - p1_0;
-            acc2 += w * (t2 * q1_2 + p1_2 * q0_2);
-        }
-    }
-
-    acc0 = dev_warp_reduce_ext(acc0);
-    acc1 = dev_warp_reduce_ext(acc1);
-    acc2 = dev_warp_reduce_ext(acc2);
-
-    if (lane == 0U) {
-        dev_store_smem_ext(s_f0, warp, acc0);
-        dev_store_smem_ext(s_f1, warp, acc1);
-        dev_store_smem_ext(s_f2, warp, acc2);
+    const size_t chunk_mask = (size_t(1) << log2_chunks) - 1ULL;
+    if (tid == 0U) {
+        dev_store_smem_ext(s_tot, 0U, ExtField::zero());
+        dev_store_smem_ext(s_tot, 1U, ExtField::zero());
+        dev_store_smem_ext(s_tot, 2U, ExtField::zero());
     }
     __syncthreads();
 
-    if (warp == 0U) {
-        ExtField b0 = (lane < 8U) ? dev_load_smem_ext(s_f0, lane) : ExtField::zero();
-        ExtField b1 = (lane < 8U) ? dev_load_smem_ext(s_f1, lane) : ExtField::zero();
-        ExtField b2 = (lane < 8U) ? dev_load_smem_ext(s_f2, lane) : ExtField::zero();
-        b0 = dev_warp_reduce_ext(b0);
-        b1 = dev_warp_reduce_ext(b1);
-        b2 = dev_warp_reduce_ext(b2);
-        if (lane == 0U) {
-            block_out[3 * blockIdx.x + 0] = b0;
-            block_out[3 * blockIdx.x + 1] = b1;
-            block_out[3 * blockIdx.x + 2] = b2;
+    for (size_t task = static_cast<size_t>(blockIdx.x); task < num_tasks;
+         task += static_cast<size_t>(gridDim.x)) {
+        const size_t hi = task >> log2_chunks;
+        if (eq_hi[hi].is_zero()) continue;
+
+        const size_t lo_beg = (task & chunk_mask) * chunk_len;
+        const size_t lo_end = lo_beg + chunk_len;
+        const size_t hi_base = hi << log2_n_lo;
+
+#pragma unroll
+        for (uint32_t s = 0U; s < kSlots * 3U; ++s) {
+            s_acc[(s << 8U) + tid] = 0ULL;
         }
+
+        for (size_t lo = lo_beg + tid; lo < lo_end; lo += blockDim.x) {
+            const size_t idx = hi_base | lo;
+            const ExtField elo = eq_lo[lo];
+            const size_t i0 = 2ULL * idx;
+            const size_t i1 = i0 + 1ULL;
+
+            const ExtField p0_0 = p0[i0];
+            const ExtField q0_0 = q0[i0];
+            const ExtField q1_0 = q1[i0];
+            const ExtField p1_0 = p1[i0];
+            const ExtField t0 = p0_0 + lambda_k * q0_0;
+            const ExtField v0 = elo * (t0 * q1_0 + p1_0 * q0_0);
+            dev_accum_smem_ext_slot(s_acc, 0U, tid, v0);
+
+            const ExtField p0_1 = p0[i1];
+            const ExtField q0_1 = q0[i1];
+            const ExtField q1_1 = q1[i1];
+            const ExtField p1_1 = p1[i1];
+            const bool eq_all = dev_ext_eq(p0_0, p0_1) && dev_ext_eq(q0_0, q0_1) &&
+                                dev_ext_eq(p1_0, p1_1) && dev_ext_eq(q1_0, q1_1);
+            if constexpr (UseC2) {
+                if (!eq_all) {
+                    const ExtField dq0 = q0_1 - q0_0;
+                    const ExtField dt = (p0_1 - p0_0) + lambda_k * dq0;
+                    const ExtField c2 = dt * (q1_1 - q1_0) + (p1_1 - p1_0) * dq0;
+                    dev_accum_smem_ext_slot(s_acc, 1U, tid, elo * c2);
+                }
+            } else {
+                if (eq_all) {
+                    dev_accum_smem_ext_slot(s_acc, 1U, tid, v0);
+                    dev_accum_smem_ext_slot(s_acc, 2U, tid, v0);
+                } else {
+                    const ExtField t1 = p0_1 + lambda_k * q0_1;
+                    dev_accum_smem_ext_slot(s_acc, 1U, tid, elo * (t1 * q1_1 + p1_1 * q0_1));
+                    const ExtField t2 = (t1 + t1) - t0;
+                    const ExtField q0_2 = (q0_1 + q0_1) - q0_0;
+                    const ExtField q1_2 = (q1_1 + q1_1) - q1_0;
+                    const ExtField p1_2 = (p1_1 + p1_1) - p1_0;
+                    dev_accum_smem_ext_slot(s_acc, 2U, tid, elo * (t2 * q1_2 + p1_2 * q0_2));
+                }
+            }
+        }
+
+#pragma unroll
+        for (uint32_t k = 0U; k < kSlots; ++k) {
+            ExtField ak = dev_load_smem_ext_slot(s_acc, k, tid);
+            ak = dev_warp_reduce_ext(ak);
+            if (lane == 0U) dev_store_smem_ext(s_wred, warp, ak);
+            __syncthreads();
+            if (warp == 0U) {
+                ExtField bk = (lane < 8U) ? dev_load_smem_ext(s_wred, lane) : ExtField::zero();
+                bk = dev_warp_reduce_ext(bk);
+                if (lane == 0U) {
+                    dev_store_smem_ext(s_tot, k, dev_load_smem_ext(s_tot, k) + bk * eq_hi[hi]);
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (tid == 0U) {
+        block_out[3 * blockIdx.x + 0] = dev_load_smem_ext(s_tot, 0U);
+        block_out[3 * blockIdx.x + 1] = dev_load_smem_ext(s_tot, 1U);
+        block_out[3 * blockIdx.x + 2] = UseC2 ? ExtField::zero() : dev_load_smem_ext(s_tot, 2U);
     }
 }
 
-// Fast unit-numerator (p0 == p1 == 1) round evaluator for bottom layer rounds r >= 1:
-//   t(X) = 1 + lambda * q0(X)  =>  t(2) = 2*t(1) - t(0)
-//   F(X) = q0(X) + t(X) * q1(X)   (50% less HBM reads, 9 Ext*Ext instead of 16!)
+// Fast unit-numerator (p0 == p1 == 1) eq_hi-factored evaluator for bottom layer rounds r >= 1:
+//   UseC2 == true:  5 Ext*Ext muls/pair (lambda_k factored out of c2 -> 1.80x vs Wave 1!).
+//   UseC2 == false: 8 Ext*Ext muls/pair.
+template <bool UseC2>
 __global__ __launch_bounds__(256) void logup_gkr_round_evals_unit_p_kernel(const ExtField* __restrict__ q0,
                                                                            const ExtField* __restrict__ q1,
                                                                            const ExtField* __restrict__ eq_lo,
                                                                            const ExtField* __restrict__ eq_hi,
-                                                                           size_t lo_mask,
                                                                            uint32_t log2_n_lo,
-                                                                           size_t half,
+                                                                           uint32_t log2_chunks,
+                                                                           size_t chunk_len,
+                                                                           size_t num_tasks,
                                                                            ExtField lambda_k,
                                                                            ExtField* __restrict__ block_out) {
     __shared__ uint64_t s_f0[8 * 3];
     __shared__ uint64_t s_f1[8 * 3];
     __shared__ uint64_t s_f2[8 * 3];
+    __shared__ uint64_t s_tot[3 * 3];
 
     const unsigned tid = threadIdx.x;
     const unsigned lane = tid & 31U;
     const unsigned warp = tid >> 5U;
-    const size_t gid = static_cast<size_t>(blockIdx.x) * blockDim.x + tid;
-    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
-
-    ExtField acc0 = ExtField::zero();
-    ExtField acc1 = ExtField::zero();
-    ExtField acc2 = ExtField::zero();
-
-    for (size_t idx = gid; idx < half; idx += stride) {
-        const ExtField w = eq_lo[idx & lo_mask] * eq_hi[idx >> log2_n_lo];
-        const size_t i0 = 2 * idx;
-        const size_t i1 = i0 + 1;
-
-        const ExtField q0_0 = q0[i0];
-        const ExtField q0_1 = q0[i1];
-        const ExtField q1_0 = q1[i0];
-        const ExtField q1_1 = q1[i1];
-
-        ExtField t0 = lambda_k * q0_0;
-        t0.c0 += Fp::one();
-        const ExtField v0 = w * (q0_0 + t0 * q1_0);
-        acc0 += v0;
-        if (dev_ext_eq(q0_0, q0_1) && dev_ext_eq(q1_0, q1_1)) {
-            acc1 += v0;
-            acc2 += v0;
-        } else {
-            ExtField t1 = lambda_k * q0_1;
-            t1.c0 += Fp::one();
-            acc1 += w * (q0_1 + t1 * q1_1);
-
-            const ExtField t2 = (t1 + t1) - t0;
-            const ExtField q0_2 = (q0_1 + q0_1) - q0_0;
-            const ExtField q1_2 = (q1_1 + q1_1) - q1_0;
-            acc2 += w * (q0_2 + t2 * q1_2);
-        }
-    }
-
-    acc0 = dev_warp_reduce_ext(acc0);
-    acc1 = dev_warp_reduce_ext(acc1);
-    acc2 = dev_warp_reduce_ext(acc2);
-
-    if (lane == 0U) {
-        dev_store_smem_ext(s_f0, warp, acc0);
-        dev_store_smem_ext(s_f1, warp, acc1);
-        dev_store_smem_ext(s_f2, warp, acc2);
+    const size_t chunk_mask = (size_t(1) << log2_chunks) - 1ULL;
+    if (tid == 0U) {
+        dev_store_smem_ext(s_tot, 0U, ExtField::zero());
+        dev_store_smem_ext(s_tot, 1U, ExtField::zero());
+        dev_store_smem_ext(s_tot, 2U, ExtField::zero());
     }
     __syncthreads();
 
-    if (warp == 0U) {
-        ExtField b0 = (lane < 8U) ? dev_load_smem_ext(s_f0, lane) : ExtField::zero();
-        ExtField b1 = (lane < 8U) ? dev_load_smem_ext(s_f1, lane) : ExtField::zero();
-        ExtField b2 = (lane < 8U) ? dev_load_smem_ext(s_f2, lane) : ExtField::zero();
-        b0 = dev_warp_reduce_ext(b0);
-        b1 = dev_warp_reduce_ext(b1);
-        b2 = dev_warp_reduce_ext(b2);
-        if (lane == 0U) {
-            block_out[3 * blockIdx.x + 0] = b0;
-            block_out[3 * blockIdx.x + 1] = b1;
-            block_out[3 * blockIdx.x + 2] = b2;
+    for (size_t task = static_cast<size_t>(blockIdx.x); task < num_tasks;
+         task += static_cast<size_t>(gridDim.x)) {
+        const size_t hi = task >> log2_chunks;
+        if (eq_hi[hi].is_zero()) continue;
+
+        const size_t lo_beg = (task & chunk_mask) * chunk_len;
+        const size_t lo_end = lo_beg + chunk_len;
+        const size_t hi_base = hi << log2_n_lo;
+
+        ExtField acc0 = ExtField::zero();
+        ExtField acc1 = ExtField::zero();
+        ExtField acc2 = ExtField::zero();
+
+        for (size_t lo = lo_beg + tid; lo < lo_end; lo += blockDim.x) {
+            const size_t idx = hi_base | lo;
+            const ExtField elo = eq_lo[lo];
+            const size_t i0 = 2ULL * idx;
+            const size_t i1 = i0 + 1ULL;
+
+            const ExtField q0_0 = q0[i0];
+            const ExtField q1_0 = q1[i0];
+            ExtField t0 = lambda_k * q0_0;
+            t0.c0 += Fp::one();
+            const ExtField v0 = elo * (q0_0 + t0 * q1_0);
+            acc0 += v0;
+
+            const ExtField q0_1 = q0[i1];
+            const ExtField q1_1 = q1[i1];
+            const bool eq_both = dev_ext_eq(q0_0, q0_1) && dev_ext_eq(q1_0, q1_1);
+            if constexpr (UseC2) {
+                if (!eq_both) {
+                    acc1 += elo * ((q0_1 - q0_0) * (q1_1 - q1_0));
+                }
+            } else {
+                if (eq_both) {
+                    acc1 += v0;
+                    acc2 += v0;
+                } else {
+                    ExtField t1 = lambda_k * q0_1;
+                    t1.c0 += Fp::one();
+                    acc1 += elo * (q0_1 + t1 * q1_1);
+                    const ExtField t2 = (t1 + t1) - t0;
+                    const ExtField q0_2 = (q0_1 + q0_1) - q0_0;
+                    const ExtField q1_2 = (q1_1 + q1_1) - q1_0;
+                    acc2 += elo * (q0_2 + t2 * q1_2);
+                }
+            }
         }
+
+        acc0 = dev_warp_reduce_ext(acc0);
+        acc1 = dev_warp_reduce_ext(acc1);
+        if constexpr (!UseC2) acc2 = dev_warp_reduce_ext(acc2);
+        if (lane == 0U) {
+            dev_store_smem_ext(s_f0, warp, acc0);
+            dev_store_smem_ext(s_f1, warp, acc1);
+            if constexpr (!UseC2) dev_store_smem_ext(s_f2, warp, acc2);
+        }
+        __syncthreads();
+
+        if (warp == 0U) {
+            ExtField b0 = (lane < 8U) ? dev_load_smem_ext(s_f0, lane) : ExtField::zero();
+            ExtField b1 = (lane < 8U) ? dev_load_smem_ext(s_f1, lane) : ExtField::zero();
+            b0 = dev_warp_reduce_ext(b0);
+            b1 = dev_warp_reduce_ext(b1);
+            ExtField b2 = ExtField::zero();
+            if constexpr (!UseC2) {
+                b2 = (lane < 8U) ? dev_load_smem_ext(s_f2, lane) : ExtField::zero();
+                b2 = dev_warp_reduce_ext(b2);
+            }
+            if (lane == 0U) {
+                const ExtField eh = eq_hi[hi];
+                dev_store_smem_ext(s_tot, 0U, dev_load_smem_ext(s_tot, 0U) + b0 * eh);
+                if constexpr (UseC2) {
+                    dev_store_smem_ext(s_tot, 1U, dev_load_smem_ext(s_tot, 1U) + (b1 * lambda_k) * eh);
+                } else {
+                    dev_store_smem_ext(s_tot, 1U, dev_load_smem_ext(s_tot, 1U) + b1 * eh);
+                    dev_store_smem_ext(s_tot, 2U, dev_load_smem_ext(s_tot, 2U) + b2 * eh);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0U) {
+        block_out[3 * blockIdx.x + 0] = dev_load_smem_ext(s_tot, 0U);
+        block_out[3 * blockIdx.x + 1] = dev_load_smem_ext(s_tot, 1U);
+        block_out[3 * blockIdx.x + 2] = UseC2 ? ExtField::zero() : dev_load_smem_ext(s_tot, 2U);
     }
 }
 
-// Fused multi-round fold + unit-p round evaluator for Phase-B streamed rounds r >= 1 (0 d_strip_f HBM3 round-trips, 0 spills!).
+// Single-array MSB-paired bottom-layer evaluator (reads ONLY q0; reconstructs q1 = c_aff + pair_scale * q0!).
+//   50% less HBM3 reads than unit_p, and c2 = (lambda_k * pair_scale) * (q0_1 - q0_0)^2!
+template <bool UseC2>
+__global__ __launch_bounds__(256) void logup_gkr_round_evals_msb_pair_kernel(
+    const ExtField* __restrict__ q0,
+    const ExtField* __restrict__ eq_lo,
+    const ExtField* __restrict__ eq_hi,
+    uint32_t log2_n_lo,
+    uint32_t log2_chunks,
+    size_t chunk_len,
+    size_t num_tasks,
+    ExtField lambda_k,
+    ExtField c_aff,
+    Fp pair_scale,
+    ExtField* __restrict__ block_out) {
+    __shared__ uint64_t s_f0[8 * 3];
+    __shared__ uint64_t s_f1[8 * 3];
+    __shared__ uint64_t s_f2[8 * 3];
+    __shared__ uint64_t s_tot[3 * 3];
+
+    const unsigned tid = threadIdx.x;
+    const unsigned lane = tid & 31U;
+    const unsigned warp = tid >> 5U;
+    const size_t chunk_mask = (size_t(1) << log2_chunks) - 1ULL;
+    if (tid == 0U) {
+        dev_store_smem_ext(s_tot, 0U, ExtField::zero());
+        dev_store_smem_ext(s_tot, 1U, ExtField::zero());
+        dev_store_smem_ext(s_tot, 2U, ExtField::zero());
+    }
+    __syncthreads();
+
+    for (size_t task = static_cast<size_t>(blockIdx.x); task < num_tasks;
+         task += static_cast<size_t>(gridDim.x)) {
+        const size_t hi = task >> log2_chunks;
+        const ExtField eh = eq_hi[hi];
+        if (eh.is_zero()) continue;
+
+        const size_t lo_beg = (task & chunk_mask) * chunk_len;
+        const size_t lo_end = lo_beg + chunk_len;
+        const size_t hi_base = hi << log2_n_lo;
+
+        ExtField acc0 = ExtField::zero();
+        ExtField acc1 = ExtField::zero();
+        ExtField acc2 = ExtField::zero();
+
+        for (size_t lo = lo_beg + tid; lo < lo_end; lo += blockDim.x) {
+            const size_t idx = hi_base | lo;
+            const ExtField elo = eq_lo[lo];
+            const size_t i0 = 2ULL * idx;
+            const ExtField q0_0 = q0[i0];
+            const ExtField q0_1 = q0[i0 + 1ULL];
+            const ExtField q1_0 = c_aff + q0_0 * pair_scale;
+
+            ExtField t0 = lambda_k * q0_0;
+            t0.c0 += Fp::one();
+            const ExtField v0 = elo * (q0_0 + t0 * q1_0);
+            acc0 += v0;
+            if constexpr (UseC2) {
+                if (!dev_ext_eq(q0_0, q0_1)) {
+                    const ExtField dq = q0_1 - q0_0;
+                    acc1 += elo * (dq * dq);
+                }
+            } else {
+                if (dev_ext_eq(q0_0, q0_1)) {
+                    acc1 += v0;
+                    acc2 += v0;
+                } else {
+                    const ExtField q1_1 = c_aff + q0_1 * pair_scale;
+                    ExtField t1 = lambda_k * q0_1;
+                    t1.c0 += Fp::one();
+                    acc1 += elo * (q0_1 + t1 * q1_1);
+                    const ExtField q0_2 = (q0_1 + q0_1) - q0_0;
+                    const ExtField q1_2 = c_aff + q0_2 * pair_scale;
+                    const ExtField t2 = (t1 + t1) - t0;
+                    acc2 += elo * (q0_2 + t2 * q1_2);
+                }
+            }
+        }
+
+        acc0 = dev_warp_reduce_ext(acc0);
+        acc1 = dev_warp_reduce_ext(acc1);
+        if constexpr (!UseC2) acc2 = dev_warp_reduce_ext(acc2);
+        if (lane == 0U) {
+            dev_store_smem_ext(s_f0, warp, acc0);
+            dev_store_smem_ext(s_f1, warp, acc1);
+            if constexpr (!UseC2) dev_store_smem_ext(s_f2, warp, acc2);
+        }
+        __syncthreads();
+
+        if (warp == 0U) {
+            ExtField b0 = (lane < 8U) ? dev_load_smem_ext(s_f0, lane) : ExtField::zero();
+            ExtField b1 = (lane < 8U) ? dev_load_smem_ext(s_f1, lane) : ExtField::zero();
+            b0 = dev_warp_reduce_ext(b0);
+            b1 = dev_warp_reduce_ext(b1);
+            ExtField b2 = ExtField::zero();
+            if constexpr (!UseC2) {
+                b2 = (lane < 8U) ? dev_load_smem_ext(s_f2, lane) : ExtField::zero();
+                b2 = dev_warp_reduce_ext(b2);
+            }
+            if (lane == 0U) {
+                dev_store_smem_ext(s_tot, 0U, dev_load_smem_ext(s_tot, 0U) + b0 * eh);
+                if constexpr (UseC2) {
+                    dev_store_smem_ext(s_tot, 1U,
+                                       dev_load_smem_ext(s_tot, 1U) + ((b1 * lambda_k) * pair_scale) * eh);
+                } else {
+                    dev_store_smem_ext(s_tot, 1U, dev_load_smem_ext(s_tot, 1U) + b1 * eh);
+                    dev_store_smem_ext(s_tot, 2U, dev_load_smem_ext(s_tot, 2U) + b2 * eh);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0U) {
+        block_out[3 * blockIdx.x + 0] = dev_load_smem_ext(s_tot, 0U);
+        block_out[3 * blockIdx.x + 1] = dev_load_smem_ext(s_tot, 1U);
+        block_out[3 * blockIdx.x + 2] = UseC2 ? ExtField::zero() : dev_load_smem_ext(s_tot, 2U);
+    }
+}
+
+// Fused deferred resident fold(r-1) + write nxt + eval(r) for 4-array layers (eliminates 100% of eval HBM3 reads!).
+// Uses 128 threads/CTA (__launch_bounds__(128, 2)) + SMEM accumulators -> guaranteed 0 B register spills on sm_90a!
+template <bool UseC2>
+__global__ __launch_bounds__(128, 2) void logup_gkr_fold_eval_4_kernel(
+    const ExtField* __restrict__ p0_in,
+    const ExtField* __restrict__ q0_in,
+    const ExtField* __restrict__ p1_in,
+    const ExtField* __restrict__ q1_in,
+    ExtField fold_gamma,
+    ExtField* __restrict__ p0_out,
+    ExtField* __restrict__ q0_out,
+    ExtField* __restrict__ p1_out,
+    ExtField* __restrict__ q1_out,
+    const ExtField* __restrict__ eq_lo,
+    const ExtField* __restrict__ eq_hi,
+    uint32_t log2_n_lo,
+    uint32_t log2_chunks,
+    size_t chunk_len,
+    size_t num_tasks,
+    ExtField lambda_k,
+    ExtField* __restrict__ block_out) {
+    constexpr unsigned kSlots = UseC2 ? 2U : 3U;
+    __shared__ uint64_t s_acc[kSlots * 3U * 128U];
+    __shared__ uint64_t s_wred[4U * 3U];
+    __shared__ uint64_t s_tot[3U * 3U];
+
+    const unsigned tid = threadIdx.x;
+    const unsigned lane = tid & 31U;
+    const unsigned warp = tid >> 5U;
+    const size_t chunk_mask = (size_t(1) << log2_chunks) - 1ULL;
+    if (tid == 0U) {
+        dev_store_smem_ext(s_tot, 0U, ExtField::zero());
+        dev_store_smem_ext(s_tot, 1U, ExtField::zero());
+        dev_store_smem_ext(s_tot, 2U, ExtField::zero());
+    }
+    __syncthreads();
+
+    for (size_t task = static_cast<size_t>(blockIdx.x); task < num_tasks;
+         task += static_cast<size_t>(gridDim.x)) {
+        const size_t hi = task >> log2_chunks;
+        const ExtField eh = eq_hi[hi];
+        const bool eh_nz = !eh.is_zero();
+        const size_t lo_beg = (task & chunk_mask) * chunk_len;
+        const size_t lo_end = lo_beg + chunk_len;
+        const size_t hi_base = hi << log2_n_lo;
+
+        if (eh_nz) {
+#pragma unroll
+            for (unsigned s = 0U; s < kSlots * 3U; ++s) {
+                s_acc[(s << 7U) + tid] = 0ULL;
+            }
+        }
+
+        for (size_t lo = lo_beg + tid; lo < lo_end; lo += blockDim.x) {
+            const size_t idx = hi_base | lo;
+            const size_t o0 = 2ULL * idx;
+            const size_t o1 = o0 + 1ULL;
+            const size_t s0 = 4ULL * idx;
+
+            const ExtField p0_0 = dev_fold_pair_ext(p0_in[s0 + 0ULL], p0_in[s0 + 1ULL], fold_gamma);
+            const ExtField p0_1 = dev_fold_pair_ext(p0_in[s0 + 2ULL], p0_in[s0 + 3ULL], fold_gamma);
+            p0_out[o0] = p0_0;
+            p0_out[o1] = p0_1;
+
+            const ExtField q0_0 = dev_fold_pair_ext(q0_in[s0 + 0ULL], q0_in[s0 + 1ULL], fold_gamma);
+            const ExtField q0_1 = dev_fold_pair_ext(q0_in[s0 + 2ULL], q0_in[s0 + 3ULL], fold_gamma);
+            q0_out[o0] = q0_0;
+            q0_out[o1] = q0_1;
+
+            const ExtField p1_0 = dev_fold_pair_ext(p1_in[s0 + 0ULL], p1_in[s0 + 1ULL], fold_gamma);
+            const ExtField p1_1 = dev_fold_pair_ext(p1_in[s0 + 2ULL], p1_in[s0 + 3ULL], fold_gamma);
+            p1_out[o0] = p1_0;
+            p1_out[o1] = p1_1;
+
+            const ExtField q1_0 = dev_fold_pair_ext(q1_in[s0 + 0ULL], q1_in[s0 + 1ULL], fold_gamma);
+            const ExtField q1_1 = dev_fold_pair_ext(q1_in[s0 + 2ULL], q1_in[s0 + 3ULL], fold_gamma);
+            q1_out[o0] = q1_0;
+            q1_out[o1] = q1_1;
+
+            if (!eh_nz) continue;
+
+            const ExtField elo = eq_lo[lo];
+            const ExtField t0 = p0_0 + lambda_k * q0_0;
+            const ExtField v0 = elo * (t0 * q1_0 + p1_0 * q0_0);
+            const uint32_t b0 = 0U;
+            {
+                ExtField a0(Fp::from_raw_unchecked(s_acc[b0 + (0U << 7U) + tid]),
+                            Fp::from_raw_unchecked(s_acc[b0 + (1U << 7U) + tid]),
+                            Fp::from_raw_unchecked(s_acc[b0 + (2U << 7U) + tid]));
+                a0 += v0;
+                s_acc[b0 + (0U << 7U) + tid] = a0.c0.v;
+                s_acc[b0 + (1U << 7U) + tid] = a0.c1.v;
+                s_acc[b0 + (2U << 7U) + tid] = a0.c2.v;
+            }
+            const bool eq_all = dev_ext_eq(p0_0, p0_1) && dev_ext_eq(q0_0, q0_1) &&
+                                dev_ext_eq(p1_0, p1_1) && dev_ext_eq(q1_0, q1_1);
+            if constexpr (UseC2) {
+                if (!eq_all) {
+                    const ExtField dq0 = q0_1 - q0_0;
+                    const ExtField dt = (p0_1 - p0_0) + lambda_k * dq0;
+                    const ExtField vc = elo * (dt * (q1_1 - q1_0) + (p1_1 - p1_0) * dq0);
+                    const uint32_t b1 = 3U << 7U;
+                    ExtField a1(Fp::from_raw_unchecked(s_acc[b1 + (0U << 7U) + tid]),
+                                Fp::from_raw_unchecked(s_acc[b1 + (1U << 7U) + tid]),
+                                Fp::from_raw_unchecked(s_acc[b1 + (2U << 7U) + tid]));
+                    a1 += vc;
+                    s_acc[b1 + (0U << 7U) + tid] = a1.c0.v;
+                    s_acc[b1 + (1U << 7U) + tid] = a1.c1.v;
+                    s_acc[b1 + (2U << 7U) + tid] = a1.c2.v;
+                }
+            } else {
+                ExtField v1 = v0;
+                ExtField v2 = v0;
+                if (!eq_all) {
+                    const ExtField t1 = p0_1 + lambda_k * q0_1;
+                    v1 = elo * (t1 * q1_1 + p1_1 * q0_1);
+                    const ExtField t2 = (t1 + t1) - t0;
+                    const ExtField q0_2 = (q0_1 + q0_1) - q0_0;
+                    const ExtField q1_2 = (q1_1 + q1_1) - q1_0;
+                    const ExtField p1_2 = (p1_1 + p1_1) - p1_0;
+                    v2 = elo * (t2 * q1_2 + p1_2 * q0_2);
+                }
+                const uint32_t b1 = 3U << 7U;
+                ExtField a1(Fp::from_raw_unchecked(s_acc[b1 + (0U << 7U) + tid]),
+                            Fp::from_raw_unchecked(s_acc[b1 + (1U << 7U) + tid]),
+                            Fp::from_raw_unchecked(s_acc[b1 + (2U << 7U) + tid]));
+                a1 += v1;
+                s_acc[b1 + (0U << 7U) + tid] = a1.c0.v;
+                s_acc[b1 + (1U << 7U) + tid] = a1.c1.v;
+                s_acc[b1 + (2U << 7U) + tid] = a1.c2.v;
+
+                const uint32_t b2 = 6U << 7U;
+                ExtField a2(Fp::from_raw_unchecked(s_acc[b2 + (0U << 7U) + tid]),
+                            Fp::from_raw_unchecked(s_acc[b2 + (1U << 7U) + tid]),
+                            Fp::from_raw_unchecked(s_acc[b2 + (2U << 7U) + tid]));
+                a2 += v2;
+                s_acc[b2 + (0U << 7U) + tid] = a2.c0.v;
+                s_acc[b2 + (1U << 7U) + tid] = a2.c1.v;
+                s_acc[b2 + (2U << 7U) + tid] = a2.c2.v;
+            }
+        }
+
+        if (eh_nz) {
+#pragma unroll
+            for (unsigned k = 0U; k < kSlots; ++k) {
+                const uint32_t bk = (k * 3U) << 7U;
+                ExtField ak(Fp::from_raw_unchecked(s_acc[bk + (0U << 7U) + tid]),
+                            Fp::from_raw_unchecked(s_acc[bk + (1U << 7U) + tid]),
+                            Fp::from_raw_unchecked(s_acc[bk + (2U << 7U) + tid]));
+                ak = dev_warp_reduce_ext(ak);
+                if (lane == 0U) dev_store_smem_ext(s_wred, warp, ak);
+                __syncthreads();
+                if (warp == 0U) {
+                    ExtField sk = (lane < 4U) ? dev_load_smem_ext(s_wred, lane) : ExtField::zero();
+                    sk = dev_warp_reduce_ext(sk);
+                    if (lane == 0U) {
+                        dev_store_smem_ext(s_tot, k, dev_load_smem_ext(s_tot, k) + sk * eh);
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    }
+
+    if (tid == 0U) {
+        block_out[3 * blockIdx.x + 0] = dev_load_smem_ext(s_tot, 0U);
+        block_out[3 * blockIdx.x + 1] = dev_load_smem_ext(s_tot, 1U);
+        block_out[3 * blockIdx.x + 2] = UseC2 ? ExtField::zero() : dev_load_smem_ext(s_tot, 2U);
+    }
+}
+
+// Fused deferred resident fold(r-1) + write nxt + eval(r) for 2-array unit_p layers (0 B spills!).
+template <bool UseC2>
+__global__ __launch_bounds__(256) void logup_gkr_fold_eval_2_kernel(
+    const ExtField* __restrict__ q0_in,
+    const ExtField* __restrict__ q1_in,
+    ExtField fold_gamma,
+    ExtField* __restrict__ q0_out,
+    ExtField* __restrict__ q1_out,
+    const ExtField* __restrict__ eq_lo,
+    const ExtField* __restrict__ eq_hi,
+    uint32_t log2_n_lo,
+    uint32_t log2_chunks,
+    size_t chunk_len,
+    size_t num_tasks,
+    ExtField lambda_k,
+    ExtField* __restrict__ block_out) {
+    __shared__ uint64_t s_f0[8 * 3];
+    __shared__ uint64_t s_f1[8 * 3];
+    __shared__ uint64_t s_f2[8 * 3];
+    __shared__ uint64_t s_tot[3 * 3];
+
+    const unsigned tid = threadIdx.x;
+    const unsigned lane = tid & 31U;
+    const unsigned warp = tid >> 5U;
+    const size_t chunk_mask = (size_t(1) << log2_chunks) - 1ULL;
+    if (tid == 0U) {
+        dev_store_smem_ext(s_tot, 0U, ExtField::zero());
+        dev_store_smem_ext(s_tot, 1U, ExtField::zero());
+        dev_store_smem_ext(s_tot, 2U, ExtField::zero());
+    }
+    __syncthreads();
+
+    for (size_t task = static_cast<size_t>(blockIdx.x); task < num_tasks;
+         task += static_cast<size_t>(gridDim.x)) {
+        const size_t hi = task >> log2_chunks;
+        const ExtField eh = eq_hi[hi];
+        const bool eh_nz = !eh.is_zero();
+        const size_t lo_beg = (task & chunk_mask) * chunk_len;
+        const size_t lo_end = lo_beg + chunk_len;
+        const size_t hi_base = hi << log2_n_lo;
+
+        ExtField acc0 = ExtField::zero();
+        ExtField acc1 = ExtField::zero();
+        ExtField acc2 = ExtField::zero();
+
+        for (size_t lo = lo_beg + tid; lo < lo_end; lo += blockDim.x) {
+            const size_t idx = hi_base | lo;
+            const size_t o0 = 2ULL * idx;
+            const size_t o1 = o0 + 1ULL;
+            const size_t s0 = 4ULL * idx;
+
+            const ExtField q0_0 = dev_fold_pair_ext(q0_in[s0 + 0ULL], q0_in[s0 + 1ULL], fold_gamma);
+            const ExtField q0_1 = dev_fold_pair_ext(q0_in[s0 + 2ULL], q0_in[s0 + 3ULL], fold_gamma);
+            q0_out[o0] = q0_0;
+            q0_out[o1] = q0_1;
+
+            const ExtField q1_0 = dev_fold_pair_ext(q1_in[s0 + 0ULL], q1_in[s0 + 1ULL], fold_gamma);
+            const ExtField q1_1 = dev_fold_pair_ext(q1_in[s0 + 2ULL], q1_in[s0 + 3ULL], fold_gamma);
+            q1_out[o0] = q1_0;
+            q1_out[o1] = q1_1;
+
+            if (!eh_nz) continue;
+
+            const ExtField elo = eq_lo[lo];
+            ExtField t0 = lambda_k * q0_0;
+            t0.c0 += Fp::one();
+            const ExtField v0 = elo * (q0_0 + t0 * q1_0);
+            acc0 += v0;
+            const bool eq_both = dev_ext_eq(q0_0, q0_1) && dev_ext_eq(q1_0, q1_1);
+            if constexpr (UseC2) {
+                if (!eq_both) {
+                    acc1 += elo * ((q0_1 - q0_0) * (q1_1 - q1_0));
+                }
+            } else {
+                if (eq_both) {
+                    acc1 += v0;
+                    acc2 += v0;
+                } else {
+                    ExtField t1 = lambda_k * q0_1;
+                    t1.c0 += Fp::one();
+                    acc1 += elo * (q0_1 + t1 * q1_1);
+                    const ExtField t2 = (t1 + t1) - t0;
+                    const ExtField q0_2 = (q0_1 + q0_1) - q0_0;
+                    const ExtField q1_2 = (q1_1 + q1_1) - q1_0;
+                    acc2 += elo * (q0_2 + t2 * q1_2);
+                }
+            }
+        }
+
+        if (eh_nz) {
+            acc0 = dev_warp_reduce_ext(acc0);
+            acc1 = dev_warp_reduce_ext(acc1);
+            if constexpr (!UseC2) acc2 = dev_warp_reduce_ext(acc2);
+            if (lane == 0U) {
+                dev_store_smem_ext(s_f0, warp, acc0);
+                dev_store_smem_ext(s_f1, warp, acc1);
+                if constexpr (!UseC2) dev_store_smem_ext(s_f2, warp, acc2);
+            }
+            __syncthreads();
+            if (warp == 0U) {
+                ExtField b0 = (lane < 8U) ? dev_load_smem_ext(s_f0, lane) : ExtField::zero();
+                ExtField b1 = (lane < 8U) ? dev_load_smem_ext(s_f1, lane) : ExtField::zero();
+                b0 = dev_warp_reduce_ext(b0);
+                b1 = dev_warp_reduce_ext(b1);
+                ExtField b2 = ExtField::zero();
+                if constexpr (!UseC2) {
+                    b2 = (lane < 8U) ? dev_load_smem_ext(s_f2, lane) : ExtField::zero();
+                    b2 = dev_warp_reduce_ext(b2);
+                }
+                if (lane == 0U) {
+                    dev_store_smem_ext(s_tot, 0U, dev_load_smem_ext(s_tot, 0U) + b0 * eh);
+                    if constexpr (UseC2) {
+                        dev_store_smem_ext(s_tot, 1U, dev_load_smem_ext(s_tot, 1U) + (b1 * lambda_k) * eh);
+                    } else {
+                        dev_store_smem_ext(s_tot, 1U, dev_load_smem_ext(s_tot, 1U) + b1 * eh);
+                        dev_store_smem_ext(s_tot, 2U, dev_load_smem_ext(s_tot, 2U) + b2 * eh);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (tid == 0U) {
+        block_out[3 * blockIdx.x + 0] = dev_load_smem_ext(s_tot, 0U);
+        block_out[3 * blockIdx.x + 1] = dev_load_smem_ext(s_tot, 1U);
+        block_out[3 * blockIdx.x + 2] = UseC2 ? ExtField::zero() : dev_load_smem_ext(s_tot, 2U);
+    }
+}
+
+// Fused deferred resident fold(r-1) + write nxt + eval(r) for 1-array MSB-paired d0 layers (0 B spills!).
+template <bool UseC2>
+__global__ __launch_bounds__(256) void logup_gkr_fold_eval_1_msb_kernel(
+    const ExtField* __restrict__ q0_in,
+    ExtField fold_gamma,
+    ExtField* __restrict__ q0_out,
+    const ExtField* __restrict__ eq_lo,
+    const ExtField* __restrict__ eq_hi,
+    uint32_t log2_n_lo,
+    uint32_t log2_chunks,
+    size_t chunk_len,
+    size_t num_tasks,
+    ExtField lambda_k,
+    ExtField c_aff,
+    Fp pair_scale,
+    ExtField* __restrict__ block_out) {
+    __shared__ uint64_t s_f0[8 * 3];
+    __shared__ uint64_t s_f1[8 * 3];
+    __shared__ uint64_t s_f2[8 * 3];
+    __shared__ uint64_t s_tot[3 * 3];
+
+    const unsigned tid = threadIdx.x;
+    const unsigned lane = tid & 31U;
+    const unsigned warp = tid >> 5U;
+    const size_t chunk_mask = (size_t(1) << log2_chunks) - 1ULL;
+    if (tid == 0U) {
+        dev_store_smem_ext(s_tot, 0U, ExtField::zero());
+        dev_store_smem_ext(s_tot, 1U, ExtField::zero());
+        dev_store_smem_ext(s_tot, 2U, ExtField::zero());
+    }
+    __syncthreads();
+
+    for (size_t task = static_cast<size_t>(blockIdx.x); task < num_tasks;
+         task += static_cast<size_t>(gridDim.x)) {
+        const size_t hi = task >> log2_chunks;
+        const ExtField eh = eq_hi[hi];
+        const bool eh_nz = !eh.is_zero();
+        const size_t lo_beg = (task & chunk_mask) * chunk_len;
+        const size_t lo_end = lo_beg + chunk_len;
+        const size_t hi_base = hi << log2_n_lo;
+
+        ExtField acc0 = ExtField::zero();
+        ExtField acc1 = ExtField::zero();
+        ExtField acc2 = ExtField::zero();
+
+        for (size_t lo = lo_beg + tid; lo < lo_end; lo += blockDim.x) {
+            const size_t idx = hi_base | lo;
+            const size_t o0 = 2ULL * idx;
+            const size_t s0 = 4ULL * idx;
+
+            const ExtField q0_0 = dev_fold_pair_ext(q0_in[s0 + 0ULL], q0_in[s0 + 1ULL], fold_gamma);
+            const ExtField q0_1 = dev_fold_pair_ext(q0_in[s0 + 2ULL], q0_in[s0 + 3ULL], fold_gamma);
+            q0_out[o0] = q0_0;
+            q0_out[o0 + 1ULL] = q0_1;
+
+            if (!eh_nz) continue;
+
+            const ExtField elo = eq_lo[lo];
+            const ExtField q1_0 = c_aff + q0_0 * pair_scale;
+            ExtField t0 = lambda_k * q0_0;
+            t0.c0 += Fp::one();
+            const ExtField v0 = elo * (q0_0 + t0 * q1_0);
+            acc0 += v0;
+            if constexpr (UseC2) {
+                if (!dev_ext_eq(q0_0, q0_1)) {
+                    const ExtField dq = q0_1 - q0_0;
+                    acc1 += elo * (dq * dq);
+                }
+            } else {
+                if (dev_ext_eq(q0_0, q0_1)) {
+                    acc1 += v0;
+                    acc2 += v0;
+                } else {
+                    const ExtField q1_1 = c_aff + q0_1 * pair_scale;
+                    ExtField t1 = lambda_k * q0_1;
+                    t1.c0 += Fp::one();
+                    acc1 += elo * (q0_1 + t1 * q1_1);
+                    const ExtField q0_2 = (q0_1 + q0_1) - q0_0;
+                    const ExtField q1_2 = c_aff + q0_2 * pair_scale;
+                    const ExtField t2 = (t1 + t1) - t0;
+                    acc2 += elo * (q0_2 + t2 * q1_2);
+                }
+            }
+        }
+
+        if (eh_nz) {
+            acc0 = dev_warp_reduce_ext(acc0);
+            acc1 = dev_warp_reduce_ext(acc1);
+            if constexpr (!UseC2) acc2 = dev_warp_reduce_ext(acc2);
+            if (lane == 0U) {
+                dev_store_smem_ext(s_f0, warp, acc0);
+                dev_store_smem_ext(s_f1, warp, acc1);
+                if constexpr (!UseC2) dev_store_smem_ext(s_f2, warp, acc2);
+            }
+            __syncthreads();
+            if (warp == 0U) {
+                ExtField b0 = (lane < 8U) ? dev_load_smem_ext(s_f0, lane) : ExtField::zero();
+                ExtField b1 = (lane < 8U) ? dev_load_smem_ext(s_f1, lane) : ExtField::zero();
+                b0 = dev_warp_reduce_ext(b0);
+                b1 = dev_warp_reduce_ext(b1);
+                ExtField b2 = ExtField::zero();
+                if constexpr (!UseC2) {
+                    b2 = (lane < 8U) ? dev_load_smem_ext(s_f2, lane) : ExtField::zero();
+                    b2 = dev_warp_reduce_ext(b2);
+                }
+                if (lane == 0U) {
+                    dev_store_smem_ext(s_tot, 0U, dev_load_smem_ext(s_tot, 0U) + b0 * eh);
+                    if constexpr (UseC2) {
+                        dev_store_smem_ext(s_tot, 1U,
+                                           dev_load_smem_ext(s_tot, 1U) + ((b1 * lambda_k) * pair_scale) * eh);
+                    } else {
+                        dev_store_smem_ext(s_tot, 1U, dev_load_smem_ext(s_tot, 1U) + b1 * eh);
+                        dev_store_smem_ext(s_tot, 2U, dev_load_smem_ext(s_tot, 2U) + b2 * eh);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (tid == 0U) {
+        block_out[3 * blockIdx.x + 0] = dev_load_smem_ext(s_tot, 0U);
+        block_out[3 * blockIdx.x + 1] = dev_load_smem_ext(s_tot, 1U);
+        block_out[3 * blockIdx.x + 2] = UseC2 ? ExtField::zero() : dev_load_smem_ext(s_tot, 2U);
+    }
+}
+
+// Fused multi-round fold + unit-p round evaluator for Phase-B streamed rounds r >= 1 (eq_hi-factored + UseC2, 0 spills!).
+template <bool UseC2>
 __global__ __launch_bounds__(256) void logup_gkr_fold_eval_multi2_kernel(
     const ExtField* __restrict__ q0_in,
     const ExtField* __restrict__ q1_in,
     const ExtField* __restrict__ eq_lo,
     const ExtField* __restrict__ eq_hi,
-    size_t lo_mask,
     uint32_t log2_n_lo,
-    size_t half,
+    uint32_t log2_chunks,
+    size_t chunk_len,
+    size_t num_tasks,
     uint32_t fold_bits,
     const ExtField* __restrict__ d_w,
     ExtField lambda_k,
@@ -1814,170 +2555,503 @@ __global__ __launch_bounds__(256) void logup_gkr_fold_eval_multi2_kernel(
     __shared__ uint64_t s_f0[8 * 3];
     __shared__ uint64_t s_f1[8 * 3];
     __shared__ uint64_t s_f2[8 * 3];
+    __shared__ uint64_t s_tot[3 * 3];
 
     const unsigned tid = threadIdx.x;
     const unsigned lane = tid & 31U;
     const unsigned warp = tid >> 5U;
     const uint32_t m = 1U << fold_bits;
+    const size_t chunk_mask = (size_t(1) << log2_chunks) - 1ULL;
     if (tid < m) {
         dev_store_smem_ext(s_w, tid, d_w[tid]);
     }
+    if (tid == 0U) {
+        dev_store_smem_ext(s_tot, 0U, ExtField::zero());
+        dev_store_smem_ext(s_tot, 1U, ExtField::zero());
+        dev_store_smem_ext(s_tot, 2U, ExtField::zero());
+    }
     __syncthreads();
 
-    const size_t gid = static_cast<size_t>(blockIdx.x) * blockDim.x + tid;
-    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (size_t task = static_cast<size_t>(blockIdx.x); task < num_tasks;
+         task += static_cast<size_t>(gridDim.x)) {
+        const size_t hi = task >> log2_chunks;
+        const ExtField eh = eq_hi[hi];
+        if (eh.is_zero()) continue;
 
-    ExtField acc0 = ExtField::zero();
-    ExtField acc1 = ExtField::zero();
-    ExtField acc2 = ExtField::zero();
+        const size_t lo_beg = (task & chunk_mask) * chunk_len;
+        const size_t lo_end = lo_beg + chunk_len;
+        const size_t hi_base = hi << log2_n_lo;
 
-    for (size_t idx = gid; idx < half; idx += stride) {
-        const size_t base0 = (2ULL * idx) << fold_bits;
-        const size_t base1 = base0 + static_cast<size_t>(m);
+        ExtField acc0 = ExtField::zero();
+        ExtField acc1 = ExtField::zero();
+        ExtField acc2 = ExtField::zero();
 
-        const ExtField q0_0 = dev_fold_ext_block(q0_in, base0, m, s_w);
-        const ExtField q0_1 = dev_fold_ext_block(q0_in, base1, m, s_w);
-        const ExtField q1_0 = dev_fold_ext_block(q1_in, base0, m, s_w);
-        const ExtField q1_1 = dev_fold_ext_block(q1_in, base1, m, s_w);
+        for (size_t lo = lo_beg + tid; lo < lo_end; lo += blockDim.x) {
+            const size_t idx = hi_base | lo;
+            const size_t base0 = (2ULL * idx) << fold_bits;
+            const size_t base1 = base0 + static_cast<size_t>(m);
 
-        const ExtField w = eq_lo[idx & lo_mask] * eq_hi[idx >> log2_n_lo];
-        ExtField t0 = lambda_k * q0_0;
-        t0.c0 += Fp::one();
-        const ExtField v0 = w * (q0_0 + t0 * q1_0);
-        acc0 += v0;
-        if (dev_ext_eq(q0_0, q0_1) && dev_ext_eq(q1_0, q1_1)) {
-            acc1 += v0;
-            acc2 += v0;
-        } else {
-            ExtField t1 = lambda_k * q0_1;
-            t1.c0 += Fp::one();
-            acc1 += w * (q0_1 + t1 * q1_1);
+            const ExtField q0_0 = dev_fold_ext_block(q0_in, base0, m, s_w);
+            const ExtField q0_1 = dev_fold_ext_block(q0_in, base1, m, s_w);
+            const ExtField q1_0 = dev_fold_ext_block(q1_in, base0, m, s_w);
+            const ExtField q1_1 = dev_fold_ext_block(q1_in, base1, m, s_w);
 
-            const ExtField t2 = (t1 + t1) - t0;
-            const ExtField q0_2 = (q0_1 + q0_1) - q0_0;
-            const ExtField q1_2 = (q1_1 + q1_1) - q1_0;
-            acc2 += w * (q0_2 + t2 * q1_2);
+            const ExtField elo = eq_lo[lo];
+            ExtField t0 = lambda_k * q0_0;
+            t0.c0 += Fp::one();
+            const ExtField v0 = elo * (q0_0 + t0 * q1_0);
+            acc0 += v0;
+            const bool eq_both = dev_ext_eq(q0_0, q0_1) && dev_ext_eq(q1_0, q1_1);
+            if constexpr (UseC2) {
+                if (!eq_both) {
+                    acc1 += elo * ((q0_1 - q0_0) * (q1_1 - q1_0));
+                }
+            } else {
+                if (eq_both) {
+                    acc1 += v0;
+                    acc2 += v0;
+                } else {
+                    ExtField t1 = lambda_k * q0_1;
+                    t1.c0 += Fp::one();
+                    acc1 += elo * (q0_1 + t1 * q1_1);
+                    const ExtField t2 = (t1 + t1) - t0;
+                    const ExtField q0_2 = (q0_1 + q0_1) - q0_0;
+                    const ExtField q1_2 = (q1_1 + q1_1) - q1_0;
+                    acc2 += elo * (q0_2 + t2 * q1_2);
+                }
+            }
         }
-    }
 
-    acc0 = dev_warp_reduce_ext(acc0);
-    acc1 = dev_warp_reduce_ext(acc1);
-    acc2 = dev_warp_reduce_ext(acc2);
-
-    if (lane == 0U) {
-        dev_store_smem_ext(s_f0, warp, acc0);
-        dev_store_smem_ext(s_f1, warp, acc1);
-        dev_store_smem_ext(s_f2, warp, acc2);
-    }
-    __syncthreads();
-
-    if (warp == 0U) {
-        ExtField b0 = (lane < 8U) ? dev_load_smem_ext(s_f0, lane) : ExtField::zero();
-        ExtField b1 = (lane < 8U) ? dev_load_smem_ext(s_f1, lane) : ExtField::zero();
-        ExtField b2 = (lane < 8U) ? dev_load_smem_ext(s_f2, lane) : ExtField::zero();
-        b0 = dev_warp_reduce_ext(b0);
-        b1 = dev_warp_reduce_ext(b1);
-        b2 = dev_warp_reduce_ext(b2);
+        acc0 = dev_warp_reduce_ext(acc0);
+        acc1 = dev_warp_reduce_ext(acc1);
+        if constexpr (!UseC2) acc2 = dev_warp_reduce_ext(acc2);
         if (lane == 0U) {
-            block_out[3 * blockIdx.x + 0] = b0;
-            block_out[3 * blockIdx.x + 1] = b1;
-            block_out[3 * blockIdx.x + 2] = b2;
+            dev_store_smem_ext(s_f0, warp, acc0);
+            dev_store_smem_ext(s_f1, warp, acc1);
+            if constexpr (!UseC2) dev_store_smem_ext(s_f2, warp, acc2);
         }
+        __syncthreads();
+
+        if (warp == 0U) {
+            ExtField b0 = (lane < 8U) ? dev_load_smem_ext(s_f0, lane) : ExtField::zero();
+            ExtField b1 = (lane < 8U) ? dev_load_smem_ext(s_f1, lane) : ExtField::zero();
+            b0 = dev_warp_reduce_ext(b0);
+            b1 = dev_warp_reduce_ext(b1);
+            ExtField b2 = ExtField::zero();
+            if constexpr (!UseC2) {
+                b2 = (lane < 8U) ? dev_load_smem_ext(s_f2, lane) : ExtField::zero();
+                b2 = dev_warp_reduce_ext(b2);
+            }
+            if (lane == 0U) {
+                dev_store_smem_ext(s_tot, 0U, dev_load_smem_ext(s_tot, 0U) + b0 * eh);
+                if constexpr (UseC2) {
+                    dev_store_smem_ext(s_tot, 1U, dev_load_smem_ext(s_tot, 1U) + (b1 * lambda_k) * eh);
+                } else {
+                    dev_store_smem_ext(s_tot, 1U, dev_load_smem_ext(s_tot, 1U) + b1 * eh);
+                    dev_store_smem_ext(s_tot, 2U, dev_load_smem_ext(s_tot, 2U) + b2 * eh);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0U) {
+        block_out[3 * blockIdx.x + 0] = dev_load_smem_ext(s_tot, 0U);
+        block_out[3 * blockIdx.x + 1] = dev_load_smem_ext(s_tot, 1U);
+        block_out[3 * blockIdx.x + 2] = UseC2 ? ExtField::zero() : dev_load_smem_ext(s_tot, 2U);
     }
 }
 
-// Fused multi-round fold + general 4-array round evaluator for Phase-B streamed rounds r >= 1 (0 d_strip_f writes, 0 spills!).
-__global__ __launch_bounds__(256) void logup_gkr_fold_eval_multi4_kernel(
+// Fused multi-round fold + general 4-array round evaluator for Phase-B streamed rounds r >= 1 (eq_hi-factored + UseC2, 0 spills!).
+template <bool UseC2>
+__global__ __launch_bounds__(128, 2) void logup_gkr_fold_eval_multi4_kernel(
     const ExtField* __restrict__ p0_in,
     const ExtField* __restrict__ q0_in,
     const ExtField* __restrict__ p1_in,
     const ExtField* __restrict__ q1_in,
     const ExtField* __restrict__ eq_lo,
     const ExtField* __restrict__ eq_hi,
-    size_t lo_mask,
     uint32_t log2_n_lo,
-    size_t half,
+    uint32_t log2_chunks,
+    size_t chunk_len,
+    size_t num_tasks,
     uint32_t fold_bits,
     const ExtField* __restrict__ d_w,
     ExtField lambda_k,
     ExtField* __restrict__ block_out) {
     __shared__ uint64_t s_w[64 * 3];
-    __shared__ uint64_t s_f0[8 * 3];
-    __shared__ uint64_t s_f1[8 * 3];
-    __shared__ uint64_t s_f2[8 * 3];
+    __shared__ uint64_t s_f0[4 * 3];
+    __shared__ uint64_t s_f1[4 * 3];
+    __shared__ uint64_t s_f2[4 * 3];
+    __shared__ uint64_t s_tot[3 * 3];
 
     const unsigned tid = threadIdx.x;
     const unsigned lane = tid & 31U;
     const unsigned warp = tid >> 5U;
     const uint32_t m = 1U << fold_bits;
+    const size_t chunk_mask = (size_t(1) << log2_chunks) - 1ULL;
     if (tid < m) {
         dev_store_smem_ext(s_w, tid, d_w[tid]);
     }
+    if (tid == 0U) {
+        dev_store_smem_ext(s_tot, 0U, ExtField::zero());
+        dev_store_smem_ext(s_tot, 1U, ExtField::zero());
+        dev_store_smem_ext(s_tot, 2U, ExtField::zero());
+    }
     __syncthreads();
 
-    const size_t gid = static_cast<size_t>(blockIdx.x) * blockDim.x + tid;
-    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (size_t task = static_cast<size_t>(blockIdx.x); task < num_tasks;
+         task += static_cast<size_t>(gridDim.x)) {
+        const size_t hi = task >> log2_chunks;
+        const ExtField eh = eq_hi[hi];
+        if (eh.is_zero()) continue;
 
-    ExtField acc0 = ExtField::zero();
-    ExtField acc1 = ExtField::zero();
-    ExtField acc2 = ExtField::zero();
+        const size_t lo_beg = (task & chunk_mask) * chunk_len;
+        const size_t lo_end = lo_beg + chunk_len;
+        const size_t hi_base = hi << log2_n_lo;
 
-    for (size_t idx = gid; idx < half; idx += stride) {
-        const size_t base0 = (2ULL * idx) << fold_bits;
-        const size_t base1 = base0 + static_cast<size_t>(m);
+        ExtField acc0 = ExtField::zero();
+        ExtField acc1 = ExtField::zero();
+        ExtField acc2 = ExtField::zero();
 
-        const ExtField q0_0 = dev_fold_ext_block(q0_in, base0, m, s_w);
-        const ExtField q0_1 = dev_fold_ext_block(q0_in, base1, m, s_w);
-        const ExtField p0_0 = dev_fold_ext_block(p0_in, base0, m, s_w);
-        const ExtField p0_1 = dev_fold_ext_block(p0_in, base1, m, s_w);
-        const ExtField q1_0 = dev_fold_ext_block(q1_in, base0, m, s_w);
-        const ExtField q1_1 = dev_fold_ext_block(q1_in, base1, m, s_w);
-        const ExtField p1_0 = dev_fold_ext_block(p1_in, base0, m, s_w);
-        const ExtField p1_1 = dev_fold_ext_block(p1_in, base1, m, s_w);
+        for (size_t lo = lo_beg + tid; lo < lo_end; lo += blockDim.x) {
+            const size_t idx = hi_base | lo;
+            const size_t base0 = (2ULL * idx) << fold_bits;
+            const size_t base1 = base0 + static_cast<size_t>(m);
 
-        const ExtField w = eq_lo[idx & lo_mask] * eq_hi[idx >> log2_n_lo];
-        const ExtField t0 = lambda_k * q0_0 + p0_0;
-        const ExtField v0 = w * (t0 * q1_0 + p1_0 * q0_0);
-        acc0 += v0;
-        if (dev_ext_eq(q0_0, q0_1) && dev_ext_eq(p0_0, p0_1) &&
-            dev_ext_eq(q1_0, q1_1) && dev_ext_eq(p1_0, p1_1)) {
-            acc1 += v0;
-            acc2 += v0;
-        } else {
-            const ExtField t1 = lambda_k * q0_1 + p0_1;
-            acc1 += w * (t1 * q1_1 + p1_1 * q0_1);
+            const ExtField q0_0 = dev_fold_ext_block(q0_in, base0, m, s_w);
+            const ExtField q0_1 = dev_fold_ext_block(q0_in, base1, m, s_w);
+            const ExtField p0_0 = dev_fold_ext_block(p0_in, base0, m, s_w);
+            const ExtField p0_1 = dev_fold_ext_block(p0_in, base1, m, s_w);
+            const ExtField q1_0 = dev_fold_ext_block(q1_in, base0, m, s_w);
+            const ExtField q1_1 = dev_fold_ext_block(q1_in, base1, m, s_w);
+            const ExtField p1_0 = dev_fold_ext_block(p1_in, base0, m, s_w);
+            const ExtField p1_1 = dev_fold_ext_block(p1_in, base1, m, s_w);
 
-            const ExtField t2 = (t1 + t1) - t0;
-            const ExtField q0_2 = (q0_1 + q0_1) - q0_0;
-            const ExtField q1_2 = (q1_1 + q1_1) - q1_0;
-            const ExtField p1_2 = (p1_1 + p1_1) - p1_0;
-            acc2 += w * (t2 * q1_2 + p1_2 * q0_2);
+            const ExtField elo = eq_lo[lo];
+            const ExtField t0 = lambda_k * q0_0 + p0_0;
+            const ExtField v0 = elo * (t0 * q1_0 + p1_0 * q0_0);
+            acc0 += v0;
+            const bool eq_all = dev_ext_eq(q0_0, q0_1) && dev_ext_eq(p0_0, p0_1) &&
+                                dev_ext_eq(q1_0, q1_1) && dev_ext_eq(p1_0, p1_1);
+            if constexpr (UseC2) {
+                if (!eq_all) {
+                    const ExtField dq0 = q0_1 - q0_0;
+                    const ExtField dt = (p0_1 - p0_0) + lambda_k * dq0;
+                    acc1 += elo * (dt * (q1_1 - q1_0) + (p1_1 - p1_0) * dq0);
+                }
+            } else {
+                if (eq_all) {
+                    acc1 += v0;
+                    acc2 += v0;
+                } else {
+                    const ExtField t1 = lambda_k * q0_1 + p0_1;
+                    acc1 += elo * (t1 * q1_1 + p1_1 * q0_1);
+                    const ExtField t2 = (t1 + t1) - t0;
+                    const ExtField q0_2 = (q0_1 + q0_1) - q0_0;
+                    const ExtField q1_2 = (q1_1 + q1_1) - q1_0;
+                    const ExtField p1_2 = (p1_1 + p1_1) - p1_0;
+                    acc2 += elo * (t2 * q1_2 + p1_2 * q0_2);
+                }
+            }
         }
-    }
 
-    acc0 = dev_warp_reduce_ext(acc0);
-    acc1 = dev_warp_reduce_ext(acc1);
-    acc2 = dev_warp_reduce_ext(acc2);
-
-    if (lane == 0U) {
-        dev_store_smem_ext(s_f0, warp, acc0);
-        dev_store_smem_ext(s_f1, warp, acc1);
-        dev_store_smem_ext(s_f2, warp, acc2);
-    }
-    __syncthreads();
-
-    if (warp == 0U) {
-        ExtField b0 = (lane < 8U) ? dev_load_smem_ext(s_f0, lane) : ExtField::zero();
-        ExtField b1 = (lane < 8U) ? dev_load_smem_ext(s_f1, lane) : ExtField::zero();
-        ExtField b2 = (lane < 8U) ? dev_load_smem_ext(s_f2, lane) : ExtField::zero();
-        b0 = dev_warp_reduce_ext(b0);
-        b1 = dev_warp_reduce_ext(b1);
-        b2 = dev_warp_reduce_ext(b2);
+        acc0 = dev_warp_reduce_ext(acc0);
+        acc1 = dev_warp_reduce_ext(acc1);
+        if constexpr (!UseC2) acc2 = dev_warp_reduce_ext(acc2);
         if (lane == 0U) {
-            block_out[3 * blockIdx.x + 0] = b0;
-            block_out[3 * blockIdx.x + 1] = b1;
-            block_out[3 * blockIdx.x + 2] = b2;
+            dev_store_smem_ext(s_f0, warp, acc0);
+            dev_store_smem_ext(s_f1, warp, acc1);
+            if constexpr (!UseC2) dev_store_smem_ext(s_f2, warp, acc2);
         }
+        __syncthreads();
+
+        if (warp == 0U) {
+            ExtField b0 = (lane < 4U) ? dev_load_smem_ext(s_f0, lane) : ExtField::zero();
+            ExtField b1 = (lane < 4U) ? dev_load_smem_ext(s_f1, lane) : ExtField::zero();
+            b0 = dev_warp_reduce_ext(b0);
+            b1 = dev_warp_reduce_ext(b1);
+            ExtField b2 = ExtField::zero();
+            if constexpr (!UseC2) {
+                b2 = (lane < 4U) ? dev_load_smem_ext(s_f2, lane) : ExtField::zero();
+                b2 = dev_warp_reduce_ext(b2);
+            }
+            if (lane == 0U) {
+                dev_store_smem_ext(s_tot, 0U, dev_load_smem_ext(s_tot, 0U) + b0 * eh);
+                dev_store_smem_ext(s_tot, 1U, dev_load_smem_ext(s_tot, 1U) + b1 * eh);
+                if constexpr (!UseC2) {
+                    dev_store_smem_ext(s_tot, 2U, dev_load_smem_ext(s_tot, 2U) + b2 * eh);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0U) {
+        block_out[3 * blockIdx.x + 0] = dev_load_smem_ext(s_tot, 0U);
+        block_out[3 * blockIdx.x + 1] = dev_load_smem_ext(s_tot, 1U);
+        block_out[3 * blockIdx.x + 2] = UseC2 ? ExtField::zero() : dev_load_smem_ext(s_tot, 2U);
+    }
+}
+
+// Pass-1 GPU Histogram Root Reduction Kernels (O(1) ExtMul reduction for U8/U16 LU[9] trees!).
+__global__ __launch_bounds__(256) void logup_gkr_hist_u8_kernel(
+    const uint8_t* __restrict__ data,
+    uint64_t n,
+    unsigned long long* __restrict__ d_hist) {
+    __shared__ unsigned long long s_hist[4U][256U];
+    const unsigned tid = threadIdx.x;
+    const unsigned bank = tid & 3U;
+#pragma unroll
+    for (unsigned b = 0U; b < 4U; ++b) {
+        s_hist[b][tid] = 0ULL;
+    }
+    __syncthreads();
+
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(data);
+    const uint64_t head = (n < ((16ULL - (addr & 15ULL)) & 15ULL)) ? n : ((16ULL - (addr & 15ULL)) & 15ULL);
+    const uint64_t rem = n - head;
+    const uint64_t n_vec = rem >> 4U;
+    const uint64_t tail_off = head + (n_vec << 4U);
+    const uint64_t tail = n - tail_off;
+
+    if (blockIdx.x == 0U) {
+        if (tid < head) {
+            atomicAdd(&s_hist[0][data[tid]], 1ULL);
+        }
+        if (tid < tail) {
+            atomicAdd(&s_hist[1][data[tail_off + tid]], 1ULL);
+        }
+    }
+
+    const uint4* __restrict__ vec = reinterpret_cast<const uint4*>(data + head);
+    const uint64_t gid = static_cast<uint64_t>(blockIdx.x) * blockDim.x + tid;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (uint64_t i = gid; i < n_vec; i += stride) {
+        const uint4 v = vec[i];
+        if ((v.x | v.y | v.z | v.w) == 0U) {
+            atomicAdd(&s_hist[bank][0], 16ULL);
+            continue;
+        }
+        const uint32_t words[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (unsigned k = 0U; k < 4U; ++k) {
+            const uint32_t w = words[k];
+            if (w == 0U) {
+                atomicAdd(&s_hist[bank][0], 4ULL);
+            } else {
+                atomicAdd(&s_hist[bank][w & 0xFFU], 1ULL);
+                atomicAdd(&s_hist[bank][(w >> 8U) & 0xFFU], 1ULL);
+                atomicAdd(&s_hist[bank][(w >> 16U) & 0xFFU], 1ULL);
+                atomicAdd(&s_hist[bank][w >> 24U], 1ULL);
+            }
+        }
+    }
+    __syncthreads();
+
+    const unsigned long long sum = s_hist[0][tid] + s_hist[1][tid] + s_hist[2][tid] + s_hist[3][tid];
+    if (sum != 0ULL) {
+        atomicAdd(d_hist + tid, sum);
+    }
+}
+
+__device__ __forceinline__ void dev_emit_u16_hist_warp(uint32_t val,
+                                                       bool valid,
+                                                       unsigned lane,
+                                                       unsigned long long* __restrict__ my_hist) {
+    const unsigned vmask = __ballot_sync(0xFFFFFFFFU, valid);
+    if (valid) {
+        const unsigned peers = __match_any_sync(vmask, val);
+        const unsigned leader = static_cast<unsigned>(__ffs(peers) - 1);
+        if (lane == leader) {
+            atomicAdd(my_hist + val, static_cast<unsigned long long>(__popc(peers)));
+        }
+    }
+    __syncwarp(0xFFFFFFFFU);
+}
+
+__global__ __launch_bounds__(256) void logup_gkr_hist_u16_kernel(
+    const uint8_t* __restrict__ raw,
+    uint64_t n,
+    unsigned long long* __restrict__ d_hist_8x) {
+    const unsigned tid = threadIdx.x;
+    const unsigned lane = tid & 31U;
+    unsigned long long* __restrict__ my_hist = d_hist_8x + (static_cast<size_t>(blockIdx.x & 7U) << 16U);
+
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(raw);
+    if ((addr & 1ULL) != 0ULL) {
+        const uint64_t gid = static_cast<uint64_t>(blockIdx.x) * blockDim.x + tid;
+        const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+        const uint64_t warp_gid = gid & ~uint64_t(31ULL);
+        const uint64_t aligned_n = (n + 31ULL) & ~uint64_t(31ULL);
+        for (uint64_t base = warp_gid; base < aligned_n; base += stride) {
+            const uint64_t i = base + lane;
+            const bool valid = (i < n);
+            uint32_t val = 0U;
+            if (valid) {
+                val = static_cast<uint32_t>(raw[2ULL * i]) | (static_cast<uint32_t>(raw[2ULL * i + 1ULL]) << 8U);
+            }
+            dev_emit_u16_hist_warp(val, valid, lane, my_hist);
+        }
+        return;
+    }
+
+    const uint16_t* __restrict__ data = reinterpret_cast<const uint16_t*>(raw);
+    const uint64_t align_bytes = (16ULL - (addr & 15ULL)) & 15ULL;
+    const uint64_t head = (n < (align_bytes >> 1U)) ? n : (align_bytes >> 1U);
+    const uint64_t rem = n - head;
+    const uint64_t n_vec = rem >> 3U;
+    const uint64_t tail_off = head + (n_vec << 3U);
+    const uint64_t tail = n - tail_off;
+
+    if (blockIdx.x == 0U) {
+        if (tid < head) {
+            atomicAdd(my_hist + data[tid], 1ULL);
+        }
+        if (tid < tail) {
+            atomicAdd(my_hist + data[tail_off + tid], 1ULL);
+        }
+    }
+
+    const uint4* __restrict__ vec = reinterpret_cast<const uint4*>(data + head);
+    const uint64_t gid = static_cast<uint64_t>(blockIdx.x) * blockDim.x + tid;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    const uint64_t warp_gid = gid & ~uint64_t(31ULL);
+    const uint64_t aligned_n_vec = (n_vec + 31ULL) & ~uint64_t(31ULL);
+    for (uint64_t base = warp_gid; base < aligned_n_vec; base += stride) {
+        const uint64_t i = base + lane;
+        const bool valid = (i < n_vec);
+        uint4 v{0U, 0U, 0U, 0U};
+        if (valid) {
+            v = vec[i];
+        }
+        const uint32_t orb = v.x | v.y | v.z | v.w;
+        if (__all_sync(0xFFFFFFFFU, orb == 0U)) {
+            const unsigned vmask = __ballot_sync(0xFFFFFFFFU, valid);
+            if (lane == 0U && vmask != 0U) {
+                atomicAdd(my_hist, static_cast<unsigned long long>(__popc(vmask)) * 8ULL);
+            }
+            continue;
+        }
+        dev_emit_u16_hist_warp(v.x & 0xFFFFU, valid, lane, my_hist);
+        dev_emit_u16_hist_warp(v.x >> 16U, valid, lane, my_hist);
+        dev_emit_u16_hist_warp(v.y & 0xFFFFU, valid, lane, my_hist);
+        dev_emit_u16_hist_warp(v.y >> 16U, valid, lane, my_hist);
+        dev_emit_u16_hist_warp(v.z & 0xFFFFU, valid, lane, my_hist);
+        dev_emit_u16_hist_warp(v.z >> 16U, valid, lane, my_hist);
+        dev_emit_u16_hist_warp(v.w & 0xFFFFU, valid, lane, my_hist);
+        dev_emit_u16_hist_warp(v.w >> 16U, valid, lane, my_hist);
+    }
+}
+
+__global__ __launch_bounds__(256) void logup_gkr_reduce_hist_bins_kernel(
+    const unsigned long long* __restrict__ d_hist,
+    uint32_t num_bins,
+    uint32_t num_replicas,
+    uint64_t pad_zeros,
+    ExtField gamma,
+    uint8_t gamma_is_base,
+    uint8_t is_msb_pair,
+    Fp pair_scale,
+    ExtField* __restrict__ block_p,
+    ExtField* __restrict__ block_q,
+    uint32_t* __restrict__ d_pole) {
+    __shared__ uint64_t s_p[256U * 3U];
+    __shared__ uint64_t s_q[256U * 3U];
+
+    const unsigned tid = threadIdx.x;
+    const uint32_t bin = blockIdx.x * 256U + tid;
+
+    ExtField my_p = ExtField::zero();
+    ExtField my_q = ExtField::one();
+    if (bin < num_bins) {
+        uint64_t cnt = (bin == 0U) ? pad_zeros : 0ULL;
+#pragma unroll 1
+        for (uint32_t r = 0U; r < num_replicas; ++r) {
+            cnt += static_cast<uint64_t>(d_hist[static_cast<size_t>(r) * num_bins + bin]);
+        }
+        if (cnt > 0ULL) {
+            const Fp xv = Fp::from_raw_unchecked(static_cast<uint64_t>(bin));
+            ExtField qa = gamma;
+            qa.c0 -= xv;
+            if (is_msb_pair != 0U) {
+                const Fp yv = xv * pair_scale;
+                if (gamma_is_base != 0U && (gamma.c0 == xv || gamma.c0 == yv)) {
+                    atomicOr(d_pole, 1U);
+                }
+                ExtField qb = gamma;
+                qb.c0 -= yv;
+                const ExtField q_pair = qa * qb;
+                const ExtField p_pair = qa + qb;
+                const ExtField q_prev = (cnt == 1ULL) ? ExtField::one() : dev_ext_pow(q_pair, cnt - 1ULL);
+                my_q = q_prev * q_pair;
+                my_p = (p_pair * Fp::from_raw_unchecked(cnt)) * q_prev;
+            } else {
+                if (gamma_is_base != 0U && gamma.c0 == xv) {
+                    atomicOr(d_pole, 1U);
+                }
+                const ExtField q_prev = (cnt == 1ULL) ? ExtField::one() : dev_ext_pow(qa, cnt - 1ULL);
+                my_q = q_prev * qa;
+                my_p = q_prev * Fp::from_raw_unchecked(cnt);
+            }
+        }
+    }
+    dev_store_smem_ext(s_p, tid, my_p);
+    dev_store_smem_ext(s_q, tid, my_q);
+    __syncthreads();
+
+    for (unsigned stride = 128U; stride > 0U; stride >>= 1U) {
+        if (tid < stride) {
+            const ExtField p0 = dev_load_smem_ext(s_p, tid);
+            const ExtField q0 = dev_load_smem_ext(s_q, tid);
+            const ExtField p1 = dev_load_smem_ext(s_p, tid + stride);
+            const ExtField q1 = dev_load_smem_ext(s_q, tid + stride);
+            dev_store_smem_ext(s_p, tid, p0 * q1 + p1 * q0);
+            dev_store_smem_ext(s_q, tid, q0 * q1);
+        }
+        __syncthreads();
+    }
+    if (tid == 0U) {
+        block_p[blockIdx.x] = dev_load_smem_ext(s_p, 0U);
+        block_q[blockIdx.x] = dev_load_smem_ext(s_q, 0U);
+    }
+}
+
+__global__ __launch_bounds__(256) void logup_gkr_reduce_pairs_final_kernel(
+    const ExtField* __restrict__ in_p,
+    const ExtField* __restrict__ in_q,
+    uint32_t count,
+    ExtField* __restrict__ out_pq) {
+    __shared__ uint64_t s_p[256U * 3U];
+    __shared__ uint64_t s_q[256U * 3U];
+
+    const unsigned tid = threadIdx.x;
+    ExtField my_p = (tid < count) ? in_p[tid] : ExtField::zero();
+    ExtField my_q = (tid < count) ? in_q[tid] : ExtField::one();
+    for (uint32_t i = tid + 256U; i < count; i += 256U) {
+        const ExtField p1 = in_p[i];
+        const ExtField q1 = in_q[i];
+        my_p = my_p * q1 + p1 * my_q;
+        my_q = my_q * q1;
+    }
+    dev_store_smem_ext(s_p, tid, my_p);
+    dev_store_smem_ext(s_q, tid, my_q);
+    __syncthreads();
+
+    for (unsigned stride = 128U; stride > 0U; stride >>= 1U) {
+        if (tid < stride) {
+            const ExtField p0 = dev_load_smem_ext(s_p, tid);
+            const ExtField q0 = dev_load_smem_ext(s_q, tid);
+            const ExtField p1 = dev_load_smem_ext(s_p, tid + stride);
+            const ExtField q1 = dev_load_smem_ext(s_q, tid + stride);
+            dev_store_smem_ext(s_p, tid, p0 * q1 + p1 * q0);
+            dev_store_smem_ext(s_q, tid, q0 * q1);
+        }
+        __syncthreads();
+    }
+    if (tid == 0U) {
+        out_pq[0] = dev_load_smem_ext(s_p, 0U);
+        out_pq[1] = dev_load_smem_ext(s_q, 0U);
     }
 }
 
@@ -2186,103 +3260,205 @@ __device__ __forceinline__ ExtField zc_load_factored_value(const uint64_t* src, 
                     Fp::from_raw_unchecked(src[2U * kZcFactoredPairs + lane]));
 }
 
-template <uint32_t Degree>
+template <uint32_t Degree, bool SkipK1>
 __device__ __forceinline__ void zc_store_factored_component(uint64_t* dst, Fp a, Fp b) {
     constexpr unsigned plane = 3U * kZcFactoredPairs;
     dst[0] = a.v;
-    dst[plane] = b.v;
     const Fp step = b - a;
-    dst[2U * plane] = (b + step).v;
-    if constexpr (Degree == 3U) dst[3U * plane] = (b + step + step).v;
+    if constexpr (SkipK1) {
+        dst[plane] = (b + step).v;
+        if constexpr (Degree == 3U) dst[2U * plane] = (b + step + step).v;
+    } else {
+        dst[plane] = b.v;
+        dst[2U * plane] = (b + step).v;
+        if constexpr (Degree == 3U) dst[3U * plane] = (b + step + step).v;
+    }
 }
 
 // Each warp evaluates one interpolation point. Stage every folded column pair
-// once into a component-major layout, with no indexed thread-local arrays.
-template <bool IsEqMode, uint32_t Degree>
-__global__ __launch_bounds__((Degree + 1U) * kZcFactoredPairs, 4) void zc_factored_ext_kernel(
+// once into a component-major layout, with eq_hi block-factoring and optional k=1 claim skip.
+template <bool IsEqMode, uint32_t Degree, bool SkipK1>
+__global__ __launch_bounds__((SkipK1 ? Degree : (Degree + 1U)) * kZcFactoredPairs, 2) void zc_factored_ext_kernel(
     const GpuZcColMeta* priv_meta, uint32_t n_priv, const GpuZcColMeta* pub_meta,
     const uint8_t* columns, uint32_t n_cols, const ZcFactoredTerm* linear, uint32_t n_linear,
     const ZcFactoredTerm* quadratic, const ZcFactoredTerm* cubic, ExtField constant,
-    const ExtField* eq_lo, const ExtField* eq_hi, size_t lo_mask, uint32_t log2_n_lo,
+    const ExtField* eq_lo, const ExtField* eq_hi, uint32_t log2_n_lo,
+    size_t chunk_len, uint32_t log2_chunks, size_t num_tasks,
     size_t half_dom, ExtField* block_out) {
     extern __shared__ uint64_t s_values[];
+    constexpr unsigned kWarps = SkipK1 ? Degree : (Degree + 1U);
     constexpr unsigned plane = 3U * kZcFactoredPairs;
-    constexpr unsigned column_stride = (Degree + 1U) * plane;
+    constexpr unsigned column_stride = kWarps * plane;
     const unsigned lane = threadIdx.x & (kZcFactoredPairs - 1U);
-    const unsigned k = threadIdx.x / kZcFactoredPairs;
+    const unsigned w = threadIdx.x / kZcFactoredPairs;
+    const unsigned pt = (SkipK1 && w >= 1U) ? (w + 1U) : w;
     ExtField acc = ExtField::zero();
-    for (size_t base = static_cast<size_t>(blockIdx.x) * kZcFactoredPairs; base < half_dom;
-         base += static_cast<size_t>(gridDim.x) * kZcFactoredPairs) {
-        const size_t i = base + lane;
-        if (i < half_dom) {
-            uint64_t* const columns_smem = s_values + (IsEqMode ? plane : 0U);
+
+    if constexpr (IsEqMode) {
+        (void)half_dom;
+        const size_t chunk_mask = (size_t(1) << log2_chunks) - 1ULL;
+        for (size_t task = blockIdx.x; task < num_tasks; task += gridDim.x) {
+            const size_t hi = task >> log2_chunks;
+            const ExtField eh = eq_hi[hi];
+            if (eh.is_zero()) continue;
+            const size_t lo_beg = (task & chunk_mask) * chunk_len;
+            const size_t lo_end = lo_beg + chunk_len;
+            const size_t hi_base = hi << log2_n_lo;
+            ExtField slice_acc = ExtField::zero();
+            for (size_t lo_base = lo_beg; lo_base < lo_end; lo_base += kZcFactoredPairs) {
+                const size_t lo = lo_base + lane;
+                const bool active = (lo < lo_end);
+                if (active) {
+                    const size_t i = hi_base + lo;
+                    uint64_t* const columns_smem = s_values + plane;
 #pragma unroll 1
-            for (uint32_t c = k; c < n_cols; c += Degree + 1U) {
-                const uint32_t col = columns[c];
-                const auto& m = col < n_priv ? priv_meta[col] : pub_meta[col - n_priv];
-                const uint64_t j = dev_compact_bits_fast(i, m.desc) << m.has_lsb;
-                uint64_t* dst = columns_smem + c * column_stride + lane;
-                if (m.is_fp != 0U) {
-                    Fp va, vb;
-                    dev_load_zc_pair_fp_mode(m.fp_ptr, m.compact_mode, m.valid_len, j, m.has_lsb != 0U, va, vb);
-                    zc_store_factored_component<Degree>(dst, va, vb);
-                    for (unsigned point = 0; point <= Degree; ++point) {
-                        dst[point * plane + kZcFactoredPairs] = 0ULL;
-                        dst[point * plane + 2U * kZcFactoredPairs] = 0ULL;
-                    }
-                } else {
-                    const uint64_t j1 = j + m.has_lsb;
-                    const ExtField* a = m.ext_ptr + j;
-                    const ExtField* b = m.ext_ptr + j1;
-                    zc_store_factored_component<Degree>(dst, a->c0, b->c0);
-                    zc_store_factored_component<Degree>(dst + kZcFactoredPairs, a->c1, b->c1);
-                    zc_store_factored_component<Degree>(dst + 2U * kZcFactoredPairs, a->c2, b->c2);
-                }
-            }
-            if constexpr (IsEqMode) {
-                // All interpolation warps use this tile of split equality weights.
-                if (k == 0U) zc_store_factored_value(s_values, lane, eq_lo[i & lo_mask] * eq_hi[i >> log2_n_lo]);
-            }
-        }
-        __syncthreads();
-        if (i < half_dom) {
-            const uint64_t* const vals = s_values + (IsEqMode ? plane : 0U) + k * plane;
-            ExtField f = constant;
-#pragma unroll 1
-            for (uint32_t na = 0; na < n_linear; ++na) {
-                const auto& a = linear[na];
-                ExtField fa = a.coefficient;
-#pragma unroll 1
-                for (uint32_t nb = a.begin; nb < a.end; ++nb) {
-                    const auto& b = quadratic[nb];
-                    ExtField fb = b.coefficient;
-                    if constexpr (Degree == 3U) {
-#pragma unroll 1
-                        for (uint32_t nc = b.begin; nc < b.end; ++nc) {
-                            const auto& c = cubic[nc];
-                            fb += c.coefficient * zc_load_factored_value(vals + c.col * column_stride, lane);
+                    for (uint32_t c = w; c < n_cols; c += kWarps) {
+                        const uint32_t col = columns[c];
+                        const auto& m = col < n_priv ? priv_meta[col] : pub_meta[col - n_priv];
+                        const uint64_t j = dev_compact_bits_fast(i, m.desc) << m.has_lsb;
+                        uint64_t* dst = columns_smem + c * column_stride + lane;
+                        if (m.is_fp != 0U) {
+                            Fp va, vb;
+                            dev_load_zc_pair_fp_mode(m.fp_ptr, m.compact_mode, m.valid_len, j, m.has_lsb != 0U, va, vb);
+                            zc_store_factored_component<Degree, SkipK1>(dst, va, vb);
+                            for (unsigned p = 0; p < kWarps; ++p) {
+                                dst[p * plane + kZcFactoredPairs] = 0ULL;
+                                dst[p * plane + 2U * kZcFactoredPairs] = 0ULL;
+                            }
+                        } else {
+                            const uint64_t j1 = j + m.has_lsb;
+                            const ExtField* a = m.ext_ptr + j;
+                            const ExtField* b = m.ext_ptr + j1;
+                            zc_store_factored_component<Degree, SkipK1>(dst, a->c0, b->c0);
+                            zc_store_factored_component<Degree, SkipK1>(dst + kZcFactoredPairs, a->c1, b->c1);
+                            zc_store_factored_component<Degree, SkipK1>(dst + 2U * kZcFactoredPairs, a->c2, b->c2);
                         }
                     }
-                    fa += fb * zc_load_factored_value(vals + b.col * column_stride, lane);
+                    if (w == 0U) zc_store_factored_value(s_values, lane, eq_lo[lo]);
                 }
-                f += fa * zc_load_factored_value(vals + a.col * column_stride, lane);
+                __syncthreads();
+                if (active) {
+                    const uint64_t* const vals = s_values + plane + w * plane;
+                    ExtField f = constant;
+#pragma unroll 1
+                    for (uint32_t na = 0; na < n_linear; ++na) {
+                        const auto& a = linear[na];
+                        const ExtField va = zc_load_factored_value(vals + a.col * column_stride, lane);
+                        if (va.is_zero()) continue;
+                        ExtField fa = a.coefficient;
+#pragma unroll 1
+                        for (uint32_t nb = a.begin; nb < a.end; ++nb) {
+                            const auto& b = quadratic[nb];
+                            const ExtField vb = zc_load_factored_value(vals + b.col * column_stride, lane);
+                            if (vb.is_zero()) continue;
+                            ExtField fb = b.coefficient;
+                            if constexpr (Degree == 3U) {
+#pragma unroll 1
+                                for (uint32_t nc = b.begin; nc < b.end; ++nc) {
+                                    const auto& c = cubic[nc];
+                                    const ExtField vc = zc_load_factored_value(vals + c.col * column_stride, lane);
+                                    if (!vc.is_zero()) fb += c.coefficient * vc;
+                                }
+                            }
+                            if (!fb.is_zero()) fa += fb * vb;
+                        }
+                        if (!fa.is_zero()) f += fa * va;
+                    }
+                    if (!f.is_zero()) {
+                        f *= zc_load_factored_value(s_values, lane);
+                        slice_acc += f;
+                    }
+                }
+                __syncthreads();
             }
-            if constexpr (IsEqMode) f *= zc_load_factored_value(s_values, lane);
-            acc += f;
+            acc += eh * slice_acc;
         }
-        __syncthreads();
+    } else {
+        (void)eq_lo;
+        (void)eq_hi;
+        (void)log2_n_lo;
+        (void)chunk_len;
+        (void)log2_chunks;
+        (void)num_tasks;
+        for (size_t base = static_cast<size_t>(blockIdx.x) * kZcFactoredPairs; base < half_dom;
+             base += static_cast<size_t>(gridDim.x) * kZcFactoredPairs) {
+            const size_t i = base + lane;
+            if (i < half_dom) {
+                uint64_t* const columns_smem = s_values;
+#pragma unroll 1
+                for (uint32_t c = w; c < n_cols; c += kWarps) {
+                    const uint32_t col = columns[c];
+                    const auto& m = col < n_priv ? priv_meta[col] : pub_meta[col - n_priv];
+                    const uint64_t j = dev_compact_bits_fast(i, m.desc) << m.has_lsb;
+                    uint64_t* dst = columns_smem + c * column_stride + lane;
+                    if (m.is_fp != 0U) {
+                        Fp va, vb;
+                        dev_load_zc_pair_fp_mode(m.fp_ptr, m.compact_mode, m.valid_len, j, m.has_lsb != 0U, va, vb);
+                        zc_store_factored_component<Degree, SkipK1>(dst, va, vb);
+                        for (unsigned p = 0; p < kWarps; ++p) {
+                            dst[p * plane + kZcFactoredPairs] = 0ULL;
+                            dst[p * plane + 2U * kZcFactoredPairs] = 0ULL;
+                        }
+                    } else {
+                        const uint64_t j1 = j + m.has_lsb;
+                        const ExtField* a = m.ext_ptr + j;
+                        const ExtField* b = m.ext_ptr + j1;
+                        zc_store_factored_component<Degree, SkipK1>(dst, a->c0, b->c0);
+                        zc_store_factored_component<Degree, SkipK1>(dst + kZcFactoredPairs, a->c1, b->c1);
+                        zc_store_factored_component<Degree, SkipK1>(dst + 2U * kZcFactoredPairs, a->c2, b->c2);
+                    }
+                }
+            }
+            __syncthreads();
+            if (i < half_dom) {
+                const uint64_t* const vals = s_values + w * plane;
+                ExtField f = constant;
+#pragma unroll 1
+                for (uint32_t na = 0; na < n_linear; ++na) {
+                    const auto& a = linear[na];
+                    const ExtField va = zc_load_factored_value(vals + a.col * column_stride, lane);
+                    if (va.is_zero()) continue;
+                    ExtField fa = a.coefficient;
+#pragma unroll 1
+                    for (uint32_t nb = a.begin; nb < a.end; ++nb) {
+                        const auto& b = quadratic[nb];
+                        const ExtField vb = zc_load_factored_value(vals + b.col * column_stride, lane);
+                        if (vb.is_zero()) continue;
+                        ExtField fb = b.coefficient;
+                        if constexpr (Degree == 3U) {
+#pragma unroll 1
+                            for (uint32_t nc = b.begin; nc < b.end; ++nc) {
+                                const auto& c = cubic[nc];
+                                const ExtField vc = zc_load_factored_value(vals + c.col * column_stride, lane);
+                                if (!vc.is_zero()) fb += c.coefficient * vc;
+                            }
+                        }
+                        if (!fb.is_zero()) fa += fb * vb;
+                    }
+                    if (!fa.is_zero()) f += fa * va;
+                }
+                acc += f;
+            }
+            __syncthreads();
+        }
     }
     acc = dev_warp_reduce_ext(acc);
     if (lane == 0U) {
-        block_out[4U * blockIdx.x + k] = acc;
-        if constexpr (Degree == 2U) {
-            if (k == 0U) block_out[4U * blockIdx.x + 3U] = ExtField::zero();
+        block_out[4U * blockIdx.x + pt] = acc;
+        if (w == 0U) {
+            if constexpr (SkipK1) block_out[4U * blockIdx.x + 1U] = ExtField::zero();
+            if constexpr (Degree < 2U) block_out[4U * blockIdx.x + 2U] = ExtField::zero();
+            if constexpr (Degree < 3U) block_out[4U * blockIdx.x + 3U] = ExtField::zero();
         }
     }
 }
 
-template <bool IsEqMode, uint32_t Degree>
+template <bool IsEqMode, uint32_t Degree, bool SkipK1>
 bool zc_factored_set_smem(size_t bytes) {
+    if (bytes > (24ULL << 10U)) {
+        static std::atomic<bool> s_carveout_done{false};
+        set_iop_smem_carveout_once(s_carveout_done, zc_factored_ext_kernel<IsEqMode, Degree, SkipK1>, 75);
+    }
     if (bytes <= (48ULL << 10U)) return true;
     int device = 0, max_bytes = 0;
     check_cuda(cudaGetDevice(&device), "zc factored get device");
@@ -2291,10 +3467,11 @@ bool zc_factored_set_smem(size_t bytes) {
         return false;
     }
     if (bytes > static_cast<size_t>(max_bytes)) return false;
-    constexpr size_t max_required = (kZcFactoredMaxCols * (Degree + 1U) + (IsEqMode ? 1U : 0U)) *
+    constexpr unsigned kWarps = SkipK1 ? Degree : (Degree + 1U);
+    constexpr size_t max_required = (kZcFactoredMaxCols * kWarps + (IsEqMode ? 1U : 0U)) *
         kZcFactoredPairs * sizeof(ExtField);
     const int opt_in = std::min(max_bytes, static_cast<int>(max_required));
-    if (cudaFuncSetAttribute(zc_factored_ext_kernel<IsEqMode, Degree>,
+    if (cudaFuncSetAttribute(zc_factored_ext_kernel<IsEqMode, Degree, SkipK1>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, opt_in) != cudaSuccess) {
         (void)cudaGetLastError();
         return false;
@@ -2651,6 +3828,312 @@ __global__ __launch_bounds__(256) void zc_rpn_eval_ext_kernel(const GpuZcColMeta
             block_out[4 * blockIdx.x + 3] = b3;
         }
     }
+}
+
+// ============================================================================
+// Staged Warp-Per-Point RPN Extension Evaluator (Wave 2: 2-plane SMEM staging,
+// single shared Ext*Ext multiplier, eq_hi block-factoring, SkipK1 claim recovery)
+// ============================================================================
+struct ZcRpnStagedProgram {
+    std::vector<uint8_t> columns;
+    std::vector<GpuPolyInst> prog;
+    uint32_t ext_muls = 0U;
+};
+
+inline ZcRpnStagedProgram compile_zc_rpn_staged(std::span<const GpuPolyInst> prog, uint32_t n_priv) {
+    ZcRpnStagedProgram out;
+    constexpr uint8_t kUnmapped = 0xFFU;
+    std::array<uint8_t, CudaZeroCheckSession::kMaxPrivCols + CudaZeroCheckSession::kMaxPubCols> id_map;
+    id_map.fill(kUnmapped);
+    out.prog.reserve(prog.size());
+    for (const auto& inst : prog) {
+        GpuPolyInst m = inst;
+        if (inst.op == GpuPolyOp::LOAD_PRIV || inst.op == GpuPolyOp::LOAD_PUB) {
+            const uint32_t raw_col = (inst.op == GpuPolyOp::LOAD_PRIV) ? inst.arg : (n_priv + inst.arg);
+            if (raw_col >= id_map.size()) return {};
+            if (id_map[raw_col] == kUnmapped) {
+                id_map[raw_col] = static_cast<uint8_t>(out.columns.size());
+                out.columns.push_back(static_cast<uint8_t>(raw_col));
+            }
+            m.op = GpuPolyOp::LOAD_PRIV;
+            m.arg = id_map[raw_col];
+        } else if (inst.op == GpuPolyOp::MUL || inst.op == GpuPolyOp::SQUARE || inst.op == GpuPolyOp::HORNER_STEP) {
+            ++out.ext_muls;
+        }
+        out.prog.push_back(m);
+    }
+    return out;
+}
+
+__device__ __forceinline__ ExtField zc_load_staged_pt(
+    const uint64_t* columns_smem, uint32_t col_slot, unsigned lane, unsigned pt) {
+    constexpr unsigned plane = 3U * kZcFactoredPairs;
+    const uint64_t* base = columns_smem + static_cast<size_t>(col_slot) * (2U * plane);
+    if (pt == 0U) return zc_load_factored_value(base, lane);
+    if (pt == 1U) return zc_load_factored_value(base + plane, lane);
+    const ExtField v0 = zc_load_factored_value(base, lane);
+    const ExtField v1 = zc_load_factored_value(base + plane, lane);
+    const ExtField d = v1 - v0;
+    return (pt == 2U) ? (v1 + d) : (v1 + d + d);
+}
+
+__device__ __forceinline__ void zc_stage_col_pair(
+    const GpuZcColMeta& m, size_t i, uint64_t* dst) {
+    constexpr unsigned plane = 3U * kZcFactoredPairs;
+    const uint64_t j = dev_compact_bits_fast(i, m.desc) << m.has_lsb;
+    if (m.is_fp != 0U) {
+        Fp va, vb;
+        dev_load_zc_pair_fp_mode(m.fp_ptr, m.compact_mode, m.valid_len, j, m.has_lsb != 0U, va, vb);
+        dst[0] = va.v;
+        dst[kZcFactoredPairs] = 0ULL;
+        dst[2U * kZcFactoredPairs] = 0ULL;
+        dst[plane] = vb.v;
+        dst[plane + kZcFactoredPairs] = 0ULL;
+        dst[plane + 2U * kZcFactoredPairs] = 0ULL;
+    } else {
+        const ExtField a = m.ext_ptr[j];
+        const ExtField b = (m.has_lsb != 0U) ? m.ext_ptr[j + 1ULL] : a;
+        dst[0] = a.c0.v;
+        dst[kZcFactoredPairs] = a.c1.v;
+        dst[2U * kZcFactoredPairs] = a.c2.v;
+        dst[plane] = b.c0.v;
+        dst[plane + kZcFactoredPairs] = b.c1.v;
+        dst[plane + 2U * kZcFactoredPairs] = b.c2.v;
+    }
+}
+
+__device__ __forceinline__ ExtField zc_eval_staged_rpn_pt(
+    const GpuPolyInst* s_prog,
+    uint32_t prog_len,
+    const uint64_t* columns_smem,
+    unsigned lane,
+    unsigned pt) {
+    RegStack8Ext st{};
+    TmpBank4Ext tmps{};
+#pragma unroll 1
+    for (uint32_t pc = 0U; pc < prog_len; ++pc) {
+        const GpuPolyInst inst = s_prog[pc];
+        bool do_mul = false;
+        bool has_add = false;
+        ExtField mul_a = ExtField::zero();
+        ExtField mul_b = ExtField::zero();
+        ExtField mul_add = ExtField::zero();
+        switch (inst.op) {
+            case GpuPolyOp::LOAD_PRIV:
+            case GpuPolyOp::LOAD_PUB:
+                st.push(zc_load_staged_pt(columns_smem, inst.arg, lane, pt));
+                break;
+            case GpuPolyOp::CONST_EXT:
+                st.push(inst.imm);
+                break;
+            case GpuPolyOp::CONST_FP:
+                st.push(ExtField(inst.imm.c0));
+                break;
+            case GpuPolyOp::ADD: {
+                const ExtField b = st.pop();
+                const ExtField a = st.pop();
+                st.push(a + b);
+                break;
+            }
+            case GpuPolyOp::SUB: {
+                const ExtField b = st.pop();
+                const ExtField a = st.pop();
+                st.push(a - b);
+                break;
+            }
+            case GpuPolyOp::MUL:
+                mul_b = st.pop();
+                mul_a = st.pop();
+                do_mul = true;
+                break;
+            case GpuPolyOp::NEG:
+                st.push(-st.pop());
+                break;
+            case GpuPolyOp::DUP:
+                st.push(st.peek());
+                break;
+            case GpuPolyOp::SWAP: {
+                const ExtField b = st.pop();
+                const ExtField a = st.pop();
+                st.push(b);
+                st.push(a);
+                break;
+            }
+            case GpuPolyOp::SQUARE:
+                mul_a = st.pop();
+                mul_b = mul_a;
+                do_mul = true;
+                break;
+            case GpuPolyOp::ONE_MINUS:
+                st.push(ExtField::one() - st.pop());
+                break;
+            case GpuPolyOp::SCALE_FP:
+                st.push(st.pop() * inst.imm.c0);
+                break;
+            case GpuPolyOp::ADD_FP: {
+                ExtField a = st.pop();
+                a.c0 += inst.imm.c0;
+                st.push(a);
+                break;
+            }
+            case GpuPolyOp::HORNER_STEP:
+                mul_add = st.pop();
+                mul_a = st.pop();
+                mul_b = inst.imm;
+                do_mul = true;
+                has_add = true;
+                break;
+            case GpuPolyOp::STORE_TMP:
+                tmps.store(inst.arg, st.pop());
+                break;
+            case GpuPolyOp::LOAD_TMP:
+                st.push(tmps.load(inst.arg));
+                break;
+        }
+        if (do_mul) {
+            ExtField prod = mul_a * mul_b;
+            if (has_add) prod += mul_add;
+            st.push(prod);
+        }
+    }
+    return st.pop();
+}
+
+template <bool IsEqMode, uint32_t Degree, bool SkipK1>
+__global__ __launch_bounds__((SkipK1 ? Degree : (Degree + 1U)) * kZcFactoredPairs, 2) void zc_rpn_staged_ext_kernel(
+    const GpuZcColMeta* __restrict__ priv_meta,
+    uint32_t n_priv,
+    const GpuZcColMeta* __restrict__ pub_meta,
+    const uint8_t* __restrict__ columns,
+    uint32_t n_cols,
+    const GpuPolyInst* __restrict__ prog,
+    uint32_t prog_len,
+    const ExtField* __restrict__ eq_lo,
+    const ExtField* __restrict__ eq_hi,
+    uint32_t log2_n_lo,
+    size_t chunk_len,
+    uint32_t log2_chunks,
+    size_t num_tasks,
+    size_t half_dom,
+    ExtField* __restrict__ block_out) {
+    extern __shared__ uint64_t s_values[];
+    constexpr unsigned kWarps = SkipK1 ? Degree : (Degree + 1U);
+    constexpr unsigned plane = 3U * kZcFactoredPairs;
+    const unsigned tid = threadIdx.x;
+    const unsigned lane = tid & (kZcFactoredPairs - 1U);
+    const unsigned w = tid / kZcFactoredPairs;
+    const unsigned pt = (SkipK1 && w >= 1U) ? (w + 1U) : w;
+
+    const size_t values_u64 = (static_cast<size_t>(n_cols) * 2ULL + (IsEqMode ? 1ULL : 0ULL)) * plane;
+    GpuPolyInst* const s_prog = reinterpret_cast<GpuPolyInst*>(s_values + values_u64);
+    const size_t prog_bytes_aligned = ((static_cast<size_t>(prog_len) * sizeof(GpuPolyInst)) + 15ULL) & ~15ULL;
+    GpuZcColMeta* const s_meta = reinterpret_cast<GpuZcColMeta*>(
+        reinterpret_cast<uint8_t*>(s_prog) + prog_bytes_aligned);
+
+    for (uint32_t p = tid; p < prog_len; p += blockDim.x) {
+        s_prog[p] = prog[p];
+    }
+    for (uint32_t c = tid; c < n_cols; c += blockDim.x) {
+        const uint32_t col = columns[c];
+        s_meta[c] = (col < n_priv) ? priv_meta[col] : pub_meta[col - n_priv];
+    }
+    __syncthreads();
+
+    uint64_t* const columns_smem = s_values + (IsEqMode ? plane : 0U);
+    ExtField acc = ExtField::zero();
+
+    if constexpr (IsEqMode) {
+        (void)half_dom;
+        const size_t chunk_mask = (size_t(1) << log2_chunks) - 1ULL;
+        for (size_t task = blockIdx.x; task < num_tasks; task += gridDim.x) {
+            const size_t hi = task >> log2_chunks;
+            const ExtField eh = eq_hi[hi];
+            if (eh.is_zero()) continue;
+            const size_t lo_beg = (task & chunk_mask) * chunk_len;
+            const size_t lo_end = lo_beg + chunk_len;
+            const size_t hi_base = hi << log2_n_lo;
+            ExtField slice_acc = ExtField::zero();
+            for (size_t lo_base = lo_beg; lo_base < lo_end; lo_base += kZcFactoredPairs) {
+                const size_t lo = lo_base + lane;
+                const bool active = (lo < lo_end);
+                if (active) {
+                    const size_t i = hi_base + lo;
+#pragma unroll 1
+                    for (uint32_t c = w; c < n_cols; c += kWarps) {
+                        uint64_t* dst = columns_smem + static_cast<size_t>(c) * (2U * plane) + lane;
+                        zc_stage_col_pair(s_meta[c], i, dst);
+                    }
+                    if (w == 0U) zc_store_factored_value(s_values, lane, eq_lo[lo]);
+                }
+                __syncthreads();
+                if (active) {
+                    ExtField f = zc_eval_staged_rpn_pt(s_prog, prog_len, columns_smem, lane, pt);
+                    f *= zc_load_factored_value(s_values, lane);
+                    slice_acc += f;
+                }
+                __syncthreads();
+            }
+            acc += eh * slice_acc;
+        }
+    } else {
+        (void)eq_lo;
+        (void)eq_hi;
+        (void)log2_n_lo;
+        (void)chunk_len;
+        (void)log2_chunks;
+        (void)num_tasks;
+        for (size_t base = static_cast<size_t>(blockIdx.x) * kZcFactoredPairs; base < half_dom;
+             base += static_cast<size_t>(gridDim.x) * kZcFactoredPairs) {
+            const size_t i = base + lane;
+            if (i < half_dom) {
+#pragma unroll 1
+                for (uint32_t c = w; c < n_cols; c += kWarps) {
+                    uint64_t* dst = columns_smem + static_cast<size_t>(c) * (2U * plane) + lane;
+                    zc_stage_col_pair(s_meta[c], i, dst);
+                }
+            }
+            __syncthreads();
+            if (i < half_dom) {
+                acc += zc_eval_staged_rpn_pt(s_prog, prog_len, columns_smem, lane, pt);
+            }
+            __syncthreads();
+        }
+    }
+
+    acc = dev_warp_reduce_ext(acc);
+    if (lane == 0U) {
+        block_out[4U * blockIdx.x + pt] = acc;
+        if (w == 0U) {
+            if constexpr (SkipK1) block_out[4U * blockIdx.x + 1U] = ExtField::zero();
+            if constexpr (Degree < 2U) block_out[4U * blockIdx.x + 2U] = ExtField::zero();
+            if constexpr (Degree < 3U) block_out[4U * blockIdx.x + 3U] = ExtField::zero();
+        }
+    }
+}
+
+template <bool IsEqMode, uint32_t Degree, bool SkipK1>
+bool zc_rpn_staged_set_smem(size_t bytes) {
+    if (bytes <= (48ULL << 10U)) return true;
+    int device = 0, max_bytes = 0;
+    check_cuda(cudaGetDevice(&device), "zc rpn staged get device");
+    if (cudaDeviceGetAttribute(&max_bytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    if (bytes > static_cast<size_t>(max_bytes)) return false;
+    const int req_opt_in = std::min(max_bytes, static_cast<int>(bytes));
+    static std::mutex s_mu;
+    static std::map<int, int> s_dev_high_water;
+    std::lock_guard<std::mutex> lock(s_mu);
+    int& cur_high = s_dev_high_water[device];
+    if (req_opt_in <= cur_high) return true;
+    if (cudaFuncSetAttribute(zc_rpn_staged_ext_kernel<IsEqMode, Degree, SkipK1>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, req_opt_in) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    cur_high = req_opt_in;
+    return true;
 }
 
 // Fast Delayed-Extension Pure-Fp RPN Kernel (compact 16 B bytecode in smem, 0 B spills on sm_90a!)
@@ -3200,7 +4683,7 @@ struct TmpBank4FpVec {
     }
 };
 
-// 1-Pass Vectorized Pure-Fp RPN Kernel (compact codecs + 100%-sound warp-constant cache & origin skip, 0 B spills!)
+// 1-Pass Vectorized Pure-Fp RPN Kernel (compact codecs + eq_hi factoring + has_lsb-first warp-constant cache & origin skip, 0 B spills!)
 template <bool IsEqMode, uint32_t Deg>
 __global__ __launch_bounds__(256) void zc_rpn_eval_fp_vec_kernel(const GpuZcColMeta* __restrict__ priv_meta,
                                                                  uint32_t n_priv,
@@ -3211,417 +4694,163 @@ __global__ __launch_bounds__(256) void zc_rpn_eval_fp_vec_kernel(const GpuZcColM
                                                                  uint8_t prog_zero_at_origin,
                                                                  const ExtField* __restrict__ eq_lo,
                                                                  const ExtField* __restrict__ eq_hi,
-                                                                 size_t lo_mask,
                                                                  uint32_t log2_n_lo,
+                                                                 size_t chunk_len,
+                                                                 uint32_t log2_chunks,
+                                                                 size_t num_tasks,
                                                                  size_t half_dom,
                                                                  ExtField* __restrict__ block_out) {
     constexpr uint32_t kAccSlots = (Deg + 1U) * (IsEqMode ? 3U : 1U);
     __shared__ GpuZcColMeta s_priv[CudaZeroCheckSession::kMaxPrivCols];
     __shared__ GpuZcColMeta s_pub[CudaZeroCheckSession::kMaxPubCols];
     __shared__ GpuPolyInstFp s_prog[CudaZeroCheckSession::kMaxProgLen];
+    __shared__ uint8_t s_scan_order[32U];
     __shared__ uint64_t s_cval[8U][32U];
     __shared__ uint64_t s_cout[8U];
     __shared__ uint8_t s_cstate[8U];
     __shared__ uint64_t s_acc[kAccSlots * 256U];
     __shared__ uint64_t s_f0[8 * 3];
+    __shared__ uint64_t s_block_acc[4 * 3];
 
     const unsigned tid = threadIdx.x;
     const unsigned lane = tid & 31U;
     const unsigned warp = tid >> 5U;
+    const uint32_t n_total = n_priv + n_pub;
 
     if (tid < n_priv) s_priv[tid] = priv_meta[tid];
     if (tid < n_pub) s_pub[tid] = pub_meta[tid];
     if (tid < prog_len) s_prog[tid] = prog[tid];
     if (tid < 8U) s_cstate[tid] = 0U;
+    if (tid < 12U) s_block_acc[tid] = 0ULL;
+    if (tid == 0U && n_total <= 32U) {
+        uint32_t pos = 0U;
+        for (uint32_t c = 0U; c < n_priv; ++c) {
+            if (priv_meta[c].has_lsb != 0U) s_scan_order[pos++] = static_cast<uint8_t>(c);
+        }
+        for (uint32_t c = 0U; c < n_pub; ++c) {
+            if (pub_meta[c].has_lsb != 0U) s_scan_order[pos++] = static_cast<uint8_t>(n_priv + c);
+        }
+        for (uint32_t c = 0U; c < n_priv; ++c) {
+            if (priv_meta[c].has_lsb == 0U) s_scan_order[pos++] = static_cast<uint8_t>(c);
+        }
+        for (uint32_t c = 0U; c < n_pub; ++c) {
+            if (pub_meta[c].has_lsb == 0U) s_scan_order[pos++] = static_cast<uint8_t>(n_priv + c);
+        }
+    }
+    if constexpr (!IsEqMode) {
+        (void)eq_lo;
+        (void)eq_hi;
+        (void)log2_n_lo;
+        (void)chunk_len;
+        (void)log2_chunks;
+        (void)num_tasks;
 #pragma unroll
-    for (uint32_t j = 0U; j < kAccSlots; ++j) {
-        s_acc[(j << 8U) + tid] = 0ULL;
+        for (uint32_t j = 0U; j < kAccSlots; ++j) {
+            s_acc[(j << 8U) + tid] = 0ULL;
+        }
+    } else {
+        (void)half_dom;
     }
     __syncthreads();
 
-    const size_t gid = static_cast<size_t>(blockIdx.x) * blockDim.x + tid;
-    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
-    const uint32_t n_total = n_priv + n_pub;
-    const bool full_warp_ok = ((half_dom & 31ULL) == 0ULL) && (n_total > 0U) && (n_total <= 32U);
+    const size_t outer_beg = IsEqMode ? static_cast<size_t>(blockIdx.x) : 0ULL;
+    const size_t outer_end = IsEqMode ? num_tasks : 1ULL;
+    const size_t outer_step = IsEqMode ? static_cast<size_t>(gridDim.x) : 1ULL;
+    const size_t chunk_mask = IsEqMode ? ((size_t(1) << log2_chunks) - 1ULL) : 0ULL;
+    const size_t inner_step = IsEqMode ? 256ULL : (static_cast<size_t>(gridDim.x) * 256ULL);
 
-    for (size_t idx = gid; idx < half_dom; idx += stride) {
-        const uint64_t x = static_cast<uint64_t>(idx);
-        bool warp_const = false;
-        if (full_warp_ok) {
-            warp_const = true;
-            uint64_t any_nz_l0 = 0ULL;
-            const uint8_t cstate = s_cstate[warp];
-            bool cache_match = (cstate != 0U);
-            uint64_t my_col_l0 = 0ULL;
-#pragma unroll 1
-            for (uint32_t c_idx = 0U; c_idx < n_total; ++c_idx) {
-                const GpuZcColMeta* mp = (c_idx < n_priv) ? &s_priv[c_idx] : &s_pub[c_idx - n_priv];
-                const uint64_t cidx = dev_compact_bits_fast(x, mp->desc);
-                Fp v0, v1;
-                dev_load_zc_pair_fp_mode(
-                    mp->fp_ptr, mp->compact_mode, mp->valid_len, cidx << mp->has_lsb, mp->has_lsb != 0U, v0, v1);
-                const uint64_t l0 = __shfl_sync(0xFFFFFFFFU, v0.v, 0);
-                if (!__all_sync(0xFFFFFFFFU, (v0.v == l0) && (v1.v == l0))) {
-                    warp_const = false;
-                    break;
-                }
-                any_nz_l0 |= l0;
-                if (cache_match && l0 != s_cval[warp][c_idx]) cache_match = false;
-                if (lane == c_idx) my_col_l0 = l0;
-            }
-            if (warp_const) {
-                if (any_nz_l0 == 0ULL && prog_zero_at_origin != 0U) {
-                    continue;
-                }
-                if (cache_match) {
-                    if (cstate == 2U) {
-                        continue;
-                    }
-                    const Fp cv = Fp::from_raw_unchecked(s_cout[warp]);
-                    if constexpr (IsEqMode) {
-                        const ExtField delta = (eq_lo[idx & lo_mask] * eq_hi[idx >> log2_n_lo]) * cv;
-                        dev_accum_smem_ext_slot(s_acc, 0U, tid, delta);
-                        dev_accum_smem_ext_slot(s_acc, 1U, tid, delta);
-                        if constexpr (Deg >= 2U) dev_accum_smem_ext_slot(s_acc, 2U, tid, delta);
-                        if constexpr (Deg >= 3U) dev_accum_smem_ext_slot(s_acc, 3U, tid, delta);
-                    } else {
-                        dev_accum_smem_fp_slot(s_acc, 0U, tid, cv);
-                        dev_accum_smem_fp_slot(s_acc, 1U, tid, cv);
-                        if constexpr (Deg >= 2U) dev_accum_smem_fp_slot(s_acc, 2U, tid, cv);
-                        if constexpr (Deg >= 3U) dev_accum_smem_fp_slot(s_acc, 3U, tid, cv);
-                    }
-                    continue;
-                }
-                __syncwarp(0xFFFFFFFFU);
-                if (lane < n_total) {
-                    s_cval[warp][lane] = my_col_l0;
-                }
-                __syncwarp(0xFFFFFFFFU);
-            }
-        }
-
-        RegStack6FpVec<Deg> st{};
-        TmpBank4FpVec<Deg> tmps{};
-
-#pragma unroll 1
-        for (uint32_t pc = 0U; pc < prog_len; ++pc) {
-            const GpuPolyInstFp inst = s_prog[pc];
-            switch (static_cast<GpuPolyOp>(inst.op)) {
-                case GpuPolyOp::LOAD_PRIV:
-                case GpuPolyOp::LOAD_PUB: {
-                    const GpuZcColMeta* mp =
-                        (static_cast<GpuPolyOp>(inst.op) == GpuPolyOp::LOAD_PRIV) ? &s_priv[inst.arg] : &s_pub[inst.arg];
-                    st.push(dev_load_zc_col_fp_vec<Deg>(*mp, x));
-                    break;
-                }
-                case GpuPolyOp::CONST_FP:
-                    st.push(fpvec_const<Deg>(inst.imm_fp));
-                    break;
-                case GpuPolyOp::ADD: {
-                    const FpVec<Deg> b = st.pop();
-                    const FpVec<Deg> a = st.pop();
-                    st.push(fpvec_add<Deg>(a, b));
-                    break;
-                }
-                case GpuPolyOp::SUB: {
-                    const FpVec<Deg> b = st.pop();
-                    const FpVec<Deg> a = st.pop();
-                    st.push(fpvec_sub<Deg>(a, b));
-                    break;
-                }
-                case GpuPolyOp::MUL: {
-                    const FpVec<Deg> b = st.pop();
-                    const FpVec<Deg> a = st.pop();
-                    st.push(fpvec_mul<Deg>(a, b));
-                    break;
-                }
-                case GpuPolyOp::NEG:
-                    st.push(fpvec_neg<Deg>(st.pop()));
-                    break;
-                case GpuPolyOp::DUP:
-                    st.push(st.peek());
-                    break;
-                case GpuPolyOp::SWAP: {
-                    const FpVec<Deg> b = st.pop();
-                    const FpVec<Deg> a = st.pop();
-                    st.push(b);
-                    st.push(a);
-                    break;
-                }
-                case GpuPolyOp::SQUARE:
-                    st.push(fpvec_sq<Deg>(st.pop()));
-                    break;
-                case GpuPolyOp::ONE_MINUS:
-                    st.push(fpvec_one_minus<Deg>(st.pop()));
-                    break;
-                case GpuPolyOp::SCALE_FP:
-                    st.push(fpvec_scale<Deg>(st.pop(), inst.imm_fp));
-                    break;
-                case GpuPolyOp::ADD_FP:
-                    st.push(fpvec_add_fp<Deg>(st.pop(), inst.imm_fp));
-                    break;
-                case GpuPolyOp::STORE_TMP:
-                    tmps.store(inst.arg, st.pop());
-                    break;
-                case GpuPolyOp::LOAD_TMP:
-                    st.push(tmps.load(inst.arg));
-                    break;
-                default:
-                    break;
-            }
-        }
-
-        const FpVec<Deg> val = st.pop();
-        if (warp_const) {
-            if (lane == 0U) {
-                s_cout[warp] = val.v0.v;
-                s_cstate[warp] = (val.v0.v == 0ULL) ? 2U : 1U;
-            }
-            __syncwarp(0xFFFFFFFFU);
-        }
+    for (size_t task = outer_beg; task < outer_end; task += outer_step) {
+        ExtField eh = ExtField::one();
+        size_t hi_base = 0ULL;
+        size_t lo_beg = 0ULL;
+        size_t lo_end = half_dom;
+        bool full_warp_ok = ((half_dom & 31ULL) == 0ULL) && (n_total > 0U) && (n_total <= 32U);
         if constexpr (IsEqMode) {
-            bool any_nz = (val.v0.v != 0ULL) || (val.v1.v != 0ULL);
-            if constexpr (Deg >= 2U) any_nz = any_nz || (val.v2.v != 0ULL);
-            if constexpr (Deg >= 3U) any_nz = any_nz || (val.v3.v != 0ULL);
-            if (any_nz) {
-                const ExtField w = eq_lo[idx & lo_mask] * eq_hi[idx >> log2_n_lo];
-                if (val.v0.v != 0ULL) dev_accum_smem_ext_slot(s_acc, 0U, tid, w * val.v0);
-                if (val.v1.v != 0ULL) dev_accum_smem_ext_slot(s_acc, 1U, tid, w * val.v1);
-                if constexpr (Deg >= 2U) {
-                    if (val.v2.v != 0ULL) dev_accum_smem_ext_slot(s_acc, 2U, tid, w * val.v2);
-                }
-                if constexpr (Deg >= 3U) {
-                    if (val.v3.v != 0ULL) dev_accum_smem_ext_slot(s_acc, 3U, tid, w * val.v3);
-                }
-            }
-        } else {
-            if (val.v0.v != 0ULL) dev_accum_smem_fp_slot(s_acc, 0U, tid, val.v0);
-            if (val.v1.v != 0ULL) dev_accum_smem_fp_slot(s_acc, 1U, tid, val.v1);
-            if constexpr (Deg >= 2U) {
-                if (val.v2.v != 0ULL) dev_accum_smem_fp_slot(s_acc, 2U, tid, val.v2);
-            }
-            if constexpr (Deg >= 3U) {
-                if (val.v3.v != 0ULL) dev_accum_smem_fp_slot(s_acc, 3U, tid, val.v3);
+            const size_t hi = task >> log2_chunks;
+            eh = eq_hi[hi];
+            if (eh.is_zero()) continue;
+            hi_base = hi << log2_n_lo;
+            lo_beg = (task & chunk_mask) * chunk_len;
+            lo_end = lo_beg + chunk_len;
+            full_warp_ok = ((chunk_len & 31ULL) == 0ULL) && (n_total > 0U) && (n_total <= 32U);
+#pragma unroll
+            for (uint32_t j = 0U; j < kAccSlots; ++j) {
+                s_acc[(j << 8U) + tid] = 0ULL;
             }
         }
-    }
+        const size_t lo_init = IsEqMode ? (lo_beg + tid) : (static_cast<size_t>(blockIdx.x) * 256ULL + tid);
 
-#pragma unroll
-    for (uint32_t k = 0U; k <= Deg; ++k) {
-        if constexpr (IsEqMode) {
-            ExtField ak = dev_load_smem_ext_slot(s_acc, k, tid);
-            ak = dev_warp_reduce_ext(ak);
-            if (lane == 0U) {
-                dev_store_smem_ext(s_f0, warp, ak);
-            }
-            __syncthreads();
-            if (warp == 0U) {
-                ExtField bk = (lane < 8U) ? dev_load_smem_ext(s_f0, lane) : ExtField::zero();
-                bk = dev_warp_reduce_ext(bk);
-                if (lane == 0U) {
-                    block_out[4 * blockIdx.x + k] = bk;
-                }
-            }
-        } else {
-            Fp ak = Fp::from_raw_unchecked(s_acc[(k << 8U) + tid]);
-            ak = dev_warp_reduce_fp(ak);
-            if (lane == 0U) {
-                s_f0[warp] = ak.v;
-            }
-            __syncthreads();
-            if (warp == 0U) {
-                Fp bk = (lane < 8U) ? Fp::from_raw_unchecked(s_f0[lane]) : Fp::zero();
-                bk = dev_warp_reduce_fp(bk);
-                if (lane == 0U) {
-                    block_out[4 * blockIdx.x + k] = ExtField(bk);
-                }
-            }
-        }
-        __syncthreads();
-    }
-    if (tid == 0U) {
-        if constexpr (Deg < 2U) block_out[4 * blockIdx.x + 2] = ExtField::zero();
-        if constexpr (Deg < 3U) block_out[4 * blockIdx.x + 3] = ExtField::zero();
-    }
-}
-
-template <uint32_t Deg>
-__device__ __forceinline__ void dev_horner_emit_rel_vec(const FpVec<Deg>& r,
-                                                        uint32_t w_idx,
-                                                        const uint64_t* s_weights,
-                                                        ExtField& val0,
-                                                        ExtField& val1,
-                                                        ExtField& val2,
-                                                        ExtField& val3) {
-    bool any_nz = (r.v0.v != 0ULL) || (r.v1.v != 0ULL);
-    if constexpr (Deg >= 2U) any_nz = any_nz || (r.v2.v != 0ULL);
-    if constexpr (Deg >= 3U) any_nz = any_nz || (r.v3.v != 0ULL);
-    if (!any_nz) return;
-    const ExtField wm = dev_load_smem_ext(s_weights, w_idx);
-    if (r.v0.v != 0ULL) val0 += wm * r.v0;
-    if (r.v1.v != 0ULL) val1 += wm * r.v1;
-    if constexpr (Deg >= 2U) {
-        if (r.v2.v != 0ULL) val2 += wm * r.v2;
-    }
-    if constexpr (Deg >= 3U) {
-        if (r.v3.v != 0ULL) val3 += wm * r.v3;
-    }
-}
-
-// 1-Pass Vectorized Horner-Batched Pure-Fp Kernel (compact codecs + 100%-sound warp-constant cache & origin skip, 0 B spills!)
-template <bool IsEqMode, uint32_t Deg>
-__global__ __launch_bounds__(256) void zc_rpn_eval_fp_horner_vec_kernel(const GpuZcColMeta* __restrict__ priv_meta,
-                                                                        uint32_t n_priv,
-                                                                        const GpuZcColMeta* __restrict__ pub_meta,
-                                                                        uint32_t n_pub,
-                                                                        const GpuPolyInstFp* __restrict__ prog,
-                                                                        uint32_t prog_len,
-                                                                        const ExtField* __restrict__ weights,
-                                                                        uint32_t num_weights,
-                                                                        uint8_t prog_zero_at_origin,
-                                                                        const ExtField* __restrict__ eq_lo,
-                                                                        const ExtField* __restrict__ eq_hi,
-                                                                        size_t lo_mask,
-                                                                        uint32_t log2_n_lo,
-                                                                        size_t half_dom,
-                                                                        ExtField* __restrict__ block_out) {
-    __shared__ GpuZcColMeta s_priv[CudaZeroCheckSession::kMaxPrivCols];
-    __shared__ GpuZcColMeta s_pub[CudaZeroCheckSession::kMaxPubCols];
-    __shared__ GpuPolyInstFp s_prog[CudaZeroCheckSession::kMaxProgLen];
-    __shared__ uint64_t s_weights[kMaxHornerRels * 3];
-    __shared__ uint64_t s_cval[8U][32U];
-    __shared__ uint64_t s_cout[8U * 3U];
-    __shared__ uint8_t s_cstate[8U];
-    __shared__ uint64_t s_acc[(Deg + 1U) * 3U * 256U];
-    __shared__ uint64_t s_f0[8 * 3];
-
-    const unsigned tid = threadIdx.x;
-    const unsigned lane = tid & 31U;
-    const unsigned warp = tid >> 5U;
-
-    if (tid < n_priv) s_priv[tid] = priv_meta[tid];
-    if (tid < n_pub) s_pub[tid] = pub_meta[tid];
-    if (tid < prog_len) s_prog[tid] = prog[tid];
-    if (tid < num_weights) dev_store_smem_ext(s_weights, tid, weights[tid]);
-    if (tid < 8U) s_cstate[tid] = 0U;
-#pragma unroll
-    for (uint32_t j = 0U; j < (Deg + 1U) * 3U; ++j) {
-        s_acc[(j << 8U) + tid] = 0ULL;
-    }
-    __syncthreads();
-
-    const size_t gid = static_cast<size_t>(blockIdx.x) * blockDim.x + tid;
-    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
-    const uint32_t n_total = n_priv + n_pub;
-    const bool full_warp_ok = ((half_dom & 31ULL) == 0ULL) && (n_total > 0U) && (n_total <= 32U);
-
-    for (size_t idx = gid; idx < half_dom; idx += stride) {
-        const uint64_t x = static_cast<uint64_t>(idx);
-        bool warp_const = false;
-        if (full_warp_ok) {
-            warp_const = true;
-            uint64_t any_nz_l0 = 0ULL;
-            const uint8_t cstate = s_cstate[warp];
-            bool cache_match = (cstate != 0U);
-            uint64_t my_col_l0 = 0ULL;
-            uint32_t c_idx = 0U;
+        for (size_t lo = lo_init; lo < lo_end; lo += inner_step) {
+            const uint64_t x = static_cast<uint64_t>(hi_base + lo);
+            bool warp_const = false;
+            if (full_warp_ok) {
+                warp_const = true;
+                uint64_t any_nz_l0 = 0ULL;
+                const uint8_t cstate = s_cstate[warp];
+                bool cache_match = (cstate != 0U);
+                uint64_t my_col_l0 = 0ULL;
 #pragma unroll 1
-            for (uint32_t c = 0U; c < n_priv; ++c, ++c_idx) {
-                const GpuZcColMeta& m = s_priv[c];
-                const uint64_t cidx = dev_compact_bits_fast(x, m.desc);
-                Fp v0, v1;
-                if (m.has_lsb == 0U) {
-                    v0 = dev_load_zc_raw_fp_mode(m.fp_ptr, m.compact_mode, m.valid_len, cidx);
-                    v1 = v0;
-                } else {
-                    v0 = dev_load_zc_raw_fp_mode(m.fp_ptr, m.compact_mode, m.valid_len, 2ULL * cidx);
-                    v1 = dev_load_zc_raw_fp_mode(m.fp_ptr, m.compact_mode, m.valid_len, 2ULL * cidx + 1ULL);
-                }
-                const uint64_t l0 = __shfl_sync(0xFFFFFFFFU, v0.v, 0);
-                if (!__all_sync(0xFFFFFFFFU, (v0.v == l0) && (v1.v == l0))) {
-                    warp_const = false;
-                    break;
-                }
-                any_nz_l0 |= l0;
-                if (cache_match && l0 != s_cval[warp][c_idx]) cache_match = false;
-                if (lane == c_idx) my_col_l0 = l0;
-            }
-            if (warp_const) {
-#pragma unroll 1
-                for (uint32_t c = 0U; c < n_pub; ++c, ++c_idx) {
-                    const GpuZcColMeta& m = s_pub[c];
-                    const uint64_t cidx = dev_compact_bits_fast(x, m.desc);
+                for (uint32_t s_idx = 0U; s_idx < n_total; ++s_idx) {
+                    const uint32_t c_idx = s_scan_order[s_idx];
+                    const GpuZcColMeta* mp = (c_idx < n_priv) ? &s_priv[c_idx] : &s_pub[c_idx - n_priv];
+                    const uint64_t cidx = dev_compact_bits_fast(x, mp->desc);
                     Fp v0, v1;
-                    if (m.has_lsb == 0U) {
-                        v0 = dev_load_zc_raw_fp_mode(m.fp_ptr, m.compact_mode, m.valid_len, cidx);
-                        v1 = v0;
-                    } else {
-                        v0 = dev_load_zc_raw_fp_mode(m.fp_ptr, m.compact_mode, m.valid_len, 2ULL * cidx);
-                        v1 = dev_load_zc_raw_fp_mode(m.fp_ptr, m.compact_mode, m.valid_len, 2ULL * cidx + 1ULL);
-                    }
+                    dev_load_zc_pair_fp_mode(
+                        mp->fp_ptr, mp->compact_mode, mp->valid_len, cidx << mp->has_lsb, mp->has_lsb != 0U, v0, v1);
                     const uint64_t l0 = __shfl_sync(0xFFFFFFFFU, v0.v, 0);
                     if (!__all_sync(0xFFFFFFFFU, (v0.v == l0) && (v1.v == l0))) {
                         warp_const = false;
                         break;
                     }
                     any_nz_l0 |= l0;
-                    if (cache_match && l0 != s_cval[warp][c_idx]) cache_match = false;
-                    if (lane == c_idx) my_col_l0 = l0;
+                    if (cache_match && l0 != s_cval[warp][s_idx]) cache_match = false;
+                    if (lane == s_idx) my_col_l0 = l0;
                 }
-            }
-            if (warp_const) {
-                if (any_nz_l0 == 0ULL && prog_zero_at_origin != 0U) {
-                    continue;
-                }
-                if (cache_match) {
-                    if (cstate == 2U) {
+                if (warp_const) {
+                    if (any_nz_l0 == 0ULL && prog_zero_at_origin != 0U) {
                         continue;
                     }
-                    const ExtField cv = dev_load_smem_ext(s_cout, warp);
-                    const ExtField delta = IsEqMode
-                                               ? ((eq_lo[idx & lo_mask] * eq_hi[idx >> log2_n_lo]) * cv)
-                                               : cv;
-                    dev_accum_smem_ext_slot(s_acc, 0U, tid, delta);
-                    dev_accum_smem_ext_slot(s_acc, 1U, tid, delta);
-                    if constexpr (Deg >= 2U) dev_accum_smem_ext_slot(s_acc, 2U, tid, delta);
-                    if constexpr (Deg >= 3U) dev_accum_smem_ext_slot(s_acc, 3U, tid, delta);
-                    continue;
+                    if (cache_match) {
+                        if (cstate == 2U) {
+                            continue;
+                        }
+                        const Fp cv = Fp::from_raw_unchecked(s_cout[warp]);
+                        if constexpr (IsEqMode) {
+                            const ExtField delta = eq_lo[lo] * cv;
+                            dev_accum_smem_ext_slot(s_acc, 0U, tid, delta);
+                            dev_accum_smem_ext_slot(s_acc, 1U, tid, delta);
+                            if constexpr (Deg >= 2U) dev_accum_smem_ext_slot(s_acc, 2U, tid, delta);
+                            if constexpr (Deg >= 3U) dev_accum_smem_ext_slot(s_acc, 3U, tid, delta);
+                        } else {
+                            dev_accum_smem_fp_slot(s_acc, 0U, tid, cv);
+                            dev_accum_smem_fp_slot(s_acc, 1U, tid, cv);
+                            if constexpr (Deg >= 2U) dev_accum_smem_fp_slot(s_acc, 2U, tid, cv);
+                            if constexpr (Deg >= 3U) dev_accum_smem_fp_slot(s_acc, 3U, tid, cv);
+                        }
+                        continue;
+                    }
+                    __syncwarp(0xFFFFFFFFU);
+                    if (lane < n_total) {
+                        s_cval[warp][lane] = my_col_l0;
+                    }
+                    __syncwarp(0xFFFFFFFFU);
                 }
-                __syncwarp(0xFFFFFFFFU);
-                if (lane < n_total) {
-                    s_cval[warp][lane] = my_col_l0;
-                }
-                __syncwarp(0xFFFFFFFFU);
             }
-        }
 
-        RegStack6FpVec<Deg> st{};
-        TmpBank4FpVec<Deg> tmps{};
-        ExtField val0 = ExtField::zero();
-        ExtField val1 = ExtField::zero();
-        ExtField val2 = ExtField::zero();
-        ExtField val3 = ExtField::zero();
+            RegStack6FpVec<Deg> st{};
+            TmpBank4FpVec<Deg> tmps{};
 
 #pragma unroll 1
-        for (uint32_t pc = 0U; pc < prog_len; ++pc) {
-            const GpuPolyInstFp inst = s_prog[pc];
-            const uint8_t op = inst.op;
-            if (op == kOpHornerEmitFirstPair) {
-                const FpVec<Deg> r1 = st.pop();
-                const FpVec<Deg> r0 = st.pop();
-                dev_horner_emit_rel_vec<Deg>(r0, 0U, s_weights, val0, val1, val2, val3);
-                dev_horner_emit_rel_vec<Deg>(r1, 1U, s_weights, val0, val1, val2, val3);
-            } else if (op == kOpHornerEmitRel) {
-                const FpVec<Deg> rm = st.pop();
-                dev_horner_emit_rel_vec<Deg>(rm, inst.arg, s_weights, val0, val1, val2, val3);
-            } else {
-                switch (static_cast<GpuPolyOp>(op)) {
+            for (uint32_t pc = 0U; pc < prog_len; ++pc) {
+                const GpuPolyInstFp inst = s_prog[pc];
+                switch (static_cast<GpuPolyOp>(inst.op)) {
                     case GpuPolyOp::LOAD_PRIV:
-                        st.push(dev_load_zc_col_fp_vec<Deg>(s_priv[inst.arg], x));
+                    case GpuPolyOp::LOAD_PUB: {
+                        const GpuZcColMeta* mp =
+                            (static_cast<GpuPolyOp>(inst.op) == GpuPolyOp::LOAD_PRIV) ? &s_priv[inst.arg] : &s_pub[inst.arg];
+                        st.push(dev_load_zc_col_fp_vec<Deg>(*mp, x));
                         break;
-                    case GpuPolyOp::LOAD_PUB:
-                        st.push(dev_load_zc_col_fp_vec<Deg>(s_pub[inst.arg], x));
-                        break;
+                    }
                     case GpuPolyOp::CONST_FP:
                         st.push(fpvec_const<Deg>(inst.imm_fp));
                         break;
@@ -3678,66 +4907,417 @@ __global__ __launch_bounds__(256) void zc_rpn_eval_fp_horner_vec_kernel(const Gp
                         break;
                 }
             }
-        }
 
-        if (warp_const) {
-            if (lane == 0U) {
-                dev_store_smem_ext(s_cout, warp, val0);
-                s_cstate[warp] = val0.is_zero() ? 2U : 1U;
+            const FpVec<Deg> val = st.pop();
+            if (warp_const) {
+                if (lane == 0U) {
+                    s_cout[warp] = val.v0.v;
+                    s_cstate[warp] = (val.v0.v == 0ULL) ? 2U : 1U;
+                }
+                __syncwarp(0xFFFFFFFFU);
             }
-            __syncwarp(0xFFFFFFFFU);
-        }
-
-        if constexpr (IsEqMode) {
-            bool any_nz = !val0.is_zero() || !val1.is_zero();
-            if constexpr (Deg >= 2U) any_nz = any_nz || !val2.is_zero();
-            if constexpr (Deg >= 3U) any_nz = any_nz || !val3.is_zero();
-            if (any_nz) {
-                const ExtField w = eq_lo[idx & lo_mask] * eq_hi[idx >> log2_n_lo];
-                if (!val0.is_zero()) dev_accum_smem_ext_slot(s_acc, 0U, tid, w * val0);
-                if (!val1.is_zero()) dev_accum_smem_ext_slot(s_acc, 1U, tid, w * val1);
+            if constexpr (IsEqMode) {
+                bool any_nz = (val.v0.v != 0ULL) || (val.v1.v != 0ULL);
+                if constexpr (Deg >= 2U) any_nz = any_nz || (val.v2.v != 0ULL);
+                if constexpr (Deg >= 3U) any_nz = any_nz || (val.v3.v != 0ULL);
+                if (any_nz) {
+                    const ExtField w = eq_lo[lo];
+                    if (val.v0.v != 0ULL) dev_accum_smem_ext_slot(s_acc, 0U, tid, w * val.v0);
+                    if (val.v1.v != 0ULL) dev_accum_smem_ext_slot(s_acc, 1U, tid, w * val.v1);
+                    if constexpr (Deg >= 2U) {
+                        if (val.v2.v != 0ULL) dev_accum_smem_ext_slot(s_acc, 2U, tid, w * val.v2);
+                    }
+                    if constexpr (Deg >= 3U) {
+                        if (val.v3.v != 0ULL) dev_accum_smem_ext_slot(s_acc, 3U, tid, w * val.v3);
+                    }
+                }
+            } else {
+                if (val.v0.v != 0ULL) dev_accum_smem_fp_slot(s_acc, 0U, tid, val.v0);
+                if (val.v1.v != 0ULL) dev_accum_smem_fp_slot(s_acc, 1U, tid, val.v1);
                 if constexpr (Deg >= 2U) {
-                    if (!val2.is_zero()) dev_accum_smem_ext_slot(s_acc, 2U, tid, w * val2);
+                    if (val.v2.v != 0ULL) dev_accum_smem_fp_slot(s_acc, 2U, tid, val.v2);
                 }
                 if constexpr (Deg >= 3U) {
-                    if (!val3.is_zero()) dev_accum_smem_ext_slot(s_acc, 3U, tid, w * val3);
+                    if (val.v3.v != 0ULL) dev_accum_smem_fp_slot(s_acc, 3U, tid, val.v3);
                 }
             }
-        } else {
-            if (!val0.is_zero()) dev_accum_smem_ext_slot(s_acc, 0U, tid, val0);
-            if (!val1.is_zero()) dev_accum_smem_ext_slot(s_acc, 1U, tid, val1);
-            if constexpr (Deg >= 2U) {
-                if (!val2.is_zero()) dev_accum_smem_ext_slot(s_acc, 2U, tid, val2);
-            }
-            if constexpr (Deg >= 3U) {
-                if (!val3.is_zero()) dev_accum_smem_ext_slot(s_acc, 3U, tid, val3);
-            }
         }
-    }
 
 #pragma unroll
-    for (uint32_t k = 0U; k <= Deg; ++k) {
-        const uint32_t base = (k * 3U) << 8U;
-        ExtField ak(Fp::from_raw_unchecked(s_acc[base + (0U << 8U) + tid]),
-                    Fp::from_raw_unchecked(s_acc[base + (1U << 8U) + tid]),
-                    Fp::from_raw_unchecked(s_acc[base + (2U << 8U) + tid]));
-        ak = dev_warp_reduce_ext(ak);
-        if (lane == 0U) {
-            dev_store_smem_ext(s_f0, warp, ak);
+        for (uint32_t k = 0U; k <= Deg; ++k) {
+            if constexpr (IsEqMode) {
+                ExtField ak = dev_load_smem_ext_slot(s_acc, k, tid);
+                ak = dev_warp_reduce_ext(ak);
+                if (lane == 0U) {
+                    dev_store_smem_ext(s_f0, warp, ak);
+                }
+                __syncthreads();
+                if (warp == 0U) {
+                    ExtField bk = (lane < 8U) ? dev_load_smem_ext(s_f0, lane) : ExtField::zero();
+                    bk = dev_warp_reduce_ext(bk);
+                    if (lane == 0U) {
+                        const ExtField cur = dev_load_smem_ext(s_block_acc, k);
+                        dev_store_smem_ext(s_block_acc, k, cur + eh * bk);
+                    }
+                }
+            } else {
+                Fp ak = Fp::from_raw_unchecked(s_acc[(k << 8U) + tid]);
+                ak = dev_warp_reduce_fp(ak);
+                if (lane == 0U) {
+                    s_f0[warp] = ak.v;
+                }
+                __syncthreads();
+                if (warp == 0U) {
+                    Fp bk = (lane < 8U) ? Fp::from_raw_unchecked(s_f0[lane]) : Fp::zero();
+                    bk = dev_warp_reduce_fp(bk);
+                    if (lane == 0U) {
+                        block_out[4 * blockIdx.x + k] = ExtField(bk);
+                    }
+                }
+            }
+            __syncthreads();
         }
-        __syncthreads();
-        if (warp == 0U) {
-            ExtField bk = (lane < 8U) ? dev_load_smem_ext(s_f0, lane) : ExtField::zero();
-            bk = dev_warp_reduce_ext(bk);
-            if (lane == 0U) {
-                block_out[4 * blockIdx.x + k] = bk;
+    }
+    if constexpr (IsEqMode) {
+        if (tid < 4U) {
+            block_out[4 * blockIdx.x + tid] = (tid <= Deg) ? dev_load_smem_ext(s_block_acc, tid) : ExtField::zero();
+        }
+    } else {
+        if (tid == 0U) {
+            if constexpr (Deg < 2U) block_out[4 * blockIdx.x + 2] = ExtField::zero();
+            if constexpr (Deg < 3U) block_out[4 * blockIdx.x + 3] = ExtField::zero();
+        }
+    }
+}
+
+template <uint32_t Deg>
+__device__ __forceinline__ void dev_horner_emit_rel_vec(const FpVec<Deg>& r,
+                                                        uint32_t w_idx,
+                                                        const uint64_t* s_weights,
+                                                        ExtField& val0,
+                                                        ExtField& val1,
+                                                        ExtField& val2,
+                                                        ExtField& val3) {
+    bool any_nz = (r.v0.v != 0ULL) || (r.v1.v != 0ULL);
+    if constexpr (Deg >= 2U) any_nz = any_nz || (r.v2.v != 0ULL);
+    if constexpr (Deg >= 3U) any_nz = any_nz || (r.v3.v != 0ULL);
+    if (!any_nz) return;
+    const ExtField wm = dev_load_smem_ext(s_weights, w_idx);
+    if (r.v0.v != 0ULL) val0 += wm * r.v0;
+    if (r.v1.v != 0ULL) val1 += wm * r.v1;
+    if constexpr (Deg >= 2U) {
+        if (r.v2.v != 0ULL) val2 += wm * r.v2;
+    }
+    if constexpr (Deg >= 3U) {
+        if (r.v3.v != 0ULL) val3 += wm * r.v3;
+    }
+}
+
+// 1-Pass Vectorized Horner-Batched Pure-Fp Kernel (compact codecs + eq_hi factoring + has_lsb-first warp-constant cache & origin skip, 0 B spills!)
+template <bool IsEqMode, uint32_t Deg>
+__global__ __launch_bounds__(256) void zc_rpn_eval_fp_horner_vec_kernel(const GpuZcColMeta* __restrict__ priv_meta,
+                                                                        uint32_t n_priv,
+                                                                        const GpuZcColMeta* __restrict__ pub_meta,
+                                                                        uint32_t n_pub,
+                                                                        const GpuPolyInstFp* __restrict__ prog,
+                                                                        uint32_t prog_len,
+                                                                        const ExtField* __restrict__ weights,
+                                                                        uint32_t num_weights,
+                                                                        uint8_t prog_zero_at_origin,
+                                                                        const ExtField* __restrict__ eq_lo,
+                                                                        const ExtField* __restrict__ eq_hi,
+                                                                        uint32_t log2_n_lo,
+                                                                        size_t chunk_len,
+                                                                        uint32_t log2_chunks,
+                                                                        size_t num_tasks,
+                                                                        size_t half_dom,
+                                                                        ExtField* __restrict__ block_out) {
+    __shared__ GpuZcColMeta s_priv[CudaZeroCheckSession::kMaxPrivCols];
+    __shared__ GpuZcColMeta s_pub[CudaZeroCheckSession::kMaxPubCols];
+    __shared__ GpuPolyInstFp s_prog[CudaZeroCheckSession::kMaxProgLen];
+    __shared__ uint64_t s_weights[kMaxHornerRels * 3];
+    __shared__ uint8_t s_scan_order[32U];
+    __shared__ uint64_t s_cval[8U][32U];
+    __shared__ uint64_t s_cout[8U * 3U];
+    __shared__ uint8_t s_cstate[8U];
+    __shared__ uint64_t s_acc[(Deg + 1U) * 3U * 256U];
+    __shared__ uint64_t s_f0[8 * 3];
+    __shared__ uint64_t s_block_acc[4 * 3];
+
+    const unsigned tid = threadIdx.x;
+    const unsigned lane = tid & 31U;
+    const unsigned warp = tid >> 5U;
+    const uint32_t n_total = n_priv + n_pub;
+
+    if (tid < n_priv) s_priv[tid] = priv_meta[tid];
+    if (tid < n_pub) s_pub[tid] = pub_meta[tid];
+    if (tid < prog_len) s_prog[tid] = prog[tid];
+    if (tid < num_weights) dev_store_smem_ext(s_weights, tid, weights[tid]);
+    if (tid < 8U) s_cstate[tid] = 0U;
+    if (tid < 12U) s_block_acc[tid] = 0ULL;
+    if (tid == 0U && n_total <= 32U) {
+        uint32_t pos = 0U;
+        for (uint32_t c = 0U; c < n_priv; ++c) {
+            if (priv_meta[c].has_lsb != 0U) s_scan_order[pos++] = static_cast<uint8_t>(c);
+        }
+        for (uint32_t c = 0U; c < n_pub; ++c) {
+            if (pub_meta[c].has_lsb != 0U) s_scan_order[pos++] = static_cast<uint8_t>(n_priv + c);
+        }
+        for (uint32_t c = 0U; c < n_priv; ++c) {
+            if (priv_meta[c].has_lsb == 0U) s_scan_order[pos++] = static_cast<uint8_t>(c);
+        }
+        for (uint32_t c = 0U; c < n_pub; ++c) {
+            if (pub_meta[c].has_lsb == 0U) s_scan_order[pos++] = static_cast<uint8_t>(n_priv + c);
+        }
+    }
+    if constexpr (!IsEqMode) {
+        (void)eq_lo;
+        (void)eq_hi;
+        (void)log2_n_lo;
+        (void)chunk_len;
+        (void)log2_chunks;
+        (void)num_tasks;
+#pragma unroll
+        for (uint32_t j = 0U; j < (Deg + 1U) * 3U; ++j) {
+            s_acc[(j << 8U) + tid] = 0ULL;
+        }
+    } else {
+        (void)half_dom;
+    }
+    __syncthreads();
+
+    const size_t outer_beg = IsEqMode ? static_cast<size_t>(blockIdx.x) : 0ULL;
+    const size_t outer_end = IsEqMode ? num_tasks : 1ULL;
+    const size_t outer_step = IsEqMode ? static_cast<size_t>(gridDim.x) : 1ULL;
+    const size_t chunk_mask = IsEqMode ? ((size_t(1) << log2_chunks) - 1ULL) : 0ULL;
+    const size_t inner_step = IsEqMode ? 256ULL : (static_cast<size_t>(gridDim.x) * 256ULL);
+
+    for (size_t task = outer_beg; task < outer_end; task += outer_step) {
+        ExtField eh = ExtField::one();
+        size_t hi_base = 0ULL;
+        size_t lo_beg = 0ULL;
+        size_t lo_end = half_dom;
+        bool full_warp_ok = ((half_dom & 31ULL) == 0ULL) && (n_total > 0U) && (n_total <= 32U);
+        if constexpr (IsEqMode) {
+            const size_t hi = task >> log2_chunks;
+            eh = eq_hi[hi];
+            if (eh.is_zero()) continue;
+            hi_base = hi << log2_n_lo;
+            lo_beg = (task & chunk_mask) * chunk_len;
+            lo_end = lo_beg + chunk_len;
+            full_warp_ok = ((chunk_len & 31ULL) == 0ULL) && (n_total > 0U) && (n_total <= 32U);
+#pragma unroll
+            for (uint32_t j = 0U; j < (Deg + 1U) * 3U; ++j) {
+                s_acc[(j << 8U) + tid] = 0ULL;
             }
         }
-        __syncthreads();
+        const size_t lo_init = IsEqMode ? (lo_beg + tid) : (static_cast<size_t>(blockIdx.x) * 256ULL + tid);
+
+        for (size_t lo = lo_init; lo < lo_end; lo += inner_step) {
+            const uint64_t x = static_cast<uint64_t>(hi_base + lo);
+            bool warp_const = false;
+            if (full_warp_ok) {
+                warp_const = true;
+                uint64_t any_nz_l0 = 0ULL;
+                const uint8_t cstate = s_cstate[warp];
+                bool cache_match = (cstate != 0U);
+                uint64_t my_col_l0 = 0ULL;
+#pragma unroll 1
+                for (uint32_t s_idx = 0U; s_idx < n_total; ++s_idx) {
+                    const uint32_t c_idx = s_scan_order[s_idx];
+                    const GpuZcColMeta* mp = (c_idx < n_priv) ? &s_priv[c_idx] : &s_pub[c_idx - n_priv];
+                    const uint64_t cidx = dev_compact_bits_fast(x, mp->desc);
+                    Fp v0, v1;
+                    dev_load_zc_pair_fp_mode(
+                        mp->fp_ptr, mp->compact_mode, mp->valid_len, cidx << mp->has_lsb, mp->has_lsb != 0U, v0, v1);
+                    const uint64_t l0 = __shfl_sync(0xFFFFFFFFU, v0.v, 0);
+                    if (!__all_sync(0xFFFFFFFFU, (v0.v == l0) && (v1.v == l0))) {
+                        warp_const = false;
+                        break;
+                    }
+                    any_nz_l0 |= l0;
+                    if (cache_match && l0 != s_cval[warp][s_idx]) cache_match = false;
+                    if (lane == s_idx) my_col_l0 = l0;
+                }
+                if (warp_const) {
+                    if (any_nz_l0 == 0ULL && prog_zero_at_origin != 0U) {
+                        continue;
+                    }
+                    if (cache_match) {
+                        if (cstate == 2U) {
+                            continue;
+                        }
+                        const ExtField cv = dev_load_smem_ext(s_cout, warp);
+                        const ExtField delta = IsEqMode ? (eq_lo[lo] * cv) : cv;
+                        dev_accum_smem_ext_slot(s_acc, 0U, tid, delta);
+                        dev_accum_smem_ext_slot(s_acc, 1U, tid, delta);
+                        if constexpr (Deg >= 2U) dev_accum_smem_ext_slot(s_acc, 2U, tid, delta);
+                        if constexpr (Deg >= 3U) dev_accum_smem_ext_slot(s_acc, 3U, tid, delta);
+                        continue;
+                    }
+                    __syncwarp(0xFFFFFFFFU);
+                    if (lane < n_total) {
+                        s_cval[warp][lane] = my_col_l0;
+                    }
+                    __syncwarp(0xFFFFFFFFU);
+                }
+            }
+
+            RegStack6FpVec<Deg> st{};
+            TmpBank4FpVec<Deg> tmps{};
+            ExtField val0 = ExtField::zero();
+            ExtField val1 = ExtField::zero();
+            ExtField val2 = ExtField::zero();
+            ExtField val3 = ExtField::zero();
+
+#pragma unroll 1
+            for (uint32_t pc = 0U; pc < prog_len; ++pc) {
+                const GpuPolyInstFp inst = s_prog[pc];
+                const uint8_t op = inst.op;
+                if (op == kOpHornerEmitFirstPair) {
+                    const FpVec<Deg> r1 = st.pop();
+                    const FpVec<Deg> r0 = st.pop();
+                    dev_horner_emit_rel_vec<Deg>(r0, 0U, s_weights, val0, val1, val2, val3);
+                    dev_horner_emit_rel_vec<Deg>(r1, 1U, s_weights, val0, val1, val2, val3);
+                } else if (op == kOpHornerEmitRel) {
+                    const FpVec<Deg> rm = st.pop();
+                    dev_horner_emit_rel_vec<Deg>(rm, inst.arg, s_weights, val0, val1, val2, val3);
+                } else {
+                    switch (static_cast<GpuPolyOp>(op)) {
+                        case GpuPolyOp::LOAD_PRIV:
+                            st.push(dev_load_zc_col_fp_vec<Deg>(s_priv[inst.arg], x));
+                            break;
+                        case GpuPolyOp::LOAD_PUB:
+                            st.push(dev_load_zc_col_fp_vec<Deg>(s_pub[inst.arg], x));
+                            break;
+                        case GpuPolyOp::CONST_FP:
+                            st.push(fpvec_const<Deg>(inst.imm_fp));
+                            break;
+                        case GpuPolyOp::ADD: {
+                            const FpVec<Deg> b = st.pop();
+                            const FpVec<Deg> a = st.pop();
+                            st.push(fpvec_add<Deg>(a, b));
+                            break;
+                        }
+                        case GpuPolyOp::SUB: {
+                            const FpVec<Deg> b = st.pop();
+                            const FpVec<Deg> a = st.pop();
+                            st.push(fpvec_sub<Deg>(a, b));
+                            break;
+                        }
+                        case GpuPolyOp::MUL: {
+                            const FpVec<Deg> b = st.pop();
+                            const FpVec<Deg> a = st.pop();
+                            st.push(fpvec_mul<Deg>(a, b));
+                            break;
+                        }
+                        case GpuPolyOp::NEG:
+                            st.push(fpvec_neg<Deg>(st.pop()));
+                            break;
+                        case GpuPolyOp::DUP:
+                            st.push(st.peek());
+                            break;
+                        case GpuPolyOp::SWAP: {
+                            const FpVec<Deg> b = st.pop();
+                            const FpVec<Deg> a = st.pop();
+                            st.push(b);
+                            st.push(a);
+                            break;
+                        }
+                        case GpuPolyOp::SQUARE:
+                            st.push(fpvec_sq<Deg>(st.pop()));
+                            break;
+                        case GpuPolyOp::ONE_MINUS:
+                            st.push(fpvec_one_minus<Deg>(st.pop()));
+                            break;
+                        case GpuPolyOp::SCALE_FP:
+                            st.push(fpvec_scale<Deg>(st.pop(), inst.imm_fp));
+                            break;
+                        case GpuPolyOp::ADD_FP:
+                            st.push(fpvec_add_fp<Deg>(st.pop(), inst.imm_fp));
+                            break;
+                        case GpuPolyOp::STORE_TMP:
+                            tmps.store(inst.arg, st.pop());
+                            break;
+                        case GpuPolyOp::LOAD_TMP:
+                            st.push(tmps.load(inst.arg));
+                            break;
+                        default:
+                            break;
+                    }
+                }
+            }
+
+            if (warp_const) {
+                if (lane == 0U) {
+                    dev_store_smem_ext(s_cout, warp, val0);
+                    s_cstate[warp] = val0.is_zero() ? 2U : 1U;
+                }
+                __syncwarp(0xFFFFFFFFU);
+            }
+
+            if constexpr (IsEqMode) {
+                bool any_nz = !val0.is_zero() || !val1.is_zero();
+                if constexpr (Deg >= 2U) any_nz = any_nz || !val2.is_zero();
+                if constexpr (Deg >= 3U) any_nz = any_nz || !val3.is_zero();
+                if (any_nz) {
+                    const ExtField w = eq_lo[lo];
+                    if (!val0.is_zero()) dev_accum_smem_ext_slot(s_acc, 0U, tid, w * val0);
+                    if (!val1.is_zero()) dev_accum_smem_ext_slot(s_acc, 1U, tid, w * val1);
+                    if constexpr (Deg >= 2U) {
+                        if (!val2.is_zero()) dev_accum_smem_ext_slot(s_acc, 2U, tid, w * val2);
+                    }
+                    if constexpr (Deg >= 3U) {
+                        if (!val3.is_zero()) dev_accum_smem_ext_slot(s_acc, 3U, tid, w * val3);
+                    }
+                }
+            } else {
+                if (!val0.is_zero()) dev_accum_smem_ext_slot(s_acc, 0U, tid, val0);
+                if (!val1.is_zero()) dev_accum_smem_ext_slot(s_acc, 1U, tid, val1);
+                if constexpr (Deg >= 2U) {
+                    if (!val2.is_zero()) dev_accum_smem_ext_slot(s_acc, 2U, tid, val2);
+                }
+                if constexpr (Deg >= 3U) {
+                    if (!val3.is_zero()) dev_accum_smem_ext_slot(s_acc, 3U, tid, val3);
+                }
+            }
+        }
+
+#pragma unroll
+        for (uint32_t k = 0U; k <= Deg; ++k) {
+            const uint32_t base = (k * 3U) << 8U;
+            ExtField ak(Fp::from_raw_unchecked(s_acc[base + (0U << 8U) + tid]),
+                        Fp::from_raw_unchecked(s_acc[base + (1U << 8U) + tid]),
+                        Fp::from_raw_unchecked(s_acc[base + (2U << 8U) + tid]));
+            ak = dev_warp_reduce_ext(ak);
+            if (lane == 0U) {
+                dev_store_smem_ext(s_f0, warp, ak);
+            }
+            __syncthreads();
+            if (warp == 0U) {
+                ExtField bk = (lane < 8U) ? dev_load_smem_ext(s_f0, lane) : ExtField::zero();
+                bk = dev_warp_reduce_ext(bk);
+                if (lane == 0U) {
+                    if constexpr (IsEqMode) {
+                        const ExtField cur = dev_load_smem_ext(s_block_acc, k);
+                        dev_store_smem_ext(s_block_acc, k, cur + eh * bk);
+                    } else {
+                        block_out[4 * blockIdx.x + k] = bk;
+                    }
+                }
+            }
+            __syncthreads();
+        }
     }
-    if (tid == 0U) {
-        if constexpr (Deg < 2U) block_out[4 * blockIdx.x + 2] = ExtField::zero();
-        if constexpr (Deg < 3U) block_out[4 * blockIdx.x + 3] = ExtField::zero();
+    if constexpr (IsEqMode) {
+        if (tid < 4U) {
+            block_out[4 * blockIdx.x + tid] = (tid <= Deg) ? dev_load_smem_ext(s_block_acc, tid) : ExtField::zero();
+        }
+    } else {
+        if (tid == 0U) {
+            if constexpr (Deg < 2U) block_out[4 * blockIdx.x + 2] = ExtField::zero();
+            if constexpr (Deg < 3U) block_out[4 * blockIdx.x + 3] = ExtField::zero();
+        }
     }
 }
 
@@ -4832,10 +6412,45 @@ __global__ void logup_gkr_leaf_reduce_unit_fp_kernel(GpuLogUpColDev col0,
     }
 }
 
-// FUSED Bottom-Layer (k == ell - 1) Round 0 Evaluator directly from Fp (ZERO strip allocs/writes!):
+template <unsigned Stride>
+__device__ __forceinline__ void dev_accum_smem_ext_slot_n(uint64_t* s_acc,
+                                                          uint32_t slot,
+                                                          unsigned tid,
+                                                          const ExtField& v) {
+    const uint32_t base = slot * 3U * Stride;
+    ExtField a(Fp::from_raw_unchecked(s_acc[base + 0U * Stride + tid]),
+               Fp::from_raw_unchecked(s_acc[base + 1U * Stride + tid]),
+               Fp::from_raw_unchecked(s_acc[base + 2U * Stride + tid]));
+    a += v;
+    s_acc[base + 0U * Stride + tid] = a.c0.v;
+    s_acc[base + 1U * Stride + tid] = a.c1.v;
+    s_acc[base + 2U * Stride + tid] = a.c2.v;
+}
+
+template <unsigned Stride>
+__device__ __forceinline__ ExtField dev_load_smem_ext_slot_n(const uint64_t* s_acc,
+                                                             uint32_t slot,
+                                                             unsigned tid) {
+    const uint32_t base = slot * 3U * Stride;
+    return ExtField(Fp::from_raw_unchecked(s_acc[base + 0U * Stride + tid]),
+                    Fp::from_raw_unchecked(s_acc[base + 1U * Stride + tid]),
+                    Fp::from_raw_unchecked(s_acc[base + 2U * Stride + tid]));
+}
+
+template <unsigned Stride>
+__device__ __forceinline__ void dev_store_smem_ext_slot_n(uint64_t* s_acc,
+                                                          uint32_t slot,
+                                                          unsigned tid,
+                                                          const ExtField& v) {
+    const uint32_t base = slot * 3U * Stride;
+    s_acc[base + 0U * Stride + tid] = v.c0.v;
+    s_acc[base + 1U * Stride + tid] = v.c1.v;
+    s_acc[base + 2U * Stride + tid] = v.c2.v;
+}
+
+// FUSED Bottom-Layer (k == ell - 1) Round 0 Evaluator directly from Fp (ZERO strip allocs/writes, eq_hi-factored!).
 //   F(gamma - u, gamma - w) = C0 + (-C1*(u + w) + C2*(u * w))
-//   Computes ONLY the delta (-C1*(u+w) + C2*(u*w)); caller adds C0 * sum_w once on host!
-//   All-zero pairs skip eq_lo/eq_hi loads and ALL ExtField multiplications!
+//   ZERO Ext*Ext muls inside inner lo-loop; MSB-pair factors (1+s, s) to epilogue!
 __global__ __launch_bounds__(256) void logup_gkr_bottom_r0_eval_unit_fp_kernel(
     const __grid_constant__ GpuLogUpColDev col0,
     uint64_t half_elems,
@@ -4843,8 +6458,10 @@ __global__ __launch_bounds__(256) void logup_gkr_bottom_r0_eval_unit_fp_kernel(
     size_t strip_pairs,
     const ExtField* __restrict__ eq_lo,
     const ExtField* __restrict__ eq_hi,
-    size_t lo_mask,
     uint32_t log2_n_lo,
+    uint32_t log2_chunks,
+    size_t chunk_len,
+    size_t num_tasks,
     ExtField c1,
     ExtField c2,
     ExtField* __restrict__ block_out) {
@@ -4852,106 +6469,136 @@ __global__ __launch_bounds__(256) void logup_gkr_bottom_r0_eval_unit_fp_kernel(
     __shared__ uint64_t s_f0[8 * 3];
     __shared__ uint64_t s_f1[8 * 3];
     __shared__ uint64_t s_f2[8 * 3];
+    __shared__ uint64_t s_tot[3 * 3];
 
     const unsigned tid = threadIdx.x;
     const unsigned lane = tid & 31U;
     const unsigned warp = tid >> 5U;
+    const size_t chunk_mask = (size_t(1) << log2_chunks) - 1ULL;
+    const bool fast_msb = (col0.is_fast_msb_pair != 0U);
     if (tid == 0U) {
-        dev_store_smem_ext(s_c, 0U, c1);
-        dev_store_smem_ext(s_c, 1U, c2);
+        if (fast_msb) {
+            dev_store_smem_ext(s_c, 0U, c1 * (Fp::one() + col0.pair_scale));
+            dev_store_smem_ext(s_c, 1U, c2 * col0.pair_scale);
+        } else {
+            dev_store_smem_ext(s_c, 0U, c1);
+            dev_store_smem_ext(s_c, 1U, c2);
+        }
+        dev_store_smem_ext(s_tot, 0U, ExtField::zero());
+        dev_store_smem_ext(s_tot, 1U, ExtField::zero());
+        dev_store_smem_ext(s_tot, 2U, ExtField::zero());
     }
     __syncthreads();
 
-    const size_t gid = static_cast<size_t>(blockIdx.x) * blockDim.x + tid;
-    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
     const size_t elem_take = 2ULL * strip_pairs;
 
-    ExtField acc_s0 = ExtField::zero();
-    ExtField acc_p0 = ExtField::zero();
-    ExtField acc_s1 = ExtField::zero();
-    ExtField acc_p1 = ExtField::zero();
-    ExtField acc_p2 = ExtField::zero();
+    for (size_t task = static_cast<size_t>(blockIdx.x); task < num_tasks;
+         task += static_cast<size_t>(gridDim.x)) {
+        const size_t hi = task >> log2_chunks;
+        const ExtField eh = eq_hi[hi];
+        if (eh.is_zero()) continue;
 
-    for (size_t t = gid; t < strip_pairs; t += stride) {
-        const size_t sp0 = 2ULL * t;
-        const size_t sp1 = sp0 + 1ULL;
-        const uint64_t r0 = elem_off + static_cast<uint64_t>(sp0);
-        const uint64_t r1 = r0 + 1ULL;
+        const size_t lo_beg = (task & chunk_mask) * chunk_len;
+        const size_t lo_end = lo_beg + chunk_len;
+        const size_t hi_base = hi << log2_n_lo;
 
-        Fp u0, u1, w0, w1;
-        if (col0.is_fast_msb_pair != 0U) {
-            u0 = (r0 < col0.valid_len) ? dev_load_logup_raw_fp_inbounds(col0, r0) : Fp::zero();
-            u1 = (r1 < col0.valid_len) ? dev_load_logup_raw_fp_inbounds(col0, r1) : Fp::zero();
-            if ((u0.v | u1.v) == 0ULL) continue;
-            w0 = u0 * col0.pair_scale;
-            w1 = u1 * col0.pair_scale;
-        } else if (col0.is_fast_identity != 0U) {
-            u0 = (r0 < col0.valid_len) ? dev_load_logup_raw_fp_inbounds(col0, r0) : Fp::zero();
-            u1 = (r1 < col0.valid_len) ? dev_load_logup_raw_fp_inbounds(col0, r1) : Fp::zero();
-            const uint64_t r0h = r0 + half_elems;
-            const uint64_t r1h = r1 + half_elems;
-            w0 = (r0h < col0.valid_len) ? dev_load_logup_raw_fp_inbounds(col0, r0h) : Fp::zero();
-            w1 = (r1h < col0.valid_len) ? dev_load_logup_raw_fp_inbounds(col0, r1h) : Fp::zero();
-            if ((u0.v | u1.v | w0.v | w1.v) == 0ULL) continue;
-        } else {
-            u0 = dev_eval_logup_col_fp(col0, r0, sp0);
-            u1 = dev_eval_logup_col_fp(col0, r1, sp1);
-            w0 = dev_eval_logup_col_fp(col0, r0 + half_elems, elem_take + sp0);
-            w1 = dev_eval_logup_col_fp(col0, r1 + half_elems, elem_take + sp1);
-            if ((u0.v | u1.v | w0.v | w1.v) == 0ULL) continue;
+        ExtField acc_s0 = ExtField::zero();
+        ExtField acc_p0 = ExtField::zero();
+        ExtField acc_s1 = ExtField::zero();
+        ExtField acc_p1 = ExtField::zero();
+        ExtField acc_p2 = ExtField::zero();
+
+        for (size_t lo = lo_beg + tid; lo < lo_end; lo += blockDim.x) {
+            const size_t t = hi_base | lo;
+            const size_t sp0 = 2ULL * t;
+            const size_t sp1 = sp0 + 1ULL;
+            const uint64_t r0 = elem_off + static_cast<uint64_t>(sp0);
+            const uint64_t r1 = r0 + 1ULL;
+
+            Fp s0, p0, s1, p1, p2;
+            if (fast_msb) {
+                const Fp u0 = (r0 < col0.valid_len) ? dev_load_logup_raw_fp_inbounds(col0, r0) : Fp::zero();
+                const Fp u1 = (r1 < col0.valid_len) ? dev_load_logup_raw_fp_inbounds(col0, r1) : Fp::zero();
+                if ((u0.v | u1.v) == 0ULL) continue;
+                s0 = u0;
+                p0 = u0 * u0;
+                s1 = u1;
+                p1 = u1 * u1;
+                const Fp u2 = (u1 + u1) - u0;
+                p2 = u2 * u2;
+            } else {
+                Fp u0, u1, w0, w1;
+                if (col0.is_fast_identity != 0U) {
+                    u0 = (r0 < col0.valid_len) ? dev_load_logup_raw_fp_inbounds(col0, r0) : Fp::zero();
+                    u1 = (r1 < col0.valid_len) ? dev_load_logup_raw_fp_inbounds(col0, r1) : Fp::zero();
+                    const uint64_t r0h = r0 + half_elems;
+                    const uint64_t r1h = r1 + half_elems;
+                    w0 = (r0h < col0.valid_len) ? dev_load_logup_raw_fp_inbounds(col0, r0h) : Fp::zero();
+                    w1 = (r1h < col0.valid_len) ? dev_load_logup_raw_fp_inbounds(col0, r1h) : Fp::zero();
+                } else {
+                    u0 = dev_eval_logup_col_fp(col0, r0, sp0);
+                    u1 = dev_eval_logup_col_fp(col0, r1, sp1);
+                    w0 = dev_eval_logup_col_fp(col0, r0 + half_elems, elem_take + sp0);
+                    w1 = dev_eval_logup_col_fp(col0, r1 + half_elems, elem_take + sp1);
+                }
+                if ((u0.v | u1.v | w0.v | w1.v) == 0ULL) continue;
+                s0 = u0 + w0;
+                p0 = u0 * w0;
+                s1 = u1 + w1;
+                p1 = u1 * w1;
+                const Fp u2 = (u1 + u1) - u0;
+                const Fp w2 = (w1 + w1) - w0;
+                p2 = u2 * w2;
+            }
+
+            const ExtField elo = eq_lo[lo];
+            if (s0.v != 0ULL) acc_s0 += elo * s0;
+            if (p0.v != 0ULL) acc_p0 += elo * p0;
+            if (s1.v != 0ULL) acc_s1 += elo * s1;
+            if (p1.v != 0ULL) acc_p1 += elo * p1;
+            if (p2.v != 0ULL) acc_p2 += elo * p2;
         }
 
-        const ExtField w = eq_lo[t & lo_mask] * eq_hi[t >> log2_n_lo];
-        const Fp s0 = u0 + w0;
-        const Fp p0 = u0 * w0;
-        const Fp s1 = u1 + w1;
-        const Fp p1 = u1 * w1;
-        const Fp u2 = (u1 + u1) - u0;
-        const Fp w2 = (w1 + w1) - w0;
-        const Fp p2 = u2 * w2;
+        acc_s0 = dev_warp_reduce_ext(acc_s0);
+        acc_p0 = dev_warp_reduce_ext(acc_p0);
+        acc_s1 = dev_warp_reduce_ext(acc_s1);
+        acc_p1 = dev_warp_reduce_ext(acc_p1);
+        acc_p2 = dev_warp_reduce_ext(acc_p2);
 
-        if (s0.v != 0ULL) acc_s0 += w * s0;
-        if (p0.v != 0ULL) acc_p0 += w * p0;
-        if (s1.v != 0ULL) acc_s1 += w * s1;
-        if (p1.v != 0ULL) acc_p1 += w * p1;
-        if (p2.v != 0ULL) acc_p2 += w * p2;
-    }
-
-    acc_s0 = dev_warp_reduce_ext(acc_s0);
-    acc_p0 = dev_warp_reduce_ext(acc_p0);
-    acc_s1 = dev_warp_reduce_ext(acc_s1);
-    acc_p1 = dev_warp_reduce_ext(acc_p1);
-    acc_p2 = dev_warp_reduce_ext(acc_p2);
-
-    if (lane == 0U) {
-        const ExtField sc1 = dev_load_smem_ext(s_c, 0U);
-        const ExtField sc2 = dev_load_smem_ext(s_c, 1U);
-        const ExtField acc_s2_w = (acc_s1 + acc_s1) - acc_s0;
-        const ExtField f0 = sc2 * acc_p0 - sc1 * acc_s0;
-        const ExtField f1 = sc2 * acc_p1 - sc1 * acc_s1;
-        const ExtField f2 = sc2 * acc_p2 - sc1 * acc_s2_w;
-        dev_store_smem_ext(s_f0, warp, f0);
-        dev_store_smem_ext(s_f1, warp, f1);
-        dev_store_smem_ext(s_f2, warp, f2);
-    }
-    __syncthreads();
-
-    if (warp == 0U) {
-        ExtField b0 = (lane < 8U) ? dev_load_smem_ext(s_f0, lane) : ExtField::zero();
-        ExtField b1 = (lane < 8U) ? dev_load_smem_ext(s_f1, lane) : ExtField::zero();
-        ExtField b2 = (lane < 8U) ? dev_load_smem_ext(s_f2, lane) : ExtField::zero();
-        b0 = dev_warp_reduce_ext(b0);
-        b1 = dev_warp_reduce_ext(b1);
-        b2 = dev_warp_reduce_ext(b2);
         if (lane == 0U) {
-            block_out[3 * blockIdx.x + 0] = b0;
-            block_out[3 * blockIdx.x + 1] = b1;
-            block_out[3 * blockIdx.x + 2] = b2;
+            const ExtField sc1 = dev_load_smem_ext(s_c, 0U);
+            const ExtField sc2 = dev_load_smem_ext(s_c, 1U);
+            const ExtField acc_s2_w = (acc_s1 + acc_s1) - acc_s0;
+            dev_store_smem_ext(s_f0, warp, sc2 * acc_p0 - sc1 * acc_s0);
+            dev_store_smem_ext(s_f1, warp, sc2 * acc_p1 - sc1 * acc_s1);
+            dev_store_smem_ext(s_f2, warp, sc2 * acc_p2 - sc1 * acc_s2_w);
         }
+        __syncthreads();
+
+        if (warp == 0U) {
+            ExtField b0 = (lane < 8U) ? dev_load_smem_ext(s_f0, lane) : ExtField::zero();
+            ExtField b1 = (lane < 8U) ? dev_load_smem_ext(s_f1, lane) : ExtField::zero();
+            ExtField b2 = (lane < 8U) ? dev_load_smem_ext(s_f2, lane) : ExtField::zero();
+            b0 = dev_warp_reduce_ext(b0);
+            b1 = dev_warp_reduce_ext(b1);
+            b2 = dev_warp_reduce_ext(b2);
+            if (lane == 0U) {
+                dev_store_smem_ext(s_tot, 0U, dev_load_smem_ext(s_tot, 0U) + b0 * eh);
+                dev_store_smem_ext(s_tot, 1U, dev_load_smem_ext(s_tot, 1U) + b1 * eh);
+                dev_store_smem_ext(s_tot, 2U, dev_load_smem_ext(s_tot, 2U) + b2 * eh);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0U) {
+        block_out[3 * blockIdx.x + 0] = dev_load_smem_ext(s_tot, 0U);
+        block_out[3 * blockIdx.x + 1] = dev_load_smem_ext(s_tot, 1U);
+        block_out[3 * blockIdx.x + 2] = dev_load_smem_ext(s_tot, 2U);
     }
 }
 
-// FUSED Bottom-Layer (k == ell - 1) Round 0 Fold directly from Fp (0 Ext*Ext, writes ONLY q0, q1!):
+// FUSED Bottom-Layer (k == ell - 1) Round 0 Fold directly from Fp (0 Ext*Ext; skips q1 when q1_out == nullptr!).
 __global__ void logup_gkr_bottom_r0_fold_unit_fp_kernel(GpuLogUpColDev col0,
                                                         uint64_t half_elems,
                                                         uint64_t elem_off,
@@ -4969,17 +6616,19 @@ __global__ void logup_gkr_bottom_r0_fold_unit_fp_kernel(GpuLogUpColDev col0,
         const uint64_t r0 = elem_off + static_cast<uint64_t>(sp0);
         const uint64_t r1 = r0 + 1ULL;
 
-        Fp u0, u1, w0, w1;
+        Fp u0, u1, w0 = Fp::zero(), w1 = Fp::zero();
         if (col0.is_fast_msb_pair != 0U) {
             u0 = (r0 < col0.valid_len) ? dev_load_logup_raw_fp_inbounds(col0, r0) : Fp::zero();
             u1 = (r1 < col0.valid_len) ? dev_load_logup_raw_fp_inbounds(col0, r1) : Fp::zero();
             if ((u0.v | u1.v) == 0ULL) {
                 q0_out[t] = gamma;
-                q1_out[t] = gamma;
+                if (q1_out != nullptr) q1_out[t] = gamma;
                 continue;
             }
-            w0 = u0 * col0.pair_scale;
-            w1 = u1 * col0.pair_scale;
+            if (q1_out != nullptr) {
+                w0 = u0 * col0.pair_scale;
+                w1 = u1 * col0.pair_scale;
+            }
         } else if (col0.is_fast_identity != 0U) {
             u0 = (r0 < col0.valid_len) ? dev_load_logup_raw_fp_inbounds(col0, r0) : Fp::zero();
             u1 = (r1 < col0.valid_len) ? dev_load_logup_raw_fp_inbounds(col0, r1) : Fp::zero();
@@ -4996,39 +6645,44 @@ __global__ void logup_gkr_bottom_r0_fold_unit_fp_kernel(GpuLogUpColDev col0,
 
         ExtField o0 = (u0 == u1) ? gamma : (gamma + gamma_r * (u0 - u1));
         o0.c0 -= u0;
-        ExtField o1 = (w0 == w1) ? gamma : (gamma + gamma_r * (w0 - w1));
-        o1.c0 -= w0;
         q0_out[t] = o0;
-        q1_out[t] = o1;
+        if (q1_out != nullptr) {
+            ExtField o1 = (w0 == w1) ? gamma : (gamma + gamma_r * (w0 - w1));
+            o1.c0 -= w0;
+            q1_out[t] = o1;
+        }
     }
 }
 
-// FUSED Bottom-Layer (k == ell - 1) Multi-Round (r >= 1) Evaluator directly from Fp (ZERO d_strip writes, 0 B spills!).
-// Exploits sum_j eq(gammas; j) == 1 and constant-baseline c0_zero = 2*gamma + lam*gamma^2 so all-zero blocks
-// skip eq_lo/eq_hi loads and ALL ExtField*ExtField muls!
+// FUSED Bottom-Layer (k == ell - 1) Multi-Round (r >= 1) Evaluator directly from Fp (eq_hi-factored + UseC2, 0 B spills!).
+template <bool UseC2>
 __global__ __launch_bounds__(256) void logup_gkr_bottom_fold_eval_multi_unit_fp_kernel(
     const __grid_constant__ GpuLogUpColDev col0,
     uint64_t half_elems,
-    size_t half,
     uint32_t fold_bits,
     const ExtField* __restrict__ d_w,
     const ExtField* __restrict__ eq_lo,
     const ExtField* __restrict__ eq_hi,
-    size_t lo_mask,
     uint32_t log2_n_lo,
+    uint32_t log2_chunks,
+    size_t chunk_len,
+    size_t num_tasks,
     ExtField gamma,
     ExtField lambda_k,
     ExtField c0_zero,
     ExtField* __restrict__ block_out) {
+    constexpr unsigned kSlots = UseC2 ? 2U : 3U;
     __shared__ uint64_t s_w[64 * 3];
     __shared__ uint64_t s_gl[3 * 3];
-    __shared__ uint64_t s_acc[3U * 3U * 256U];
+    __shared__ uint64_t s_acc[kSlots * 3U * 256U];
     __shared__ uint64_t s_f0[8 * 3];
+    __shared__ uint64_t s_tot[3 * 3];
 
     const unsigned tid = threadIdx.x;
     const unsigned lane = tid & 31U;
     const unsigned warp = tid >> 5U;
     const uint32_t m = 1U << fold_bits;
+    const size_t chunk_mask = (size_t(1) << log2_chunks) - 1ULL;
     if (tid < m) {
         dev_store_smem_ext(s_w, tid, d_w[tid]);
     }
@@ -5036,100 +6690,126 @@ __global__ __launch_bounds__(256) void logup_gkr_bottom_fold_eval_multi_unit_fp_
         dev_store_smem_ext(s_gl, 0U, gamma);
         dev_store_smem_ext(s_gl, 1U, lambda_k);
         dev_store_smem_ext(s_gl, 2U, c0_zero);
-    }
-#pragma unroll
-    for (unsigned s = 0U; s < 9U; ++s) {
-        s_acc[(s << 8U) + tid] = 0ULL;
+        dev_store_smem_ext(s_tot, 0U, ExtField::zero());
+        dev_store_smem_ext(s_tot, 1U, ExtField::zero());
+        dev_store_smem_ext(s_tot, 2U, ExtField::zero());
     }
     __syncthreads();
 
-    const size_t gid = static_cast<size_t>(blockIdx.x) * blockDim.x + tid;
-    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (size_t task = static_cast<size_t>(blockIdx.x); task < num_tasks;
+         task += static_cast<size_t>(gridDim.x)) {
+        const size_t hi = task >> log2_chunks;
+        const ExtField eh = eq_hi[hi];
+        if (eh.is_zero()) continue;
 
-    for (size_t idx = gid; idx < half; idx += stride) {
-        const uint64_t base0 = static_cast<uint64_t>(2ULL * idx) << fold_bits;
-        const uint64_t base1 = base0 + static_cast<uint64_t>(m);
-
-        ExtField s00 = ExtField::zero();
-        ExtField s01 = ExtField::zero();
-        ExtField s10 = ExtField::zero();
-        ExtField s11 = ExtField::zero();
-        uint64_t any_raw = 0ULL;
-#pragma unroll 1
-        for (uint32_t j = 0U; j < m; ++j) {
-            const Fp u0 = dev_eval_logup_col_fp(col0, base0 + j, 0ULL);
-            const Fp u1 = dev_eval_logup_col_fp(col0, base1 + j, 0ULL);
-            if (col0.is_fast_msb_pair != 0U) {
-                const uint64_t orb = u0.v | u1.v;
-                any_raw |= orb;
-                if (orb != 0ULL) {
-                    const ExtField ew = dev_load_smem_ext(s_w, j);
-                    if (u0.v != 0ULL) s00 += ew * u0;
-                    if (u1.v != 0ULL) s01 += ew * u1;
-                }
-            } else {
-                const Fp w0 = dev_eval_logup_col_fp(col0, base0 + half_elems + j, 0ULL);
-                const Fp w1 = dev_eval_logup_col_fp(col0, base1 + half_elems + j, 0ULL);
-                const uint64_t orb = u0.v | u1.v | w0.v | w1.v;
-                any_raw |= orb;
-                if (orb != 0ULL) {
-                    const ExtField ew = dev_load_smem_ext(s_w, j);
-                    if (u0.v != 0ULL) s00 += ew * u0;
-                    if (u1.v != 0ULL) s01 += ew * u1;
-                    if (w0.v != 0ULL) s10 += ew * w0;
-                    if (w1.v != 0ULL) s11 += ew * w1;
-                }
-            }
-        }
-        if (any_raw == 0ULL) continue;
-        if (col0.is_fast_msb_pair != 0U) {
-            s10 = s00 * col0.pair_scale;
-            s11 = s01 * col0.pair_scale;
-        }
-
-        {
-            const ExtField sg = dev_load_smem_ext(s_gl, 0U);
-            s00 = sg - s00;
-            s01 = sg - s01;
-            s10 = sg - s10;
-            s11 = sg - s11;
-        }
-        ExtField t0, t1;
-        {
-            const ExtField slam = dev_load_smem_ext(s_gl, 1U);
-            t0 = slam * s00;
-            t0.c0 += Fp::one();
-            t1 = slam * s01;
-            t1.c0 += Fp::one();
-        }
-        const ExtField w = eq_lo[idx & lo_mask] * eq_hi[idx >> log2_n_lo];
-        const ExtField sc0 = dev_load_smem_ext(s_gl, 2U);
-        dev_accum_smem_ext_slot(s_acc, 0U, tid, w * ((s00 + t0 * s10) - sc0));
-        dev_accum_smem_ext_slot(s_acc, 1U, tid, w * ((s01 + t1 * s11) - sc0));
-        dev_accum_smem_ext_slot(
-            s_acc, 2U, tid, w * ((((s01 + s01) - s00) + ((t1 + t1) - t0) * ((s11 + s11) - s10)) - sc0));
-    }
+        const size_t lo_beg = (task & chunk_mask) * chunk_len;
+        const size_t lo_end = lo_beg + chunk_len;
+        const size_t hi_base = hi << log2_n_lo;
 
 #pragma unroll
-    for (uint32_t k = 0U; k < 3U; ++k) {
-        ExtField ak = dev_load_smem_ext_slot(s_acc, k, tid);
-        ak = dev_warp_reduce_ext(ak);
-        if (lane == 0U) {
-            dev_store_smem_ext(s_f0, warp, ak);
+        for (unsigned s = 0U; s < kSlots * 3U; ++s) {
+            s_acc[(s << 8U) + tid] = 0ULL;
         }
-        __syncthreads();
-        if (warp == 0U) {
-            ExtField bk = (lane < 8U) ? dev_load_smem_ext(s_f0, lane) : ExtField::zero();
-            bk = dev_warp_reduce_ext(bk);
-            if (lane == 0U) {
-                block_out[3 * blockIdx.x + k] = bk;
+
+        for (size_t lo = lo_beg + tid; lo < lo_end; lo += blockDim.x) {
+            const size_t idx = hi_base | lo;
+            const uint64_t base0 = static_cast<uint64_t>(2ULL * idx) << fold_bits;
+            const uint64_t base1 = base0 + static_cast<uint64_t>(m);
+
+            ExtField s00 = ExtField::zero();
+            ExtField s01 = ExtField::zero();
+            ExtField s10 = ExtField::zero();
+            ExtField s11 = ExtField::zero();
+            uint64_t any_raw = 0ULL;
+#pragma unroll 1
+            for (uint32_t j = 0U; j < m; ++j) {
+                const Fp u0 = dev_eval_logup_col_fp(col0, base0 + j, 0ULL);
+                const Fp u1 = dev_eval_logup_col_fp(col0, base1 + j, 0ULL);
+                if (col0.is_fast_msb_pair != 0U) {
+                    const uint64_t orb = u0.v | u1.v;
+                    any_raw |= orb;
+                    if (orb != 0ULL) {
+                        const ExtField ew = dev_load_smem_ext(s_w, j);
+                        if (u0.v != 0ULL) s00 += ew * u0;
+                        if (u1.v != 0ULL) s01 += ew * u1;
+                    }
+                } else {
+                    const Fp w0 = dev_eval_logup_col_fp(col0, base0 + half_elems + j, 0ULL);
+                    const Fp w1 = dev_eval_logup_col_fp(col0, base1 + half_elems + j, 0ULL);
+                    const uint64_t orb = u0.v | u1.v | w0.v | w1.v;
+                    any_raw |= orb;
+                    if (orb != 0ULL) {
+                        const ExtField ew = dev_load_smem_ext(s_w, j);
+                        if (u0.v != 0ULL) s00 += ew * u0;
+                        if (u1.v != 0ULL) s01 += ew * u1;
+                        if (w0.v != 0ULL) s10 += ew * w0;
+                        if (w1.v != 0ULL) s11 += ew * w1;
+                    }
+                }
+            }
+            if (any_raw == 0ULL) continue;
+            if (col0.is_fast_msb_pair != 0U) {
+                s10 = s00 * col0.pair_scale;
+                s11 = s01 * col0.pair_scale;
+            }
+
+            {
+                const ExtField sg = dev_load_smem_ext(s_gl, 0U);
+                s00 = sg - s00;
+                s01 = sg - s01;
+                s10 = sg - s10;
+                s11 = sg - s11;
+            }
+            const ExtField elo = eq_lo[lo];
+            const ExtField slam = dev_load_smem_ext(s_gl, 1U);
+            const ExtField sc0 = dev_load_smem_ext(s_gl, 2U);
+            ExtField t0 = slam * s00;
+            t0.c0 += Fp::one();
+            dev_accum_smem_ext_slot_n<256U>(s_acc, 0U, tid, elo * ((s00 + t0 * s10) - sc0));
+            if constexpr (UseC2) {
+                if (!(dev_ext_eq(s00, s01) && dev_ext_eq(s10, s11))) {
+                    dev_accum_smem_ext_slot_n<256U>(s_acc, 1U, tid, elo * ((s01 - s00) * (s11 - s10)));
+                }
+            } else {
+                ExtField t1 = slam * s01;
+                t1.c0 += Fp::one();
+                dev_accum_smem_ext_slot_n<256U>(s_acc, 1U, tid, elo * ((s01 + t1 * s11) - sc0));
+                dev_accum_smem_ext_slot_n<256U>(
+                    s_acc, 2U, tid,
+                    elo * ((((s01 + s01) - s00) + ((t1 + t1) - t0) * ((s11 + s11) - s10)) - sc0));
             }
         }
-        __syncthreads();
+
+#pragma unroll
+        for (uint32_t k = 0U; k < kSlots; ++k) {
+            ExtField ak = dev_load_smem_ext_slot_n<256U>(s_acc, k, tid);
+            ak = dev_warp_reduce_ext(ak);
+            if (lane == 0U) {
+                dev_store_smem_ext(s_f0, warp, ak);
+            }
+            __syncthreads();
+            if (warp == 0U) {
+                ExtField bk = (lane < 8U) ? dev_load_smem_ext(s_f0, lane) : ExtField::zero();
+                bk = dev_warp_reduce_ext(bk);
+                if (lane == 0U) {
+                    if constexpr (UseC2) {
+                        if (k == 1U) bk = bk * dev_load_smem_ext(s_gl, 1U);
+                    }
+                    dev_store_smem_ext(s_tot, k, dev_load_smem_ext(s_tot, k) + bk * eh);
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (tid == 0U) {
+        block_out[3 * blockIdx.x + 0] = dev_load_smem_ext(s_tot, 0U);
+        block_out[3 * blockIdx.x + 1] = dev_load_smem_ext(s_tot, 1U);
+        block_out[3 * blockIdx.x + 2] = UseC2 ? ExtField::zero() : dev_load_smem_ext(s_tot, 2U);
     }
 }
 
-// FUSED Bottom-Layer (k == ell - 1) Multi-Round Fold (S >= 2) directly from Fp (ZERO d_strip writes, 0 B spills!).
+// FUSED Bottom-Layer (k == ell - 1) Multi-Round Fold (S >= 2) directly from Fp (skips q1 when q1_out == nullptr!).
 __global__ __launch_bounds__(256) void logup_gkr_bottom_fold_multi_unit_fp_kernel(
     const __grid_constant__ GpuLogUpColDev col0,
     uint64_t half_elems,
@@ -5160,7 +6840,7 @@ __global__ __launch_bounds__(256) void logup_gkr_bottom_fold_multi_unit_fp_kerne
                 if (u.v != 0ULL) s0 += dev_load_smem_ext(s_w, j) * u;
             }
             q0_out[t] = gamma - s0;
-            q1_out[t] = gamma - s0 * col0.pair_scale;
+            if (q1_out != nullptr) q1_out[t] = gamma - s0 * col0.pair_scale;
         } else if (col0.is_fast_identity != 0U) {
             ExtField s1 = ExtField::zero();
 #pragma unroll 1
@@ -5176,7 +6856,7 @@ __global__ __launch_bounds__(256) void logup_gkr_bottom_fold_multi_unit_fp_kerne
                 }
             }
             q0_out[t] = gamma - s0;
-            q1_out[t] = gamma - s1;
+            if (q1_out != nullptr) q1_out[t] = gamma - s1;
         } else {
             ExtField s1 = ExtField::zero();
 #pragma unroll 1
@@ -5190,7 +6870,7 @@ __global__ __launch_bounds__(256) void logup_gkr_bottom_fold_multi_unit_fp_kerne
                 }
             }
             q0_out[t] = gamma - s0;
-            q1_out[t] = gamma - s1;
+            if (q1_out != nullptr) q1_out[t] = gamma - s1;
         }
     }
 }
@@ -5213,140 +6893,179 @@ __device__ __forceinline__ bool dev_load_d1_pair_unit_fp(const GpuLogUpColDev& c
     return (a.v | b.v) != 0ULL;
 }
 
-// FUSED Depth-1 (k == ell - 2, leaf_depth == 1) Round 0 Evaluator directly from Fp (ZERO d_strip writes, 0 B spills!).
-// Constant-baseline c_zero = 4*g^3 + lam*g^4 skips eq loads and ALL Ext*Ext muls on all-zero blocks!
-__global__ __launch_bounds__(256) void logup_gkr_d1_eval_r0_unit_fp_kernel(
+// MONIC PURE-Fp ZERO-ExtMul Depth-1 (k == ell - 2, leaf_depth == 1) Round 0 Evaluator (0 B spills!).
+//   Q_X(g) = q0_X(g)*q1_X(g) = g^4 + c3(X)g^3 + c2(X)g^2 + c1(X)g + c0(X), P_X(g) = Q_X'(g)
+//   F(X) - c_zero = sum_{m=0}^3 K_m * c_m(X) where K_m = m*g^{m-1} + lam*g^m, c3(2) = 2*c3(1) - c3(0).
+//   Inner loop: 0 Ext*Ext muls (11 Ext*Fp slots in 33 KiB SMEM @ blockDim.x=128) + eq_hi factored out!
+__global__ __launch_bounds__(128, 2) void logup_gkr_d1_eval_r0_unit_fp_kernel(
     const __grid_constant__ GpuLogUpColDev col0,
     uint64_t half_k,
-    size_t half,
     const ExtField* __restrict__ eq_lo,
     const ExtField* __restrict__ eq_hi,
-    size_t lo_mask,
     uint32_t log2_n_lo,
+    uint32_t log2_chunks,
+    size_t chunk_len,
+    size_t num_tasks,
     const __grid_constant__ UnitFpGammaPowers gp,
     ExtField lambda_k,
-    ExtField c_zero,
     ExtField* __restrict__ block_out) {
-    __shared__ uint64_t s_gp[6 * 3];
-    __shared__ uint64_t s_acc[3U * 3U * 256U];
-    __shared__ uint64_t s_f0[8 * 3];
+    __shared__ uint64_t s_k[4U * 3U];
+    __shared__ uint64_t s_acc[11U * 3U * 128U];
+    __shared__ uint64_t s_wred[4U * 3U];
+    __shared__ uint64_t s_tot[3U * 3U];
 
     const unsigned tid = threadIdx.x;
     const unsigned lane = tid & 31U;
     const unsigned warp = tid >> 5U;
+    const size_t chunk_mask = (size_t(1) << log2_chunks) - 1ULL;
+    const uint64_t hk2 = 2ULL * half_k;
+
     if (tid == 0U) {
-        dev_store_smem_ext(s_gp, 0U, gp.g1);
-        dev_store_smem_ext(s_gp, 1U, gp.g2);
-        dev_store_smem_ext(s_gp, 2U, gp.two_g1);
-        dev_store_smem_ext(s_gp, 3U, lambda_k);
-        dev_store_smem_ext(s_gp, 4U, c_zero);
-        dev_store_smem_ext(s_gp, 5U, lambda_k * gp.g2 + gp.two_g1);
-    }
-#pragma unroll
-    for (unsigned s = 0U; s < 9U; ++s) {
-        s_acc[(s << 8U) + tid] = 0ULL;
+        // K_m = m * g^{m-1} + lambda_k * g^m
+        dev_store_smem_ext(s_k, 0U, lambda_k);
+        ExtField k1 = lambda_k * gp.g1;
+        k1.c0 += Fp::one();
+        dev_store_smem_ext(s_k, 1U, k1);
+        dev_store_smem_ext(s_k, 2U, gp.two_g1 + lambda_k * gp.g2);
+        dev_store_smem_ext(s_k, 3U, gp.g2 * Fp::from_raw_unchecked(3ULL) + lambda_k * gp.g3);
+        dev_store_smem_ext(s_tot, 0U, ExtField::zero());
+        dev_store_smem_ext(s_tot, 1U, ExtField::zero());
+        dev_store_smem_ext(s_tot, 2U, ExtField::zero());
     }
     __syncthreads();
 
-    const size_t gid = static_cast<size_t>(blockIdx.x) * blockDim.x + tid;
-    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
-    const uint64_t hk2 = 2ULL * half_k;
+    for (size_t task = static_cast<size_t>(blockIdx.x); task < num_tasks;
+         task += static_cast<size_t>(gridDim.x)) {
+        const size_t hi = task >> log2_chunks;
+        const ExtField eh = eq_hi[hi];
+        if (eh.is_zero()) continue;
 
-    for (size_t idx = gid; idx < half; idx += stride) {
-        const uint64_t r0 = static_cast<uint64_t>(2ULL * idx);
-        const uint64_t r1 = r0 + 1ULL;
-
-        bool any_nz = false;
-        ExtField q0_0, t0;
-        {
-            Fp a, b;
-            if (!dev_load_d1_pair_unit_fp(col0, r0, hk2, a, b)) {
-                q0_0 = dev_load_smem_ext(s_gp, 1U);
-                t0 = dev_load_smem_ext(s_gp, 5U);
-            } else {
-                any_nz = true;
-                const Fp sm = a + b;
-                q0_0 = dev_load_smem_ext(s_gp, 1U) - dev_load_smem_ext(s_gp, 0U) * sm;
-                q0_0.c0 += a * b;
-                ExtField p0_0 = dev_load_smem_ext(s_gp, 2U);
-                p0_0.c0 -= sm;
-                t0 = dev_load_smem_ext(s_gp, 3U) * q0_0 + p0_0;
-            }
-        }
-        ExtField q0_1, t1;
-        {
-            Fp a, b;
-            if (!dev_load_d1_pair_unit_fp(col0, r1, hk2, a, b)) {
-                q0_1 = dev_load_smem_ext(s_gp, 1U);
-                t1 = dev_load_smem_ext(s_gp, 5U);
-            } else {
-                any_nz = true;
-                const Fp sm = a + b;
-                q0_1 = dev_load_smem_ext(s_gp, 1U) - dev_load_smem_ext(s_gp, 0U) * sm;
-                q0_1.c0 += a * b;
-                ExtField p0_1 = dev_load_smem_ext(s_gp, 2U);
-                p0_1.c0 -= sm;
-                t1 = dev_load_smem_ext(s_gp, 3U) * q0_1 + p0_1;
-            }
-        }
-        Fp s10 = Fp::zero();
-        ExtField q1_0;
-        {
-            Fp a, b;
-            if (!dev_load_d1_pair_unit_fp(col0, r0 + half_k, hk2, a, b)) {
-                q1_0 = dev_load_smem_ext(s_gp, 1U);
-            } else {
-                any_nz = true;
-                s10 = a + b;
-                q1_0 = dev_load_smem_ext(s_gp, 1U) - dev_load_smem_ext(s_gp, 0U) * s10;
-                q1_0.c0 += a * b;
-            }
-        }
-        Fp s11 = Fp::zero();
-        ExtField q1_1;
-        {
-            Fp a, b;
-            if (!dev_load_d1_pair_unit_fp(col0, r1 + half_k, hk2, a, b)) {
-                q1_1 = dev_load_smem_ext(s_gp, 1U);
-            } else {
-                any_nz = true;
-                s11 = a + b;
-                q1_1 = dev_load_smem_ext(s_gp, 1U) - dev_load_smem_ext(s_gp, 0U) * s11;
-                q1_1.c0 += a * b;
-            }
-        }
-        if (!any_nz) continue;
-
-        const ExtField w = eq_lo[idx & lo_mask] * eq_hi[idx >> log2_n_lo];
-        const ExtField scz = dev_load_smem_ext(s_gp, 4U);
-        ExtField p1_0 = dev_load_smem_ext(s_gp, 2U);
-        p1_0.c0 -= s10;
-        dev_accum_smem_ext_slot(s_acc, 0U, tid, w * ((t0 * q1_0 + p1_0 * q0_0) - scz));
-        ExtField p1_1 = dev_load_smem_ext(s_gp, 2U);
-        p1_1.c0 -= s11;
-        dev_accum_smem_ext_slot(s_acc, 1U, tid, w * ((t1 * q1_1 + p1_1 * q0_1) - scz));
-        dev_accum_smem_ext_slot(
-            s_acc, 2U, tid,
-            w * ((((t1 + t1) - t0) * ((q1_1 + q1_1) - q1_0) + ((p1_1 + p1_1) - p1_0) * ((q0_1 + q0_1) - q0_0)) -
-                 scz));
-    }
+        const size_t lo_beg = (task & chunk_mask) * chunk_len;
+        const size_t lo_end = lo_beg + chunk_len;
+        const size_t hi_base = hi << log2_n_lo;
 
 #pragma unroll
-    for (uint32_t k = 0U; k < 3U; ++k) {
-        ExtField ak = dev_load_smem_ext_slot(s_acc, k, tid);
-        ak = dev_warp_reduce_ext(ak);
-        if (lane == 0U) {
-            dev_store_smem_ext(s_f0, warp, ak);
+        for (unsigned s = 0U; s < 33U; ++s) {
+            s_acc[(s << 7U) + tid] = 0ULL;
         }
-        __syncthreads();
-        if (warp == 0U) {
-            ExtField bk = (lane < 8U) ? dev_load_smem_ext(s_f0, lane) : ExtField::zero();
-            bk = dev_warp_reduce_ext(bk);
-            if (lane == 0U) {
-                block_out[3 * blockIdx.x + k] = bk;
+
+        for (size_t lo = lo_beg + tid; lo < lo_end; lo += blockDim.x) {
+            const size_t idx = hi_base | lo;
+            const uint64_t r0 = static_cast<uint64_t>(2ULL * idx);
+            const uint64_t r1 = r0 + 1ULL;
+
+            Fp a, b;
+            bool any_nz = false;
+            Fp s00 = Fp::zero(), m00 = Fp::zero();
+            if (dev_load_d1_pair_unit_fp(col0, r0, hk2, a, b)) {
+                any_nz = true;
+                s00 = -(a + b);
+                m00 = a * b;
+            }
+            Fp s01 = Fp::zero(), m01 = Fp::zero();
+            if (dev_load_d1_pair_unit_fp(col0, r1, hk2, a, b)) {
+                any_nz = true;
+                s01 = -(a + b);
+                m01 = a * b;
+            }
+            Fp s10 = Fp::zero(), m10 = Fp::zero();
+            if (dev_load_d1_pair_unit_fp(col0, r0 + half_k, hk2, a, b)) {
+                any_nz = true;
+                s10 = -(a + b);
+                m10 = a * b;
+            }
+            Fp s11 = Fp::zero(), m11 = Fp::zero();
+            if (dev_load_d1_pair_unit_fp(col0, r1 + half_k, hk2, a, b)) {
+                any_nz = true;
+                s11 = -(a + b);
+                m11 = a * b;
+            }
+            if (!any_nz) continue;
+
+            const ExtField elo = eq_lo[lo];
+
+            // X = 0
+            {
+                const Fp c3 = s00 + s10;
+                const Fp c2 = m00 + m10 + s00 * s10;
+                const Fp c1 = m00 * s10 + s00 * m10;
+                const Fp c0 = m00 * m10;
+                if (c3.v != 0ULL) dev_accum_smem_ext_slot_n<128U>(s_acc, 0U, tid, elo * c3);
+                if (c2.v != 0ULL) dev_accum_smem_ext_slot_n<128U>(s_acc, 1U, tid, elo * c2);
+                if (c1.v != 0ULL) dev_accum_smem_ext_slot_n<128U>(s_acc, 2U, tid, elo * c1);
+                if (c0.v != 0ULL) dev_accum_smem_ext_slot_n<128U>(s_acc, 3U, tid, elo * c0);
+            }
+            // X = 1
+            {
+                const Fp c3 = s01 + s11;
+                const Fp c2 = m01 + m11 + s01 * s11;
+                const Fp c1 = m01 * s11 + s01 * m11;
+                const Fp c0 = m01 * m11;
+                if (c3.v != 0ULL) dev_accum_smem_ext_slot_n<128U>(s_acc, 4U, tid, elo * c3);
+                if (c2.v != 0ULL) dev_accum_smem_ext_slot_n<128U>(s_acc, 5U, tid, elo * c2);
+                if (c1.v != 0ULL) dev_accum_smem_ext_slot_n<128U>(s_acc, 6U, tid, elo * c1);
+                if (c0.v != 0ULL) dev_accum_smem_ext_slot_n<128U>(s_acc, 7U, tid, elo * c0);
+            }
+            // X = 2 (c3(2) = 2*c3(1) - c3(0) is linear!)
+            {
+                const Fp s02 = (s01 + s01) - s00;
+                const Fp m02 = (m01 + m01) - m00;
+                const Fp s12 = (s11 + s11) - s10;
+                const Fp m12 = (m11 + m11) - m10;
+                const Fp c2 = m02 + m12 + s02 * s12;
+                const Fp c1 = m02 * s12 + s02 * m12;
+                const Fp c0 = m02 * m12;
+                if (c2.v != 0ULL) dev_accum_smem_ext_slot_n<128U>(s_acc, 8U, tid, elo * c2);
+                if (c1.v != 0ULL) dev_accum_smem_ext_slot_n<128U>(s_acc, 9U, tid, elo * c1);
+                if (c0.v != 0ULL) dev_accum_smem_ext_slot_n<128U>(s_acc, 10U, tid, elo * c0);
             }
         }
+
+        ExtField f0 = ExtField::zero();
+        ExtField f1 = ExtField::zero();
+        ExtField f2 = ExtField::zero();
+        ExtField c3_0_sum = ExtField::zero();
+#pragma unroll 1
+        for (uint32_t slot = 0U; slot < 11U; ++slot) {
+            ExtField ak = dev_load_smem_ext_slot_n<128U>(s_acc, slot, tid);
+            ak = dev_warp_reduce_ext(ak);
+            if (lane == 0U) dev_store_smem_ext(s_wred, warp, ak);
+            __syncthreads();
+            if (warp == 0U) {
+                ExtField sk = (lane < 4U) ? dev_load_smem_ext(s_wred, lane) : ExtField::zero();
+                sk = dev_warp_reduce_ext(sk);
+                if (lane == 0U) {
+                    if (slot < 4U) {
+                        const uint32_t m = 3U - slot;
+                        if (slot == 0U) c3_0_sum = sk;
+                        f0 += sk * dev_load_smem_ext(s_k, m);
+                    } else if (slot < 8U) {
+                        const uint32_t m = 7U - slot;
+                        const ExtField km = dev_load_smem_ext(s_k, m);
+                        f1 += sk * km;
+                        if (slot == 4U) {
+                            f2 += ((sk + sk) - c3_0_sum) * km;
+                        }
+                    } else {
+                        const uint32_t m = 10U - slot;
+                        f2 += sk * dev_load_smem_ext(s_k, m);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+        if (tid == 0U) {
+            dev_store_smem_ext(s_tot, 0U, dev_load_smem_ext(s_tot, 0U) + f0 * eh);
+            dev_store_smem_ext(s_tot, 1U, dev_load_smem_ext(s_tot, 1U) + f1 * eh);
+            dev_store_smem_ext(s_tot, 2U, dev_load_smem_ext(s_tot, 2U) + f2 * eh);
+        }
         __syncthreads();
+    }
+
+    if (tid == 0U) {
+        block_out[3 * blockIdx.x + 0] = dev_load_smem_ext(s_tot, 0U);
+        block_out[3 * blockIdx.x + 1] = dev_load_smem_ext(s_tot, 1U);
+        block_out[3 * blockIdx.x + 2] = dev_load_smem_ext(s_tot, 2U);
     }
 }
 
@@ -5376,33 +7095,36 @@ __device__ __forceinline__ bool dev_fold_d1_child_unit_fp(const GpuLogUpColDev& 
     return any_nz;
 }
 
-// FUSED Depth-1 (k == ell - 2, leaf_depth == 1) Multi-Round (r >= 1) Evaluator directly from Fp (ZERO d_strip writes, 0 B spills!).
-// Exploits sum_j w_j == 1 and constant-baseline c_zero = 4*g^3 + lam*g^4 to skip all-zero blocks completely!
-__global__ __launch_bounds__(256) void logup_gkr_d1_fold_eval_multi_unit_fp_kernel(
+// FUSED Depth-1 (k == ell - 2, leaf_depth == 1) Multi-Round (r >= 1) Evaluator (eq_hi-factored + UseC2, 0 B spills!).
+template <bool UseC2>
+__global__ __launch_bounds__(128, 2) void logup_gkr_d1_fold_eval_multi_unit_fp_kernel(
     const __grid_constant__ GpuLogUpColDev col0,
     uint64_t half_k,
-    size_t half,
     uint32_t fold_bits,
     const ExtField* __restrict__ d_w,
     const ExtField* __restrict__ eq_lo,
     const ExtField* __restrict__ eq_hi,
-    size_t lo_mask,
     uint32_t log2_n_lo,
+    uint32_t log2_chunks,
+    size_t chunk_len,
+    size_t num_tasks,
     const __grid_constant__ UnitFpGammaPowers gp,
     ExtField lambda_k,
     ExtField c_zero,
     ExtField* __restrict__ block_out) {
+    constexpr unsigned kSlots = UseC2 ? 2U : 3U;
     __shared__ uint64_t s_w[64 * 3];
     __shared__ uint64_t s_gp[6 * 3];
-    __shared__ uint64_t s_acc[3U * 3U * 256U];
-    __shared__ uint64_t s_f0[8 * 3];
-    __shared__ uint64_t s_f1[8 * 3];
-    __shared__ uint64_t s_f2[8 * 3];
+    __shared__ uint64_t s_acc[kSlots * 3U * 128U];
+    __shared__ uint64_t s_wred[4 * 3];
+    __shared__ uint64_t s_tot[3 * 3];
 
     const unsigned tid = threadIdx.x;
     const unsigned lane = tid & 31U;
     const unsigned warp = tid >> 5U;
     const uint32_t m = 1U << fold_bits;
+    const size_t chunk_mask = (size_t(1) << log2_chunks) - 1ULL;
+    const uint64_t hk2 = 2ULL * half_k;
     if (tid < m) {
         dev_store_smem_ext(s_w, tid, d_w[tid]);
     }
@@ -5413,132 +7135,121 @@ __global__ __launch_bounds__(256) void logup_gkr_d1_fold_eval_multi_unit_fp_kern
         dev_store_smem_ext(s_gp, 3U, lambda_k);
         dev_store_smem_ext(s_gp, 4U, c_zero);
         dev_store_smem_ext(s_gp, 5U, lambda_k * gp.g2 + gp.two_g1);
+        dev_store_smem_ext(s_tot, 0U, ExtField::zero());
+        dev_store_smem_ext(s_tot, 1U, ExtField::zero());
+        dev_store_smem_ext(s_tot, 2U, ExtField::zero());
     }
+    __syncthreads();
+
+    for (size_t task = static_cast<size_t>(blockIdx.x); task < num_tasks;
+         task += static_cast<size_t>(gridDim.x)) {
+        const size_t hi = task >> log2_chunks;
+        const ExtField eh = eq_hi[hi];
+        if (eh.is_zero()) continue;
+
+        const size_t lo_beg = (task & chunk_mask) * chunk_len;
+        const size_t lo_end = lo_beg + chunk_len;
+        const size_t hi_base = hi << log2_n_lo;
+
 #pragma unroll
-    for (unsigned s = 0U; s < 9U; ++s) {
-        s_acc[(s << 8U) + tid] = 0ULL;
+        for (unsigned s = 0U; s < kSlots * 3U; ++s) {
+            s_acc[(s << 7U) + tid] = 0ULL;
+        }
+
+        for (size_t lo = lo_beg + tid; lo < lo_end; lo += blockDim.x) {
+            const size_t idx = hi_base | lo;
+            const uint64_t base0 = static_cast<uint64_t>(2ULL * idx) << fold_bits;
+            const uint64_t base1 = base0 + static_cast<uint64_t>(m);
+
+            bool any_nz = false;
+            ExtField q0_0, t0;
+            {
+                ExtField sa, pa;
+                if (!dev_fold_d1_child_unit_fp(col0, base0, hk2, m, s_w, sa, pa)) {
+                    q0_0 = dev_load_smem_ext(s_gp, 1U);
+                    t0 = dev_load_smem_ext(s_gp, 5U);
+                } else {
+                    any_nz = true;
+                    q0_0 = dev_load_smem_ext(s_gp, 1U) - dev_load_smem_ext(s_gp, 0U) * sa + pa;
+                    t0 = dev_load_smem_ext(s_gp, 3U) * q0_0 + (dev_load_smem_ext(s_gp, 2U) - sa);
+                }
+            }
+            ExtField q0_1, t1;
+            {
+                ExtField sa, pa;
+                if (!dev_fold_d1_child_unit_fp(col0, base1, hk2, m, s_w, sa, pa)) {
+                    q0_1 = dev_load_smem_ext(s_gp, 1U);
+                    t1 = dev_load_smem_ext(s_gp, 5U);
+                } else {
+                    any_nz = true;
+                    q0_1 = dev_load_smem_ext(s_gp, 1U) - dev_load_smem_ext(s_gp, 0U) * sa + pa;
+                    t1 = dev_load_smem_ext(s_gp, 3U) * q0_1 + (dev_load_smem_ext(s_gp, 2U) - sa);
+                }
+            }
+            ExtField q1_0, p1_0;
+            {
+                ExtField sa, pa;
+                if (!dev_fold_d1_child_unit_fp(col0, base0 + half_k, hk2, m, s_w, sa, pa)) {
+                    q1_0 = dev_load_smem_ext(s_gp, 1U);
+                    p1_0 = dev_load_smem_ext(s_gp, 2U);
+                } else {
+                    any_nz = true;
+                    q1_0 = dev_load_smem_ext(s_gp, 1U) - dev_load_smem_ext(s_gp, 0U) * sa + pa;
+                    p1_0 = dev_load_smem_ext(s_gp, 2U) - sa;
+                }
+            }
+            ExtField q1_1, p1_1;
+            {
+                ExtField sa, pa;
+                if (!dev_fold_d1_child_unit_fp(col0, base1 + half_k, hk2, m, s_w, sa, pa)) {
+                    q1_1 = dev_load_smem_ext(s_gp, 1U);
+                    p1_1 = dev_load_smem_ext(s_gp, 2U);
+                } else {
+                    any_nz = true;
+                    q1_1 = dev_load_smem_ext(s_gp, 1U) - dev_load_smem_ext(s_gp, 0U) * sa + pa;
+                    p1_1 = dev_load_smem_ext(s_gp, 2U) - sa;
+                }
+            }
+            if (!any_nz) continue;
+
+            const ExtField elo = eq_lo[lo];
+            const ExtField scz = dev_load_smem_ext(s_gp, 4U);
+            const ExtField v0 = (t0 * q1_0 + p1_0 * q0_0) - scz;
+            dev_accum_smem_ext_slot_n<128U>(s_acc, 0U, tid, elo * v0);
+            if constexpr (UseC2) {
+                const ExtField c2 = (t1 - t0) * (q1_1 - q1_0) + (p1_1 - p1_0) * (q0_1 - q0_0);
+                dev_accum_smem_ext_slot_n<128U>(s_acc, 1U, tid, elo * c2);
+            } else {
+                const ExtField v1 = (t1 * q1_1 + p1_1 * q0_1) - scz;
+                const ExtField v2 = (((t1 + t1) - t0) * ((q1_1 + q1_1) - q1_0) +
+                                     ((p1_1 + p1_1) - p1_0) * ((q0_1 + q0_1) - q0_0)) -
+                                    scz;
+                dev_accum_smem_ext_slot_n<128U>(s_acc, 1U, tid, elo * v1);
+                dev_accum_smem_ext_slot_n<128U>(s_acc, 2U, tid, elo * v2);
+            }
+        }
+
+#pragma unroll
+        for (uint32_t k = 0U; k < kSlots; ++k) {
+            ExtField ak = dev_load_smem_ext_slot_n<128U>(s_acc, k, tid);
+            ak = dev_warp_reduce_ext(ak);
+            if (lane == 0U) dev_store_smem_ext(s_wred, warp, ak);
+            __syncthreads();
+            if (warp == 0U) {
+                ExtField bk = (lane < 4U) ? dev_load_smem_ext(s_wred, lane) : ExtField::zero();
+                bk = dev_warp_reduce_ext(bk);
+                if (lane == 0U) {
+                    dev_store_smem_ext(s_tot, k, dev_load_smem_ext(s_tot, k) + bk * eh);
+                }
+            }
+            __syncthreads();
+        }
     }
-    __syncthreads();
 
-    const size_t gid = static_cast<size_t>(blockIdx.x) * blockDim.x + tid;
-    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
-    const uint64_t hk2 = 2ULL * half_k;
-
-    for (size_t idx = gid; idx < half; idx += stride) {
-        const uint64_t base0 = static_cast<uint64_t>(2ULL * idx) << fold_bits;
-        const uint64_t base1 = base0 + static_cast<uint64_t>(m);
-
-        bool any_nz = false;
-        ExtField q0_0, t0;
-        {
-            ExtField sa, pa;
-            if (!dev_fold_d1_child_unit_fp(col0, base0, hk2, m, s_w, sa, pa)) {
-                q0_0 = dev_load_smem_ext(s_gp, 1U);
-                t0 = dev_load_smem_ext(s_gp, 5U);
-            } else {
-                any_nz = true;
-                const ExtField g1 = dev_load_smem_ext(s_gp, 0U);
-                const ExtField g2 = dev_load_smem_ext(s_gp, 1U);
-                const ExtField two_g1 = dev_load_smem_ext(s_gp, 2U);
-                const ExtField slam = dev_load_smem_ext(s_gp, 3U);
-                q0_0 = g2 - g1 * sa + pa;
-                t0 = slam * q0_0 + (two_g1 - sa);
-            }
-        }
-        ExtField q0_1, t1;
-        {
-            ExtField sa, pa;
-            if (!dev_fold_d1_child_unit_fp(col0, base1, hk2, m, s_w, sa, pa)) {
-                q0_1 = dev_load_smem_ext(s_gp, 1U);
-                t1 = dev_load_smem_ext(s_gp, 5U);
-            } else {
-                any_nz = true;
-                const ExtField g1 = dev_load_smem_ext(s_gp, 0U);
-                const ExtField g2 = dev_load_smem_ext(s_gp, 1U);
-                const ExtField two_g1 = dev_load_smem_ext(s_gp, 2U);
-                const ExtField slam = dev_load_smem_ext(s_gp, 3U);
-                q0_1 = g2 - g1 * sa + pa;
-                t1 = slam * q0_1 + (two_g1 - sa);
-            }
-        }
-        ExtField q1_0, p1_0;
-        {
-            ExtField sa, pa;
-            if (!dev_fold_d1_child_unit_fp(col0, base0 + half_k, hk2, m, s_w, sa, pa)) {
-                q1_0 = dev_load_smem_ext(s_gp, 1U);
-                p1_0 = dev_load_smem_ext(s_gp, 2U);
-            } else {
-                any_nz = true;
-                const ExtField g1 = dev_load_smem_ext(s_gp, 0U);
-                const ExtField g2 = dev_load_smem_ext(s_gp, 1U);
-                const ExtField two_g1 = dev_load_smem_ext(s_gp, 2U);
-                q1_0 = g2 - g1 * sa + pa;
-                p1_0 = two_g1 - sa;
-            }
-        }
-        ExtField q1_1, p1_1;
-        {
-            ExtField sa, pa;
-            if (!dev_fold_d1_child_unit_fp(col0, base1 + half_k, hk2, m, s_w, sa, pa)) {
-                q1_1 = dev_load_smem_ext(s_gp, 1U);
-                p1_1 = dev_load_smem_ext(s_gp, 2U);
-            } else {
-                any_nz = true;
-                const ExtField g1 = dev_load_smem_ext(s_gp, 0U);
-                const ExtField g2 = dev_load_smem_ext(s_gp, 1U);
-                const ExtField two_g1 = dev_load_smem_ext(s_gp, 2U);
-                q1_1 = g2 - g1 * sa + pa;
-                p1_1 = two_g1 - sa;
-            }
-        }
-        if (!any_nz) continue;
-
-        ExtField v0 = t0 * q1_0;
-        ExtField v1 = t1 * q1_1;
-        ExtField v2 = ((t1 + t1) - t0) * ((q1_1 + q1_1) - q1_0);
-
-        const ExtField scz = dev_load_smem_ext(s_gp, 4U);
-        v0 = (v0 + p1_0 * q0_0) - scz;
-        v1 = (v1 + p1_1 * q0_1) - scz;
-        v2 = (v2 + ((p1_1 + p1_1) - p1_0) * ((q0_1 + q0_1) - q0_0)) - scz;
-
-        const ExtField w = eq_lo[idx & lo_mask] * eq_hi[idx >> log2_n_lo];
-        dev_accum_smem_ext_slot(s_acc, 0U, tid, w * v0);
-        dev_accum_smem_ext_slot(s_acc, 1U, tid, w * v1);
-        dev_accum_smem_ext_slot(s_acc, 2U, tid, w * v2);
-    }
-
-    ExtField acc0(Fp::from_raw_unchecked(s_acc[(0U << 8U) + tid]),
-                  Fp::from_raw_unchecked(s_acc[(1U << 8U) + tid]),
-                  Fp::from_raw_unchecked(s_acc[(2U << 8U) + tid]));
-    ExtField acc1(Fp::from_raw_unchecked(s_acc[(3U << 8U) + tid]),
-                  Fp::from_raw_unchecked(s_acc[(4U << 8U) + tid]),
-                  Fp::from_raw_unchecked(s_acc[(5U << 8U) + tid]));
-    ExtField acc2(Fp::from_raw_unchecked(s_acc[(6U << 8U) + tid]),
-                  Fp::from_raw_unchecked(s_acc[(7U << 8U) + tid]),
-                  Fp::from_raw_unchecked(s_acc[(8U << 8U) + tid]));
-    acc0 = dev_warp_reduce_ext(acc0);
-    acc1 = dev_warp_reduce_ext(acc1);
-    acc2 = dev_warp_reduce_ext(acc2);
-    if (lane == 0U) {
-        dev_store_smem_ext(s_f0, warp, acc0);
-        dev_store_smem_ext(s_f1, warp, acc1);
-        dev_store_smem_ext(s_f2, warp, acc2);
-    }
-    __syncthreads();
-
-    if (warp == 0U) {
-        ExtField b0 = (lane < 8U) ? dev_load_smem_ext(s_f0, lane) : ExtField::zero();
-        ExtField b1 = (lane < 8U) ? dev_load_smem_ext(s_f1, lane) : ExtField::zero();
-        ExtField b2 = (lane < 8U) ? dev_load_smem_ext(s_f2, lane) : ExtField::zero();
-        b0 = dev_warp_reduce_ext(b0);
-        b1 = dev_warp_reduce_ext(b1);
-        b2 = dev_warp_reduce_ext(b2);
-        if (lane == 0U) {
-            block_out[3 * blockIdx.x + 0] = b0;
-            block_out[3 * blockIdx.x + 1] = b1;
-            block_out[3 * blockIdx.x + 2] = b2;
-        }
+    if (tid == 0U) {
+        block_out[3 * blockIdx.x + 0] = dev_load_smem_ext(s_tot, 0U);
+        block_out[3 * blockIdx.x + 1] = dev_load_smem_ext(s_tot, 1U);
+        block_out[3 * blockIdx.x + 2] = UseC2 ? ExtField::zero() : dev_load_smem_ext(s_tot, 2U);
     }
 }
 
@@ -5586,122 +7297,227 @@ __global__ __launch_bounds__(256) void logup_gkr_d1_fold_multi_unit_fp_kernel(
     }
 }
 
-// FUSED Depth-2 (k == ell - 3, leaf_depth == 2) Round 0 Evaluator directly from Fp (ZERO d_strip writes, 0 B spills!).
-// Eliminates 51-160 GiB/tree of d_strip traffic on rebuilt >= 2 + skips all-zero blocks via c_zero = 8*g^7 + lam*g^8!
-__global__ __launch_bounds__(256) void logup_gkr_d2_eval_r0_unit_fp_kernel(
+__device__ __forceinline__ bool dev_load_d2_poly4_fp(const GpuLogUpColDev& col0,
+                                                     uint64_t row,
+                                                     uint64_t half_k,
+                                                     Fp& a3,
+                                                     Fp& a2,
+                                                     Fp& a1,
+                                                     Fp& a0) {
+    Fp v0, v1, v2, v3;
+    if (!dev_load_d2_quad_unit_fp(col0, row, half_k, v0, v1, v2, v3)) {
+        a3 = Fp::zero();
+        a2 = Fp::zero();
+        a1 = Fp::zero();
+        a0 = Fp::zero();
+        return false;
+    }
+    const Fp p1 = -(v0 + v1);
+    const Fp p0 = v0 * v1;
+    const Fp q1 = -(v2 + v3);
+    const Fp q0 = v2 * v3;
+    a3 = p1 + q1;
+    a2 = p0 + q0 + p1 * q1;
+    a1 = p0 * q1 + p1 * q0;
+    a0 = p0 * q0;
+    return true;
+}
+
+__device__ __forceinline__ void dev_mul_monic_poly4_fp(Fp a3, Fp a2, Fp a1, Fp a0,
+                                                       Fp b3, Fp b2, Fp b1, Fp b0,
+                                                       Fp& c7, Fp& c6, Fp& c5, Fp& c4,
+                                                       Fp& c3, Fp& c2, Fp& c1, Fp& c0) {
+    c7 = a3 + b3;
+    c6 = a2 + b2 + a3 * b3;
+    c5 = a1 + b1 + a3 * b2 + a2 * b3;
+    c4 = a0 + b0 + a3 * b1 + a2 * b2 + a1 * b3;
+    c3 = a3 * b0 + a2 * b1 + a1 * b2 + a0 * b3;
+    c2 = a2 * b0 + a1 * b1 + a0 * b2;
+    c1 = a1 * b0 + a0 * b1;
+    c0 = a0 * b0;
+}
+
+// MONIC PURE-Fp ZERO-ExtMul Depth-2 (k == ell - 3, leaf_depth == 2) Round 0 Evaluator (0 B spills!).
+//   Q_X(g) = g^8 + sum_{m=0}^7 c_m(X)*g^m, P_X(g) = Q_X'(g)
+//   F(X) - c_zero = sum_{m=0}^7 K_m * c_m(X), K_m = m*g^{m-1} + lam*g^m, c7(2) = 2*c7(1) - c7(0).
+//   Inner loop: ZERO Ext*Ext muls (23 Ext*Fp slots in 34.5 KiB SMEM @ blockDim.x=64) + eq_hi factored out!
+__global__ __launch_bounds__(64, 2) void logup_gkr_d2_eval_r0_unit_fp_kernel(
     const __grid_constant__ GpuLogUpColDev col0,
     uint64_t half_k,
-    size_t half,
     const ExtField* __restrict__ eq_lo,
     const ExtField* __restrict__ eq_hi,
-    size_t lo_mask,
     uint32_t log2_n_lo,
+    uint32_t log2_chunks,
+    size_t chunk_len,
+    size_t num_tasks,
     const __grid_constant__ UnitFpGammaPowers gp,
     ExtField lambda_k,
-    ExtField c_zero,
     ExtField* __restrict__ block_out) {
-    __shared__ uint64_t s_c[4 * 3];
-    __shared__ uint64_t s_acc[3U * 3U * 256U];
-    __shared__ uint64_t s_tmp[4U * 3U * 256U];
-    __shared__ uint64_t s_f0[8 * 3];
+    __shared__ uint64_t s_k[8U * 3U];
+    __shared__ uint64_t s_acc[23U * 3U * 64U];
+    __shared__ uint64_t s_p4[16U * 64U];
+    __shared__ uint64_t s_wred[2U * 3U];
+    __shared__ uint64_t s_tot[3U * 3U];
+    __shared__ uint64_t s_ep[4U * 3U];
 
     const unsigned tid = threadIdx.x;
     const unsigned lane = tid & 31U;
     const unsigned warp = tid >> 5U;
+    const size_t chunk_mask = (size_t(1) << log2_chunks) - 1ULL;
+
     if (tid == 0U) {
-        dev_store_smem_ext(s_c, 0U, lambda_k);
-        dev_store_smem_ext(s_c, 1U, c_zero);
-        dev_store_smem_ext(s_c, 2U, lambda_k * gp.g4 + gp.four_g3);
-        dev_store_smem_ext(s_c, 3U, gp.four_g3);
-    }
-#pragma unroll
-    for (unsigned s = 0U; s < 9U; ++s) {
-        s_acc[(s << 8U) + tid] = 0ULL;
+        const ExtField g5 = gp.g4 * gp.g1;
+        const ExtField g6 = gp.g4 * gp.g2;
+        const ExtField g7 = gp.g4 * gp.g3;
+        dev_store_smem_ext(s_k, 0U, lambda_k);
+        ExtField k1 = lambda_k * gp.g1;
+        k1.c0 += Fp::one();
+        dev_store_smem_ext(s_k, 1U, k1);
+        dev_store_smem_ext(s_k, 2U, gp.two_g1 + lambda_k * gp.g2);
+        dev_store_smem_ext(s_k, 3U, gp.g2 * Fp::from_raw_unchecked(3ULL) + lambda_k * gp.g3);
+        dev_store_smem_ext(s_k, 4U, gp.four_g3 + lambda_k * gp.g4);
+        dev_store_smem_ext(s_k, 5U, gp.g4 * Fp::from_raw_unchecked(5ULL) + lambda_k * g5);
+        dev_store_smem_ext(s_k, 6U, g5 * Fp::from_raw_unchecked(6ULL) + lambda_k * g6);
+        dev_store_smem_ext(s_k, 7U, g6 * Fp::from_raw_unchecked(7ULL) + lambda_k * g7);
+        dev_store_smem_ext(s_tot, 0U, ExtField::zero());
+        dev_store_smem_ext(s_tot, 1U, ExtField::zero());
+        dev_store_smem_ext(s_tot, 2U, ExtField::zero());
     }
     __syncthreads();
 
-    const size_t gid = static_cast<size_t>(blockIdx.x) * blockDim.x + tid;
-    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (size_t task = static_cast<size_t>(blockIdx.x); task < num_tasks;
+         task += static_cast<size_t>(gridDim.x)) {
+        const size_t hi = task >> log2_chunks;
+        if (eq_hi[hi].is_zero()) continue;
 
-    for (size_t idx = gid; idx < half; idx += stride) {
-        const uint64_t r0 = static_cast<uint64_t>(2ULL * idx);
-
-        ExtField q1_0 = ExtField::zero();
-        ExtField p1_0 = ExtField::zero();
-        ExtField q1_1 = ExtField::zero();
-        ExtField p1_1 = ExtField::zero();
-        uint32_t nz_mask = 0U;
-#pragma unroll 1
-        for (uint32_t slot = 0U; slot < 4U; ++slot) {
-            const uint64_t row = r0 + ((slot & 1U) ? 1ULL : 0ULL) + ((slot >= 2U) ? half_k : 0ULL);
-            Fp v0, v1, v2, v3;
-            if (!dev_load_d2_quad_unit_fp(col0, row, half_k, v0, v1, v2, v3)) continue;
-            nz_mask |= (1U << slot);
-            ExtField p, q;
-            dev_reduce_4_unit_fp(v0, v1, v2, v3, gp, p, q);
-            if (slot < 2U) {
-                const uint32_t base_slot = slot << 1U;
-                dev_store_smem_ext_slot(s_tmp, base_slot, tid, q);
-                dev_store_smem_ext_slot(s_tmp, base_slot + 1U, tid, dev_load_smem_ext(s_c, 0U) * q + p);
-            } else if (slot == 2U) {
-                q1_0 = q;
-                p1_0 = p;
-            } else {
-                q1_1 = q;
-                p1_1 = p;
-            }
-        }
-        if (nz_mask == 0U) continue;
-        if ((nz_mask & 4U) == 0U) {
-            q1_0 = gp.g4;
-            p1_0 = dev_load_smem_ext(s_c, 3U);
-        }
-        if ((nz_mask & 8U) == 0U) {
-            q1_1 = gp.g4;
-            p1_1 = dev_load_smem_ext(s_c, 3U);
-        }
-
-        const ExtField w = eq_lo[idx & lo_mask] * eq_hi[idx >> log2_n_lo];
-        const ExtField scz = dev_load_smem_ext(s_c, 1U);
-        {
-            const ExtField q0_0 = (nz_mask & 1U) ? dev_load_smem_ext_slot(s_tmp, 0U, tid) : gp.g4;
-            const ExtField t0 = (nz_mask & 1U) ? dev_load_smem_ext_slot(s_tmp, 1U, tid) : dev_load_smem_ext(s_c, 2U);
-            dev_accum_smem_ext_slot(s_acc, 0U, tid, w * ((t0 * q1_0 + p1_0 * q0_0) - scz));
-        }
-        {
-            const ExtField q0_1 = (nz_mask & 2U) ? dev_load_smem_ext_slot(s_tmp, 2U, tid) : gp.g4;
-            const ExtField t1 = (nz_mask & 2U) ? dev_load_smem_ext_slot(s_tmp, 3U, tid) : dev_load_smem_ext(s_c, 2U);
-            dev_accum_smem_ext_slot(s_acc, 1U, tid, w * ((t1 * q1_1 + p1_1 * q0_1) - scz));
-        }
-        {
-            const ExtField q1_2 = (q1_1 + q1_1) - q1_0;
-            const ExtField p1_2 = (p1_1 + p1_1) - p1_0;
-            const ExtField q0_0 = (nz_mask & 1U) ? dev_load_smem_ext_slot(s_tmp, 0U, tid) : gp.g4;
-            const ExtField q0_1 = (nz_mask & 2U) ? dev_load_smem_ext_slot(s_tmp, 2U, tid) : gp.g4;
-            const ExtField q0_2 = (q0_1 + q0_1) - q0_0;
-            const ExtField t0 = (nz_mask & 1U) ? dev_load_smem_ext_slot(s_tmp, 1U, tid) : dev_load_smem_ext(s_c, 2U);
-            const ExtField t1 = (nz_mask & 2U) ? dev_load_smem_ext_slot(s_tmp, 3U, tid) : dev_load_smem_ext(s_c, 2U);
-            const ExtField t2 = (t1 + t1) - t0;
-            dev_accum_smem_ext_slot(s_acc, 2U, tid, w * ((t2 * q1_2 + p1_2 * q0_2) - scz));
-        }
-    }
+        const size_t lo_beg = (task & chunk_mask) * chunk_len;
+        const size_t lo_end = lo_beg + chunk_len;
+        const size_t hi_base = hi << log2_n_lo;
 
 #pragma unroll
-    for (uint32_t k = 0U; k < 3U; ++k) {
-        ExtField ak = dev_load_smem_ext_slot(s_acc, k, tid);
-        ak = dev_warp_reduce_ext(ak);
-        if (lane == 0U) {
-            dev_store_smem_ext(s_f0, warp, ak);
+        for (unsigned s = 0U; s < 69U; ++s) {
+            s_acc[(s << 6U) + tid] = 0ULL;
         }
-        __syncthreads();
-        if (warp == 0U) {
-            ExtField bk = (lane < 8U) ? dev_load_smem_ext(s_f0, lane) : ExtField::zero();
-            bk = dev_warp_reduce_ext(bk);
-            if (lane == 0U) {
-                block_out[3 * blockIdx.x + k] = bk;
+
+        for (size_t lo = lo_beg + tid; lo < lo_end; lo += blockDim.x) {
+            const size_t idx = hi_base | lo;
+            const uint64_t r0 = static_cast<uint64_t>(2ULL * idx);
+
+            uint32_t nz_mask = 0U;
+#pragma unroll 1
+            for (uint32_t s = 0U; s < 4U; ++s) {
+                const uint64_t row = r0 + ((s & 1U) ? 1ULL : 0ULL) + ((s >= 2U) ? half_k : 0ULL);
+                Fp p3, p2, p1, p0;
+                if (dev_load_d2_poly4_fp(col0, row, half_k, p3, p2, p1, p0)) {
+                    nz_mask |= (1U << s);
+                }
+                const uint32_t off = s << 2U;
+                s_p4[((off + 0U) << 6U) + tid] = p0.v;
+                s_p4[((off + 1U) << 6U) + tid] = p1.v;
+                s_p4[((off + 2U) << 6U) + tid] = p2.v;
+                s_p4[((off + 3U) << 6U) + tid] = p3.v;
+            }
+            if (nz_mask == 0U) continue;
+
+            const ExtField elo = eq_lo[lo];
+#pragma unroll 1
+            for (uint32_t xp = 0U; xp < 3U; ++xp) {
+                Fp u0, u1, u2, u3, v0, v1, v2, v3;
+                if (xp < 2U) {
+                    const uint32_t uo = xp << 2U;
+                    const uint32_t vo = (xp + 2U) << 2U;
+                    u0 = Fp::from_raw_unchecked(s_p4[((uo + 0U) << 6U) + tid]);
+                    u1 = Fp::from_raw_unchecked(s_p4[((uo + 1U) << 6U) + tid]);
+                    u2 = Fp::from_raw_unchecked(s_p4[((uo + 2U) << 6U) + tid]);
+                    u3 = Fp::from_raw_unchecked(s_p4[((uo + 3U) << 6U) + tid]);
+                    v0 = Fp::from_raw_unchecked(s_p4[((vo + 0U) << 6U) + tid]);
+                    v1 = Fp::from_raw_unchecked(s_p4[((vo + 1U) << 6U) + tid]);
+                    v2 = Fp::from_raw_unchecked(s_p4[((vo + 2U) << 6U) + tid]);
+                    v3 = Fp::from_raw_unchecked(s_p4[((vo + 3U) << 6U) + tid]);
+                } else {
+                    const Fp a10 = Fp::from_raw_unchecked(s_p4[(4U << 6U) + tid]);
+                    const Fp a11 = Fp::from_raw_unchecked(s_p4[(5U << 6U) + tid]);
+                    const Fp a12 = Fp::from_raw_unchecked(s_p4[(6U << 6U) + tid]);
+                    const Fp a13 = Fp::from_raw_unchecked(s_p4[(7U << 6U) + tid]);
+                    u0 = (a10 + a10) - Fp::from_raw_unchecked(s_p4[(0U << 6U) + tid]);
+                    u1 = (a11 + a11) - Fp::from_raw_unchecked(s_p4[(1U << 6U) + tid]);
+                    u2 = (a12 + a12) - Fp::from_raw_unchecked(s_p4[(2U << 6U) + tid]);
+                    u3 = (a13 + a13) - Fp::from_raw_unchecked(s_p4[(3U << 6U) + tid]);
+                    const Fp b10 = Fp::from_raw_unchecked(s_p4[(12U << 6U) + tid]);
+                    const Fp b11 = Fp::from_raw_unchecked(s_p4[(13U << 6U) + tid]);
+                    const Fp b12 = Fp::from_raw_unchecked(s_p4[(14U << 6U) + tid]);
+                    const Fp b13 = Fp::from_raw_unchecked(s_p4[(15U << 6U) + tid]);
+                    v0 = (b10 + b10) - Fp::from_raw_unchecked(s_p4[(8U << 6U) + tid]);
+                    v1 = (b11 + b11) - Fp::from_raw_unchecked(s_p4[(9U << 6U) + tid]);
+                    v2 = (b12 + b12) - Fp::from_raw_unchecked(s_p4[(10U << 6U) + tid]);
+                    v3 = (b13 + b13) - Fp::from_raw_unchecked(s_p4[(11U << 6U) + tid]);
+                }
+                Fp c7, c6, c5, c4, c3, c2, c1, c0;
+                dev_mul_monic_poly4_fp(u3, u2, u1, u0, v3, v2, v1, v0, c7, c6, c5, c4, c3, c2, c1, c0);
+                if (xp < 2U) {
+                    const uint32_t sb = xp * 8U;
+                    if (c7.v != 0ULL) dev_accum_smem_ext_slot_n<64U>(s_acc, sb + 0U, tid, elo * c7);
+                    if (c6.v != 0ULL) dev_accum_smem_ext_slot_n<64U>(s_acc, sb + 1U, tid, elo * c6);
+                    if (c5.v != 0ULL) dev_accum_smem_ext_slot_n<64U>(s_acc, sb + 2U, tid, elo * c5);
+                    if (c4.v != 0ULL) dev_accum_smem_ext_slot_n<64U>(s_acc, sb + 3U, tid, elo * c4);
+                    if (c3.v != 0ULL) dev_accum_smem_ext_slot_n<64U>(s_acc, sb + 4U, tid, elo * c3);
+                    if (c2.v != 0ULL) dev_accum_smem_ext_slot_n<64U>(s_acc, sb + 5U, tid, elo * c2);
+                    if (c1.v != 0ULL) dev_accum_smem_ext_slot_n<64U>(s_acc, sb + 6U, tid, elo * c1);
+                    if (c0.v != 0ULL) dev_accum_smem_ext_slot_n<64U>(s_acc, sb + 7U, tid, elo * c0);
+                } else {
+                    if (c6.v != 0ULL) dev_accum_smem_ext_slot_n<64U>(s_acc, 16U, tid, elo * c6);
+                    if (c5.v != 0ULL) dev_accum_smem_ext_slot_n<64U>(s_acc, 17U, tid, elo * c5);
+                    if (c4.v != 0ULL) dev_accum_smem_ext_slot_n<64U>(s_acc, 18U, tid, elo * c4);
+                    if (c3.v != 0ULL) dev_accum_smem_ext_slot_n<64U>(s_acc, 19U, tid, elo * c3);
+                    if (c2.v != 0ULL) dev_accum_smem_ext_slot_n<64U>(s_acc, 20U, tid, elo * c2);
+                    if (c1.v != 0ULL) dev_accum_smem_ext_slot_n<64U>(s_acc, 21U, tid, elo * c1);
+                    if (c0.v != 0ULL) dev_accum_smem_ext_slot_n<64U>(s_acc, 22U, tid, elo * c0);
+                }
             }
         }
+
+        if (tid < 12U) s_ep[tid] = 0ULL;
         __syncthreads();
+#pragma unroll 1
+        for (uint32_t slot = 0U; slot < 23U; ++slot) {
+            ExtField ak = dev_load_smem_ext_slot_n<64U>(s_acc, slot, tid);
+            ak = dev_warp_reduce_ext(ak);
+            if (lane == 0U) dev_store_smem_ext(s_wred, warp, ak);
+            __syncthreads();
+            if (tid == 0U) {
+                const ExtField sk = dev_load_smem_ext(s_wred, 0U) + dev_load_smem_ext(s_wred, 1U);
+                if (slot < 8U) {
+                    const uint32_t m = 7U - slot;
+                    if (slot == 0U) dev_store_smem_ext(s_ep, 3U, sk);
+                    dev_store_smem_ext(s_ep, 0U, dev_load_smem_ext(s_ep, 0U) + sk * dev_load_smem_ext(s_k, m));
+                } else if (slot < 16U) {
+                    const uint32_t m = 15U - slot;
+                    const ExtField km = dev_load_smem_ext(s_k, m);
+                    dev_store_smem_ext(s_ep, 1U, dev_load_smem_ext(s_ep, 1U) + sk * km);
+                    if (slot == 8U) {
+                        const ExtField c7_0 = dev_load_smem_ext(s_ep, 3U);
+                        dev_store_smem_ext(s_ep, 2U, dev_load_smem_ext(s_ep, 2U) + ((sk + sk) - c7_0) * km);
+                    }
+                } else {
+                    const uint32_t m = 22U - slot;
+                    dev_store_smem_ext(s_ep, 2U, dev_load_smem_ext(s_ep, 2U) + sk * dev_load_smem_ext(s_k, m));
+                }
+            }
+            __syncthreads();
+        }
+        if (tid == 0U) {
+            const ExtField eh = eq_hi[hi];
+            dev_store_smem_ext(s_tot, 0U, dev_load_smem_ext(s_tot, 0U) + dev_load_smem_ext(s_ep, 0U) * eh);
+            dev_store_smem_ext(s_tot, 1U, dev_load_smem_ext(s_tot, 1U) + dev_load_smem_ext(s_ep, 1U) * eh);
+            dev_store_smem_ext(s_tot, 2U, dev_load_smem_ext(s_tot, 2U) + dev_load_smem_ext(s_ep, 2U) * eh);
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0U) {
+        block_out[3 * blockIdx.x + 0] = dev_load_smem_ext(s_tot, 0U);
+        block_out[3 * blockIdx.x + 1] = dev_load_smem_ext(s_tot, 1U);
+        block_out[3 * blockIdx.x + 2] = dev_load_smem_ext(s_tot, 2U);
     }
 }
 
@@ -5721,17 +7537,9 @@ __device__ __forceinline__ bool dev_fold_d2_child_unit_fp(const GpuLogUpColDev& 
     bool any_nz = false;
 #pragma unroll 1
     for (uint32_t j = 0U; j < m; ++j) {
-        Fp v0, v1, v2, v3;
-        if (!dev_load_d2_quad_unit_fp(col0, base_r + j, half_k, v0, v1, v2, v3)) continue;
+        Fp c3, c2, c1, c0;
+        if (!dev_load_d2_poly4_fp(col0, base_r + j, half_k, c3, c2, c1, c0)) continue;
         any_nz = true;
-        const Fp a1 = -(v0 + v1);
-        const Fp a0 = v0 * v1;
-        const Fp b1 = -(v2 + v3);
-        const Fp b0 = v2 * v3;
-        const Fp c3 = a1 + b1;
-        const Fp c2 = a0 + b0 + a1 * b1;
-        const Fp c1 = a0 * b1 + a1 * b0;
-        const Fp c0 = a0 * b0;
         const ExtField ew = dev_load_smem_ext(s_w, j);
         if (c3.v != 0ULL) sc3 += ew * c3;
         if (c2.v != 0ULL) sc2 += ew * c2;
@@ -5748,33 +7556,35 @@ __device__ __forceinline__ bool dev_fold_d2_child_unit_fp(const GpuLogUpColDev& 
     return true;
 }
 
-// FUSED Depth-2 (k == ell - 3, leaf_depth == 2) Multi-Round (r >= 1) Evaluator directly from Fp (ZERO d_strip writes!).
-// Uses exact linearity of dev_reduce_4_unit_fp in (c3, c2, c1, c0) -> ONLY Ext*Fp in inner loop + 0-block skip!
-__global__ __launch_bounds__(256) void logup_gkr_d2_fold_eval_multi_unit_fp_kernel(
+// FUSED Depth-2 (k == ell - 3, leaf_depth == 2) Multi-Round (r >= 1) Evaluator (eq_hi-factored + UseC2, 0 B spills!).
+template <bool UseC2>
+__global__ __launch_bounds__(128, 2) void logup_gkr_d2_fold_eval_multi_unit_fp_kernel(
     const __grid_constant__ GpuLogUpColDev col0,
     uint64_t half_k,
-    size_t half,
     uint32_t fold_bits,
     const ExtField* __restrict__ d_w,
     const ExtField* __restrict__ eq_lo,
     const ExtField* __restrict__ eq_hi,
-    size_t lo_mask,
     uint32_t log2_n_lo,
+    uint32_t log2_chunks,
+    size_t chunk_len,
+    size_t num_tasks,
     const __grid_constant__ UnitFpGammaPowers gp,
     ExtField lambda_k,
     ExtField c_zero,
     ExtField* __restrict__ block_out) {
+    constexpr unsigned kSlots = UseC2 ? 2U : 3U;
     __shared__ uint64_t s_w[64 * 3];
     __shared__ uint64_t s_c[4 * 3];
-    __shared__ uint64_t s_acc[3U * 3U * 256U];
-    __shared__ uint64_t s_f0[8 * 3];
-    __shared__ uint64_t s_f1[8 * 3];
-    __shared__ uint64_t s_f2[8 * 3];
+    __shared__ uint64_t s_acc[kSlots * 3U * 128U];
+    __shared__ uint64_t s_wred[4 * 3];
+    __shared__ uint64_t s_tot[3 * 3];
 
     const unsigned tid = threadIdx.x;
     const unsigned lane = tid & 31U;
     const unsigned warp = tid >> 5U;
     const uint32_t m = 1U << fold_bits;
+    const size_t chunk_mask = (size_t(1) << log2_chunks) - 1ULL;
     if (tid < m) {
         dev_store_smem_ext(s_w, tid, d_w[tid]);
     }
@@ -5783,91 +7593,101 @@ __global__ __launch_bounds__(256) void logup_gkr_d2_fold_eval_multi_unit_fp_kern
         dev_store_smem_ext(s_c, 1U, c_zero);
         dev_store_smem_ext(s_c, 2U, lambda_k * gp.g4 + gp.four_g3);
         dev_store_smem_ext(s_c, 3U, gp.g2 * Fp::from_raw_unchecked(3ULL));
+        dev_store_smem_ext(s_tot, 0U, ExtField::zero());
+        dev_store_smem_ext(s_tot, 1U, ExtField::zero());
+        dev_store_smem_ext(s_tot, 2U, ExtField::zero());
     }
+    __syncthreads();
+
+    for (size_t task = static_cast<size_t>(blockIdx.x); task < num_tasks;
+         task += static_cast<size_t>(gridDim.x)) {
+        const size_t hi = task >> log2_chunks;
+        const ExtField eh = eq_hi[hi];
+        if (eh.is_zero()) continue;
+
+        const size_t lo_beg = (task & chunk_mask) * chunk_len;
+        const size_t lo_end = lo_beg + chunk_len;
+        const size_t hi_base = hi << log2_n_lo;
+
 #pragma unroll
-    for (unsigned s = 0U; s < 9U; ++s) {
-        s_acc[(s << 8U) + tid] = 0ULL;
-    }
-    __syncthreads();
+        for (unsigned s = 0U; s < kSlots * 3U; ++s) {
+            s_acc[(s << 7U) + tid] = 0ULL;
+        }
 
-    const size_t gid = static_cast<size_t>(blockIdx.x) * blockDim.x + tid;
-    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
-
-    for (size_t idx = gid; idx < half; idx += stride) {
-        const uint64_t base0 = static_cast<uint64_t>(2ULL * idx) << fold_bits;
-        const uint64_t base1 = base0 + static_cast<uint64_t>(m);
         const ExtField three_g2 = dev_load_smem_ext(s_c, 3U);
+        for (size_t lo = lo_beg + tid; lo < lo_end; lo += blockDim.x) {
+            const size_t idx = hi_base | lo;
+            const uint64_t base0 = static_cast<uint64_t>(2ULL * idx) << fold_bits;
+            const uint64_t base1 = base0 + static_cast<uint64_t>(m);
 
-        bool any_nz = false;
-        ExtField q0_0, t0;
-        {
-            ExtField p0;
-            if (!dev_fold_d2_child_unit_fp(col0, base0, half_k, m, s_w, gp, three_g2, p0, q0_0)) {
-                t0 = dev_load_smem_ext(s_c, 2U);
-            } else {
+            bool any_nz = false;
+            ExtField q0_0, t0;
+            {
+                ExtField p0;
+                if (!dev_fold_d2_child_unit_fp(col0, base0, half_k, m, s_w, gp, three_g2, p0, q0_0)) {
+                    t0 = dev_load_smem_ext(s_c, 2U);
+                } else {
+                    any_nz = true;
+                    t0 = dev_load_smem_ext(s_c, 0U) * q0_0 + p0;
+                }
+            }
+            ExtField q0_1, t1;
+            {
+                ExtField p0;
+                if (!dev_fold_d2_child_unit_fp(col0, base1, half_k, m, s_w, gp, three_g2, p0, q0_1)) {
+                    t1 = dev_load_smem_ext(s_c, 2U);
+                } else {
+                    any_nz = true;
+                    t1 = dev_load_smem_ext(s_c, 0U) * q0_1 + p0;
+                }
+            }
+            ExtField q1_0, p1_0;
+            if (dev_fold_d2_child_unit_fp(col0, base0 + half_k, half_k, m, s_w, gp, three_g2, p1_0, q1_0)) {
                 any_nz = true;
-                t0 = dev_load_smem_ext(s_c, 0U) * q0_0 + p0;
+            }
+            ExtField q1_1, p1_1;
+            if (dev_fold_d2_child_unit_fp(col0, base1 + half_k, half_k, m, s_w, gp, three_g2, p1_1, q1_1)) {
+                any_nz = true;
+            }
+            if (!any_nz) continue;
+
+            const ExtField elo = eq_lo[lo];
+            const ExtField scz = dev_load_smem_ext(s_c, 1U);
+            dev_accum_smem_ext_slot_n<128U>(s_acc, 0U, tid, elo * ((t0 * q1_0 + p1_0 * q0_0) - scz));
+            if constexpr (UseC2) {
+                const ExtField c2 = (t1 - t0) * (q1_1 - q1_0) + (p1_1 - p1_0) * (q0_1 - q0_0);
+                dev_accum_smem_ext_slot_n<128U>(s_acc, 1U, tid, elo * c2);
+            } else {
+                dev_accum_smem_ext_slot_n<128U>(s_acc, 1U, tid, elo * ((t1 * q1_1 + p1_1 * q0_1) - scz));
+                dev_accum_smem_ext_slot_n<128U>(
+                    s_acc, 2U, tid,
+                    elo * ((((t1 + t1) - t0) * ((q1_1 + q1_1) - q1_0) +
+                            ((p1_1 + p1_1) - p1_0) * ((q0_1 + q0_1) - q0_0)) -
+                           scz));
             }
         }
-        ExtField q0_1, t1;
-        {
-            ExtField p0;
-            if (!dev_fold_d2_child_unit_fp(col0, base1, half_k, m, s_w, gp, three_g2, p0, q0_1)) {
-                t1 = dev_load_smem_ext(s_c, 2U);
-            } else {
-                any_nz = true;
-                t1 = dev_load_smem_ext(s_c, 0U) * q0_1 + p0;
+
+#pragma unroll
+        for (uint32_t k = 0U; k < kSlots; ++k) {
+            ExtField ak = dev_load_smem_ext_slot_n<128U>(s_acc, k, tid);
+            ak = dev_warp_reduce_ext(ak);
+            if (lane == 0U) dev_store_smem_ext(s_wred, warp, ak);
+            __syncthreads();
+            if (warp == 0U) {
+                ExtField bk = (lane < 4U) ? dev_load_smem_ext(s_wred, lane) : ExtField::zero();
+                bk = dev_warp_reduce_ext(bk);
+                if (lane == 0U) {
+                    dev_store_smem_ext(s_tot, k, dev_load_smem_ext(s_tot, k) + bk * eh);
+                }
             }
+            __syncthreads();
         }
-        ExtField q1_0, p1_0;
-        if (dev_fold_d2_child_unit_fp(col0, base0 + half_k, half_k, m, s_w, gp, three_g2, p1_0, q1_0)) any_nz = true;
-        ExtField q1_1, p1_1;
-        if (dev_fold_d2_child_unit_fp(col0, base1 + half_k, half_k, m, s_w, gp, three_g2, p1_1, q1_1)) any_nz = true;
-        if (!any_nz) continue;
-
-        const ExtField scz = dev_load_smem_ext(s_c, 1U);
-        ExtField v0 = (t0 * q1_0 + p1_0 * q0_0) - scz;
-        ExtField v1 = (t1 * q1_1 + p1_1 * q0_1) - scz;
-        ExtField v2 = (((t1 + t1) - t0) * ((q1_1 + q1_1) - q1_0) +
-                       ((p1_1 + p1_1) - p1_0) * ((q0_1 + q0_1) - q0_0)) - scz;
-
-        const ExtField w = eq_lo[idx & lo_mask] * eq_hi[idx >> log2_n_lo];
-        dev_accum_smem_ext_slot(s_acc, 0U, tid, w * v0);
-        dev_accum_smem_ext_slot(s_acc, 1U, tid, w * v1);
-        dev_accum_smem_ext_slot(s_acc, 2U, tid, w * v2);
     }
 
-    ExtField acc0(Fp::from_raw_unchecked(s_acc[(0U << 8U) + tid]),
-                  Fp::from_raw_unchecked(s_acc[(1U << 8U) + tid]),
-                  Fp::from_raw_unchecked(s_acc[(2U << 8U) + tid]));
-    ExtField acc1(Fp::from_raw_unchecked(s_acc[(3U << 8U) + tid]),
-                  Fp::from_raw_unchecked(s_acc[(4U << 8U) + tid]),
-                  Fp::from_raw_unchecked(s_acc[(5U << 8U) + tid]));
-    ExtField acc2(Fp::from_raw_unchecked(s_acc[(6U << 8U) + tid]),
-                  Fp::from_raw_unchecked(s_acc[(7U << 8U) + tid]),
-                  Fp::from_raw_unchecked(s_acc[(8U << 8U) + tid]));
-    acc0 = dev_warp_reduce_ext(acc0);
-    acc1 = dev_warp_reduce_ext(acc1);
-    acc2 = dev_warp_reduce_ext(acc2);
-    if (lane == 0U) {
-        dev_store_smem_ext(s_f0, warp, acc0);
-        dev_store_smem_ext(s_f1, warp, acc1);
-        dev_store_smem_ext(s_f2, warp, acc2);
-    }
-    __syncthreads();
-
-    if (warp == 0U) {
-        ExtField b0 = (lane < 8U) ? dev_load_smem_ext(s_f0, lane) : ExtField::zero();
-        ExtField b1 = (lane < 8U) ? dev_load_smem_ext(s_f1, lane) : ExtField::zero();
-        ExtField b2 = (lane < 8U) ? dev_load_smem_ext(s_f2, lane) : ExtField::zero();
-        b0 = dev_warp_reduce_ext(b0);
-        b1 = dev_warp_reduce_ext(b1);
-        b2 = dev_warp_reduce_ext(b2);
-        if (lane == 0U) {
-            block_out[3 * blockIdx.x + 0] = b0;
-            block_out[3 * blockIdx.x + 1] = b1;
-            block_out[3 * blockIdx.x + 2] = b2;
-        }
+    if (tid == 0U) {
+        block_out[3 * blockIdx.x + 0] = dev_load_smem_ext(s_tot, 0U);
+        block_out[3 * blockIdx.x + 1] = dev_load_smem_ext(s_tot, 1U);
+        block_out[3 * blockIdx.x + 2] = UseC2 ? ExtField::zero() : dev_load_smem_ext(s_tot, 2U);
     }
 }
 
@@ -5902,6 +7722,430 @@ __global__ __launch_bounds__(256) void logup_gkr_d2_fold_multi_unit_fp_kernel(
         p0_out[t] = p0;
         q0_out[t] = q0;
         (void)dev_fold_d2_child_unit_fp(col0, base + half_k, half_k, m, s_w, gp, three_g2, p1, q1);
+        p1_out[t] = p1;
+        q1_out[t] = q1;
+    }
+}
+
+// ============================================================================
+// FUSED Depth-3 (k == ell - 4, leaf_depth == 3) Zero-Strip Unit-Fp Kernels (0 B Spills!)
+// ============================================================================
+
+__device__ __forceinline__ bool dev_load_d3_poly8_fp(const GpuLogUpColDev& col0,
+                                                     uint64_t r,
+                                                     uint64_t half_k,
+                                                     Fp& c7, Fp& c6, Fp& c5, Fp& c4,
+                                                     Fp& c3, Fp& c2, Fp& c1, Fp& c0) {
+    const uint64_t hk2 = 2ULL * half_k;
+    const Fp v0 = dev_eval_logup_col_fp(col0, r, 0ULL);
+    const Fp v1 = dev_eval_logup_col_fp(col0, r + hk2, 0ULL);
+    const Fp v2 = dev_eval_logup_col_fp(col0, r + 4ULL * half_k, 0ULL);
+    const Fp v3 = dev_eval_logup_col_fp(col0, r + 6ULL * half_k, 0ULL);
+    Fp v4, v5, v6, v7;
+    if (col0.is_fast_msb_pair != 0U) {
+        if ((v0.v | v1.v | v2.v | v3.v) == 0ULL) return false;
+        const Fp sc = col0.pair_scale;
+        v4 = v0 * sc;
+        v5 = v1 * sc;
+        v6 = v2 * sc;
+        v7 = v3 * sc;
+    } else {
+        v4 = dev_eval_logup_col_fp(col0, r + 8ULL * half_k, 0ULL);
+        v5 = dev_eval_logup_col_fp(col0, r + 10ULL * half_k, 0ULL);
+        v6 = dev_eval_logup_col_fp(col0, r + 12ULL * half_k, 0ULL);
+        v7 = dev_eval_logup_col_fp(col0, r + 14ULL * half_k, 0ULL);
+        if ((v0.v | v1.v | v2.v | v3.v | v4.v | v5.v | v6.v | v7.v) == 0ULL) return false;
+    }
+    const Fp p1a = -(v0 + v1), p0a = v0 * v1;
+    const Fp q1a = -(v2 + v3), q0a = v2 * v3;
+    const Fp a3 = p1a + q1a;
+    const Fp a2 = p0a + q0a + p1a * q1a;
+    const Fp a1 = p0a * q1a + p1a * q0a;
+    const Fp a0 = p0a * q0a;
+
+    const Fp p1b = -(v4 + v5), p0b = v4 * v5;
+    const Fp q1b = -(v6 + v7), q0b = v6 * v7;
+    const Fp b3 = p1b + q1b;
+    const Fp b2 = p0b + q0b + p1b * q1b;
+    const Fp b1 = p0b * q1b + p1b * q0b;
+    const Fp b0 = p0b * q0b;
+
+    dev_mul_monic_poly4_fp(a3, a2, a1, a0, b3, b2, b1, b0, c7, c6, c5, c4, c3, c2, c1, c0);
+    return true;
+}
+
+__device__ __forceinline__ void dev_init_d3_gpow_smem(const UnitFpGammaPowers& gp, uint64_t* s_g) {
+    // s_g[0..8] = g^0..g^8 (g^0 = 1 unused; store g^1..g^8 at indices 1..8, 8*g^7 at index 0)
+    const ExtField g5 = gp.g4 * gp.g1;
+    const ExtField g6 = gp.g4 * gp.g2;
+    const ExtField g7 = gp.g4 * gp.g3;
+    const ExtField g8 = gp.g4 * gp.g4;
+    dev_store_smem_ext(s_g, 0U, g7 * Fp::from_raw_unchecked(8ULL));
+    dev_store_smem_ext(s_g, 1U, gp.g1);
+    dev_store_smem_ext(s_g, 2U, gp.g2);
+    dev_store_smem_ext(s_g, 3U, gp.g3);
+    dev_store_smem_ext(s_g, 4U, gp.g4);
+    dev_store_smem_ext(s_g, 5U, g5);
+    dev_store_smem_ext(s_g, 6U, g6);
+    dev_store_smem_ext(s_g, 7U, g7);
+    dev_store_smem_ext(s_g, 8U, g8);
+}
+
+__device__ __forceinline__ bool dev_fold_d3_child_unit_fp_128(const GpuLogUpColDev& col0,
+                                                              uint64_t base_r,
+                                                              uint64_t half_k,
+                                                              uint32_t m,
+                                                              const uint64_t* s_w,
+                                                              const uint64_t* s_g,
+                                                              uint64_t* s_sc,
+                                                              unsigned tid,
+                                                              ExtField& p_out,
+                                                              ExtField& q_out) {
+    bool any_nz = false;
+#pragma unroll
+    for (unsigned s = 0U; s < 24U; ++s) {
+        s_sc[(s << 7U) + tid] = 0ULL;
+    }
+#pragma unroll 1
+    for (uint32_t j = 0U; j < m; ++j) {
+        Fp c7, c6, c5, c4, c3, c2, c1, c0;
+        if (!dev_load_d3_poly8_fp(col0, base_r + j, half_k, c7, c6, c5, c4, c3, c2, c1, c0)) continue;
+        any_nz = true;
+        const ExtField ew = dev_load_smem_ext(s_w, j);
+        if (c7.v != 0ULL) dev_accum_smem_ext_slot_n<128U>(s_sc, 7U, tid, ew * c7);
+        if (c6.v != 0ULL) dev_accum_smem_ext_slot_n<128U>(s_sc, 6U, tid, ew * c6);
+        if (c5.v != 0ULL) dev_accum_smem_ext_slot_n<128U>(s_sc, 5U, tid, ew * c5);
+        if (c4.v != 0ULL) dev_accum_smem_ext_slot_n<128U>(s_sc, 4U, tid, ew * c4);
+        if (c3.v != 0ULL) dev_accum_smem_ext_slot_n<128U>(s_sc, 3U, tid, ew * c3);
+        if (c2.v != 0ULL) dev_accum_smem_ext_slot_n<128U>(s_sc, 2U, tid, ew * c2);
+        if (c1.v != 0ULL) dev_accum_smem_ext_slot_n<128U>(s_sc, 1U, tid, ew * c1);
+        if (c0.v != 0ULL) dev_accum_smem_ext_slot_n<128U>(s_sc, 0U, tid, ew * c0);
+    }
+    if (!any_nz) {
+        p_out = dev_load_smem_ext(s_g, 0U);
+        q_out = dev_load_smem_ext(s_g, 8U);
+        return false;
+    }
+    ExtField q = dev_load_smem_ext(s_g, 8U) + dev_load_smem_ext_slot_n<128U>(s_sc, 0U, tid);
+    ExtField p = dev_load_smem_ext(s_g, 0U) + dev_load_smem_ext_slot_n<128U>(s_sc, 1U, tid);
+#pragma unroll 1
+    for (uint32_t k = 1U; k <= 7U; ++k) {
+        const ExtField sc = dev_load_smem_ext_slot_n<128U>(s_sc, k, tid);
+        q += dev_load_smem_ext(s_g, k) * sc;
+        if (k >= 2U) {
+            p += (dev_load_smem_ext(s_g, k - 1U) * Fp::from_raw_unchecked(static_cast<uint64_t>(k))) * sc;
+        }
+    }
+    p_out = p;
+    q_out = q;
+    return true;
+}
+
+// FUSED Depth-3 (k == ell - 4, leaf_depth == 3) Round 0 Evaluator (ZERO d_strip writes, eq_hi-factored, 0 B spills!).
+__global__ __launch_bounds__(128, 2) void logup_gkr_d3_eval_r0_unit_fp_kernel(
+    const __grid_constant__ GpuLogUpColDev col0,
+    uint64_t half_k,
+    const ExtField* __restrict__ eq_lo,
+    const ExtField* __restrict__ eq_hi,
+    uint32_t log2_n_lo,
+    uint32_t log2_chunks,
+    size_t chunk_len,
+    size_t num_tasks,
+    const __grid_constant__ UnitFpGammaPowers gp,
+    ExtField lambda_k,
+    ExtField c_zero,
+    ExtField* __restrict__ block_out) {
+    __shared__ uint64_t s_g[9U * 3U];
+    __shared__ uint64_t s_c[3U * 3U];
+    __shared__ uint64_t s_acc[3U * 3U * 128U];
+    __shared__ uint64_t s_tmp[4U * 3U * 128U];
+    __shared__ uint64_t s_wred[4U * 3U];
+    __shared__ uint64_t s_tot[3U * 3U];
+
+    const unsigned tid = threadIdx.x;
+    const unsigned lane = tid & 31U;
+    const unsigned warp = tid >> 5U;
+    const size_t chunk_mask = (size_t(1) << log2_chunks) - 1ULL;
+    if (tid == 0U) {
+        dev_init_d3_gpow_smem(gp, s_g);
+        dev_store_smem_ext(s_c, 0U, lambda_k);
+        dev_store_smem_ext(s_c, 1U, c_zero);
+        dev_store_smem_ext(s_c, 2U, lambda_k * dev_load_smem_ext(s_g, 8U) + dev_load_smem_ext(s_g, 0U));
+        dev_store_smem_ext(s_tot, 0U, ExtField::zero());
+        dev_store_smem_ext(s_tot, 1U, ExtField::zero());
+        dev_store_smem_ext(s_tot, 2U, ExtField::zero());
+    }
+    __syncthreads();
+
+    for (size_t task = static_cast<size_t>(blockIdx.x); task < num_tasks;
+         task += static_cast<size_t>(gridDim.x)) {
+        const size_t hi = task >> log2_chunks;
+        const ExtField eh = eq_hi[hi];
+        if (eh.is_zero()) continue;
+
+        const size_t lo_beg = (task & chunk_mask) * chunk_len;
+        const size_t lo_end = lo_beg + chunk_len;
+        const size_t hi_base = hi << log2_n_lo;
+
+#pragma unroll
+        for (unsigned s = 0U; s < 9U; ++s) {
+            s_acc[(s << 7U) + tid] = 0ULL;
+        }
+
+        for (size_t lo = lo_beg + tid; lo < lo_end; lo += blockDim.x) {
+            const size_t idx = hi_base | lo;
+            const uint64_t r0 = static_cast<uint64_t>(2ULL * idx);
+
+            ExtField q1_0 = ExtField::zero(), p1_0 = ExtField::zero();
+            ExtField q1_1 = ExtField::zero(), p1_1 = ExtField::zero();
+            uint32_t nz_mask = 0U;
+#pragma unroll 1
+            for (uint32_t slot = 0U; slot < 4U; ++slot) {
+                const uint64_t row = r0 + ((slot & 1U) ? 1ULL : 0ULL) + ((slot >= 2U) ? half_k : 0ULL);
+                Fp c7, c6, c5, c4, c3, c2, c1, c0;
+                if (!dev_load_d3_poly8_fp(col0, row, half_k, c7, c6, c5, c4, c3, c2, c1, c0)) continue;
+                nz_mask |= (1U << slot);
+                ExtField q = dev_load_smem_ext(s_g, 8U) +
+                             dev_load_smem_ext(s_g, 7U) * c7 + dev_load_smem_ext(s_g, 6U) * c6 +
+                             dev_load_smem_ext(s_g, 5U) * c5 + dev_load_smem_ext(s_g, 4U) * c4 +
+                             dev_load_smem_ext(s_g, 3U) * c3 + dev_load_smem_ext(s_g, 2U) * c2 +
+                             dev_load_smem_ext(s_g, 1U) * c1;
+                q.c0 += c0;
+                ExtField p = dev_load_smem_ext(s_g, 0U) +
+                             dev_load_smem_ext(s_g, 6U) * (c7 * Fp::from_raw_unchecked(7ULL)) +
+                             dev_load_smem_ext(s_g, 5U) * (c6 * Fp::from_raw_unchecked(6ULL)) +
+                             dev_load_smem_ext(s_g, 4U) * (c5 * Fp::from_raw_unchecked(5ULL)) +
+                             dev_load_smem_ext(s_g, 3U) * (c4 * Fp::from_raw_unchecked(4ULL)) +
+                             dev_load_smem_ext(s_g, 2U) * (c3 * Fp::from_raw_unchecked(3ULL)) +
+                             dev_load_smem_ext(s_g, 1U) * (c2 + c2);
+                p.c0 += c1;
+                if (slot < 2U) {
+                    const uint32_t bs = slot << 1U;
+                    dev_store_smem_ext_slot_n<128U>(s_tmp, bs, tid, q);
+                    dev_store_smem_ext_slot_n<128U>(s_tmp, bs + 1U, tid, dev_load_smem_ext(s_c, 0U) * q + p);
+                } else if (slot == 2U) {
+                    q1_0 = q;
+                    p1_0 = p;
+                } else {
+                    q1_1 = q;
+                    p1_1 = p;
+                }
+            }
+            if (nz_mask == 0U) continue;
+            if ((nz_mask & 4U) == 0U) {
+                q1_0 = dev_load_smem_ext(s_g, 8U);
+                p1_0 = dev_load_smem_ext(s_g, 0U);
+            }
+            if ((nz_mask & 8U) == 0U) {
+                q1_1 = dev_load_smem_ext(s_g, 8U);
+                p1_1 = dev_load_smem_ext(s_g, 0U);
+            }
+
+            const ExtField elo = eq_lo[lo];
+            const ExtField scz = dev_load_smem_ext(s_c, 1U);
+            const ExtField q0_0 = (nz_mask & 1U) ? dev_load_smem_ext_slot_n<128U>(s_tmp, 0U, tid) : dev_load_smem_ext(s_g, 8U);
+            const ExtField t0 = (nz_mask & 1U) ? dev_load_smem_ext_slot_n<128U>(s_tmp, 1U, tid) : dev_load_smem_ext(s_c, 2U);
+            dev_accum_smem_ext_slot_n<128U>(s_acc, 0U, tid, elo * ((t0 * q1_0 + p1_0 * q0_0) - scz));
+
+            const ExtField q0_1 = (nz_mask & 2U) ? dev_load_smem_ext_slot_n<128U>(s_tmp, 2U, tid) : dev_load_smem_ext(s_g, 8U);
+            const ExtField t1 = (nz_mask & 2U) ? dev_load_smem_ext_slot_n<128U>(s_tmp, 3U, tid) : dev_load_smem_ext(s_c, 2U);
+            dev_accum_smem_ext_slot_n<128U>(s_acc, 1U, tid, elo * ((t1 * q1_1 + p1_1 * q0_1) - scz));
+
+            dev_accum_smem_ext_slot_n<128U>(
+                s_acc, 2U, tid,
+                elo * ((((t1 + t1) - t0) * ((q1_1 + q1_1) - q1_0) +
+                        ((p1_1 + p1_1) - p1_0) * ((q0_1 + q0_1) - q0_0)) -
+                       scz));
+        }
+
+#pragma unroll
+        for (uint32_t k = 0U; k < 3U; ++k) {
+            ExtField ak = dev_load_smem_ext_slot_n<128U>(s_acc, k, tid);
+            ak = dev_warp_reduce_ext(ak);
+            if (lane == 0U) dev_store_smem_ext(s_wred, warp, ak);
+            __syncthreads();
+            if (warp == 0U) {
+                ExtField bk = (lane < 4U) ? dev_load_smem_ext(s_wred, lane) : ExtField::zero();
+                bk = dev_warp_reduce_ext(bk);
+                if (lane == 0U) {
+                    dev_store_smem_ext(s_tot, k, dev_load_smem_ext(s_tot, k) + bk * eh);
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (tid == 0U) {
+        block_out[3 * blockIdx.x + 0] = dev_load_smem_ext(s_tot, 0U);
+        block_out[3 * blockIdx.x + 1] = dev_load_smem_ext(s_tot, 1U);
+        block_out[3 * blockIdx.x + 2] = dev_load_smem_ext(s_tot, 2U);
+    }
+}
+
+// FUSED Depth-3 (k == ell - 4, leaf_depth == 3) Multi-Round (r >= 1) Evaluator (eq_hi-factored + UseC2, 0 B spills!).
+template <bool UseC2>
+__global__ __launch_bounds__(128, 2) void logup_gkr_d3_fold_eval_multi_unit_fp_kernel(
+    const __grid_constant__ GpuLogUpColDev col0,
+    uint64_t half_k,
+    uint32_t fold_bits,
+    const ExtField* __restrict__ d_w,
+    const ExtField* __restrict__ eq_lo,
+    const ExtField* __restrict__ eq_hi,
+    uint32_t log2_n_lo,
+    uint32_t log2_chunks,
+    size_t chunk_len,
+    size_t num_tasks,
+    const __grid_constant__ UnitFpGammaPowers gp,
+    ExtField lambda_k,
+    ExtField c_zero,
+    ExtField* __restrict__ block_out) {
+    constexpr unsigned kSlots = UseC2 ? 2U : 3U;
+    __shared__ uint64_t s_w[64U * 3U];
+    __shared__ uint64_t s_g[9U * 3U];
+    __shared__ uint64_t s_c[3U * 3U];
+    __shared__ uint64_t s_sc[8U * 3U * 128U];
+    __shared__ uint64_t s_acc[kSlots * 3U * 128U];
+    __shared__ uint64_t s_wred[4U * 3U];
+    __shared__ uint64_t s_tot[3U * 3U];
+
+    const unsigned tid = threadIdx.x;
+    const unsigned lane = tid & 31U;
+    const unsigned warp = tid >> 5U;
+    const uint32_t m = 1U << fold_bits;
+    const size_t chunk_mask = (size_t(1) << log2_chunks) - 1ULL;
+    if (tid < m) dev_store_smem_ext(s_w, tid, d_w[tid]);
+    if (tid == 0U) {
+        dev_init_d3_gpow_smem(gp, s_g);
+        dev_store_smem_ext(s_c, 0U, lambda_k);
+        dev_store_smem_ext(s_c, 1U, c_zero);
+        dev_store_smem_ext(s_c, 2U, lambda_k * dev_load_smem_ext(s_g, 8U) + dev_load_smem_ext(s_g, 0U));
+        dev_store_smem_ext(s_tot, 0U, ExtField::zero());
+        dev_store_smem_ext(s_tot, 1U, ExtField::zero());
+        dev_store_smem_ext(s_tot, 2U, ExtField::zero());
+    }
+    __syncthreads();
+
+    for (size_t task = static_cast<size_t>(blockIdx.x); task < num_tasks;
+         task += static_cast<size_t>(gridDim.x)) {
+        const size_t hi = task >> log2_chunks;
+        const ExtField eh = eq_hi[hi];
+        if (eh.is_zero()) continue;
+
+        const size_t lo_beg = (task & chunk_mask) * chunk_len;
+        const size_t lo_end = lo_beg + chunk_len;
+        const size_t hi_base = hi << log2_n_lo;
+
+#pragma unroll
+        for (unsigned s = 0U; s < kSlots * 3U; ++s) {
+            s_acc[(s << 7U) + tid] = 0ULL;
+        }
+
+        for (size_t lo = lo_beg + tid; lo < lo_end; lo += blockDim.x) {
+            const size_t idx = hi_base | lo;
+            const uint64_t base0 = static_cast<uint64_t>(2ULL * idx) << fold_bits;
+            const uint64_t base1 = base0 + static_cast<uint64_t>(m);
+
+            bool any_nz = false;
+            ExtField q0_0, t0;
+            {
+                ExtField p0;
+                if (!dev_fold_d3_child_unit_fp_128(col0, base0, half_k, m, s_w, s_g, s_sc, tid, p0, q0_0)) {
+                    t0 = dev_load_smem_ext(s_c, 2U);
+                } else {
+                    any_nz = true;
+                    t0 = dev_load_smem_ext(s_c, 0U) * q0_0 + p0;
+                }
+            }
+            ExtField q0_1, t1;
+            {
+                ExtField p0;
+                if (!dev_fold_d3_child_unit_fp_128(col0, base1, half_k, m, s_w, s_g, s_sc, tid, p0, q0_1)) {
+                    t1 = dev_load_smem_ext(s_c, 2U);
+                } else {
+                    any_nz = true;
+                    t1 = dev_load_smem_ext(s_c, 0U) * q0_1 + p0;
+                }
+            }
+            ExtField q1_0, p1_0;
+            if (dev_fold_d3_child_unit_fp_128(col0, base0 + half_k, half_k, m, s_w, s_g, s_sc, tid, p1_0, q1_0)) {
+                any_nz = true;
+            }
+            ExtField q1_1, p1_1;
+            if (dev_fold_d3_child_unit_fp_128(col0, base1 + half_k, half_k, m, s_w, s_g, s_sc, tid, p1_1, q1_1)) {
+                any_nz = true;
+            }
+            if (!any_nz) continue;
+
+            const ExtField elo = eq_lo[lo];
+            const ExtField scz = dev_load_smem_ext(s_c, 1U);
+            dev_accum_smem_ext_slot_n<128U>(s_acc, 0U, tid, elo * ((t0 * q1_0 + p1_0 * q0_0) - scz));
+            if constexpr (UseC2) {
+                const ExtField c2 = (t1 - t0) * (q1_1 - q1_0) + (p1_1 - p1_0) * (q0_1 - q0_0);
+                dev_accum_smem_ext_slot_n<128U>(s_acc, 1U, tid, elo * c2);
+            } else {
+                dev_accum_smem_ext_slot_n<128U>(s_acc, 1U, tid, elo * ((t1 * q1_1 + p1_1 * q0_1) - scz));
+                dev_accum_smem_ext_slot_n<128U>(
+                    s_acc, 2U, tid,
+                    elo * ((((t1 + t1) - t0) * ((q1_1 + q1_1) - q1_0) +
+                            ((p1_1 + p1_1) - p1_0) * ((q0_1 + q0_1) - q0_0)) -
+                           scz));
+            }
+        }
+
+#pragma unroll
+        for (uint32_t k = 0U; k < kSlots; ++k) {
+            ExtField ak = dev_load_smem_ext_slot_n<128U>(s_acc, k, tid);
+            ak = dev_warp_reduce_ext(ak);
+            if (lane == 0U) dev_store_smem_ext(s_wred, warp, ak);
+            __syncthreads();
+            if (warp == 0U) {
+                ExtField bk = (lane < 4U) ? dev_load_smem_ext(s_wred, lane) : ExtField::zero();
+                bk = dev_warp_reduce_ext(bk);
+                if (lane == 0U) {
+                    dev_store_smem_ext(s_tot, k, dev_load_smem_ext(s_tot, k) + bk * eh);
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (tid == 0U) {
+        block_out[3 * blockIdx.x + 0] = dev_load_smem_ext(s_tot, 0U);
+        block_out[3 * blockIdx.x + 1] = dev_load_smem_ext(s_tot, 1U);
+        block_out[3 * blockIdx.x + 2] = UseC2 ? ExtField::zero() : dev_load_smem_ext(s_tot, 2U);
+    }
+}
+
+// FUSED Depth-3 (k == ell - 4, leaf_depth == 3) Multi-Round Fold (S >= 1) directly from Fp (0 B spills!).
+__global__ __launch_bounds__(128, 2) void logup_gkr_d3_fold_multi_unit_fp_kernel(
+    const __grid_constant__ GpuLogUpColDev col0,
+    uint64_t half_k,
+    size_t out_len,
+    uint32_t fold_bits,
+    const ExtField* __restrict__ d_w,
+    const __grid_constant__ UnitFpGammaPowers gp,
+    ExtField* __restrict__ p0_out,
+    ExtField* __restrict__ q0_out,
+    ExtField* __restrict__ p1_out,
+    ExtField* __restrict__ q1_out) {
+    __shared__ uint64_t s_w[64U * 3U];
+    __shared__ uint64_t s_g[9U * 3U];
+    __shared__ uint64_t s_sc[8U * 3U * 128U];
+    const unsigned tid = threadIdx.x;
+    const uint32_t m = 1U << fold_bits;
+    if (tid < m) dev_store_smem_ext(s_w, tid, d_w[tid]);
+    if (tid == 0U) dev_init_d3_gpow_smem(gp, s_g);
+    __syncthreads();
+
+    const size_t gid = static_cast<size_t>(blockIdx.x) * blockDim.x + tid;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (size_t t = gid; t < out_len; t += stride) {
+        const uint64_t base = static_cast<uint64_t>(t) << fold_bits;
+        ExtField p0, q0, p1, q1;
+        (void)dev_fold_d3_child_unit_fp_128(col0, base, half_k, m, s_w, s_g, s_sc, tid, p0, q0);
+        p0_out[t] = p0;
+        q0_out[t] = q0;
+        (void)dev_fold_d3_child_unit_fp_128(col0, base + half_k, half_k, m, s_w, s_g, s_sc, tid, p1, q1);
         p1_out[t] = p1;
         q1_out[t] = q1;
     }
@@ -7248,6 +9492,7 @@ __global__ __launch_bounds__(256) void jagged_sc_eval_fp_inline_kernel(
         const uint64_t g0 = chunk_start + static_cast<uint64_t>(i0);
         const Fp d0 = dev_read_jagged_fp(input, i0, g0);
         const Fp d1 = (i1 < len) ? dev_read_jagged_fp(input, i1, g0 + 1ULL) : Fp::zero();
+        if (d0.v == 0ULL && d1.v == 0ULL) continue;
         uint32_t seg_hint = dev_find_jagged_seg(segs, num_segs, g0);
 
         // Single dev_eval_jagged_w_hint expansion + linear decomposition w2*d2 = w1*(2*d2) - w0*d2
@@ -7463,14 +9708,8 @@ __global__ __launch_bounds__(256) void jagged_sc_eval_folded_r_inline_kernel(
         const size_t base0 = (2ULL * p) << fold_bits;
         const size_t base1 = base0 + static_cast<size_t>(m);
 
-        uint32_t seg_hint0 = dev_find_jagged_seg(segs, num_segs, chunk_start + static_cast<uint64_t>(base0));
-        uint32_t seg_hint1 =
-            (base1 < len) ? dev_find_jagged_seg(segs, num_segs, chunk_start + static_cast<uint64_t>(base1)) : num_segs;
-
         ExtField d0 = ExtField::zero();
         ExtField d1 = ExtField::zero();
-        ExtField w0 = ExtField::zero();
-        ExtField w1 = ExtField::zero();
 #pragma unroll 1
         for (uint32_t j = 0U; j < m; ++j) {
             const ExtField ew = dev_load_smem_ext(s_w, j);
@@ -7478,14 +9717,31 @@ __global__ __launch_bounds__(256) void jagged_sc_eval_folded_r_inline_kernel(
             if (idx0 < len) {
                 const Fp dv = dev_read_jagged_fp(input, idx0, chunk_start + idx0);
                 if (dv.v != 0ULL) d0 += ew * dv;
+            }
+            const size_t idx1 = base1 + static_cast<size_t>(j);
+            if (idx1 < len) {
+                const Fp dv = dev_read_jagged_fp(input, idx1, chunk_start + idx1);
+                if (dv.v != 0ULL) d1 += ew * dv;
+            }
+        }
+        if (d0.is_zero() && d1.is_zero()) continue;
+
+        uint32_t seg_hint0 = dev_find_jagged_seg(segs, num_segs, chunk_start + static_cast<uint64_t>(base0));
+        uint32_t seg_hint1 =
+            (base1 < len) ? dev_find_jagged_seg(segs, num_segs, chunk_start + static_cast<uint64_t>(base1)) : num_segs;
+        ExtField w0 = ExtField::zero();
+        ExtField w1 = ExtField::zero();
+#pragma unroll 1
+        for (uint32_t j = 0U; j < m; ++j) {
+            const ExtField ew = dev_load_smem_ext(s_w, j);
+            const size_t idx0 = base0 + static_cast<size_t>(j);
+            if (idx0 < len) {
                 const ExtField wv = dev_eval_jagged_w_hint(
                     chunk_start + static_cast<uint64_t>(idx0), seg_hint0, segs, num_segs, seg_terms, terms, eq_slab);
                 if (!wv.is_zero()) w0 += ew * wv;
             }
             const size_t idx1 = base1 + static_cast<size_t>(j);
             if (idx1 < len) {
-                const Fp dv = dev_read_jagged_fp(input, idx1, chunk_start + idx1);
-                if (dv.v != 0ULL) d1 += ew * dv;
                 const ExtField wv = dev_eval_jagged_w_hint(
                     chunk_start + static_cast<uint64_t>(idx1), seg_hint1, segs, num_segs, seg_terms, terms, eq_slab);
                 if (!wv.is_zero()) w1 += ew * wv;
@@ -7787,6 +10043,8 @@ __global__ __launch_bounds__(256) void jagged_sc_fold_r_eval_inline_kernel(
 }
 
 // Fused resident HBM3 fold + next-round evaluation (eliminates next-round HBM3 read pass!)
+// When UseC2 == true, computes only (f0, c2) with 2 ExtMuls/pair instead of 3 (host recovers f1, f2 from cur_claim).
+template <bool UseC2>
 __global__ __launch_bounds__(256) void jagged_sc_fold_eval_ext_ext_kernel(
     const ExtField* __restrict__ d_ext,
     const ExtField* __restrict__ w_ext,
@@ -7843,34 +10101,45 @@ __global__ __launch_bounds__(256) void jagged_sc_fold_eval_ext_ext_kernel(
 
         const bool d0_z = nd0.is_zero();
         const bool w0_z = nw0.is_zero();
-        const bool d1_z = nd1.is_zero();
-        const bool w1_z = nw1.is_zero();
         if (!d0_z && !w0_z) acc0 += nd0 * nw0;
-        if (!d1_z && !w1_z) acc1 += nd1 * nw1;
-        if (!(d0_z && d1_z) && !(w0_z && w1_z)) {
-            const ExtField nd2 = (nd1 + nd1) - nd0;
-            const ExtField nw2 = (nw1 + nw1) - nw0;
-            acc2 += nd2 * nw2;
+        if constexpr (UseC2) {
+            const ExtField dd = nd1 - nd0;
+            const ExtField dw = nw1 - nw0;
+            if (!dd.is_zero() && !dw.is_zero()) {
+                acc2 += dd * dw;
+            }
+        } else {
+            const bool d1_z = nd1.is_zero();
+            const bool w1_z = nw1.is_zero();
+            if (!d1_z && !w1_z) acc1 += nd1 * nw1;
+            if (!(d0_z && d1_z) && !(w0_z && w1_z)) {
+                const ExtField nd2 = (nd1 + nd1) - nd0;
+                const ExtField nw2 = (nw1 + nw1) - nw0;
+                acc2 += nd2 * nw2;
+            }
         }
     }
 
     acc0 = dev_warp_reduce_ext(acc0);
-    acc1 = dev_warp_reduce_ext(acc1);
+    if constexpr (!UseC2) acc1 = dev_warp_reduce_ext(acc1);
     acc2 = dev_warp_reduce_ext(acc2);
     if (lane == 0U) {
         dev_store_smem_ext(s_f0, warp, acc0);
-        dev_store_smem_ext(s_f1, warp, acc1);
+        if constexpr (!UseC2) dev_store_smem_ext(s_f1, warp, acc1);
         dev_store_smem_ext(s_f2, warp, acc2);
     }
     __syncthreads();
 
     if (warp == 0U) {
         ExtField b0 = (lane < 8U) ? dev_load_smem_ext(s_f0, lane) : ExtField::zero();
-        ExtField b1 = (lane < 8U) ? dev_load_smem_ext(s_f1, lane) : ExtField::zero();
         ExtField b2 = (lane < 8U) ? dev_load_smem_ext(s_f2, lane) : ExtField::zero();
         b0 = dev_warp_reduce_ext(b0);
-        b1 = dev_warp_reduce_ext(b1);
         b2 = dev_warp_reduce_ext(b2);
+        ExtField b1 = ExtField::zero();
+        if constexpr (!UseC2) {
+            b1 = (lane < 8U) ? dev_load_smem_ext(s_f1, lane) : ExtField::zero();
+            b1 = dev_warp_reduce_ext(b1);
+        }
         if (lane == 0U) {
             block_out[3U * blockIdx.x + 0U] = b0;
             block_out[3U * blockIdx.x + 1U] = b1;
@@ -7879,6 +10148,7 @@ __global__ __launch_bounds__(256) void jagged_sc_fold_eval_ext_ext_kernel(
     }
 }
 
+template <bool UseC2>
 __global__ __launch_bounds__(256) void jagged_sc_eval_ext_ext_kernel(
     const ExtField* __restrict__ d_ext,
     const ExtField* __restrict__ w_ext,
@@ -7913,29 +10183,40 @@ __global__ __launch_bounds__(256) void jagged_sc_eval_ext_ext_kernel(
         const bool w1_z = w1.is_zero();
         if (w0_z && w1_z) continue;
         if (!d0_z && !w0_z) acc0 += d0 * w0;
-        if (!d1_z && !w1_z) acc1 += d1 * w1;
-        const ExtField d2 = (d1 + d1) - d0;
-        const ExtField w2 = (w1 + w1) - w0;
-        acc2 += d2 * w2;
+        if constexpr (UseC2) {
+            const ExtField dd = d1 - d0;
+            const ExtField dw = w1 - w0;
+            if (!dd.is_zero() && !dw.is_zero()) {
+                acc2 += dd * dw;
+            }
+        } else {
+            if (!d1_z && !w1_z) acc1 += d1 * w1;
+            const ExtField d2 = (d1 + d1) - d0;
+            const ExtField w2 = (w1 + w1) - w0;
+            acc2 += d2 * w2;
+        }
     }
 
     acc0 = dev_warp_reduce_ext(acc0);
-    acc1 = dev_warp_reduce_ext(acc1);
+    if constexpr (!UseC2) acc1 = dev_warp_reduce_ext(acc1);
     acc2 = dev_warp_reduce_ext(acc2);
     if (lane == 0U) {
         dev_store_smem_ext(s_f0, warp, acc0);
-        dev_store_smem_ext(s_f1, warp, acc1);
+        if constexpr (!UseC2) dev_store_smem_ext(s_f1, warp, acc1);
         dev_store_smem_ext(s_f2, warp, acc2);
     }
     __syncthreads();
 
     if (warp == 0U) {
         ExtField b0 = (lane < 8U) ? dev_load_smem_ext(s_f0, lane) : ExtField::zero();
-        ExtField b1 = (lane < 8U) ? dev_load_smem_ext(s_f1, lane) : ExtField::zero();
         ExtField b2 = (lane < 8U) ? dev_load_smem_ext(s_f2, lane) : ExtField::zero();
         b0 = dev_warp_reduce_ext(b0);
-        b1 = dev_warp_reduce_ext(b1);
         b2 = dev_warp_reduce_ext(b2);
+        ExtField b1 = ExtField::zero();
+        if constexpr (!UseC2) {
+            b1 = (lane < 8U) ? dev_load_smem_ext(s_f1, lane) : ExtField::zero();
+            b1 = dev_warp_reduce_ext(b1);
+        }
         if (lane == 0U) {
             block_out[3U * blockIdx.x + 0U] = b0;
             block_out[3U * blockIdx.x + 1U] = b1;
@@ -8171,16 +10452,16 @@ __device__ __forceinline__ void mma_acc_m16n8k32_s8_s8_iop(
 
 // Hopper IMMA.16832 byte-plane evaluator for narrow compact segments (U8/U16/U32/I32_MOD_P)
 // across Round 0 and all streamed Jagged SumCheck rounds r >= 0.
+// Wave 2: reads pre-packed L2-resident eq_packed (2 coalesced 128B warp loads/kt; 0 sB staging,
+// 0 fp_to_signed_bytes_iop / pack_4u64_to_8planes_iop inside hot loop, skipped on zero tiles!).
 // CodecTag: 0=U8 (1 plane u8), 1=U16 (2 planes u8), 2=U32 (4 planes u8), 3=I32_MOD_P (3 u8 + 1 s8).
-// Each 6-warp (192-thread) CTA computes 8 hi-rows (rows 0..7=left, rows 8..15=right -> M=16)
-// across all 6 Fp coordinates of (E0, E1) (1 warp per coordinate, N=8 = 8 signed-byte planes).
 template <int CodecTag>
 __global__ __launch_bounds__(192) void jagged_imma_eval_r_kernel(
     const GpuJaggedImmaJob* __restrict__ jobs,
     uint32_t num_jobs,
     uint64_t total_tiles,
     uint32_t round_r,
-    const ExtField* __restrict__ eq_eff_slab,
+    const uint32_t* __restrict__ eq_packed,
     const ExtField* __restrict__ eq_hi_slab,
     ExtField* __restrict__ block_out) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
@@ -8192,7 +10473,6 @@ __global__ __launch_bounds__(192) void jagged_imma_eval_r_kernel(
     constexpr size_t kWidth = (CodecTag == 0) ? 1ULL : ((CodecTag == 1) ? 2ULL : 4ULL);
 
     __shared__ uint32_t sA[kNumPlanes][16][9];
-    __shared__ uint32_t sB[6][8][9];
     __shared__ uint64_t sRes[6][8][2];
     __shared__ uint64_t sAcc[3][8 * 3];
     __shared__ uint32_t s_a_nz[2];
@@ -8352,37 +10632,17 @@ __global__ __launch_bounds__(192) void jagged_imma_eval_r_kernel(
                 if (__any_sync(0xFFFFFFFFU, nz != 0U) && (lane == 0U)) {
                     atomicOr(&s_a_nz[cur_slot], 1U);
                 }
-            } else if (tid >= 128U && tid < 176U) {
-                const uint32_t b_idx = tid - 128U;
-                const uint32_t coord_id = b_idx >> 3U;
-                const uint32_t kg = b_idx & 7U;
-                const uint64_t is_odd = (coord_id >= 3U) ? 1ULL : 0ULL;
-                const uint32_t comp = (coord_id >= 3U) ? (coord_id - 3U) : coord_id;
-                const ExtField* ep =
-                    eq_eff_slab + job.eq_lo_off + 2ULL * (k0 + static_cast<uint64_t>(kg) * 4ULL) + is_odd;
-                const uint64_t s0 = fp_to_signed_bytes_iop(dev_ext_comp_iop(ep[0], comp));
-                const uint64_t s1 = fp_to_signed_bytes_iop(dev_ext_comp_iop(ep[2], comp));
-                const uint64_t s2 = fp_to_signed_bytes_iop(dev_ext_comp_iop(ep[4], comp));
-                const uint64_t s3 = fp_to_signed_bytes_iop(dev_ext_comp_iop(ep[6], comp));
-                uint32_t p0, p1, p2, p3, p4, p5, p6, p7;
-                pack_4u64_to_8planes_iop(s0, s1, s2, s3, p0, p1, p2, p3, p4, p5, p6, p7);
-                sB[coord_id][0][kg] = p0;
-                sB[coord_id][1][kg] = p1;
-                sB[coord_id][2][kg] = p2;
-                sB[coord_id][3][kg] = p3;
-                sB[coord_id][4][kg] = p4;
-                sB[coord_id][5][kg] = p5;
-                sB[coord_id][6][kg] = p6;
-                sB[coord_id][7][kg] = p7;
-            } else if (tid == 176U) {
+            } else if (tid == 64U) {
                 s_a_nz[nxt_slot] = 0U;
             }
             __syncthreads();
 
             if (s_a_nz[cur_slot] != 0U) {
                 tile_any_nz = true;
-                const uint32_t b0 = sB[warp_id][g_id][t_grp];
-                const uint32_t b1 = sB[warp_id][g_id][4U + t_grp];
+                const uint64_t blk_off = job.eq_lo_off + (k0 >> 5U);
+                const uint32_t* bp = eq_packed + blk_off * 384ULL + static_cast<uint64_t>(warp_id) * 64ULL;
+                const uint32_t b0 = bp[lane];
+                const uint32_t b1 = bp[32U + lane];
                 {
                     const uint32_t a0 = sA[0][g_id][t_grp];
                     const uint32_t a1 = sA[0][g_id + 8U][t_grp];
@@ -8495,8 +10755,60 @@ __global__ __launch_bounds__(192) void jagged_imma_eval_r_kernel(
     }
 #else
     (void)jobs; (void)num_jobs; (void)total_tiles; (void)round_r;
-    (void)eq_eff_slab; (void)eq_hi_slab; (void)block_out;
+    (void)eq_packed; (void)eq_hi_slab; (void)block_out;
 #endif
+}
+
+// Pre-pack eq_lo / eq_eff into warp-coalesced IMMA byte-planes once per round (r >= 0):
+// Per 32-pair (64-ExtField) block: 6 coords * 64 u32 = 384 u32 = 1536 B (identical footprint to 64 ExtFields).
+__global__ __launch_bounds__(256) void pack_jagged_imma_eval_eq_kernel(
+    const GpuJaggedFoldEqTask* __restrict__ tasks,
+    uint32_t num_tasks,
+    uint64_t total_blks,
+    const ExtField* __restrict__ eq_src,
+    uint32_t* __restrict__ eq_packed_out) {
+    const uint64_t total_work = total_blks * 48ULL;
+    const uint64_t gid = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (uint64_t w = gid; w < total_work; w += stride) {
+        const uint64_t blk_global = w / 48ULL;
+        const uint32_t b_idx = static_cast<uint32_t>(w - blk_global * 48ULL);
+        uint32_t lo = 0U;
+        uint32_t hi = num_tasks - 1U;
+        while (lo < hi) {
+            const uint32_t mid = lo + ((hi - lo + 1U) >> 1U);
+            if (tasks[mid].prefix <= blk_global) {
+                lo = mid;
+            } else {
+                hi = mid - 1U;
+            }
+        }
+        const GpuJaggedFoldEqTask task = tasks[lo];
+        const uint64_t blk_local = blk_global - task.prefix;
+        const uint32_t coord_id = b_idx >> 3U;
+        const uint32_t kg = b_idx & 7U;
+        const uint64_t is_odd = (coord_id >= 3U) ? 1ULL : 0ULL;
+        const uint32_t comp = (coord_id >= 3U) ? (coord_id - 3U) : coord_id;
+        const ExtField* ep =
+            eq_src + task.eq_lo_src_off + blk_local * 64ULL + static_cast<uint64_t>(kg) * 8ULL + is_odd;
+        uint32_t p0, p1, p2, p3, p4, p5, p6, p7;
+        pack_4u64_to_8planes_iop(
+            fp_to_signed_bytes_iop(dev_ext_comp_iop(ep[0], comp)),
+            fp_to_signed_bytes_iop(dev_ext_comp_iop(ep[2], comp)),
+            fp_to_signed_bytes_iop(dev_ext_comp_iop(ep[4], comp)),
+            fp_to_signed_bytes_iop(dev_ext_comp_iop(ep[6], comp)),
+            p0, p1, p2, p3, p4, p5, p6, p7);
+        uint32_t* out = eq_packed_out + (task.eq_dst_off + blk_local) * 384ULL +
+                        static_cast<uint64_t>(coord_id) * 64ULL + ((kg >= 4U) ? 32ULL : 0ULL) + (kg & 3U);
+        out[0] = p0;
+        out[4] = p1;
+        out[8] = p2;
+        out[12] = p3;
+        out[16] = p4;
+        out[20] = p5;
+        out[24] = p6;
+        out[28] = p7;
+    }
 }
 
 // Precompute effective eq_lo basis for IMMA streamed round r >= 1:
@@ -8591,7 +10903,346 @@ __global__ __launch_bounds__(256) void build_jagged_fold_w_eq_kernel(
     }
 }
 
-// Hopper IMMA.16832 multi-round D folding kernel for rs >= 5 (m = 2^rs in {32, 64, 128, 256, 512}):
+// Hopper IMMA.16832 multi-round D folding kernel for 1 <= rs <= 5 (m = 2^rs in {2, 4, 8, 16, 32}):
+// Hoists sB + (b0, b1) into registers ONCE before the tile loop (0 sB work per tile!), coalesced 16*m
+// element loads, fast zero-tile skip, 1..4 mma.m16n8k32 per 16 outputs across U8/U16/U32/I32_MOD_P!
+template <int CodecTag>
+__global__ __launch_bounds__(96) void jagged_imma_fold_d_small_kernel(
+    const GpuJaggedImmaFoldDJob* __restrict__ jobs,
+    uint32_t num_jobs,
+    uint64_t total_tiles,
+    uint32_t fold_bits,
+    const ExtField* __restrict__ d_fold_w,
+    ExtField* __restrict__ d_out) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    constexpr int kNumPlanes = (CodecTag == 0) ? 1 : ((CodecTag == 1) ? 2 : 4);
+    [[maybe_unused]] constexpr int kP1 = (kNumPlanes >= 2) ? 1 : 0;
+    [[maybe_unused]] constexpr int kP2 = (kNumPlanes >= 4) ? 2 : 0;
+    [[maybe_unused]] constexpr int kP3 = (kNumPlanes >= 4) ? 3 : 0;
+    [[maybe_unused]] constexpr bool kTopSigned = (CodecTag == 3);
+    constexpr size_t kWidth = (CodecTag == 0) ? 1ULL : ((CodecTag == 1) ? 2ULL : 4ULL);
+
+    __shared__ uint32_t sA[kNumPlanes][16][9];
+    __shared__ uint32_t sB[3][8][9];
+    __shared__ uint64_t sRes[3][16];
+    __shared__ uint32_t s_a_nz[2];
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp_id = tid >> 5U;
+    const uint32_t lane = tid & 31U;
+    const uint32_t g_id = lane >> 2U;
+    const uint32_t t_grp = lane & 3U;
+    const uint32_t m = 1U << fold_bits;
+    const uint32_t num_kg = (m + 3U) >> 2U;
+
+    // Pack d_fold_w[0..m-1] (zero-padded to 32) into sB ONCE and hoist (b0, b1) into registers!
+    if (tid < 24U) {
+        const uint32_t comp = tid >> 3U;
+        const uint32_t kg = tid & 7U;
+        const uint32_t j0 = kg * 4U;
+        const uint64_t s0 = (j0 + 0U < m) ? fp_to_signed_bytes_iop(dev_ext_comp_iop(d_fold_w[j0 + 0U], comp)) : 0ULL;
+        const uint64_t s1 = (j0 + 1U < m) ? fp_to_signed_bytes_iop(dev_ext_comp_iop(d_fold_w[j0 + 1U], comp)) : 0ULL;
+        const uint64_t s2 = (j0 + 2U < m) ? fp_to_signed_bytes_iop(dev_ext_comp_iop(d_fold_w[j0 + 2U], comp)) : 0ULL;
+        const uint64_t s3 = (j0 + 3U < m) ? fp_to_signed_bytes_iop(dev_ext_comp_iop(d_fold_w[j0 + 3U], comp)) : 0ULL;
+        uint32_t p0, p1, p2, p3, p4, p5, p6, p7;
+        pack_4u64_to_8planes_iop(s0, s1, s2, s3, p0, p1, p2, p3, p4, p5, p6, p7);
+        sB[comp][0][kg] = p0;
+        sB[comp][1][kg] = p1;
+        sB[comp][2][kg] = p2;
+        sB[comp][3][kg] = p3;
+        sB[comp][4][kg] = p4;
+        sB[comp][5][kg] = p5;
+        sB[comp][6][kg] = p6;
+        sB[comp][7][kg] = p7;
+    }
+    if (tid < 2U) {
+        s_a_nz[tid] = 0U;
+    }
+    __syncthreads();
+
+    const uint32_t b0 = sB[warp_id][g_id][t_grp];
+    const uint32_t b1 = (fold_bits == 5U) ? sB[warp_id][g_id][4U + t_grp] : 0U;
+    const bool active_kg = (t_grp < num_kg);
+
+    uint32_t tile_iter = 0U;
+    for (uint64_t tile = static_cast<uint64_t>(blockIdx.x); tile < total_tiles;
+         tile += static_cast<uint64_t>(gridDim.x), ++tile_iter) {
+        uint32_t lo = 0U;
+        uint32_t hi = num_jobs - 1U;
+        while (lo < hi) {
+            const uint32_t mid = lo + ((hi - lo + 1U) >> 1U);
+            if (jobs[mid].tile_prefix <= tile) {
+                lo = mid;
+            } else {
+                hi = mid - 1U;
+            }
+        }
+        const GpuJaggedImmaFoldDJob job = jobs[lo];
+        const uint32_t m_tile = static_cast<uint32_t>(tile - job.tile_prefix);
+        const uint32_t q_base = m_tile * 16U;
+        const uint32_t cur_slot = tile_iter & 1U;
+        const uint32_t nxt_slot = cur_slot ^ 1U;
+
+        if (tid < 64U) {
+            uint32_t nz = 0U;
+            if (fold_bits == 5U) {
+                const uint32_t load_r0 = tid >> 3U;
+                const uint32_t load_kg = tid & 7U;
+                const uint32_t k_off = load_kg * 4U;
+#pragma unroll
+                for (uint32_t half = 0U; half < 2U; ++half) {
+                    const uint32_t r_slot = load_r0 + half * 8U;
+                    const uint32_t q_local = q_base + r_slot;
+                    uint32_t p0 = 0U;
+                    [[maybe_unused]] uint32_t p1 = 0U, p2 = 0U, p3 = 0U;
+                    if (q_local < job.num_q) {
+                        const uint8_t* p = job.seg_bytes + (static_cast<size_t>(q_local) * 32ULL + k_off) * kWidth;
+                        if constexpr (CodecTag == 0) {
+                            p0 = dev_load_u32_safe_iop(p);
+                        } else if constexpr (CodecTag == 1) {
+                            uint32_t u0, u1;
+                            dev_load_u32x2_safe_iop(p, u0, u1);
+                            pack_4u16_to_2planes_iop(u0, u1, p0, p1);
+                        } else {
+                            uint32_t w0, w1, w2, w3;
+                            dev_load_u32x4_safe_iop(p, w0, w1, w2, w3);
+                            pack_4u32_to_4planes_iop(w0, w1, w2, w3, p0, p1, p2, p3);
+                        }
+                    }
+                    nz |= p0;
+                    sA[0][r_slot][load_kg] = p0;
+                    if constexpr (kNumPlanes >= 2) {
+                        nz |= p1;
+                        sA[kP1][r_slot][load_kg] = p1;
+                    }
+                    if constexpr (kNumPlanes >= 4) {
+                        nz |= p2 | p3;
+                        sA[kP2][r_slot][load_kg] = p2;
+                        sA[kP3][r_slot][load_kg] = p3;
+                    }
+                }
+            } else if (fold_bits == 4U) {
+                const uint32_t r_slot = tid >> 2U;
+                const uint32_t load_kg = tid & 3U;
+                const uint32_t q_local = q_base + r_slot;
+                uint32_t p0 = 0U;
+                [[maybe_unused]] uint32_t p1 = 0U, p2 = 0U, p3 = 0U;
+                if (q_local < job.num_q) {
+                    const uint8_t* p = job.seg_bytes + (static_cast<size_t>(q_local) * 16ULL + load_kg * 4ULL) * kWidth;
+                    if constexpr (CodecTag == 0) {
+                        p0 = dev_load_u32_safe_iop(p);
+                    } else if constexpr (CodecTag == 1) {
+                        uint32_t u0, u1;
+                        dev_load_u32x2_safe_iop(p, u0, u1);
+                        pack_4u16_to_2planes_iop(u0, u1, p0, p1);
+                    } else {
+                        uint32_t w0, w1, w2, w3;
+                        dev_load_u32x4_safe_iop(p, w0, w1, w2, w3);
+                        pack_4u32_to_4planes_iop(w0, w1, w2, w3, p0, p1, p2, p3);
+                    }
+                }
+                nz = p0;
+                sA[0][r_slot][load_kg] = p0;
+                if constexpr (kNumPlanes >= 2) {
+                    nz |= p1;
+                    sA[kP1][r_slot][load_kg] = p1;
+                }
+                if constexpr (kNumPlanes >= 4) {
+                    nz |= p2 | p3;
+                    sA[kP2][r_slot][load_kg] = p2;
+                    sA[kP3][r_slot][load_kg] = p3;
+                }
+            } else if (fold_bits == 3U) {
+                if (tid < 32U) {
+                    const uint32_t r_slot = tid >> 1U;
+                    const uint32_t load_kg = tid & 1U;
+                    const uint32_t q_local = q_base + r_slot;
+                    uint32_t p0 = 0U;
+                    [[maybe_unused]] uint32_t p1 = 0U, p2 = 0U, p3 = 0U;
+                    if (q_local < job.num_q) {
+                        const uint8_t* p =
+                            job.seg_bytes + (static_cast<size_t>(q_local) * 8ULL + load_kg * 4ULL) * kWidth;
+                        if constexpr (CodecTag == 0) {
+                            p0 = dev_load_u32_safe_iop(p);
+                        } else if constexpr (CodecTag == 1) {
+                            uint32_t u0, u1;
+                            dev_load_u32x2_safe_iop(p, u0, u1);
+                            pack_4u16_to_2planes_iop(u0, u1, p0, p1);
+                        } else {
+                            uint32_t w0, w1, w2, w3;
+                            dev_load_u32x4_safe_iop(p, w0, w1, w2, w3);
+                            pack_4u32_to_4planes_iop(w0, w1, w2, w3, p0, p1, p2, p3);
+                        }
+                    }
+                    nz = p0;
+                    sA[0][r_slot][load_kg] = p0;
+                    if constexpr (kNumPlanes >= 2) {
+                        nz |= p1;
+                        sA[kP1][r_slot][load_kg] = p1;
+                    }
+                    if constexpr (kNumPlanes >= 4) {
+                        nz |= p2 | p3;
+                        sA[kP2][r_slot][load_kg] = p2;
+                        sA[kP3][r_slot][load_kg] = p3;
+                    }
+                }
+            } else if (fold_bits == 2U) {
+                if (tid < 16U) {
+                    const uint32_t r_slot = tid;
+                    const uint32_t q_local = q_base + r_slot;
+                    uint32_t p0 = 0U;
+                    [[maybe_unused]] uint32_t p1 = 0U, p2 = 0U, p3 = 0U;
+                    if (q_local < job.num_q) {
+                        const uint8_t* p = job.seg_bytes + (static_cast<size_t>(q_local) * 4ULL) * kWidth;
+                        if constexpr (CodecTag == 0) {
+                            p0 = dev_load_u32_safe_iop(p);
+                        } else if constexpr (CodecTag == 1) {
+                            uint32_t u0, u1;
+                            dev_load_u32x2_safe_iop(p, u0, u1);
+                            pack_4u16_to_2planes_iop(u0, u1, p0, p1);
+                        } else {
+                            uint32_t w0, w1, w2, w3;
+                            dev_load_u32x4_safe_iop(p, w0, w1, w2, w3);
+                            pack_4u32_to_4planes_iop(w0, w1, w2, w3, p0, p1, p2, p3);
+                        }
+                    }
+                    nz = p0;
+                    sA[0][r_slot][0] = p0;
+                    if constexpr (kNumPlanes >= 2) {
+                        nz |= p1;
+                        sA[kP1][r_slot][0] = p1;
+                    }
+                    if constexpr (kNumPlanes >= 4) {
+                        nz |= p2 | p3;
+                        sA[kP2][r_slot][0] = p2;
+                        sA[kP3][r_slot][0] = p3;
+                    }
+                }
+            } else {
+                // fold_bits == 1U (m = 2): load 2 contiguous elements per output q into bytes 0..1 of kg = 0.
+                if (tid < 16U) {
+                    const uint32_t r_slot = tid;
+                    const uint32_t q_local = q_base + r_slot;
+                    uint32_t p0 = 0U;
+                    [[maybe_unused]] uint32_t p1 = 0U, p2 = 0U, p3 = 0U;
+                    if (q_local < job.num_q) {
+                        const uint8_t* p = job.seg_bytes + (static_cast<size_t>(q_local) * 2ULL) * kWidth;
+                        if constexpr (CodecTag == 0) {
+                            p0 = static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8U);
+                        } else if constexpr (CodecTag == 1) {
+                            const uint32_t u0 = dev_load_u32_safe_iop(p);
+                            pack_4u16_to_2planes_iop(u0, 0U, p0, p1);
+                        } else {
+                            uint32_t w0, w1;
+                            dev_load_u32x2_safe_iop(p, w0, w1);
+                            pack_4u32_to_4planes_iop(w0, w1, 0U, 0U, p0, p1, p2, p3);
+                        }
+                    }
+                    nz = p0;
+                    sA[0][r_slot][0] = p0;
+                    if constexpr (kNumPlanes >= 2) {
+                        nz |= p1;
+                        sA[kP1][r_slot][0] = p1;
+                    }
+                    if constexpr (kNumPlanes >= 4) {
+                        nz |= p2 | p3;
+                        sA[kP2][r_slot][0] = p2;
+                        sA[kP3][r_slot][0] = p3;
+                    }
+                }
+            }
+            if (__any_sync(0xFFFFFFFFU, nz != 0U) && (lane == 0U)) {
+                atomicOr(&s_a_nz[cur_slot], 1U);
+            }
+        } else if (tid == 64U) {
+            s_a_nz[nxt_slot] = 0U;
+        }
+        __syncthreads();
+
+        if (s_a_nz[cur_slot] == 0U) {
+            __syncthreads();
+            continue;
+        }
+
+        int32_t d0[4] = {0, 0, 0, 0};
+        [[maybe_unused]] int32_t d1[4] = {0, 0, 0, 0};
+        [[maybe_unused]] int32_t d2[4] = {0, 0, 0, 0};
+        [[maybe_unused]] int32_t d3[4] = {0, 0, 0, 0};
+        {
+            const uint32_t a0 = active_kg ? sA[0][g_id][t_grp] : 0U;
+            const uint32_t a1 = active_kg ? sA[0][g_id + 8U][t_grp] : 0U;
+            const uint32_t a2 = (fold_bits == 5U) ? sA[0][g_id][4U + t_grp] : 0U;
+            const uint32_t a3 = (fold_bits == 5U) ? sA[0][g_id + 8U][4U + t_grp] : 0U;
+            mma_acc_m16n8k32_u8_s8_iop(d0[0], d0[1], d0[2], d0[3], a0, a1, a2, a3, b0, b1);
+        }
+        if constexpr (kNumPlanes >= 2) {
+            const uint32_t a0 = active_kg ? sA[kP1][g_id][t_grp] : 0U;
+            const uint32_t a1 = active_kg ? sA[kP1][g_id + 8U][t_grp] : 0U;
+            const uint32_t a2 = (fold_bits == 5U) ? sA[kP1][g_id][4U + t_grp] : 0U;
+            const uint32_t a3 = (fold_bits == 5U) ? sA[kP1][g_id + 8U][4U + t_grp] : 0U;
+            mma_acc_m16n8k32_u8_s8_iop(d1[0], d1[1], d1[2], d1[3], a0, a1, a2, a3, b0, b1);
+        }
+        if constexpr (kNumPlanes >= 4) {
+            const uint32_t a0 = active_kg ? sA[kP2][g_id][t_grp] : 0U;
+            const uint32_t a1 = active_kg ? sA[kP2][g_id + 8U][t_grp] : 0U;
+            const uint32_t a2 = (fold_bits == 5U) ? sA[kP2][g_id][4U + t_grp] : 0U;
+            const uint32_t a3 = (fold_bits == 5U) ? sA[kP2][g_id + 8U][4U + t_grp] : 0U;
+            mma_acc_m16n8k32_u8_s8_iop(d2[0], d2[1], d2[2], d2[3], a0, a1, a2, a3, b0, b1);
+
+            const uint32_t c0 = active_kg ? sA[kP3][g_id][t_grp] : 0U;
+            const uint32_t c1 = active_kg ? sA[kP3][g_id + 8U][t_grp] : 0U;
+            const uint32_t c2 = (fold_bits == 5U) ? sA[kP3][g_id][4U + t_grp] : 0U;
+            const uint32_t c3 = (fold_bits == 5U) ? sA[kP3][g_id + 8U][4U + t_grp] : 0U;
+            if constexpr (kTopSigned) {
+                mma_acc_m16n8k32_s8_s8_iop(d3[0], d3[1], d3[2], d3[3], c0, c1, c2, c3, b0, b1);
+            } else {
+                mma_acc_m16n8k32_u8_s8_iop(d3[0], d3[1], d3[2], d3[3], c0, c1, c2, c3, b0, b1);
+            }
+        }
+
+        int64_t q_r0 = static_cast<int64_t>(d0[0]) + static_cast<int64_t>(d0[1]) * 256LL;
+        int64_t q_r1 = static_cast<int64_t>(d0[2]) + static_cast<int64_t>(d0[3]) * 256LL;
+        if constexpr (kNumPlanes >= 2) {
+            q_r0 += static_cast<int64_t>(d1[0]) * 256LL + static_cast<int64_t>(d1[1]) * 65536LL;
+            q_r1 += static_cast<int64_t>(d1[2]) * 256LL + static_cast<int64_t>(d1[3]) * 65536LL;
+        }
+        if constexpr (kNumPlanes >= 4) {
+            q_r0 += static_cast<int64_t>(d2[0]) * 65536LL + static_cast<int64_t>(d2[1]) * 16777216LL +
+                    static_cast<int64_t>(d3[0]) * 16777216LL + static_cast<int64_t>(d3[1]) * 4294967296LL;
+            q_r1 += static_cast<int64_t>(d2[2]) * 65536LL + static_cast<int64_t>(d2[3]) * 16777216LL +
+                    static_cast<int64_t>(d3[2]) * 16777216LL + static_cast<int64_t>(d3[3]) * 4294967296LL;
+        }
+
+        Fp v0 = dev_signed64_to_fp_iop(q_r0).mul_pow2_mod192(16U * t_grp);
+        Fp v1 = dev_signed64_to_fp_iop(q_r1).mul_pow2_mod192(16U * t_grp);
+        v0 += Fp::from_raw_unchecked(__shfl_xor_sync(0xFFFFFFFFU, v0.v, 1));
+        v0 += Fp::from_raw_unchecked(__shfl_xor_sync(0xFFFFFFFFU, v0.v, 2));
+        v1 += Fp::from_raw_unchecked(__shfl_xor_sync(0xFFFFFFFFU, v1.v, 1));
+        v1 += Fp::from_raw_unchecked(__shfl_xor_sync(0xFFFFFFFFU, v1.v, 2));
+
+        if (t_grp == 0U) {
+            sRes[warp_id][g_id] = v0.v;
+            sRes[warp_id][g_id + 8U] = v1.v;
+        }
+        __syncthreads();
+
+        if (tid < 16U) {
+            const uint32_t q_local = q_base + tid;
+            if (q_local < job.num_q) {
+                d_out[job.out_q_offset + q_local] = ExtField(
+                    Fp::from_raw_unchecked(sRes[0][tid]),
+                    Fp::from_raw_unchecked(sRes[1][tid]),
+                    Fp::from_raw_unchecked(sRes[2][tid]));
+            }
+        }
+        __syncthreads();
+    }
+#else
+    (void)jobs; (void)num_jobs; (void)total_tiles; (void)fold_bits; (void)d_fold_w; (void)d_out;
+#endif
+}
+
+// Hopper IMMA.16832 multi-round D folding kernel for rs >= 6 (m = 2^rs in {64, 128, 256, 512}):
 // computes d_out[q] = sum_{j=0}^{m-1} D[q*m + j] * d_fold_w[j] across narrow compact segments.
 template <int CodecTag>
 __global__ __launch_bounds__(96) void jagged_imma_fold_d_kernel(
@@ -8906,6 +11557,8 @@ __global__ __launch_bounds__(256) void jagged_fold_d_narrow_kernel(
 }
 
 // Disjoint-wave pre-folded 1D W accumulator (1 ExtField mul per folded output q!).
+// Wave 0 uses Overwrite = true (write-only, eliminates ~12 GiB unnecessary HBM3 reads on w_dst).
+template <bool Overwrite>
 __global__ __launch_bounds__(256) void jagged_fold_w_prefolded_1d_kernel(
     const GpuJaggedFoldW1DJob* __restrict__ jobs,
     uint32_t num_jobs,
@@ -8931,8 +11584,12 @@ __global__ __launch_bounds__(256) void jagged_fold_w_prefolded_1d_kernel(
         const uint64_t q_term = job.term_q_beg + local_q;
         const ExtField eh = eq_slab[job.eq_hi_off + (q_term >> job.m_lo_folded)];
         if (!eh.is_zero()) {
-            w_out[job.out_q_beg + local_q] +=
-                eh * eq_lo_folded[job.eq_lo_folded_off + (q_term & job.lo_mask_folded)];
+            const ExtField val = eh * eq_lo_folded[job.eq_lo_folded_off + (q_term & job.lo_mask_folded)];
+            if constexpr (Overwrite) {
+                w_out[job.out_q_beg + local_q] = val;
+            } else {
+                w_out[job.out_q_beg + local_q] += val;
+            }
         }
     }
 }
@@ -9066,6 +11723,7 @@ __global__ __launch_bounds__(256, 1) void jagged_sc_eval_fp_inline_ranges_kernel
                 d1 = dv;
             }
         }
+        if (d0.v == 0ULL && d1.v == 0ULL) continue;
         uint32_t seg_hint = dev_find_jagged_seg(segs, num_segs, g0);
 
 #pragma unroll 1
@@ -9154,14 +11812,8 @@ __global__ __launch_bounds__(256) void jagged_sc_eval_folded_r_inline_ranges_ker
         const size_t base0 = (2ULL * p) << fold_bits;
         const size_t base1 = base0 + static_cast<size_t>(m);
 
-        uint32_t seg_hint0 = dev_find_jagged_seg(segs, num_segs, chunk_start + static_cast<uint64_t>(base0));
-        uint32_t seg_hint1 =
-            (base1 < len) ? dev_find_jagged_seg(segs, num_segs, chunk_start + static_cast<uint64_t>(base1)) : num_segs;
-
         ExtField d0 = ExtField::zero();
         ExtField d1 = ExtField::zero();
-        ExtField w0 = ExtField::zero();
-        ExtField w1 = ExtField::zero();
 #pragma unroll 1
         for (uint32_t j = 0U; j < m; ++j) {
             const ExtField ew = dev_load_smem_ext(s_w, j);
@@ -9169,14 +11821,31 @@ __global__ __launch_bounds__(256) void jagged_sc_eval_folded_r_inline_ranges_ker
             if (idx0 < len) {
                 const Fp dv = dev_read_jagged_fp(input, idx0, chunk_start + idx0);
                 if (dv.v != 0ULL) d0 += ew * dv;
+            }
+            const size_t idx1 = base1 + static_cast<size_t>(j);
+            if (idx1 < len) {
+                const Fp dv = dev_read_jagged_fp(input, idx1, chunk_start + idx1);
+                if (dv.v != 0ULL) d1 += ew * dv;
+            }
+        }
+        if (d0.is_zero() && d1.is_zero()) continue;
+
+        uint32_t seg_hint0 = dev_find_jagged_seg(segs, num_segs, chunk_start + static_cast<uint64_t>(base0));
+        uint32_t seg_hint1 =
+            (base1 < len) ? dev_find_jagged_seg(segs, num_segs, chunk_start + static_cast<uint64_t>(base1)) : num_segs;
+        ExtField w0 = ExtField::zero();
+        ExtField w1 = ExtField::zero();
+#pragma unroll 1
+        for (uint32_t j = 0U; j < m; ++j) {
+            const ExtField ew = dev_load_smem_ext(s_w, j);
+            const size_t idx0 = base0 + static_cast<size_t>(j);
+            if (idx0 < len) {
                 const ExtField wv = dev_eval_jagged_w_hint(
                     chunk_start + static_cast<uint64_t>(idx0), seg_hint0, segs, num_segs, seg_terms, terms, eq_slab);
                 if (!wv.is_zero()) w0 += ew * wv;
             }
             const size_t idx1 = base1 + static_cast<size_t>(j);
             if (idx1 < len) {
-                const Fp dv = dev_read_jagged_fp(input, idx1, chunk_start + idx1);
-                if (dv.v != 0ULL) d1 += ew * dv;
                 const ExtField wv = dev_eval_jagged_w_hint(
                     chunk_start + static_cast<uint64_t>(idx1), seg_hint1, segs, num_segs, seg_terms, terms, eq_slab);
                 if (!wv.is_zero()) w1 += ew * wv;
@@ -9779,7 +12448,6 @@ void cuda_logup_gkr_round_evals(std::span<const ExtField> p0,
     auto& ctx = iop_ctx();
     ctx.ensure_init();
     const uint32_t log2_n_lo = log2_exact_u64(n_lo);
-    const size_t lo_mask = n_lo - 1ULL;
 
     constexpr size_t kChunkHalf = 1ULL << 22;
     const size_t hi_cap = std::min(n_hi, std::max<size_t>(1ULL, kChunkHalf / n_lo));
@@ -9801,8 +12469,7 @@ void cuda_logup_gkr_round_evals(std::span<const ExtField> p0,
         const size_t strip_half = hi_take * n_lo;
         const size_t strip_n = 2 * strip_half;
         const size_t elem_off = 2 * hi_off * n_lo;
-        const unsigned num_blocks = static_cast<unsigned>(
-            std::min<size_t>(IopGpuContext::kMaxReduceBlocks, (strip_half + 255ULL) / 256ULL));
+        const EqHiTaskGrid tg = make_eq_hi_task_grid(n_lo, hi_take, log2_n_lo, IopGpuContext::kMaxReduceBlocks);
 
         ctx.upload_host_to_dev(d_p0.get(), p0.data() + elem_off, strip_n * sizeof(ExtField), false);
         ctx.upload_host_to_dev(d_q0.get(), q0.data() + elem_off, strip_n * sizeof(ExtField), false);
@@ -9810,11 +12477,11 @@ void cuda_logup_gkr_round_evals(std::span<const ExtField> p0,
         ctx.upload_host_to_dev(d_q1.get(), q1.data() + elem_off, strip_n * sizeof(ExtField), false);
         ctx.upload_host_to_dev(ctx.d_eq_hi, eq_hi.data() + hi_off, hi_take * sizeof(ExtField), false);
 
-        logup_gkr_round_evals_kernel<<<num_blocks, 256, 0, ctx.stream>>>(
+        logup_gkr_round_evals_kernel<false><<<tg.num_blocks, 256, 0, ctx.stream>>>(
             d_p0.get(), d_q0.get(), d_p1.get(), d_q1.get(), ctx.d_eq_lo, ctx.d_eq_hi,
-            lo_mask, log2_n_lo, strip_half, lambda_k, ctx.d_bout);
+            tg.log2_n_lo, tg.log2_chunks, tg.chunk_len, tg.num_tasks, lambda_k, ctx.d_bout);
         check_cuda(cudaGetLastError(), "logup_gkr_round_evals_kernel");
-        reduce_block_sums_ext_k_kernel<3><<<1, 256, 0, ctx.stream>>>(ctx.d_bout, num_blocks, ctx.d_out4);
+        reduce_block_sums_ext_k_kernel<3><<<1, 256, 0, ctx.stream>>>(ctx.d_bout, tg.num_blocks, ctx.d_out4);
         check_cuda(cudaGetLastError(), "reduce_block_sums_ext_k_kernel<3>");
         check_cuda(cudaMemcpyAsync(ctx.h_scalar_out, ctx.d_out4, 3ULL * sizeof(ExtField),
                                    cudaMemcpyDeviceToHost, ctx.stream),
@@ -10181,9 +12848,29 @@ struct CudaZeroCheckSession::Impl {
     uint32_t num_horner_weights = 0U;
     uint32_t factored_cols = 0U;
     uint32_t factored_linear = 0U;
-    size_t factored_smem = 0ULL;
+    uint32_t factored_ext_muls = 0U;
+    size_t factored_smem_full = 0ULL;
+    size_t factored_smem_skip = 0ULL;
     ExtField factored_constant = ExtField::zero();
+    uint32_t rpn_staged_cols = 0U;
+    uint32_t rpn_ext_muls = 0U;
+    size_t rpn_staged_smem = 0ULL;
+    bool rpn_staged_ok = false;
+    bool prefer_rpn_staged = false;
     std::array<ExtField, CudaZeroCheckSession::kMaxStreamRounds> saved_gammas{};
+    std::vector<ExtField> h_tau;
+    bool has_last_eval = false;
+    bool last_eval_via_gpu_eq = false;
+    uint32_t last_eval_round = UINT32_MAX;
+    std::array<ExtField, 4> last_evals{};
+    bool has_cur_claim = false;
+    bool cur_claim_via_gpu_eq = false;
+    uint32_t cur_claim_round = UINT32_MAX;
+    ExtField cur_claim = ExtField::zero();
+    double prof_r0_ms = 0.0;
+    double prof_r1p_ms = 0.0;
+    double prof_fold_ms = 0.0;
+    uint32_t prof_eval_rounds = 0U;
 
     std::vector<std::shared_ptr<void>> compact_device_owners;
     std::vector<DevCol> priv_cols;
@@ -10202,6 +12889,8 @@ struct CudaZeroCheckSession::Impl {
     ZcFactoredTerm* d_factored_linear = nullptr;
     ZcFactoredTerm* d_factored_quadratic = nullptr;
     ZcFactoredTerm* d_factored_cubic = nullptr;
+    uint8_t* d_rpn_staged_cols = nullptr;
+    GpuPolyInst* d_rpn_staged_prog = nullptr;
     ExtField* d_tau_local = nullptr;
     ExtField* d_col_fold_w = nullptr;  // (n_priv + n_pub) * 64 ExtFields for streamed multi-round folding
 
@@ -10209,6 +12898,15 @@ struct CudaZeroCheckSession::Impl {
     std::vector<GpuZcColMeta> h_pub_meta;
 
     ~Impl() {
+        if (iop_profile_enabled() && ell >= 20U && prof_eval_rounds > 0U) {
+            const char* ext_path = prefer_rpn_staged ? "rpn_staged" : (factored_cols > 0U ? "factored" : "rpn_ext");
+            std::fprintf(stderr,
+                         "[ARCHZKP_PROFILE] zerocheck ell=%u deg=%u eq=%u sr=%u sb=%u cols=%zu+%zu "
+                         "ext_path=%s rpn_muls=%u fac_muls=%u r0_ms=%.2f r1p_ms=%.2f fold_ms=%.2f total_ms=%.2f\n",
+                         ell, degree, is_eq_mode ? 1U : 0U, stream_rounds, strip_bits,
+                         priv_cols.size(), pub_cols.size(), ext_path, rpn_ext_muls, factored_ext_muls,
+                         prof_r0_ms, prof_r1p_ms, prof_fold_ms, prof_r0_ms + prof_r1p_ms + prof_fold_ms);
+        }
         auto& ctx = iop_ctx();
         if (!compact_device_owners.empty()) {
             const DualStreamGuard sync{ctx};
@@ -10296,18 +12994,68 @@ struct CudaZeroCheckSession::Impl {
         ctx.upload_host_to_dev(d_col_fold_w, h_all.data(), h_all.size() * sizeof(ExtField), false);
     }
 
-    bool use_factored(bool all_cur_fp) const noexcept {
-        return factored_cols != 0U && !(all_cur_fp && (prog_is_pure_fp || prog_is_horner_fp));
+    enum class EvalPath : uint8_t {
+        FP_VEC,
+        FP_FALLBACK,
+        HORNER_VEC,
+        HORNER_FALLBACK,
+        RPN_STAGED,
+        FACTORED,
+        RPN_EXT_FALLBACK
+    };
+
+    EvalPath select_eval_path(bool all_cur_fp) const noexcept {
+        if (all_cur_fp && prog_is_pure_fp) {
+            return (max_fp_sp <= 6U) ? EvalPath::FP_VEC : EvalPath::FP_FALLBACK;
+        }
+        if (all_cur_fp && prog_is_horner_fp) {
+            return (max_fp_sp <= 6U) ? EvalPath::HORNER_VEC : EvalPath::HORNER_FALLBACK;
+        }
+        if (prefer_rpn_staged && rpn_staged_ok) {
+            return EvalPath::RPN_STAGED;
+        }
+        if (factored_cols != 0U) {
+            return EvalPath::FACTORED;
+        }
+        if (rpn_staged_ok) {
+            return EvalPath::RPN_STAGED;
+        }
+        return EvalPath::RPN_EXT_FALLBACK;
     }
 
-    unsigned rpn_blocks(bool all_cur_fp, size_t pairs) const noexcept {
-        const size_t per_block = use_factored(all_cur_fp) ? kZcFactoredPairs : 256U;
-        return static_cast<unsigned>(std::min<size_t>(IopGpuContext::kMaxReduceBlocks,
-                                                       (pairs + per_block - 1ULL) / per_block));
+    struct EvalLaunchGrid {
+        EvalPath path = EvalPath::RPN_EXT_FALLBACK;
+        EqHiTaskGrid eq_grid{};
+        unsigned num_blocks = 1U;
+    };
+
+    EvalLaunchGrid make_eval_grid(bool all_cur_fp,
+                                  size_t pairs,
+                                  size_t lo_mask,
+                                  uint32_t log2_n_lo) const noexcept {
+        EvalLaunchGrid out{};
+        out.path = select_eval_path(all_cur_fp);
+        const bool uses_eq_hi_grid = is_eq_mode &&
+            (out.path == EvalPath::FP_VEC || out.path == EvalPath::HORNER_VEC ||
+             out.path == EvalPath::RPN_STAGED || out.path == EvalPath::FACTORED);
+        if (uses_eq_hi_grid) {
+            const size_t n_lo = lo_mask + 1ULL;
+            const size_t n_hi = pairs >> log2_n_lo;
+            const size_t min_chunk =
+                (out.path == EvalPath::RPN_STAGED || out.path == EvalPath::FACTORED) ? 128ULL : 256ULL;
+            out.eq_grid = make_eq_hi_task_grid(n_lo, n_hi, log2_n_lo, IopGpuContext::kMaxReduceBlocks, min_chunk);
+            out.num_blocks = out.eq_grid.num_blocks;
+            return out;
+        }
+        const size_t per_block =
+            (out.path == EvalPath::RPN_STAGED || out.path == EvalPath::FACTORED) ? kZcFactoredPairs : 256U;
+        out.num_blocks = static_cast<unsigned>(std::min<size_t>(IopGpuContext::kMaxReduceBlocks,
+                                                                (pairs + per_block - 1ULL) / per_block));
+        return out;
     }
 
-    void launch_rpn_eval(bool all_cur_fp,
-                         unsigned num_blocks,
+    void launch_rpn_eval(const EvalLaunchGrid& grid,
+                         bool skip_k1,
                          const ExtField* d_elo,
                          const ExtField* d_ehi,
                          size_t lo_mask,
@@ -10320,112 +13068,158 @@ struct CudaZeroCheckSession::Impl {
         const ExtField* ehi = is_eq_mode ? d_ehi : nullptr;
         const size_t lm = is_eq_mode ? lo_mask : 0ULL;
         const uint32_t l2 = is_eq_mode ? log2_n_lo : 0U;
-
+        const unsigned num_blocks = grid.num_blocks;
+        const size_t chunk_len = is_eq_mode ? grid.eq_grid.chunk_len : 0ULL;
+        const uint32_t log2_chunks = is_eq_mode ? grid.eq_grid.log2_chunks : 0U;
+        const size_t num_tasks = is_eq_mode ? grid.eq_grid.num_tasks : 0ULL;
         const uint8_t z_origin = prog_zero_at_origin ? 1U : 0U;
-        if (all_cur_fp && prog_is_pure_fp) {
-            if (max_fp_sp <= 6U) {
-                if (is_eq_mode) {
-                    if (degree == 1U) {
-                        zc_rpn_eval_fp_vec_kernel<true, 1U><<<num_blocks, 256, 0, ctx.stream>>>(
-                            d_priv_meta, n_priv, d_pub_meta, n_pub, d_fp_prog, fp_prog_len, z_origin,
-                            elo, ehi, lm, l2, dom_pairs, ctx.d_bout);
-                    } else if (degree == 2U) {
-                        zc_rpn_eval_fp_vec_kernel<true, 2U><<<num_blocks, 256, 0, ctx.stream>>>(
-                            d_priv_meta, n_priv, d_pub_meta, n_pub, d_fp_prog, fp_prog_len, z_origin,
-                            elo, ehi, lm, l2, dom_pairs, ctx.d_bout);
-                    } else {
-                        zc_rpn_eval_fp_vec_kernel<true, 3U><<<num_blocks, 256, 0, ctx.stream>>>(
-                            d_priv_meta, n_priv, d_pub_meta, n_pub, d_fp_prog, fp_prog_len, z_origin,
-                            elo, ehi, lm, l2, dom_pairs, ctx.d_bout);
-                    }
+
+        if (grid.path == EvalPath::FP_VEC) {
+            if (is_eq_mode) {
+                if (degree == 1U) {
+                    zc_rpn_eval_fp_vec_kernel<true, 1U><<<num_blocks, 256, 0, ctx.stream>>>(
+                        d_priv_meta, n_priv, d_pub_meta, n_pub, d_fp_prog, fp_prog_len, z_origin,
+                        elo, ehi, l2, chunk_len, log2_chunks, num_tasks, dom_pairs, ctx.d_bout);
+                } else if (degree == 2U) {
+                    zc_rpn_eval_fp_vec_kernel<true, 2U><<<num_blocks, 256, 0, ctx.stream>>>(
+                        d_priv_meta, n_priv, d_pub_meta, n_pub, d_fp_prog, fp_prog_len, z_origin,
+                        elo, ehi, l2, chunk_len, log2_chunks, num_tasks, dom_pairs, ctx.d_bout);
                 } else {
-                    if (degree == 1U) {
-                        zc_rpn_eval_fp_vec_kernel<false, 1U><<<num_blocks, 256, 0, ctx.stream>>>(
-                            d_priv_meta, n_priv, d_pub_meta, n_pub, d_fp_prog, fp_prog_len, z_origin,
-                            nullptr, nullptr, 0ULL, 0U, dom_pairs, ctx.d_bout);
-                    } else if (degree == 2U) {
-                        zc_rpn_eval_fp_vec_kernel<false, 2U><<<num_blocks, 256, 0, ctx.stream>>>(
-                            d_priv_meta, n_priv, d_pub_meta, n_pub, d_fp_prog, fp_prog_len, z_origin,
-                            nullptr, nullptr, 0ULL, 0U, dom_pairs, ctx.d_bout);
-                    } else {
-                        zc_rpn_eval_fp_vec_kernel<false, 3U><<<num_blocks, 256, 0, ctx.stream>>>(
-                            d_priv_meta, n_priv, d_pub_meta, n_pub, d_fp_prog, fp_prog_len, z_origin,
-                            nullptr, nullptr, 0ULL, 0U, dom_pairs, ctx.d_bout);
-                    }
+                    zc_rpn_eval_fp_vec_kernel<true, 3U><<<num_blocks, 256, 0, ctx.stream>>>(
+                        d_priv_meta, n_priv, d_pub_meta, n_pub, d_fp_prog, fp_prog_len, z_origin,
+                        elo, ehi, l2, chunk_len, log2_chunks, num_tasks, dom_pairs, ctx.d_bout);
                 }
-                check_cuda(cudaGetLastError(), "zc_rpn_eval_fp_vec_kernel");
             } else {
-                if (is_eq_mode) {
-                    zc_rpn_eval_fp_kernel<true><<<num_blocks, 256, 0, ctx.stream>>>(
-                        d_priv_meta, n_priv, d_pub_meta, n_pub, d_fp_prog, fp_prog_len,
-                        degree, elo, ehi, lm, l2, dom_pairs, ctx.d_bout);
+                if (degree == 1U) {
+                    zc_rpn_eval_fp_vec_kernel<false, 1U><<<num_blocks, 256, 0, ctx.stream>>>(
+                        d_priv_meta, n_priv, d_pub_meta, n_pub, d_fp_prog, fp_prog_len, z_origin,
+                        nullptr, nullptr, 0U, 0ULL, 0U, 0ULL, dom_pairs, ctx.d_bout);
+                } else if (degree == 2U) {
+                    zc_rpn_eval_fp_vec_kernel<false, 2U><<<num_blocks, 256, 0, ctx.stream>>>(
+                        d_priv_meta, n_priv, d_pub_meta, n_pub, d_fp_prog, fp_prog_len, z_origin,
+                        nullptr, nullptr, 0U, 0ULL, 0U, 0ULL, dom_pairs, ctx.d_bout);
                 } else {
-                    zc_rpn_eval_fp_kernel<false><<<num_blocks, 256, 0, ctx.stream>>>(
-                        d_priv_meta, n_priv, d_pub_meta, n_pub, d_fp_prog, fp_prog_len,
-                        degree, nullptr, nullptr, 0ULL, 0U, dom_pairs, ctx.d_bout);
+                    zc_rpn_eval_fp_vec_kernel<false, 3U><<<num_blocks, 256, 0, ctx.stream>>>(
+                        d_priv_meta, n_priv, d_pub_meta, n_pub, d_fp_prog, fp_prog_len, z_origin,
+                        nullptr, nullptr, 0U, 0ULL, 0U, 0ULL, dom_pairs, ctx.d_bout);
                 }
-                check_cuda(cudaGetLastError(), "zc_rpn_eval_fp_kernel");
             }
+            check_cuda(cudaGetLastError(), "zc_rpn_eval_fp_vec_kernel");
             return;
         }
-        if (all_cur_fp && prog_is_horner_fp) {
-            if (max_fp_sp <= 6U) {
-                if (is_eq_mode) {
-                    if (degree == 1U) {
-                        zc_rpn_eval_fp_horner_vec_kernel<true, 1U><<<num_blocks, 256, 0, ctx.stream>>>(
-                            d_priv_meta, n_priv, d_pub_meta, n_pub, d_fp_prog, fp_prog_len,
-                            d_horner_weights, num_horner_weights, z_origin, elo, ehi, lm, l2, dom_pairs, ctx.d_bout);
-                    } else if (degree == 2U) {
-                        zc_rpn_eval_fp_horner_vec_kernel<true, 2U><<<num_blocks, 256, 0, ctx.stream>>>(
-                            d_priv_meta, n_priv, d_pub_meta, n_pub, d_fp_prog, fp_prog_len,
-                            d_horner_weights, num_horner_weights, z_origin, elo, ehi, lm, l2, dom_pairs, ctx.d_bout);
-                    } else {
-                        zc_rpn_eval_fp_horner_vec_kernel<true, 3U><<<num_blocks, 256, 0, ctx.stream>>>(
-                            d_priv_meta, n_priv, d_pub_meta, n_pub, d_fp_prog, fp_prog_len,
-                            d_horner_weights, num_horner_weights, z_origin, elo, ehi, lm, l2, dom_pairs, ctx.d_bout);
-                    }
-                } else {
-                    if (degree == 1U) {
-                        zc_rpn_eval_fp_horner_vec_kernel<false, 1U><<<num_blocks, 256, 0, ctx.stream>>>(
-                            d_priv_meta, n_priv, d_pub_meta, n_pub, d_fp_prog, fp_prog_len,
-                            d_horner_weights, num_horner_weights, z_origin, nullptr, nullptr, 0ULL, 0U, dom_pairs, ctx.d_bout);
-                    } else if (degree == 2U) {
-                        zc_rpn_eval_fp_horner_vec_kernel<false, 2U><<<num_blocks, 256, 0, ctx.stream>>>(
-                            d_priv_meta, n_priv, d_pub_meta, n_pub, d_fp_prog, fp_prog_len,
-                            d_horner_weights, num_horner_weights, z_origin, nullptr, nullptr, 0ULL, 0U, dom_pairs, ctx.d_bout);
-                    } else {
-                        zc_rpn_eval_fp_horner_vec_kernel<false, 3U><<<num_blocks, 256, 0, ctx.stream>>>(
-                            d_priv_meta, n_priv, d_pub_meta, n_pub, d_fp_prog, fp_prog_len,
-                            d_horner_weights, num_horner_weights, z_origin, nullptr, nullptr, 0ULL, 0U, dom_pairs, ctx.d_bout);
-                    }
-                }
-                check_cuda(cudaGetLastError(), "zc_rpn_eval_fp_horner_vec_kernel");
+        if (grid.path == EvalPath::FP_FALLBACK) {
+            if (is_eq_mode) {
+                zc_rpn_eval_fp_kernel<true><<<num_blocks, 256, 0, ctx.stream>>>(
+                    d_priv_meta, n_priv, d_pub_meta, n_pub, d_fp_prog, fp_prog_len,
+                    degree, elo, ehi, lm, l2, dom_pairs, ctx.d_bout);
             } else {
-                if (is_eq_mode) {
-                    zc_rpn_eval_fp_horner_kernel<true><<<num_blocks, 256, 0, ctx.stream>>>(
-                        d_priv_meta, n_priv, d_pub_meta, n_pub, d_fp_prog, fp_prog_len,
-                        d_horner_weights, num_horner_weights, degree, elo, ehi, lm, l2, dom_pairs, ctx.d_bout);
-                } else {
-                    zc_rpn_eval_fp_horner_kernel<false><<<num_blocks, 256, 0, ctx.stream>>>(
-                        d_priv_meta, n_priv, d_pub_meta, n_pub, d_fp_prog, fp_prog_len,
-                        d_horner_weights, num_horner_weights, degree, nullptr, nullptr, 0ULL, 0U, dom_pairs, ctx.d_bout);
-                }
-                check_cuda(cudaGetLastError(), "zc_rpn_eval_fp_horner_kernel");
+                zc_rpn_eval_fp_kernel<false><<<num_blocks, 256, 0, ctx.stream>>>(
+                    d_priv_meta, n_priv, d_pub_meta, n_pub, d_fp_prog, fp_prog_len,
+                    degree, nullptr, nullptr, 0ULL, 0U, dom_pairs, ctx.d_bout);
             }
+            check_cuda(cudaGetLastError(), "zc_rpn_eval_fp_kernel");
             return;
         }
-        if (use_factored(all_cur_fp)) {
-            auto launch = [&]<bool Eq, uint32_t Degree>() {
-                zc_factored_ext_kernel<Eq, Degree><<<num_blocks, (Degree + 1U) * kZcFactoredPairs, factored_smem, ctx.stream>>>(
-                    d_priv_meta, n_priv, d_pub_meta, d_factored_cols, factored_cols, d_factored_linear, factored_linear,
-                    d_factored_quadratic, d_factored_cubic, factored_constant, elo, ehi, lm, l2, dom_pairs, ctx.d_bout);
+        if (grid.path == EvalPath::HORNER_VEC) {
+            if (is_eq_mode) {
+                if (degree == 1U) {
+                    zc_rpn_eval_fp_horner_vec_kernel<true, 1U><<<num_blocks, 256, 0, ctx.stream>>>(
+                        d_priv_meta, n_priv, d_pub_meta, n_pub, d_fp_prog, fp_prog_len,
+                        d_horner_weights, num_horner_weights, z_origin,
+                        elo, ehi, l2, chunk_len, log2_chunks, num_tasks, dom_pairs, ctx.d_bout);
+                } else if (degree == 2U) {
+                    zc_rpn_eval_fp_horner_vec_kernel<true, 2U><<<num_blocks, 256, 0, ctx.stream>>>(
+                        d_priv_meta, n_priv, d_pub_meta, n_pub, d_fp_prog, fp_prog_len,
+                        d_horner_weights, num_horner_weights, z_origin,
+                        elo, ehi, l2, chunk_len, log2_chunks, num_tasks, dom_pairs, ctx.d_bout);
+                } else {
+                    zc_rpn_eval_fp_horner_vec_kernel<true, 3U><<<num_blocks, 256, 0, ctx.stream>>>(
+                        d_priv_meta, n_priv, d_pub_meta, n_pub, d_fp_prog, fp_prog_len,
+                        d_horner_weights, num_horner_weights, z_origin,
+                        elo, ehi, l2, chunk_len, log2_chunks, num_tasks, dom_pairs, ctx.d_bout);
+                }
+            } else {
+                if (degree == 1U) {
+                    zc_rpn_eval_fp_horner_vec_kernel<false, 1U><<<num_blocks, 256, 0, ctx.stream>>>(
+                        d_priv_meta, n_priv, d_pub_meta, n_pub, d_fp_prog, fp_prog_len,
+                        d_horner_weights, num_horner_weights, z_origin,
+                        nullptr, nullptr, 0U, 0ULL, 0U, 0ULL, dom_pairs, ctx.d_bout);
+                } else if (degree == 2U) {
+                    zc_rpn_eval_fp_horner_vec_kernel<false, 2U><<<num_blocks, 256, 0, ctx.stream>>>(
+                        d_priv_meta, n_priv, d_pub_meta, n_pub, d_fp_prog, fp_prog_len,
+                        d_horner_weights, num_horner_weights, z_origin,
+                        nullptr, nullptr, 0U, 0ULL, 0U, 0ULL, dom_pairs, ctx.d_bout);
+                } else {
+                    zc_rpn_eval_fp_horner_vec_kernel<false, 3U><<<num_blocks, 256, 0, ctx.stream>>>(
+                        d_priv_meta, n_priv, d_pub_meta, n_pub, d_fp_prog, fp_prog_len,
+                        d_horner_weights, num_horner_weights, z_origin,
+                        nullptr, nullptr, 0U, 0ULL, 0U, 0ULL, dom_pairs, ctx.d_bout);
+                }
+            }
+            check_cuda(cudaGetLastError(), "zc_rpn_eval_fp_horner_vec_kernel");
+            return;
+        }
+        if (grid.path == EvalPath::HORNER_FALLBACK) {
+            if (is_eq_mode) {
+                zc_rpn_eval_fp_horner_kernel<true><<<num_blocks, 256, 0, ctx.stream>>>(
+                    d_priv_meta, n_priv, d_pub_meta, n_pub, d_fp_prog, fp_prog_len,
+                    d_horner_weights, num_horner_weights, degree, elo, ehi, lm, l2, dom_pairs, ctx.d_bout);
+            } else {
+                zc_rpn_eval_fp_horner_kernel<false><<<num_blocks, 256, 0, ctx.stream>>>(
+                    d_priv_meta, n_priv, d_pub_meta, n_pub, d_fp_prog, fp_prog_len,
+                    d_horner_weights, num_horner_weights, degree, nullptr, nullptr, 0ULL, 0U, dom_pairs, ctx.d_bout);
+            }
+            check_cuda(cudaGetLastError(), "zc_rpn_eval_fp_horner_kernel");
+            return;
+        }
+        if (grid.path == EvalPath::RPN_STAGED) {
+            auto launch_staged = [&]<bool Eq, uint32_t Degree, bool Skip>() {
+                constexpr unsigned kThreads = (Skip ? Degree : (Degree + 1U)) * kZcFactoredPairs;
+                zc_rpn_staged_ext_kernel<Eq, Degree, Skip><<<num_blocks, kThreads, rpn_staged_smem, ctx.stream>>>(
+                    d_priv_meta, n_priv, d_pub_meta, d_rpn_staged_cols, rpn_staged_cols,
+                    d_rpn_staged_prog, prog_len, elo, ehi, l2, chunk_len, log2_chunks, num_tasks,
+                    dom_pairs, ctx.d_bout);
+            };
+            auto dispatch_deg = [&]<bool Eq, bool Skip>() {
+                if (degree == 1U) launch_staged.template operator()<Eq, 1U, Skip>();
+                else if (degree == 2U) launch_staged.template operator()<Eq, 2U, Skip>();
+                else launch_staged.template operator()<Eq, 3U, Skip>();
             };
             if (is_eq_mode) {
-                if (degree == 2U) launch.template operator()<true, 2U>();
-                else launch.template operator()<true, 3U>();
+                if (skip_k1) dispatch_deg.template operator()<true, true>();
+                else dispatch_deg.template operator()<true, false>();
             } else {
-                if (degree == 2U) launch.template operator()<false, 2U>();
-                else launch.template operator()<false, 3U>();
+                if (skip_k1) dispatch_deg.template operator()<false, true>();
+                else dispatch_deg.template operator()<false, false>();
+            }
+            check_cuda(cudaGetLastError(), "zc_rpn_staged_ext_kernel");
+            return;
+        }
+        if (grid.path == EvalPath::FACTORED) {
+            const size_t f_smem = skip_k1 ? factored_smem_skip : factored_smem_full;
+            auto launch_fac = [&]<bool Eq, uint32_t Degree, bool Skip>() {
+                constexpr unsigned kThreads = (Skip ? Degree : (Degree + 1U)) * kZcFactoredPairs;
+                zc_factored_ext_kernel<Eq, Degree, Skip><<<num_blocks, kThreads, f_smem, ctx.stream>>>(
+                    d_priv_meta, n_priv, d_pub_meta, d_factored_cols, factored_cols, d_factored_linear, factored_linear,
+                    d_factored_quadratic, d_factored_cubic, factored_constant,
+                    elo, ehi, l2, chunk_len, log2_chunks, num_tasks, dom_pairs, ctx.d_bout);
+            };
+            if (is_eq_mode) {
+                if (skip_k1) {
+                    if (degree == 2U) launch_fac.template operator()<true, 2U, true>();
+                    else launch_fac.template operator()<true, 3U, true>();
+                } else {
+                    if (degree == 2U) launch_fac.template operator()<true, 2U, false>();
+                    else launch_fac.template operator()<true, 3U, false>();
+                }
+            } else {
+                if (skip_k1) {
+                    if (degree == 2U) launch_fac.template operator()<false, 2U, true>();
+                    else launch_fac.template operator()<false, 3U, true>();
+                } else {
+                    if (degree == 2U) launch_fac.template operator()<false, 2U, false>();
+                    else launch_fac.template operator()<false, 3U, false>();
+                }
             }
             check_cuda(cudaGetLastError(), "zc factored extension evaluator");
             return;
@@ -10447,10 +13241,14 @@ struct CudaZeroCheckSession::Impl {
                          const ExtField* d_ehi,
                          size_t lo_mask,
                          uint32_t log2_n_lo,
+                         bool via_gpu_eq,
                          std::array<ExtField, 4>& evals_out) {
+        const double t0_prof = iop_profile_enabled() ? iop_now_ms() : 0.0;
         auto& ctx = iop_ctx();
         const uint32_t rem = ell - 1U - r;
         const size_t half_dom = size_t(1) << rem;
+        const bool want_skip_k1 = has_cur_claim && (cur_claim_round == r) &&
+            (!is_eq_mode || (via_gpu_eq && cur_claim_via_gpu_eq && has_tau && !h_tau[r].is_zero()));
 
         // Streamed multi-round path for r < stream_rounds (2-slot async copy-stream H2D overlap!)
         if (stream_rounds > 0U && r < stream_rounds) {
@@ -10464,7 +13262,7 @@ struct CudaZeroCheckSession::Impl {
                 ARCHZKP_CHECK(strip_pairs >= (size_t(1) << log2_n_lo));
             }
 
-            if (r >= 1U) {
+            if (r >= 2U) {
                 upload_all_col_fold_weights(r, ctx);
             }
             bool any_streamed_host = false;
@@ -10486,7 +13284,10 @@ struct CudaZeroCheckSession::Impl {
 
             check_cuda(cudaMemsetAsync(ctx.d_acc4, 0, 4ULL * sizeof(ExtField), ctx.stream), "memset zc d_acc4");
 
-            const unsigned num_blocks = rpn_blocks(all_cur_fp, strip_pairs);
+            const EvalLaunchGrid eval_grid = make_eval_grid(all_cur_fp, strip_pairs, lo_mask, log2_n_lo);
+            const unsigned num_blocks = eval_grid.num_blocks;
+            const bool eff_skip_k1 = want_skip_k1 &&
+                (eval_grid.path == EvalPath::RPN_STAGED || eval_grid.path == EvalPath::FACTORED);
 
             auto prefetch_h2d_for_strip = [&](size_t hi, uint32_t slot, cudaStream_t copy_st) {
                 auto do_vec = [&](std::vector<DevCol>& cols) {
@@ -10560,15 +13361,34 @@ struct CudaZeroCheckSession::Impl {
                             const size_t out_len = col.strip_len >> r_bits;
                             const unsigned fblocks = static_cast<unsigned>(
                                 std::min<size_t>((out_len + 255ULL) / 256ULL, 65535ULL));
-                            const ExtField* d_w = d_col_fold_w + (col_w_base + c) * 64ULL;
-                            if (col.is_fp) {
-                                zc_fold_multi_fp_kernel<<<fblocks, 256, 0, ctx.stream>>>(
-                                    raw_fp, raw_mode, raw_valid, out_len, r_bits, d_w, col.d_strip_fold);
-                                check_cuda(cudaGetLastError(), "zc_fold_multi_fp_kernel");
+                            if (r_bits == 1U) {
+                                const uint32_t single_bit = host_ctz_u64(col.mask & r_low_mask);
+                                const ExtField g_only = saved_gammas[single_bit];
+                                if (col.is_fp) {
+                                    if (raw_mode == 0U && raw_valid >= 2ULL * out_len) {
+                                        lift_fold_mle_fp_kernel<<<fblocks, 256, 0, ctx.stream>>>(
+                                            static_cast<const Fp*>(raw_fp), out_len, g_only, col.d_strip_fold);
+                                    } else {
+                                        zc_lift_fold_compact_fp_kernel<<<fblocks, 256, 0, ctx.stream>>>(
+                                            raw_fp, raw_mode, raw_valid, out_len, g_only, col.d_strip_fold);
+                                    }
+                                    check_cuda(cudaGetLastError(), "zc stream eval lift_fold_fp");
+                                } else {
+                                    fold_mle_ext_kernel<<<fblocks, 256, 0, ctx.stream>>>(
+                                        raw_ext, out_len, g_only, col.d_strip_fold);
+                                    check_cuda(cudaGetLastError(), "zc stream eval fold_ext");
+                                }
                             } else {
-                                zc_fold_multi_ext_kernel<<<fblocks, 256, 0, ctx.stream>>>(
-                                    raw_ext, out_len, r_bits, d_w, col.d_strip_fold);
-                                check_cuda(cudaGetLastError(), "zc_fold_multi_ext_kernel");
+                                const ExtField* d_w = d_col_fold_w + (col_w_base + c) * 64ULL;
+                                if (col.is_fp) {
+                                    zc_fold_multi_fp_kernel<<<fblocks, 256, 0, ctx.stream>>>(
+                                        raw_fp, raw_mode, raw_valid, out_len, r_bits, d_w, col.d_strip_fold);
+                                    check_cuda(cudaGetLastError(), "zc_fold_multi_fp_kernel");
+                                } else {
+                                    zc_fold_multi_ext_kernel<<<fblocks, 256, 0, ctx.stream>>>(
+                                        raw_ext, out_len, r_bits, d_w, col.d_strip_fold);
+                                    check_cuda(cudaGetLastError(), "zc_fold_multi_ext_kernel");
+                                }
                             }
                             col.last_fold_hi_idx = c_hi_idx;
                         }
@@ -10592,7 +13412,7 @@ struct CudaZeroCheckSession::Impl {
                     prep_compute_cols(priv_cols, 0ULL, h_priv_meta, d_priv_meta, hi, 0U);
                     prep_compute_cols(pub_cols, priv_cols.size(), h_pub_meta, d_pub_meta, hi, 0U);
                     const ExtField* d_ehi_strip = is_eq_mode ? (d_ehi + hi * eq_hi_stride) : nullptr;
-                    launch_rpn_eval(all_cur_fp, num_blocks, d_elo, d_ehi_strip, lo_mask, log2_n_lo, strip_pairs, ctx);
+                    launch_rpn_eval(eval_grid, eff_skip_k1, d_elo, d_ehi_strip, lo_mask, log2_n_lo, strip_pairs, ctx);
                     zc_accum_block_sums_ext_k4_kernel<<<1, 256, 0, ctx.stream>>>(ctx.d_bout, num_blocks, ctx.d_acc4);
                     check_cuda(cudaGetLastError(), "zc_accum_block_sums_ext_k4_kernel");
                 }
@@ -10612,7 +13432,7 @@ struct CudaZeroCheckSession::Impl {
                     prep_compute_cols(priv_cols, 0ULL, h_priv_meta, d_priv_meta, hi, cur);
                     prep_compute_cols(pub_cols, priv_cols.size(), h_pub_meta, d_pub_meta, hi, cur);
                     const ExtField* d_ehi_strip = is_eq_mode ? (d_ehi + hi * eq_hi_stride) : nullptr;
-                    launch_rpn_eval(all_cur_fp, num_blocks, d_elo, d_ehi_strip, lo_mask, log2_n_lo, strip_pairs, ctx);
+                    launch_rpn_eval(eval_grid, eff_skip_k1, d_elo, d_ehi_strip, lo_mask, log2_n_lo, strip_pairs, ctx);
                     check_cuda(cudaEventRecord(ctx.ev_comp_done[cur], ctx.stream), "zc eval rec comp");
                     zc_accum_block_sums_ext_k4_kernel<<<1, 256, 0, ctx.stream>>>(ctx.d_bout, num_blocks, ctx.d_acc4);
                     check_cuda(cudaGetLastError(), "zc_accum_block_sums_ext_k4_kernel");
@@ -10634,6 +13454,21 @@ struct CudaZeroCheckSession::Impl {
             evals_out = {ExtField::zero(), ExtField::zero(), ExtField::zero(), ExtField::zero()};
             for (uint32_t k = 0U; k <= degree; ++k) {
                 evals_out[k] = ctx.h_scalar_out[k];
+            }
+            if (eff_skip_k1) {
+                evals_out[1] = is_eq_mode
+                                   ? (evals_out[0] + (cur_claim - evals_out[0]) * h_tau[r].inv())
+                                   : (cur_claim - evals_out[0]);
+            }
+            last_evals = evals_out;
+            last_eval_round = r;
+            last_eval_via_gpu_eq = via_gpu_eq;
+            has_last_eval = true;
+            if (iop_profile_enabled()) {
+                const double dt = iop_now_ms() - t0_prof;
+                if (r == 0U) prof_r0_ms += dt;
+                else prof_r1p_ms += dt;
+                ++prof_eval_rounds;
             }
             return;
         }
@@ -10660,9 +13495,12 @@ struct CudaZeroCheckSession::Impl {
         fill_meta(priv_cols, h_priv_meta, d_priv_meta);
         fill_meta(pub_cols, h_pub_meta, d_pub_meta);
 
-        const unsigned num_blocks = rpn_blocks(all_cur_fp, half_dom);
+        const EvalLaunchGrid eval_grid = make_eval_grid(all_cur_fp, half_dom, lo_mask, log2_n_lo);
+        const unsigned num_blocks = eval_grid.num_blocks;
+        const bool eff_skip_k1 = want_skip_k1 &&
+            (eval_grid.path == EvalPath::RPN_STAGED || eval_grid.path == EvalPath::FACTORED);
 
-        launch_rpn_eval(all_cur_fp, num_blocks, d_elo, d_ehi, lo_mask, log2_n_lo, half_dom, ctx);
+        launch_rpn_eval(eval_grid, eff_skip_k1, d_elo, d_ehi, lo_mask, log2_n_lo, half_dom, ctx);
 
         reduce_block_sums_ext_k_kernel<4><<<1, 256, 0, ctx.stream>>>(ctx.d_bout, num_blocks, ctx.d_out4);
         check_cuda(cudaGetLastError(), "zc reduce_block_sums_ext_k_kernel<4>");
@@ -10674,6 +13512,21 @@ struct CudaZeroCheckSession::Impl {
         evals_out = {ExtField::zero(), ExtField::zero(), ExtField::zero(), ExtField::zero()};
         for (uint32_t k = 0U; k <= degree; ++k) {
             evals_out[k] = ctx.h_scalar_out[k];
+        }
+        if (eff_skip_k1) {
+            evals_out[1] = is_eq_mode
+                               ? (evals_out[0] + (cur_claim - evals_out[0]) * h_tau[r].inv())
+                               : (cur_claim - evals_out[0]);
+        }
+        last_evals = evals_out;
+        last_eval_round = r;
+        last_eval_via_gpu_eq = via_gpu_eq;
+        has_last_eval = true;
+        if (iop_profile_enabled()) {
+            const double dt = iop_now_ms() - t0_prof;
+            if (r == 0U) prof_r0_ms += dt;
+            else prof_r1p_ms += dt;
+            ++prof_eval_rounds;
         }
     }
 };
@@ -10816,21 +13669,78 @@ CudaZeroCheckSession::CudaZeroCheckSession(uint32_t ell,
     impl_->fp_prog_len = static_cast<uint32_t>(h_fp_prog.size());
     impl_->num_horner_weights = static_cast<uint32_t>(h_horner_weights.size());
 
+    auto rpn_staged = compile_zc_rpn_staged(prog, static_cast<uint32_t>(priv_cols.size()));
+    if (!rpn_staged.prog.empty()) {
+        const size_t values_u64 =
+            (rpn_staged.columns.size() * 2ULL + (is_eq_mode ? 1ULL : 0ULL)) * (3ULL * kZcFactoredPairs);
+        const size_t prog_bytes_aligned = ((rpn_staged.prog.size() * sizeof(GpuPolyInst)) + 15ULL) & ~15ULL;
+        const size_t staged_bytes =
+            values_u64 * sizeof(uint64_t) + prog_bytes_aligned + rpn_staged.columns.size() * sizeof(GpuZcColMeta);
+        auto set_staged_smem = [&]<bool Eq>() -> bool {
+            if (degree == 1U) {
+                return zc_rpn_staged_set_smem<Eq, 1U, false>(staged_bytes) &&
+                       zc_rpn_staged_set_smem<Eq, 1U, true>(staged_bytes);
+            }
+            if (degree == 2U) {
+                return zc_rpn_staged_set_smem<Eq, 2U, false>(staged_bytes) &&
+                       zc_rpn_staged_set_smem<Eq, 2U, true>(staged_bytes);
+            }
+            return zc_rpn_staged_set_smem<Eq, 3U, false>(staged_bytes) &&
+                   zc_rpn_staged_set_smem<Eq, 3U, true>(staged_bytes);
+        };
+        const bool staged_ok = is_eq_mode ? set_staged_smem.template operator()<true>()
+                                          : set_staged_smem.template operator()<false>();
+        if (staged_ok) {
+            impl_->rpn_staged_ok = true;
+            impl_->rpn_staged_smem = staged_bytes;
+            impl_->rpn_staged_cols = static_cast<uint32_t>(rpn_staged.columns.size());
+            impl_->rpn_ext_muls = rpn_staged.ext_muls;
+        } else {
+            rpn_staged = {};
+        }
+    }
+
     auto factored = compile_zc_factored(prog, degree, static_cast<uint32_t>(priv_cols.size()));
     if (!factored.columns.empty()) {
-        const size_t planes = factored.columns.size() * (degree + 1U) + (is_eq_mode ? 1U : 0U);
-        const size_t bytes = planes * kZcFactoredPairs * sizeof(ExtField);
+        const size_t planes_full = factored.columns.size() * (degree + 1U) + (is_eq_mode ? 1U : 0U);
+        const size_t planes_skip = factored.columns.size() * degree + (is_eq_mode ? 1U : 0U);
+        const size_t bytes_full = planes_full * kZcFactoredPairs * sizeof(ExtField);
+        const size_t bytes_skip = planes_skip * kZcFactoredPairs * sizeof(ExtField);
         const bool shared_ok = is_eq_mode
-            ? (degree == 2U ? zc_factored_set_smem<true, 2U>(bytes) : zc_factored_set_smem<true, 3U>(bytes))
-            : (degree == 2U ? zc_factored_set_smem<false, 2U>(bytes) : zc_factored_set_smem<false, 3U>(bytes));
+            ? (degree == 2U
+                   ? (zc_factored_set_smem<true, 2U, false>(bytes_full) &&
+                      zc_factored_set_smem<true, 2U, true>(bytes_skip))
+                   : (zc_factored_set_smem<true, 3U, false>(bytes_full) &&
+                      zc_factored_set_smem<true, 3U, true>(bytes_skip)))
+            : (degree == 2U
+                   ? (zc_factored_set_smem<false, 2U, false>(bytes_full) &&
+                      zc_factored_set_smem<false, 2U, true>(bytes_skip))
+                   : (zc_factored_set_smem<false, 3U, false>(bytes_full) &&
+                      zc_factored_set_smem<false, 3U, true>(bytes_skip)));
         if (shared_ok) {
-            impl_->factored_smem = bytes;
+            impl_->factored_smem_full = bytes_full;
+            impl_->factored_smem_skip = bytes_skip;
             impl_->factored_cols = static_cast<uint32_t>(factored.columns.size());
             impl_->factored_linear = static_cast<uint32_t>(factored.linear.size());
+            impl_->factored_ext_muls = static_cast<uint32_t>(
+                factored.linear.size() + factored.quadratic.size() + factored.cubic.size());
             impl_->factored_constant = factored.constant;
         } else {
             factored = {};
         }
+    }
+
+    // Factored SMEM evaluator (now with SkipK1 + eq_hi factoring + zero-skip!) beats RPN interpreter
+    // on every factored gate; reserve zc_rpn_staged_ext_kernel for gates that cannot be factored.
+    impl_->prefer_rpn_staged = impl_->rpn_staged_ok && (impl_->factored_cols == 0U);
+    if (impl_->prefer_rpn_staged) {
+        factored = {};
+        impl_->factored_cols = 0U;
+        impl_->factored_linear = 0U;
+    } else if (impl_->factored_cols > 0U) {
+        rpn_staged = {};
+        impl_->rpn_staged_ok = false;
+        impl_->rpn_staged_cols = 0U;
     }
 
     size_t slab_off = 0;
@@ -10852,6 +13762,12 @@ CudaZeroCheckSession::CudaZeroCheckSession(uint32_t ell,
     const size_t off_factored_linear = reserve_terms(factored.linear);
     const size_t off_factored_quadratic = reserve_terms(factored.quadratic);
     const size_t off_factored_cubic = reserve_terms(factored.cubic);
+    const size_t off_rpn_staged_cols = (impl_->rpn_staged_ok && !rpn_staged.columns.empty())
+                                           ? reserve(rpn_staged.columns.size())
+                                           : 0ULL;
+    const size_t off_rpn_staged_prog = (impl_->rpn_staged_ok && !rpn_staged.prog.empty())
+                                           ? reserve(rpn_staged.prog.size() * sizeof(GpuPolyInst))
+                                           : 0ULL;
     const size_t off_tau = tau.empty() ? 0 : reserve(tau.size() * sizeof(ExtField));
     const size_t off_col_fold_w =
         (eff_s > 0U && (!priv_cols.empty() || !pub_cols.empty()))
@@ -11024,8 +13940,19 @@ CudaZeroCheckSession::CudaZeroCheckSession(uint32_t ell,
         impl_->d_factored_quadratic = upload_terms(off_factored_quadratic, factored.quadratic);
         impl_->d_factored_cubic = upload_terms(off_factored_cubic, factored.cubic);
     }
+    if (impl_->rpn_staged_ok) {
+        if (!rpn_staged.columns.empty()) {
+            impl_->d_rpn_staged_cols = base + off_rpn_staged_cols;
+            ctx.upload_host_to_dev(impl_->d_rpn_staged_cols, rpn_staged.columns.data(), rpn_staged.columns.size(), false);
+        }
+        impl_->d_rpn_staged_prog = reinterpret_cast<GpuPolyInst*>(base + off_rpn_staged_prog);
+        check_cuda(cudaMemcpyAsync(impl_->d_rpn_staged_prog, rpn_staged.prog.data(),
+                                   rpn_staged.prog.size() * sizeof(GpuPolyInst), cudaMemcpyHostToDevice, ctx.stream),
+                   "memcpy zc d_rpn_staged_prog");
+    }
     if (!tau.empty()) {
         ARCHZKP_CHECK(tau.size() == ell);
+        impl_->h_tau.assign(tau.begin(), tau.end());
         check_cuda(cudaMemcpyAsync(impl_->d_tau_local, tau.data(), tau.size() * sizeof(ExtField),
                                    cudaMemcpyHostToDevice, ctx.stream),
                    "memcpy zc d_tau");
@@ -11151,7 +14078,7 @@ void CudaZeroCheckSession::eval_round(uint32_t r,
         d_ehi = ctx.d_eq_hi;
     }
 
-    impl_->eval_round_impl(r, d_elo, d_ehi, lo_mask, log2_n_lo, evals_out);
+    impl_->eval_round_impl(r, d_elo, d_ehi, lo_mask, log2_n_lo, false, evals_out);
 }
 
 void CudaZeroCheckSession::eval_round_gpu_eq(uint32_t r, std::array<ExtField, 4>& evals_out) {
@@ -11178,11 +14105,20 @@ void CudaZeroCheckSession::eval_round_gpu_eq(uint32_t r, std::array<ExtField, 4>
         d_ehi = ctx.d_eq_hi;
     }
 
-    impl_->eval_round_impl(r, d_elo, d_ehi, lo_mask, log2_n_lo, evals_out);
+    impl_->eval_round_impl(r, d_elo, d_ehi, lo_mask, log2_n_lo, true, evals_out);
 }
 
 void CudaZeroCheckSession::fold_round(uint32_t r, ExtField gamma_r) {
     ARCHZKP_CHECK(r < impl_->ell);
+    const double t0_prof = iop_profile_enabled() ? iop_now_ms() : 0.0;
+    if (impl_->has_last_eval && impl_->last_eval_round == r) {
+        impl_->cur_claim = eval_poly_deg_at_gamma(impl_->degree, impl_->last_evals, gamma_r);
+        impl_->cur_claim_round = r + 1U;
+        impl_->cur_claim_via_gpu_eq = impl_->last_eval_via_gpu_eq;
+        impl_->has_cur_claim = true;
+    } else {
+        impl_->has_cur_claim = false;
+    }
     auto& ctx = iop_ctx();
 
     if (impl_->stream_rounds > 0U && r < impl_->stream_rounds) {
@@ -11338,6 +14274,9 @@ void CudaZeroCheckSession::fold_round(uint32_t r, ExtField gamma_r) {
         finalize_cols(impl_->priv_cols);
         finalize_cols(impl_->pub_cols);
         check_cuda(cudaStreamSynchronize(ctx.stream), "sync zc stream fold_round");
+        if (iop_profile_enabled()) {
+            impl_->prof_fold_ms += iop_now_ms() - t0_prof;
+        }
         return;
     }
 
@@ -11383,6 +14322,10 @@ void CudaZeroCheckSession::fold_round(uint32_t r, ExtField gamma_r) {
     };
     fold_vec(impl_->priv_cols);
     fold_vec(impl_->pub_cols);
+    if (iop_profile_enabled()) {
+        check_cuda(cudaStreamSynchronize(ctx.stream), "sync zc prof fold_round");
+        impl_->prof_fold_ms += iop_now_ms() - t0_prof;
+    }
 }
 
 void CudaZeroCheckSession::download_state(std::vector<std::vector<ExtField>>& priv_ext_out,
@@ -11637,6 +14580,76 @@ std::pair<ExtField, ExtField> reduce_logup_root(const GpuLogUpSegmentSource& src
         return std::pair{ctx.h_scalar_out[0], ctx.h_scalar_out[1]};
     };
     if (cached_slab.get() == nullptr) {
+        // Wave-2 Pass-1 Fast Path: O(1)-ExtMul GPU Histogram Root Reduction for resident U8/U16 unit_fp_fast trees!
+        if (bundle.is_unit_fp_fast && !bundle.any_streamed) {
+            const uint64_t half_rows = src.num_rows >> 1U;
+            const GpuLogUpColDev col0 = bundle.val_holders[0].prepare_strip(half_rows, 0ULL, half_rows, ctx);
+            if ((col0.is_fast_identity != 0U || col0.is_fast_msb_pair != 0U) &&
+                (col0.compact_mode == 1U || col0.compact_mode == 3U) && col0.fp_ptr != nullptr) {
+                const double t0_hist = iop_profile_enabled() ? iop_now_ms() : 0.0;
+                const bool is_msb = (col0.is_fast_msb_pair != 0U);
+                const bool is_u16 = (col0.compact_mode == 3U);
+                const uint64_t logical_cnt = is_msb ? half_rows : src.num_rows;
+                const uint64_t valid_n = std::min<uint64_t>(col0.valid_len, logical_cnt);
+                const uint64_t pad_zeros = logical_cnt - valid_n;
+                const uint32_t num_bins = is_u16 ? 65536U : 256U;
+                const uint32_t num_replicas = is_u16 ? 8U : 1U;
+                const uint32_t red_blocks = (num_bins + 255U) / 256U;
+
+                const size_t hist_bytes = align_up_256(static_cast<size_t>(num_replicas) * num_bins * sizeof(unsigned long long));
+                const size_t bp_bytes = align_up_256(static_cast<size_t>(red_blocks) * sizeof(ExtField));
+                const size_t total_hist_slab = hist_bytes + 2ULL * bp_bytes;
+                DeviceBuf<uint8_t> owned_hist;
+                struct HistArenaGuard {
+                    bool borrowed = false;
+                    ~HistArenaGuard() { iop_ctx().release_arena(borrowed); }
+                } h_arena;
+                uint8_t* h_slab = ctx.acquire_arena(total_hist_slab, owned_hist, h_arena.borrowed);
+                auto* d_hist = reinterpret_cast<unsigned long long*>(h_slab);
+                auto* d_bp = reinterpret_cast<ExtField*>(h_slab + hist_bytes);
+                auto* d_bq = reinterpret_cast<ExtField*>(h_slab + hist_bytes + bp_bytes);
+                DualStreamGuard sync_hist_on_error{ctx};
+
+                check_cuda(cudaMemsetAsync(d_hist, 0, static_cast<size_t>(num_replicas) * num_bins * sizeof(unsigned long long),
+                                           ctx.stream),
+                           "memset lu_root hist");
+                if (valid_n > 0ULL) {
+                    if (is_u16) {
+                        const uint64_t n_vec = (valid_n + 7ULL) >> 3U;
+                        const unsigned hblocks = static_cast<unsigned>(std::min<uint64_t>(2048ULL, std::max<uint64_t>(1ULL, (n_vec + 255ULL) / 256ULL)));
+                        logup_gkr_hist_u16_kernel<<<hblocks, 256, 0, ctx.stream>>>(
+                            static_cast<const uint8_t*>(col0.fp_ptr), valid_n, d_hist);
+                        check_cuda(cudaGetLastError(), "logup_gkr_hist_u16_kernel");
+                    } else {
+                        const uint64_t n_vec = (valid_n + 15ULL) >> 4U;
+                        const unsigned hblocks = static_cast<unsigned>(std::min<uint64_t>(2048ULL, std::max<uint64_t>(1ULL, (n_vec + 255ULL) / 256ULL)));
+                        logup_gkr_hist_u8_kernel<<<hblocks, 256, 0, ctx.stream>>>(
+                            static_cast<const uint8_t*>(col0.fp_ptr), valid_n, d_hist);
+                        check_cuda(cudaGetLastError(), "logup_gkr_hist_u8_kernel");
+                    }
+                }
+                logup_gkr_reduce_hist_bins_kernel<<<red_blocks, 256, 0, ctx.stream>>>(
+                    d_hist, num_bins, num_replicas, pad_zeros, bundle.gamma, bundle.gamma_is_base,
+                    is_msb ? 1U : 0U, col0.pair_scale, d_bp, d_bq, ctx.d_pole);
+                check_cuda(cudaGetLastError(), "logup_gkr_reduce_hist_bins_kernel");
+                logup_gkr_reduce_pairs_final_kernel<<<1, 256, 0, ctx.stream>>>(d_bp, d_bq, red_blocks, ctx.d_acc3);
+                check_cuda(cudaGetLastError(), "logup_gkr_reduce_pairs_final_kernel");
+                check_cuda(cudaMemcpyAsync(ctx.h_scalar_out, ctx.d_acc3, 2ULL * sizeof(ExtField),
+                                           cudaMemcpyDeviceToHost, ctx.stream),
+                           "copy lu_root hist acc2");
+                const auto root = finish();
+                sync_hist_on_error.active = false;
+                if (iop_profile_enabled() && ell >= 24U) {
+                    std::fprintf(stderr,
+                                 "[ARCHZKP_PROFILE] logup_root_hist ell=%u mode=%u msb=%d valid=%llu pad=%llu ms=%.3f\n",
+                                 ell, static_cast<unsigned>(col0.compact_mode), is_msb ? 1 : 0,
+                                 static_cast<unsigned long long>(valid_n),
+                                 static_cast<unsigned long long>(pad_zeros),
+                                 iop_now_ms() - t0_hist);
+                }
+                return root;
+            }
+        }
         const size_t cap = logup_root_strip_cap(src.num_rows, depth, bundle.any_streamed);
         const LogUpRootSlab layout(cap);
         DeviceBuf<uint8_t> owned;
@@ -11745,12 +14758,39 @@ struct CudaLogUpGkrTree::Impl {
     bool active_is_phase_b = false;
     bool active_is_unit_p = false;
     bool active_is_unit_fp = false;
+    bool active_is_msb_pair_d0 = false;
+    Fp msb_pair_scale = Fp::zero();
+    ExtField msb_c_aff = ExtField::zero();
     bool bottom_cached_in_strip = false;
     bool cur_in_slab_or_strip = false;
     bool has_tau = false;
     ScopedTauInUseGuard tau_guard;
     size_t cur_len = 0ULL;
     std::array<ExtField, kMaxLayerStreamRounds> saved_gammas{};
+
+    // (f0, c2) claim-recovery state for r >= 1 under eval_layer_round_gpu_eq
+    std::vector<ExtField> cur_tau_host;
+    std::array<ExtField, 3> last_evals{};
+    uint32_t last_eval_round = UINT32_MAX;
+    bool last_eval_used_gpu_eq = false;
+    ExtField cur_claim = ExtField::zero();
+    uint32_t cur_claim_round = UINT32_MAX;
+    bool has_cur_claim = false;
+
+    // Deferred resident fold state (fused into next eval_layer_round* to eliminate 100% of eval HBM3 reads!)
+    bool pending_fold = false;
+    bool pending_fold_from_slab = false;
+    ExtField pending_fold_gamma = ExtField::zero();
+    size_t pending_fold_out_len = 0ULL;
+
+    // Optional ARCHZKP_PROFILE=1 internal sub-timers
+    double prof_build_ms = 0.0;
+    double prof_phase_a_ms = 0.0;
+    double prof_d0_ms = 0.0;
+    double prof_d1_ms = 0.0;
+    double prof_d2_ms = 0.0;
+    double prof_d3p_ms = 0.0;
+    bool prof_saw_msb_d0 = false;
 
     // Phase A round-0 read pointers into d_slab
     const ExtField* slab_p0 = nullptr;
@@ -11775,6 +14815,12 @@ struct CudaLogUpGkrTree::Impl {
     ExtField* d_strip_q1 = nullptr;
 
     ~Impl() {
+        if (iop_profile_enabled() && ell >= 24U) {
+            std::fprintf(stderr,
+                         "[ARCHZKP_PROFILE] logup_tree ell=%u rb=%u msb=%d build=%.2f phase_a=%.2f d0=%.2f d1=%.2f d2=%.2f d3p=%.2f\n",
+                         ell, rebuilt, prof_saw_msb_d0 ? 1 : 0,
+                         prof_build_ms, prof_phase_a_ms, prof_d0_ms, prof_d1_ms, prof_d2_ms, prof_d3p_ms);
+        }
         auto& ctx = iop_ctx();
         if (!src_bundle.compact_device_owners.empty() || has_tau) {
             const DualStreamGuard sync{ctx};
@@ -11782,6 +14828,49 @@ struct CudaLogUpGkrTree::Impl {
         tau_guard.reset();
         has_tau = false;
         ctx.release_arena(borrowed_arena);
+    }
+
+    void prof_add_layer_ms(double dt) noexcept {
+        if (!active_is_phase_b) prof_phase_a_ms += dt;
+        else if (active_leaf_depth == 0U) prof_d0_ms += dt;
+        else if (active_leaf_depth == 1U) prof_d1_ms += dt;
+        else if (active_leaf_depth == 2U) prof_d2_ms += dt;
+        else prof_d3p_ms += dt;
+    }
+
+    void flush_pending_fold() {
+        if (!pending_fold) return;
+        auto& ctx = iop_ctx();
+        const size_t nh = pending_fold_out_len;
+        const unsigned blocks = static_cast<unsigned>(std::min<size_t>((nh + 255ULL) / 256ULL, 65535ULL));
+        if (pending_fold_from_slab) {
+            logup_gkr_fold4_kernel<<<blocks, 256, 0, ctx.stream>>>(
+                slab_p0, slab_q0, slab_p1, slab_q1, nh, pending_fold_gamma,
+                d_cur_p0, d_cur_q0, d_cur_p1, d_cur_q1);
+            check_cuda(cudaGetLastError(), "gkr_tree flush phase_a r0 fold4");
+        } else if (active_is_msb_pair_d0) {
+            fold_mle_ext_kernel<<<blocks, 256, 0, ctx.stream>>>(
+                d_cur_q0, nh, pending_fold_gamma, d_nxt_q0);
+            check_cuda(cudaGetLastError(), "gkr_tree flush fold1_msb");
+            std::swap(d_cur_q0, d_nxt_q0);
+        } else if (active_is_unit_p) {
+            logup_gkr_fold2_kernel<<<blocks, 256, 0, ctx.stream>>>(
+                d_cur_q0, d_cur_q1, nh, pending_fold_gamma, d_nxt_q0, d_nxt_q1);
+            check_cuda(cudaGetLastError(), "gkr_tree flush fold2");
+            std::swap(d_cur_q0, d_nxt_q0);
+            std::swap(d_cur_q1, d_nxt_q1);
+        } else {
+            logup_gkr_fold4_kernel<<<blocks, 256, 0, ctx.stream>>>(
+                d_cur_p0, d_cur_q0, d_cur_p1, d_cur_q1, nh, pending_fold_gamma,
+                d_nxt_p0, d_nxt_q0, d_nxt_p1, d_nxt_q1);
+            check_cuda(cudaGetLastError(), "gkr_tree flush fold4");
+            std::swap(d_cur_p0, d_nxt_p0);
+            std::swap(d_cur_q0, d_nxt_q0);
+            std::swap(d_cur_p1, d_nxt_p1);
+            std::swap(d_cur_q1, d_nxt_q1);
+        }
+        pending_fold = false;
+        pending_fold_from_slab = false;
     }
 
     static uint32_t clamp_rebuilt(uint32_t ell_in, uint32_t req_rebuilt) noexcept {
@@ -11838,6 +14927,18 @@ struct CudaLogUpGkrTree::Impl {
         return std::max(1U, max_s);
     }
 
+    static uint32_t choose_phase_b_S_msb_d0(uint32_t k, uint64_t budget_bytes) noexcept {
+        const uint32_t max_s = std::min(k, kMaxLayerStreamRounds);
+        const size_t half_k = size_t(1) << k;
+        for (uint32_t s = 1U; s <= max_s; ++s) {
+            const size_t cap_cur = std::max<size_t>(1, half_k >> s);
+            const size_t cap_nxt = std::max<size_t>(1, half_k >> (s + 1U));
+            const size_t need = align_up_256(align_up_256(cap_cur * sizeof(ExtField)) + cap_nxt * sizeof(ExtField));
+            if (need <= budget_bytes) return s;
+        }
+        return std::max(1U, max_s);
+    }
+
     static uint64_t compute_arena_bytes(uint32_t ell_in, bool tree_is_unit_p, uint32_t req_rebuilt) noexcept {
         const uint32_t rb = clamp_rebuilt(ell_in, req_rebuilt);
         const uint32_t top_layer = ell_in - 1U - rb;
@@ -11869,8 +14970,6 @@ struct CudaLogUpGkrTree::Impl {
         const uint64_t total = arena_alloc + source_and_reserve;
         if (cuda_iop_effective_free_vram_bytes() < total ||
             (reuses_arena && cuda_query_free_vram_bytes() < source_and_reserve)) {
-            // Upper-layer proving can grow the equality buffers, and an idle
-            // arena can be larger than the lower layers' admitted allocation.
             ctx.release_device_scratch();
         }
         arena_base = ctx.acquire_arena(arena_bytes, owned_arena, borrowed_arena);
@@ -11879,12 +14978,14 @@ struct CudaLogUpGkrTree::Impl {
     }
 
     void build_slab(uint32_t first_layer, std::string_view stmt_id, IopGpuContext& ctx) {
+        const double t0 = iop_profile_enabled() ? iop_now_ms() : 0.0;
         setup_phase_a_slab_ptrs();
         check_cuda(cudaMemsetAsync(ctx.d_pole, 0, sizeof(uint32_t), ctx.stream), "memset gkr_tree d_pole");
         build_logup_layers(src_bundle, ell - slab_max_layer, first_layer, d_slab_p, d_slab_q, ctx);
         check_cuda(cudaMemcpyAsync(ctx.h_pole_out, ctx.d_pole, sizeof(uint32_t),
                                    cudaMemcpyDeviceToHost, ctx.stream), "copy gkr_tree pole");
         check_cuda(cudaStreamSynchronize(ctx.stream), "sync gkr_tree build");
+        if (iop_profile_enabled()) prof_build_ms += iop_now_ms() - t0;
         if (*ctx.h_pole_out != 0U) {
             throw LogUpPoleAbortError("LogUp-GKR denominator pole detected on GPU in " + std::string(stmt_id));
         }
@@ -11905,9 +15006,6 @@ struct CudaLogUpGkrTree::Impl {
         d_strip_p0 = d_strip_q0 = d_strip_p1 = d_strip_q1 = nullptr;
     }
 
-    // At Phase-A layer k (1 <= k < slab_max_layer), live children live in [2*half .. slab_n),
-    // while [0 .. 2*half) holds already-proved layers [0 .. k]. Aliasing d_cur into d_slab_p[0..2*half)
-    // and d_nxt into d_slab_q[0..2*half) is 100% disjoint -> 0 extra Phase-A VRAM!
     void setup_phase_a_layer_ptrs(uint32_t k) noexcept {
         setup_phase_a_slab_ptrs();
         const size_t half = size_t(1) << k;
@@ -11925,11 +15023,15 @@ struct CudaLogUpGkrTree::Impl {
 
     void setup_phase_b_layer_ptrs(uint32_t k) {
         const uint32_t leaf_depth = ell - 1U - k;
-        const uint32_t S = choose_phase_b_S(ell, k, src_bundle.is_unit_p, arena_bytes, src_bundle.any_streamed);
+        const uint32_t S = active_is_msb_pair_d0
+                               ? choose_phase_b_S_msb_d0(k, arena_bytes)
+                               : choose_phase_b_S(ell, k, src_bundle.is_unit_p, arena_bytes, src_bundle.any_streamed);
         const size_t half_k = size_t(1) << k;
         const size_t cap_cur = std::max<size_t>(1, half_k >> S);
         const size_t cap_nxt = std::max<size_t>(1, half_k >> (S + 1U));
-        const size_t strip_cap = phase_b_strip_cap(k, leaf_depth, S, src_bundle.any_streamed);
+        const size_t strip_cap = active_is_msb_pair_d0
+                                     ? 0ULL
+                                     : phase_b_strip_cap(k, leaf_depth, S, src_bundle.any_streamed);
 
         active_leaf_depth = leaf_depth;
         active_stream_rounds = S;
@@ -11944,7 +15046,13 @@ struct CudaLogUpGkrTree::Impl {
             return reinterpret_cast<ExtField*>(arena_base + cur);
         };
 
-        if (active_is_unit_p) {
+        if (active_is_msb_pair_d0) {
+            d_cur_p0 = d_cur_p1 = d_cur_q1 = nullptr;
+            d_nxt_p0 = d_nxt_p1 = d_nxt_q1 = nullptr;
+            d_strip_p0 = d_strip_q0 = d_strip_p1 = d_strip_q1 = nullptr;
+            d_cur_q0 = carve(cap_cur);
+            d_nxt_q0 = carve(cap_nxt);
+        } else if (active_is_unit_p) {
             d_cur_p0 = d_cur_p1 = d_nxt_p0 = d_nxt_p1 = nullptr;
             d_strip_p0 = d_strip_p1 = nullptr;
             d_cur_q0 = carve(cap_cur);
@@ -12002,67 +15110,188 @@ struct CudaLogUpGkrTree::Impl {
         }
     }
 
+    void finish_eval_c2_or_3(bool use_c2,
+                             uint32_t r,
+                             ExtField base_w,
+                             bool add_base,
+                             const ExtField* h_out,
+                             std::array<ExtField, 3>& evals_out) const noexcept {
+        if (use_c2) {
+            const ExtField f0 = add_base ? (h_out[0] + base_w) : h_out[0];
+            const ExtField c2 = h_out[1];
+            const ExtField f1 = f0 + (cur_claim - f0) * cur_tau_host[r].inv();
+            const ExtField f2 = (f1 + f1) - f0 + (c2 + c2);
+            evals_out = {f0, f1, f2};
+        } else if (add_base) {
+            evals_out = {h_out[0] + base_w, h_out[1] + base_w, h_out[2] + base_w};
+        } else {
+            evals_out = {h_out[0], h_out[1], h_out[2]};
+        }
+    }
+
     void eval_ptrs_accum(const ExtField* p0_ptr,
                          const ExtField* q0_ptr,
                          const ExtField* p1_ptr,
                          const ExtField* q1_ptr,
                          const ExtField* d_elo,
                          const ExtField* d_ehi,
-                         size_t lo_mask,
+                         size_t n_lo,
+                         size_t n_hi,
                          uint32_t log2_n_lo,
-                         size_t half,
-                         ExtField lambda_k) {
+                         ExtField lambda_k,
+                         bool use_c2) {
         auto& ctx = iop_ctx();
-        const unsigned num_blocks = static_cast<unsigned>(
-            std::min<size_t>(IopGpuContext::kMaxReduceBlocks, (half + 255ULL) / 256ULL));
+        const EqHiTaskGrid tg = make_eq_hi_task_grid(n_lo, n_hi, log2_n_lo, IopGpuContext::kMaxReduceBlocks);
         if (active_is_unit_p) {
-            logup_gkr_round_evals_unit_p_kernel<<<num_blocks, 256, 0, ctx.stream>>>(
-                q0_ptr, q1_ptr, d_elo, d_ehi, lo_mask, log2_n_lo, half, lambda_k, ctx.d_bout);
+            if (use_c2) {
+                logup_gkr_round_evals_unit_p_kernel<true><<<tg.num_blocks, 256, 0, ctx.stream>>>(
+                    q0_ptr, q1_ptr, d_elo, d_ehi, tg.log2_n_lo, tg.log2_chunks, tg.chunk_len, tg.num_tasks,
+                    lambda_k, ctx.d_bout);
+            } else {
+                logup_gkr_round_evals_unit_p_kernel<false><<<tg.num_blocks, 256, 0, ctx.stream>>>(
+                    q0_ptr, q1_ptr, d_elo, d_ehi, tg.log2_n_lo, tg.log2_chunks, tg.chunk_len, tg.num_tasks,
+                    lambda_k, ctx.d_bout);
+            }
             check_cuda(cudaGetLastError(), "gkr_tree round_evals_unit_p_kernel");
         } else {
-            logup_gkr_round_evals_kernel<<<num_blocks, 256, 0, ctx.stream>>>(
-                p0_ptr, q0_ptr, p1_ptr, q1_ptr, d_elo, d_ehi, lo_mask, log2_n_lo, half, lambda_k, ctx.d_bout);
+            if (use_c2) {
+                logup_gkr_round_evals_kernel<true><<<tg.num_blocks, 256, 0, ctx.stream>>>(
+                    p0_ptr, q0_ptr, p1_ptr, q1_ptr, d_elo, d_ehi, tg.log2_n_lo, tg.log2_chunks, tg.chunk_len,
+                    tg.num_tasks, lambda_k, ctx.d_bout);
+            } else {
+                logup_gkr_round_evals_kernel<false><<<tg.num_blocks, 256, 0, ctx.stream>>>(
+                    p0_ptr, q0_ptr, p1_ptr, q1_ptr, d_elo, d_ehi, tg.log2_n_lo, tg.log2_chunks, tg.chunk_len,
+                    tg.num_tasks, lambda_k, ctx.d_bout);
+            }
             check_cuda(cudaGetLastError(), "gkr_tree round_evals_kernel");
         }
-        jagged_sc_accum_block_sums_kernel<<<1, 256, 0, ctx.stream>>>(ctx.d_bout, num_blocks, ctx.d_acc3);
+        jagged_sc_accum_block_sums_kernel<<<1, 256, 0, ctx.stream>>>(ctx.d_bout, tg.num_blocks, ctx.d_acc3);
         check_cuda(cudaGetLastError(), "gkr_tree eval_ptrs accum3");
     }
 
-    void eval_ptrs(const ExtField* p0_ptr,
+    void eval_ptrs(uint32_t r,
+                   const ExtField* p0_ptr,
                    const ExtField* q0_ptr,
                    const ExtField* p1_ptr,
                    const ExtField* q1_ptr,
                    const ExtField* d_elo,
                    const ExtField* d_ehi,
-                   size_t lo_mask,
+                   size_t n_lo,
+                   size_t n_hi,
                    uint32_t log2_n_lo,
-                   size_t half,
                    ExtField lambda_k,
+                   bool use_c2,
                    std::array<ExtField, 3>& evals_out) {
         auto& ctx = iop_ctx();
-        const unsigned num_blocks = static_cast<unsigned>(
-            std::min<size_t>(IopGpuContext::kMaxReduceBlocks, (half + 255ULL) / 256ULL));
+        const EqHiTaskGrid tg = make_eq_hi_task_grid(n_lo, n_hi, log2_n_lo, IopGpuContext::kMaxReduceBlocks);
+        ExtField* out = tg.num_blocks == 1U ? ctx.d_out4 : ctx.d_bout;
 
-        ExtField* out = num_blocks == 1U ? ctx.d_out4 : ctx.d_bout;
-        if (active_is_unit_p) {
-            logup_gkr_round_evals_unit_p_kernel<<<num_blocks, 256, 0, ctx.stream>>>(
-                q0_ptr, q1_ptr, d_elo, d_ehi, lo_mask, log2_n_lo, half, lambda_k, out);
+        if (pending_fold) {
+            ARCHZKP_CHECK(pending_fold_out_len == 2ULL * n_lo * n_hi);
+            if (pending_fold_from_slab) {
+                if (use_c2) {
+                    logup_gkr_fold_eval_4_kernel<true><<<tg.num_blocks, 128, 0, ctx.stream>>>(
+                        slab_p0, slab_q0, slab_p1, slab_q1, pending_fold_gamma,
+                        d_cur_p0, d_cur_q0, d_cur_p1, d_cur_q1,
+                        d_elo, d_ehi, tg.log2_n_lo, tg.log2_chunks, tg.chunk_len, tg.num_tasks, lambda_k, out);
+                } else {
+                    logup_gkr_fold_eval_4_kernel<false><<<tg.num_blocks, 128, 0, ctx.stream>>>(
+                        slab_p0, slab_q0, slab_p1, slab_q1, pending_fold_gamma,
+                        d_cur_p0, d_cur_q0, d_cur_p1, d_cur_q1,
+                        d_elo, d_ehi, tg.log2_n_lo, tg.log2_chunks, tg.chunk_len, tg.num_tasks, lambda_k, out);
+                }
+                check_cuda(cudaGetLastError(), "gkr_tree fold_eval_4_slab");
+            } else if (active_is_msb_pair_d0) {
+                if (use_c2) {
+                    logup_gkr_fold_eval_1_msb_kernel<true><<<tg.num_blocks, 256, 0, ctx.stream>>>(
+                        d_cur_q0, pending_fold_gamma, d_nxt_q0,
+                        d_elo, d_ehi, tg.log2_n_lo, tg.log2_chunks, tg.chunk_len, tg.num_tasks,
+                        lambda_k, msb_c_aff, msb_pair_scale, out);
+                } else {
+                    logup_gkr_fold_eval_1_msb_kernel<false><<<tg.num_blocks, 256, 0, ctx.stream>>>(
+                        d_cur_q0, pending_fold_gamma, d_nxt_q0,
+                        d_elo, d_ehi, tg.log2_n_lo, tg.log2_chunks, tg.chunk_len, tg.num_tasks,
+                        lambda_k, msb_c_aff, msb_pair_scale, out);
+                }
+                check_cuda(cudaGetLastError(), "gkr_tree fold_eval_1_msb");
+                std::swap(d_cur_q0, d_nxt_q0);
+            } else if (active_is_unit_p) {
+                if (use_c2) {
+                    logup_gkr_fold_eval_2_kernel<true><<<tg.num_blocks, 256, 0, ctx.stream>>>(
+                        d_cur_q0, d_cur_q1, pending_fold_gamma, d_nxt_q0, d_nxt_q1,
+                        d_elo, d_ehi, tg.log2_n_lo, tg.log2_chunks, tg.chunk_len, tg.num_tasks, lambda_k, out);
+                } else {
+                    logup_gkr_fold_eval_2_kernel<false><<<tg.num_blocks, 256, 0, ctx.stream>>>(
+                        d_cur_q0, d_cur_q1, pending_fold_gamma, d_nxt_q0, d_nxt_q1,
+                        d_elo, d_ehi, tg.log2_n_lo, tg.log2_chunks, tg.chunk_len, tg.num_tasks, lambda_k, out);
+                }
+                check_cuda(cudaGetLastError(), "gkr_tree fold_eval_2");
+                std::swap(d_cur_q0, d_nxt_q0);
+                std::swap(d_cur_q1, d_nxt_q1);
+            } else {
+                if (use_c2) {
+                    logup_gkr_fold_eval_4_kernel<true><<<tg.num_blocks, 128, 0, ctx.stream>>>(
+                        d_cur_p0, d_cur_q0, d_cur_p1, d_cur_q1, pending_fold_gamma,
+                        d_nxt_p0, d_nxt_q0, d_nxt_p1, d_nxt_q1,
+                        d_elo, d_ehi, tg.log2_n_lo, tg.log2_chunks, tg.chunk_len, tg.num_tasks, lambda_k, out);
+                } else {
+                    logup_gkr_fold_eval_4_kernel<false><<<tg.num_blocks, 128, 0, ctx.stream>>>(
+                        d_cur_p0, d_cur_q0, d_cur_p1, d_cur_q1, pending_fold_gamma,
+                        d_nxt_p0, d_nxt_q0, d_nxt_p1, d_nxt_q1,
+                        d_elo, d_ehi, tg.log2_n_lo, tg.log2_chunks, tg.chunk_len, tg.num_tasks, lambda_k, out);
+                }
+                check_cuda(cudaGetLastError(), "gkr_tree fold_eval_4");
+                std::swap(d_cur_p0, d_nxt_p0);
+                std::swap(d_cur_q0, d_nxt_q0);
+                std::swap(d_cur_p1, d_nxt_p1);
+                std::swap(d_cur_q1, d_nxt_q1);
+            }
+            pending_fold = false;
+            pending_fold_from_slab = false;
+        } else if (active_is_msb_pair_d0) {
+            if (use_c2) {
+                logup_gkr_round_evals_msb_pair_kernel<true><<<tg.num_blocks, 256, 0, ctx.stream>>>(
+                    q0_ptr, d_elo, d_ehi, tg.log2_n_lo, tg.log2_chunks, tg.chunk_len, tg.num_tasks,
+                    lambda_k, msb_c_aff, msb_pair_scale, out);
+            } else {
+                logup_gkr_round_evals_msb_pair_kernel<false><<<tg.num_blocks, 256, 0, ctx.stream>>>(
+                    q0_ptr, d_elo, d_ehi, tg.log2_n_lo, tg.log2_chunks, tg.chunk_len, tg.num_tasks,
+                    lambda_k, msb_c_aff, msb_pair_scale, out);
+            }
+            check_cuda(cudaGetLastError(), "gkr_tree round_evals_msb_pair_kernel");
+        } else if (active_is_unit_p) {
+            if (use_c2) {
+                logup_gkr_round_evals_unit_p_kernel<true><<<tg.num_blocks, 256, 0, ctx.stream>>>(
+                    q0_ptr, q1_ptr, d_elo, d_ehi, tg.log2_n_lo, tg.log2_chunks, tg.chunk_len, tg.num_tasks,
+                    lambda_k, out);
+            } else {
+                logup_gkr_round_evals_unit_p_kernel<false><<<tg.num_blocks, 256, 0, ctx.stream>>>(
+                    q0_ptr, q1_ptr, d_elo, d_ehi, tg.log2_n_lo, tg.log2_chunks, tg.chunk_len, tg.num_tasks,
+                    lambda_k, out);
+            }
             check_cuda(cudaGetLastError(), "gkr_tree round_evals_unit_p_kernel");
         } else {
-            logup_gkr_round_evals_kernel<<<num_blocks, 256, 0, ctx.stream>>>(
-                p0_ptr, q0_ptr, p1_ptr, q1_ptr, d_elo, d_ehi, lo_mask, log2_n_lo, half, lambda_k, out);
+            if (use_c2) {
+                logup_gkr_round_evals_kernel<true><<<tg.num_blocks, 256, 0, ctx.stream>>>(
+                    p0_ptr, q0_ptr, p1_ptr, q1_ptr, d_elo, d_ehi, tg.log2_n_lo, tg.log2_chunks, tg.chunk_len,
+                    tg.num_tasks, lambda_k, out);
+            } else {
+                logup_gkr_round_evals_kernel<false><<<tg.num_blocks, 256, 0, ctx.stream>>>(
+                    p0_ptr, q0_ptr, p1_ptr, q1_ptr, d_elo, d_ehi, tg.log2_n_lo, tg.log2_chunks, tg.chunk_len,
+                    tg.num_tasks, lambda_k, out);
+            }
             check_cuda(cudaGetLastError(), "gkr_tree round_evals_kernel");
         }
 
-        if (num_blocks > 1U) {
-            reduce_block_sums_ext_k_kernel<3><<<1, 256, 0, ctx.stream>>>(ctx.d_bout, num_blocks, ctx.d_out4);
+        if (tg.num_blocks > 1U) {
+            reduce_block_sums_ext_k_kernel<3><<<1, 256, 0, ctx.stream>>>(ctx.d_bout, tg.num_blocks, ctx.d_out4);
             check_cuda(cudaGetLastError(), "gkr_tree reduce3");
         }
         check_cuda(cudaMemcpyAsync(ctx.h_scalar_out, ctx.d_out4, 3ULL * sizeof(ExtField),
                                    cudaMemcpyDeviceToHost, ctx.stream),
                    "memcpy gkr_tree out3");
         check_cuda(cudaStreamSynchronize(ctx.stream), "sync gkr_tree eval");
-        evals_out = {ctx.h_scalar_out[0], ctx.h_scalar_out[1], ctx.h_scalar_out[2]};
+        finish_eval_c2_or_3(use_c2, r, ExtField::zero(), false, ctx.h_scalar_out, evals_out);
     }
 
     // Unified evaluator shared by BOTH eval_layer_round and eval_layer_round_gpu_eq!
@@ -12073,13 +15302,16 @@ struct CudaLogUpGkrTree::Impl {
                                size_t n_hi,
                                ExtField lambda_k,
                                ExtField eq_sum_w,
+                               bool allow_c2,
                                std::array<ExtField, 3>& evals_out) {
+        const double t0_prof = iop_profile_enabled() ? iop_now_ms() : 0.0;
         auto& ctx = iop_ctx();
         const uint32_t log2_n_lo = log2_exact_u64(n_lo);
-        const size_t lo_mask = n_lo - 1ULL;
         const size_t half = n_lo * n_hi;
+        const bool use_c2 = allow_c2 && has_cur_claim && (cur_claim_round == r) &&
+                            (r < cur_tau_host.size()) && !cur_tau_host[r].is_zero();
 
-        // Fast path 1: Fused bottom-layer Round 0 directly from Fp (ZERO strip allocs/writes + zero-pair skip!)
+        // Fast path 1: Fused bottom-layer Round 0 directly from Fp (eq_hi-factored, 0 Ext*Ext in inner loop!)
         if (r == 0U && active_is_phase_b && active_leaf_depth == 0U && active_is_unit_fp) {
             const ExtField c0 = src_bundle.two_gamma + lambda_k * src_bundle.gamma2;
             const ExtField base_w = c0 * eq_sum_w;
@@ -12090,18 +15322,19 @@ struct CudaLogUpGkrTree::Impl {
 
             if (!src_bundle.any_streamed) {
                 const GpuLogUpColDev dev0 = src_bundle.val_holders[0].prepare_strip(half_elems, 0ULL, cur_len, ctx);
-                const unsigned num_blocks = static_cast<unsigned>(
-                    std::min<size_t>(IopGpuContext::kMaxReduceBlocks, (half + 255ULL) / 256ULL));
-                logup_gkr_bottom_r0_eval_unit_fp_kernel<<<num_blocks, 256, 0, ctx.stream>>>(
-                    dev0, half_elems, 0ULL, half, d_elo, d_ehi, lo_mask, log2_n_lo, c1, c2, ctx.d_bout);
+                const EqHiTaskGrid tg = make_eq_hi_task_grid(n_lo, n_hi, log2_n_lo, IopGpuContext::kMaxReduceBlocks);
+                logup_gkr_bottom_r0_eval_unit_fp_kernel<<<tg.num_blocks, 256, 0, ctx.stream>>>(
+                    dev0, half_elems, 0ULL, half, d_elo, d_ehi,
+                    tg.log2_n_lo, tg.log2_chunks, tg.chunk_len, tg.num_tasks, c1, c2, ctx.d_bout);
                 check_cuda(cudaGetLastError(), "logup_gkr_bottom_r0_eval_unit_fp_kernel");
-                reduce_block_sums_ext_k_kernel<3><<<1, 256, 0, ctx.stream>>>(ctx.d_bout, num_blocks, ctx.d_out4);
+                reduce_block_sums_ext_k_kernel<3><<<1, 256, 0, ctx.stream>>>(ctx.d_bout, tg.num_blocks, ctx.d_out4);
                 check_cuda(cudaGetLastError(), "gkr unit_fp reduce3");
                 check_cuda(cudaMemcpyAsync(ctx.h_scalar_out, ctx.d_out4, 3ULL * sizeof(ExtField),
                                            cudaMemcpyDeviceToHost, ctx.stream),
                            "memcpy gkr unit_fp out3");
                 check_cuda(cudaStreamSynchronize(ctx.stream), "sync gkr unit_fp eval");
                 evals_out = {ctx.h_scalar_out[0] + base_w, ctx.h_scalar_out[1] + base_w, ctx.h_scalar_out[2] + base_w};
+                if (iop_profile_enabled()) prof_add_layer_ms(iop_now_ms() - t0_prof);
                 return;
             }
 
@@ -12133,16 +15366,15 @@ struct CudaLogUpGkrTree::Impl {
                 const size_t hi_take = std::min(hi_cap, n_hi - hi_off);
                 const size_t strip_pairs = hi_take * n_lo;
                 const uint64_t elem_off = 2ULL * hi_off * n_lo;
-                const unsigned num_blocks = static_cast<unsigned>(
-                    std::min<size_t>(IopGpuContext::kMaxReduceBlocks, (strip_pairs + 255ULL) / 256ULL));
+                const EqHiTaskGrid tg = make_eq_hi_task_grid(n_lo, hi_take, log2_n_lo, IopGpuContext::kMaxReduceBlocks);
 
                 check_cuda(cudaStreamWaitEvent(ctx.stream, ctx.ev_h2d_done[cur], 0U), "gkr fp_r0 wait h2d");
-                logup_gkr_bottom_r0_eval_unit_fp_kernel<<<num_blocks, 256, 0, ctx.stream>>>(
+                logup_gkr_bottom_r0_eval_unit_fp_kernel<<<tg.num_blocks, 256, 0, ctx.stream>>>(
                     prep[cur].val_devs[0], half_elems, elem_off, strip_pairs, d_elo, d_ehi + hi_off,
-                    lo_mask, log2_n_lo, c1, c2, ctx.d_bout);
+                    tg.log2_n_lo, tg.log2_chunks, tg.chunk_len, tg.num_tasks, c1, c2, ctx.d_bout);
                 check_cuda(cudaGetLastError(), "gkr stream bottom_r0_eval_unit_fp");
                 check_cuda(cudaEventRecord(ctx.ev_comp_done[cur], ctx.stream), "gkr fp_r0 rec comp");
-                jagged_sc_accum_block_sums_kernel<<<1, 256, 0, ctx.stream>>>(ctx.d_bout, num_blocks, ctx.d_acc3);
+                jagged_sc_accum_block_sums_kernel<<<1, 256, 0, ctx.stream>>>(ctx.d_bout, tg.num_blocks, ctx.d_acc3);
                 check_cuda(cudaGetLastError(), "gkr stream unit_fp accum3");
 
                 if (s + 1ULL < num_strips) {
@@ -12163,11 +15395,11 @@ struct CudaLogUpGkrTree::Impl {
                        "memcpy gkr stream unit_fp acc3");
             check_cuda(cudaStreamSynchronize(ctx.stream), "sync gkr stream unit_fp");
             evals_out = {ctx.h_scalar_out[0] + base_w, ctx.h_scalar_out[1] + base_w, ctx.h_scalar_out[2] + base_w};
+            if (iop_profile_enabled()) prof_add_layer_ms(iop_now_ms() - t0_prof);
             return;
         }
 
-        // Fast path 1b: Fused bottom-layer (r >= 1), depth-1 (r >= 0), and depth-2 (r >= 0) evaluators directly from
-        // resident/compact Fp (ZERO d_strip HBM3 writes/reads, single launch per round, zero-block skip via c_zero!).
+        // Fast path 1b: Fused d0 (r >= 1), d1 (r >= 0), d2 (r >= 0), d3 (r >= 0) directly from resident/compact Fp!
         if (active_is_phase_b && r < active_stream_rounds && !bottom_cached_in_strip && !src_bundle.any_streamed) {
             if (active_leaf_depth == 0U && active_is_unit_fp && r >= 1U) {
                 ctx.upload_eq_weights_host(std::span<const ExtField>(saved_gammas.data(), r));
@@ -12175,19 +15407,27 @@ struct CudaLogUpGkrTree::Impl {
                 const ExtField base_w = c0 * eq_sum_w;
                 const uint64_t half_elems = num_rows >> 1;
                 const GpuLogUpColDev dev0 = src_bundle.val_holders[0].prepare_strip(half_elems, 0ULL, cur_len, ctx);
-                const unsigned num_blocks = static_cast<unsigned>(
-                    std::min<size_t>(IopGpuContext::kMaxReduceBlocks, (half + 255ULL) / 256ULL));
-                logup_gkr_bottom_fold_eval_multi_unit_fp_kernel<<<num_blocks, 256, 0, ctx.stream>>>(
-                    dev0, half_elems, half, r, ctx.d_fold_w, d_elo, d_ehi, lo_mask, log2_n_lo,
-                    src_bundle.gamma, lambda_k, c0, ctx.d_bout);
+                const EqHiTaskGrid tg = make_eq_hi_task_grid(n_lo, n_hi, log2_n_lo, IopGpuContext::kMaxReduceBlocks);
+                if (use_c2) {
+                    logup_gkr_bottom_fold_eval_multi_unit_fp_kernel<true><<<tg.num_blocks, 256, 0, ctx.stream>>>(
+                        dev0, half_elems, r, ctx.d_fold_w, d_elo, d_ehi,
+                        tg.log2_n_lo, tg.log2_chunks, tg.chunk_len, tg.num_tasks,
+                        src_bundle.gamma, lambda_k, c0, ctx.d_bout);
+                } else {
+                    logup_gkr_bottom_fold_eval_multi_unit_fp_kernel<false><<<tg.num_blocks, 256, 0, ctx.stream>>>(
+                        dev0, half_elems, r, ctx.d_fold_w, d_elo, d_ehi,
+                        tg.log2_n_lo, tg.log2_chunks, tg.chunk_len, tg.num_tasks,
+                        src_bundle.gamma, lambda_k, c0, ctx.d_bout);
+                }
                 check_cuda(cudaGetLastError(), "logup_gkr_bottom_fold_eval_multi_unit_fp_kernel");
-                reduce_block_sums_ext_k_kernel<3><<<1, 256, 0, ctx.stream>>>(ctx.d_bout, num_blocks, ctx.d_out4);
+                reduce_block_sums_ext_k_kernel<3><<<1, 256, 0, ctx.stream>>>(ctx.d_bout, tg.num_blocks, ctx.d_out4);
                 check_cuda(cudaGetLastError(), "gkr bottom_multi_unit_fp reduce3");
                 check_cuda(cudaMemcpyAsync(ctx.h_scalar_out, ctx.d_out4, 3ULL * sizeof(ExtField),
                                            cudaMemcpyDeviceToHost, ctx.stream),
                            "memcpy gkr bottom_multi_unit_fp out3");
                 check_cuda(cudaStreamSynchronize(ctx.stream), "sync gkr bottom_multi_unit_fp eval");
-                evals_out = {ctx.h_scalar_out[0] + base_w, ctx.h_scalar_out[1] + base_w, ctx.h_scalar_out[2] + base_w};
+                finish_eval_c2_or_3(use_c2, r, base_w, true, ctx.h_scalar_out, evals_out);
+                if (iop_profile_enabled()) prof_add_layer_ms(iop_now_ms() - t0_prof);
                 return;
             }
             if (active_leaf_depth == 1U && src_bundle.is_unit_fp_fast) {
@@ -12195,27 +15435,39 @@ struct CudaLogUpGkrTree::Impl {
                 const ExtField c_zero = src_bundle.gamma_pows.four_g3 + lambda_k * src_bundle.gamma_pows.g4;
                 const ExtField base_w = c_zero * eq_sum_w;
                 const GpuLogUpColDev dev0 = src_bundle.val_holders[0].prepare_strip(half_k, 0ULL, cur_len, ctx);
-                const unsigned num_blocks = static_cast<unsigned>(
-                    std::min<size_t>(IopGpuContext::kMaxReduceBlocks, (half + 255ULL) / 256ULL));
+                const EqHiTaskGrid tg = make_eq_hi_task_grid(n_lo, n_hi, log2_n_lo, IopGpuContext::kMaxReduceBlocks);
+                const bool eff_c2 = (r >= 1U) && use_c2;
                 if (r == 0U) {
-                    logup_gkr_d1_eval_r0_unit_fp_kernel<<<num_blocks, 256, 0, ctx.stream>>>(
-                        dev0, half_k, half, d_elo, d_ehi, lo_mask, log2_n_lo,
-                        src_bundle.gamma_pows, lambda_k, c_zero, ctx.d_bout);
+                    static std::atomic<bool> s_d1_r0_carveout{false};
+                    set_iop_smem_carveout_once(s_d1_r0_carveout, logup_gkr_d1_eval_r0_unit_fp_kernel, 100);
+                    logup_gkr_d1_eval_r0_unit_fp_kernel<<<tg.num_blocks, 128, 0, ctx.stream>>>(
+                        dev0, half_k, d_elo, d_ehi,
+                        tg.log2_n_lo, tg.log2_chunks, tg.chunk_len, tg.num_tasks,
+                        src_bundle.gamma_pows, lambda_k, ctx.d_bout);
                     check_cuda(cudaGetLastError(), "logup_gkr_d1_eval_r0_unit_fp_kernel");
                 } else {
                     ctx.upload_eq_weights_host(std::span<const ExtField>(saved_gammas.data(), r));
-                    logup_gkr_d1_fold_eval_multi_unit_fp_kernel<<<num_blocks, 256, 0, ctx.stream>>>(
-                        dev0, half_k, half, r, ctx.d_fold_w, d_elo, d_ehi, lo_mask, log2_n_lo,
-                        src_bundle.gamma_pows, lambda_k, c_zero, ctx.d_bout);
+                    if (eff_c2) {
+                        logup_gkr_d1_fold_eval_multi_unit_fp_kernel<true><<<tg.num_blocks, 128, 0, ctx.stream>>>(
+                            dev0, half_k, r, ctx.d_fold_w, d_elo, d_ehi,
+                            tg.log2_n_lo, tg.log2_chunks, tg.chunk_len, tg.num_tasks,
+                            src_bundle.gamma_pows, lambda_k, c_zero, ctx.d_bout);
+                    } else {
+                        logup_gkr_d1_fold_eval_multi_unit_fp_kernel<false><<<tg.num_blocks, 128, 0, ctx.stream>>>(
+                            dev0, half_k, r, ctx.d_fold_w, d_elo, d_ehi,
+                            tg.log2_n_lo, tg.log2_chunks, tg.chunk_len, tg.num_tasks,
+                            src_bundle.gamma_pows, lambda_k, c_zero, ctx.d_bout);
+                    }
                     check_cuda(cudaGetLastError(), "logup_gkr_d1_fold_eval_multi_unit_fp_kernel");
                 }
-                reduce_block_sums_ext_k_kernel<3><<<1, 256, 0, ctx.stream>>>(ctx.d_bout, num_blocks, ctx.d_out4);
+                reduce_block_sums_ext_k_kernel<3><<<1, 256, 0, ctx.stream>>>(ctx.d_bout, tg.num_blocks, ctx.d_out4);
                 check_cuda(cudaGetLastError(), "gkr d1_unit_fp reduce3");
                 check_cuda(cudaMemcpyAsync(ctx.h_scalar_out, ctx.d_out4, 3ULL * sizeof(ExtField),
                                            cudaMemcpyDeviceToHost, ctx.stream),
                            "memcpy gkr d1_unit_fp out3");
                 check_cuda(cudaStreamSynchronize(ctx.stream), "sync gkr d1_unit_fp eval");
-                evals_out = {ctx.h_scalar_out[0] + base_w, ctx.h_scalar_out[1] + base_w, ctx.h_scalar_out[2] + base_w};
+                finish_eval_c2_or_3(eff_c2, r, base_w, true, ctx.h_scalar_out, evals_out);
+                if (iop_profile_enabled()) prof_add_layer_ms(iop_now_ms() - t0_prof);
                 return;
             }
             if (active_leaf_depth == 2U && src_bundle.is_unit_fp_fast) {
@@ -12224,33 +15476,89 @@ struct CudaLogUpGkrTree::Impl {
                 const ExtField c_zero = (gp.four_g3 + gp.four_g3 + lambda_k * gp.g4) * gp.g4;
                 const ExtField base_w = c_zero * eq_sum_w;
                 const GpuLogUpColDev dev0 = src_bundle.val_holders[0].prepare_strip(half_k, 0ULL, cur_len, ctx);
-                const unsigned num_blocks = static_cast<unsigned>(
-                    std::min<size_t>(IopGpuContext::kMaxReduceBlocks, (half + 255ULL) / 256ULL));
+                const EqHiTaskGrid tg = make_eq_hi_task_grid(n_lo, n_hi, log2_n_lo, IopGpuContext::kMaxReduceBlocks);
+                const bool eff_c2 = (r >= 1U) && use_c2;
                 if (r == 0U) {
-                    logup_gkr_d2_eval_r0_unit_fp_kernel<<<num_blocks, 256, 0, ctx.stream>>>(
-                        dev0, half_k, half, d_elo, d_ehi, lo_mask, log2_n_lo,
-                        gp, lambda_k, c_zero, ctx.d_bout);
+                    static std::atomic<bool> s_d2_r0_carveout{false};
+                    set_iop_smem_carveout_once(s_d2_r0_carveout, logup_gkr_d2_eval_r0_unit_fp_kernel, 100);
+                    logup_gkr_d2_eval_r0_unit_fp_kernel<<<tg.num_blocks, 64, 0, ctx.stream>>>(
+                        dev0, half_k, d_elo, d_ehi,
+                        tg.log2_n_lo, tg.log2_chunks, tg.chunk_len, tg.num_tasks,
+                        gp, lambda_k, ctx.d_bout);
                     check_cuda(cudaGetLastError(), "logup_gkr_d2_eval_r0_unit_fp_kernel");
                 } else {
                     ctx.upload_eq_weights_host(std::span<const ExtField>(saved_gammas.data(), r));
-                    logup_gkr_d2_fold_eval_multi_unit_fp_kernel<<<num_blocks, 256, 0, ctx.stream>>>(
-                        dev0, half_k, half, r, ctx.d_fold_w, d_elo, d_ehi, lo_mask, log2_n_lo,
-                        gp, lambda_k, c_zero, ctx.d_bout);
+                    if (eff_c2) {
+                        logup_gkr_d2_fold_eval_multi_unit_fp_kernel<true><<<tg.num_blocks, 128, 0, ctx.stream>>>(
+                            dev0, half_k, r, ctx.d_fold_w, d_elo, d_ehi,
+                            tg.log2_n_lo, tg.log2_chunks, tg.chunk_len, tg.num_tasks,
+                            gp, lambda_k, c_zero, ctx.d_bout);
+                    } else {
+                        logup_gkr_d2_fold_eval_multi_unit_fp_kernel<false><<<tg.num_blocks, 128, 0, ctx.stream>>>(
+                            dev0, half_k, r, ctx.d_fold_w, d_elo, d_ehi,
+                            tg.log2_n_lo, tg.log2_chunks, tg.chunk_len, tg.num_tasks,
+                            gp, lambda_k, c_zero, ctx.d_bout);
+                    }
                     check_cuda(cudaGetLastError(), "logup_gkr_d2_fold_eval_multi_unit_fp_kernel");
                 }
-                reduce_block_sums_ext_k_kernel<3><<<1, 256, 0, ctx.stream>>>(ctx.d_bout, num_blocks, ctx.d_out4);
+                reduce_block_sums_ext_k_kernel<3><<<1, 256, 0, ctx.stream>>>(ctx.d_bout, tg.num_blocks, ctx.d_out4);
                 check_cuda(cudaGetLastError(), "gkr d2_unit_fp reduce3");
                 check_cuda(cudaMemcpyAsync(ctx.h_scalar_out, ctx.d_out4, 3ULL * sizeof(ExtField),
                                            cudaMemcpyDeviceToHost, ctx.stream),
                            "memcpy gkr d2_unit_fp out3");
                 check_cuda(cudaStreamSynchronize(ctx.stream), "sync gkr d2_unit_fp eval");
-                evals_out = {ctx.h_scalar_out[0] + base_w, ctx.h_scalar_out[1] + base_w, ctx.h_scalar_out[2] + base_w};
+                finish_eval_c2_or_3(eff_c2, r, base_w, true, ctx.h_scalar_out, evals_out);
+                if (iop_profile_enabled()) prof_add_layer_ms(iop_now_ms() - t0_prof);
+                return;
+            }
+            if (active_leaf_depth == 3U && src_bundle.is_unit_fp_fast) {
+                const uint64_t half_k = 1ULL << active_k;
+                const auto& gp = src_bundle.gamma_pows;
+                const ExtField g8 = gp.g4 * gp.g4;
+                const ExtField g7 = gp.g4 * gp.g3;
+                const ExtField c_zero = (g7 * Fp::from_raw_unchecked(16ULL) + lambda_k * g8) * g8;
+                const ExtField base_w = c_zero * eq_sum_w;
+                const GpuLogUpColDev dev0 = src_bundle.val_holders[0].prepare_strip(half_k, 0ULL, cur_len, ctx);
+                const EqHiTaskGrid tg = make_eq_hi_task_grid(n_lo, n_hi, log2_n_lo, IopGpuContext::kMaxReduceBlocks);
+                const bool eff_c2 = (r >= 1U) && use_c2;
+                if (r == 0U) {
+                    logup_gkr_d3_eval_r0_unit_fp_kernel<<<tg.num_blocks, 128, 0, ctx.stream>>>(
+                        dev0, half_k, d_elo, d_ehi,
+                        tg.log2_n_lo, tg.log2_chunks, tg.chunk_len, tg.num_tasks,
+                        gp, lambda_k, c_zero, ctx.d_bout);
+                    check_cuda(cudaGetLastError(), "logup_gkr_d3_eval_r0_unit_fp_kernel");
+                } else {
+                    ctx.upload_eq_weights_host(std::span<const ExtField>(saved_gammas.data(), r));
+                    if (eff_c2) {
+                        static std::atomic<bool> s_d3_c2_carveout{false};
+                        set_iop_smem_carveout_once(s_d3_c2_carveout, logup_gkr_d3_fold_eval_multi_unit_fp_kernel<true>, 100);
+                        logup_gkr_d3_fold_eval_multi_unit_fp_kernel<true><<<tg.num_blocks, 128, 0, ctx.stream>>>(
+                            dev0, half_k, r, ctx.d_fold_w, d_elo, d_ehi,
+                            tg.log2_n_lo, tg.log2_chunks, tg.chunk_len, tg.num_tasks,
+                            gp, lambda_k, c_zero, ctx.d_bout);
+                    } else {
+                        static std::atomic<bool> s_d3_noc2_carveout{false};
+                        set_iop_smem_carveout_once(s_d3_noc2_carveout, logup_gkr_d3_fold_eval_multi_unit_fp_kernel<false>, 100);
+                        logup_gkr_d3_fold_eval_multi_unit_fp_kernel<false><<<tg.num_blocks, 128, 0, ctx.stream>>>(
+                            dev0, half_k, r, ctx.d_fold_w, d_elo, d_ehi,
+                            tg.log2_n_lo, tg.log2_chunks, tg.chunk_len, tg.num_tasks,
+                            gp, lambda_k, c_zero, ctx.d_bout);
+                    }
+                    check_cuda(cudaGetLastError(), "logup_gkr_d3_fold_eval_multi_unit_fp_kernel");
+                }
+                reduce_block_sums_ext_k_kernel<3><<<1, 256, 0, ctx.stream>>>(ctx.d_bout, tg.num_blocks, ctx.d_out4);
+                check_cuda(cudaGetLastError(), "gkr d3_unit_fp reduce3");
+                check_cuda(cudaMemcpyAsync(ctx.h_scalar_out, ctx.d_out4, 3ULL * sizeof(ExtField),
+                                           cudaMemcpyDeviceToHost, ctx.stream),
+                           "memcpy gkr d3_unit_fp out3");
+                check_cuda(cudaStreamSynchronize(ctx.stream), "sync gkr d3_unit_fp eval");
+                finish_eval_c2_or_3(eff_c2, r, base_w, true, ctx.h_scalar_out, evals_out);
+                if (iop_profile_enabled()) prof_add_layer_ms(iop_now_ms() - t0_prof);
                 return;
             }
         }
 
         // Fast path 2: Streamed Phase-B rounds r in [0 .. active_stream_rounds - 1]
-        // Single GPU accumulation into ctx.d_acc3 (1 sync/round) + fused fold+eval for r >= 1 (0 d_strip_f writes)!
         if (active_is_phase_b && r < active_stream_rounds && !bottom_cached_in_strip) {
             const size_t strip_pairs_cap = active_strip_elems >> (r + 1U);
             ARCHZKP_CHECK(strip_pairs_cap >= 1ULL && n_lo <= strip_pairs_cap);
@@ -12261,25 +15569,40 @@ struct CudaLogUpGkrTree::Impl {
             }
             check_cuda(cudaMemsetAsync(ctx.d_acc3, 0, 3ULL * sizeof(ExtField), ctx.stream), "memset gkr phase_b acc3");
 
-            auto launch_strip_eval_accum = [&](size_t hi_off, size_t strip_pairs) {
+            auto launch_strip_eval_accum = [&](size_t hi_off, size_t hi_take) {
                 if (r == 0U) {
                     eval_ptrs_accum(d_strip_p0, d_strip_q0, d_strip_p1, d_strip_q1,
-                                    d_elo, d_ehi + hi_off, lo_mask, log2_n_lo, strip_pairs, lambda_k);
+                                    d_elo, d_ehi + hi_off, n_lo, hi_take, log2_n_lo, lambda_k, false);
                 } else {
-                    const unsigned num_blocks = static_cast<unsigned>(
-                        std::min<size_t>(IopGpuContext::kMaxReduceBlocks, (strip_pairs + 255ULL) / 256ULL));
+                    const EqHiTaskGrid tg = make_eq_hi_task_grid(n_lo, hi_take, log2_n_lo, IopGpuContext::kMaxReduceBlocks);
                     if (active_is_unit_p) {
-                        logup_gkr_fold_eval_multi2_kernel<<<num_blocks, 256, 0, ctx.stream>>>(
-                            d_strip_q0, d_strip_q1, d_elo, d_ehi + hi_off, lo_mask, log2_n_lo,
-                            strip_pairs, r, ctx.d_fold_w, lambda_k, ctx.d_bout);
+                        if (use_c2) {
+                            logup_gkr_fold_eval_multi2_kernel<true><<<tg.num_blocks, 256, 0, ctx.stream>>>(
+                                d_strip_q0, d_strip_q1, d_elo, d_ehi + hi_off,
+                                tg.log2_n_lo, tg.log2_chunks, tg.chunk_len, tg.num_tasks,
+                                r, ctx.d_fold_w, lambda_k, ctx.d_bout);
+                        } else {
+                            logup_gkr_fold_eval_multi2_kernel<false><<<tg.num_blocks, 256, 0, ctx.stream>>>(
+                                d_strip_q0, d_strip_q1, d_elo, d_ehi + hi_off,
+                                tg.log2_n_lo, tg.log2_chunks, tg.chunk_len, tg.num_tasks,
+                                r, ctx.d_fold_w, lambda_k, ctx.d_bout);
+                        }
                         check_cuda(cudaGetLastError(), "gkr_tree fold_eval_multi2");
                     } else {
-                        logup_gkr_fold_eval_multi4_kernel<<<num_blocks, 256, 0, ctx.stream>>>(
-                            d_strip_p0, d_strip_q0, d_strip_p1, d_strip_q1, d_elo, d_ehi + hi_off, lo_mask, log2_n_lo,
-                            strip_pairs, r, ctx.d_fold_w, lambda_k, ctx.d_bout);
+                        if (use_c2) {
+                            logup_gkr_fold_eval_multi4_kernel<true><<<tg.num_blocks, 128, 0, ctx.stream>>>(
+                                d_strip_p0, d_strip_q0, d_strip_p1, d_strip_q1, d_elo, d_ehi + hi_off,
+                                tg.log2_n_lo, tg.log2_chunks, tg.chunk_len, tg.num_tasks,
+                                r, ctx.d_fold_w, lambda_k, ctx.d_bout);
+                        } else {
+                            logup_gkr_fold_eval_multi4_kernel<false><<<tg.num_blocks, 128, 0, ctx.stream>>>(
+                                d_strip_p0, d_strip_q0, d_strip_p1, d_strip_q1, d_elo, d_ehi + hi_off,
+                                tg.log2_n_lo, tg.log2_chunks, tg.chunk_len, tg.num_tasks,
+                                r, ctx.d_fold_w, lambda_k, ctx.d_bout);
+                        }
                         check_cuda(cudaGetLastError(), "gkr_tree fold_eval_multi4");
                     }
-                    jagged_sc_accum_block_sums_kernel<<<1, 256, 0, ctx.stream>>>(ctx.d_bout, num_blocks, ctx.d_acc3);
+                    jagged_sc_accum_block_sums_kernel<<<1, 256, 0, ctx.stream>>>(ctx.d_bout, tg.num_blocks, ctx.d_acc3);
                     check_cuda(cudaGetLastError(), "gkr_tree fold_eval accum3");
                 }
             };
@@ -12293,7 +15616,7 @@ struct CudaLogUpGkrTree::Impl {
                     const uint64_t elem_off = (2ULL * hi_off * n_lo) << r;
 
                     materialize_phase_b_strip(elem_off, elem_take, ctx);
-                    launch_strip_eval_accum(hi_off, strip_pairs);
+                    launch_strip_eval_accum(hi_off, hi_take);
                 }
             } else {
                 const uint64_t mat_stride = 1ULL << active_k;
@@ -12320,12 +15643,11 @@ struct CudaLogUpGkrTree::Impl {
                     const uint32_t nxt = cur ^ 1U;
                     const size_t hi_off = s * hi_cap;
                     const size_t hi_take = std::min(hi_cap, n_hi - hi_off);
-                    const size_t strip_pairs = hi_take * n_lo;
 
                     check_cuda(cudaStreamWaitEvent(ctx.stream, ctx.ev_h2d_done[cur], 0U), "gkr pb wait h2d");
                     materialize_phase_b_strip_prepared(prep[cur], ctx);
                     check_cuda(cudaEventRecord(ctx.ev_comp_done[cur], ctx.stream), "gkr pb rec comp");
-                    launch_strip_eval_accum(hi_off, strip_pairs);
+                    launch_strip_eval_accum(hi_off, hi_take);
 
                     if (s + 1ULL < num_strips) {
                         const size_t n_hi_off = (s + 1ULL) * hi_cap;
@@ -12345,17 +15667,19 @@ struct CudaLogUpGkrTree::Impl {
                                        cudaMemcpyDeviceToHost, ctx.stream),
                        "memcpy gkr phase_b acc3");
             check_cuda(cudaStreamSynchronize(ctx.stream), "sync gkr phase_b eval");
-            evals_out = {ctx.h_scalar_out[0], ctx.h_scalar_out[1], ctx.h_scalar_out[2]};
+            finish_eval_c2_or_3((r >= 1U) && use_c2, r, ExtField::zero(), false, ctx.h_scalar_out, evals_out);
+            if (iop_profile_enabled()) prof_add_layer_ms(iop_now_ms() - t0_prof);
             return;
         }
 
-        // Resident Phase-A (r == 0 in slab, r >= 1 in d_cur) or cached-strip Phase-B (r == 0 in d_strip, r >= S in d_cur)
+        // Resident Phase-A (r == 0 in slab, r >= 1 in d_cur / fused pending_fold) or Phase-B (r >= S)
         const bool use_r0_src = (r == 0U);
         const ExtField* p0_ptr = use_r0_src ? (active_is_phase_b ? d_strip_p0 : slab_p0) : d_cur_p0;
         const ExtField* q0_ptr = use_r0_src ? (active_is_phase_b ? d_strip_q0 : slab_q0) : d_cur_q0;
         const ExtField* p1_ptr = use_r0_src ? (active_is_phase_b ? d_strip_p1 : slab_p1) : d_cur_p1;
         const ExtField* q1_ptr = use_r0_src ? (active_is_phase_b ? d_strip_q1 : slab_q1) : d_cur_q1;
-        eval_ptrs(p0_ptr, q0_ptr, p1_ptr, q1_ptr, d_elo, d_ehi, lo_mask, log2_n_lo, half, lambda_k, evals_out);
+        eval_ptrs(r, p0_ptr, q0_ptr, p1_ptr, q1_ptr, d_elo, d_ehi, n_lo, n_hi, log2_n_lo, lambda_k, use_c2, evals_out);
+        if (iop_profile_enabled()) prof_add_layer_ms(iop_now_ms() - t0_prof);
     }
 };
 
@@ -12396,8 +15720,22 @@ uint32_t CudaLogUpGkrTree::select_rebuilt(const GpuLogUpSegmentSource& src, uint
     constexpr auto gran = IopGpuContext::kArenaGranularity;
     if (avail_vram_bytes - source.required() < kLogUpTreeHeadroom) return UINT32_MAX;
     const uint64_t arena_budget = ((avail_vram_bytes - source.required() - kLogUpTreeHeadroom) / gran) * gran;
-    return select_rebuilt(log2_exact_u64(src.num_rows), src.p_is_const_one && !src.negate_p,
-                          arena_budget + kLogUpTreeHeadroom);
+    const uint32_t ell = log2_exact_u64(src.num_rows);
+    const bool is_unit_p = src.p_is_const_one && !src.negate_p;
+    const uint64_t eff_budget = arena_budget + kLogUpTreeHeadroom;
+    // Wave-2 cost-optimal rb selection: for large resident unit_fp_fast trees (LU[9] ell >= 29),
+    // rb=2 (12 GiB arena + monic zero-ExtMul d1/d2) cuts BOTH VRAM (2-4x) AND total ExtMul work vs rb=0/1!
+    if (ell >= 29U && is_unit_p && src.val_cols.size() == 1U && src.val_cols[0].is_fp && !source.uses_strips) {
+        const uint32_t max_r = std::min(kMaxRebuilt, ell - 2U);
+        constexpr std::array<uint32_t, 6> kPrefOrder = {2U, 3U, 4U, 5U, 1U, 0U};
+        for (uint32_t rb : kPrefOrder) {
+            if (rb <= max_r && estimate_vram_bytes(ell, is_unit_p, rb) <= eff_budget) {
+                return rb;
+            }
+        }
+        return UINT32_MAX;
+    }
+    return select_rebuilt(ell, is_unit_p, eff_budget);
 }
 
 CudaLogUpGkrTree::CudaLogUpGkrTree(const GpuLogUpSegmentSource& src,
@@ -12498,11 +15836,19 @@ void CudaLogUpGkrTree::copy_layer_to_host(uint32_t layer_idx,
 void CudaLogUpGkrTree::begin_layer(uint32_t k) {
     ARCHZKP_CHECK(k >= 1U && k < impl_->ell);
     auto& ctx = iop_ctx();
+    impl_->flush_pending_fold();
     impl_->tau_guard.reset();
     impl_->has_tau = false;
+    impl_->cur_tau_host.clear();
+    impl_->has_cur_claim = false;
+    impl_->cur_claim_round = UINT32_MAX;
+    impl_->last_eval_round = UINT32_MAX;
+    impl_->last_eval_used_gpu_eq = false;
+    impl_->active_is_msb_pair_d0 = false;
+    impl_->msb_pair_scale = Fp::zero();
+    impl_->msb_c_aff = ExtField::zero();
+
     if (impl_->deferred_source && k >= impl_->slab_max_layer) {
-        // The upper slab is consumed in layer order. Release it before allocating
-        // lower-layer scratch and binding any borrowed source columns.
         const uint32_t first_uncached_layer = impl_->slab_max_layer + 1U;
         const uint32_t target_layer = impl_->ell - 1U - impl_->rebuilt;
         impl_->upper_slab.reset();
@@ -12519,7 +15865,6 @@ void CudaLogUpGkrTree::begin_layer(uint32_t k) {
     const size_t half = size_t(1) << k;
     impl_->cur_len = half;
     impl_->cur_in_slab_or_strip = true;
-    impl_->has_tau = false;
 
     if (k + 1U <= impl_->slab_max_layer) {
         impl_->setup_phase_a_layer_ptrs(k);
@@ -12540,10 +15885,20 @@ void CudaLogUpGkrTree::begin_layer(uint32_t k) {
         const bool is_bottom = (k + 1U == impl_->ell);
         impl_->active_is_unit_p = is_bottom && impl_->src_bundle.is_unit_p;
         impl_->active_is_unit_fp = is_bottom && impl_->src_bundle.is_unit_fp_fast;
+        if (is_bottom && impl_->active_is_unit_fp && !impl_->src_bundle.any_streamed) {
+            const GpuLogUpColDev chk =
+                impl_->src_bundle.val_holders[0].prepare_strip(impl_->num_rows >> 1, 0ULL, half, ctx);
+            if (chk.is_fast_msb_pair != 0U) {
+                impl_->active_is_msb_pair_d0 = true;
+                impl_->msb_pair_scale = chk.pair_scale;
+                impl_->msb_c_aff = impl_->src_bundle.gamma * (Fp::one() - chk.pair_scale);
+                impl_->prof_saw_msb_d0 = true;
+            }
+        }
         impl_->setup_phase_b_layer_ptrs(k);
 
         const bool fused_unit_fp =
-            impl_->src_bundle.is_unit_fp_fast && !impl_->src_bundle.any_streamed && impl_->active_leaf_depth <= 2U;
+            impl_->src_bundle.is_unit_fp_fast && !impl_->src_bundle.any_streamed && impl_->active_leaf_depth <= 3U;
         if (impl_->active_stream_rounds == 1U &&
             !(is_bottom && impl_->active_is_unit_fp) &&
             !fused_unit_fp &&
@@ -12567,6 +15922,7 @@ void CudaLogUpGkrTree::begin_layer_with_tau(uint32_t k, std::span<const ExtField
                "memcpy gkr_tree d_tau");
     impl_->tau_guard = std::move(tau_guard);
     impl_->has_tau = true;
+    impl_->cur_tau_host.assign(r_cur.begin(), r_cur.end());
 }
 
 void CudaLogUpGkrTree::eval_layer_round(uint32_t r,
@@ -12594,7 +15950,8 @@ void CudaLogUpGkrTree::eval_layer_round(uint32_t r,
     for (const ExtField& v : eq_lo) sum_lo += v;
     ExtField sum_hi = ExtField::zero();
     for (const ExtField& v : eq_hi) sum_hi += v;
-    impl_->eval_layer_round_impl(r, ctx.d_eq_lo, ctx.d_eq_hi, n_lo, n_hi, lambda_k, sum_lo * sum_hi, evals_out);
+    impl_->last_eval_used_gpu_eq = false;
+    impl_->eval_layer_round_impl(r, ctx.d_eq_lo, ctx.d_eq_hi, n_lo, n_hi, lambda_k, sum_lo * sum_hi, false, evals_out);
 }
 
 void CudaLogUpGkrTree::eval_layer_round_gpu_eq(uint32_t r,
@@ -12603,7 +15960,11 @@ void CudaLogUpGkrTree::eval_layer_round_gpu_eq(uint32_t r,
     ARCHZKP_CHECK(r < impl_->active_k && impl_->has_tau);
     auto& ctx = iop_ctx();
     const uint32_t rem = impl_->active_k - 1U - r;
-    const uint32_t m_lo = rem / 2U;
+    const bool tiny_strip = impl_->active_is_phase_b && r < impl_->active_stream_rounds &&
+                            !impl_->bottom_cached_in_strip &&
+                            (impl_->active_strip_elems > 0ULL) &&
+                            ((impl_->active_strip_elems >> (r + 1U)) < 256ULL);
+    const uint32_t m_lo = tiny_strip ? (rem / 2U) : ((rem <= 8U) ? rem : std::max<uint32_t>(8U, rem / 2U));
     const uint32_t m_hi = rem - m_lo;
     const size_t n_lo = size_t(1) << m_lo;
     const size_t n_hi = size_t(1) << m_hi;
@@ -12612,14 +15973,29 @@ void CudaLogUpGkrTree::eval_layer_round_gpu_eq(uint32_t r,
     ctx.ensure_eq_bufs(n_lo, n_hi);
     launch_build_split_eq_pair(ctx.d_tau + (r + 1U), m_lo, m_hi, ctx.d_eq_lo, ctx.d_eq_hi, ctx.stream);
 
-    impl_->eval_layer_round_impl(r, ctx.d_eq_lo, ctx.d_eq_hi, n_lo, n_hi, lambda_k, ExtField::one(), evals_out);
+    impl_->eval_layer_round_impl(r, ctx.d_eq_lo, ctx.d_eq_hi, n_lo, n_hi, lambda_k, ExtField::one(), true, evals_out);
+    impl_->last_evals = evals_out;
+    impl_->last_eval_round = r;
+    impl_->last_eval_used_gpu_eq = true;
 }
 
 void CudaLogUpGkrTree::fold_layer_round(uint32_t r, ExtField gamma_r) {
     ARCHZKP_CHECK(r < impl_->active_k);
+    const double t0_prof = iop_profile_enabled() ? iop_now_ms() : 0.0;
     auto& ctx = iop_ctx();
     const size_t nh = impl_->cur_len >> 1;
     ARCHZKP_CHECK(nh >= 1);
+
+    // Update exact (f0, c2) claim for round r + 1 whenever round r used eval_layer_round_gpu_eq.
+    if (impl_->last_eval_used_gpu_eq && impl_->last_eval_round == r) {
+        impl_->cur_claim = eval_quad_at_gamma(impl_->last_evals, gamma_r);
+        impl_->cur_claim_round = r + 1U;
+        impl_->has_cur_claim = true;
+    } else {
+        impl_->has_cur_claim = false;
+    }
+
+    impl_->flush_pending_fold();
 
     // Phase-B streamed rounds r < active_stream_rounds
     if (impl_->active_is_phase_b && r < impl_->active_stream_rounds) {
@@ -12632,12 +16008,13 @@ void CudaLogUpGkrTree::fold_layer_round(uint32_t r, ExtField gamma_r) {
         // Final streamed round r == S - 1: materialize d_cur_* of length nh = half_k >> S!
         if (S == 1U && impl_->active_leaf_depth == 0U && impl_->active_is_unit_fp) {
             const uint64_t half_elems = impl_->num_rows >> 1;
+            ExtField* q1_dst = impl_->active_is_msb_pair_d0 ? nullptr : impl_->d_cur_q1;
             if (!impl_->src_bundle.any_streamed) {
                 const GpuLogUpColDev dev0 =
                     impl_->src_bundle.val_holders[0].prepare_strip(half_elems, 0ULL, impl_->cur_len, ctx);
                 const unsigned blocks = static_cast<unsigned>(std::min<size_t>((nh + 255ULL) / 256ULL, 65535ULL));
                 logup_gkr_bottom_r0_fold_unit_fp_kernel<<<blocks, 256, 0, ctx.stream>>>(
-                    dev0, half_elems, 0ULL, nh, impl_->src_bundle.gamma, gamma_r, impl_->d_cur_q0, impl_->d_cur_q1);
+                    dev0, half_elems, 0ULL, nh, impl_->src_bundle.gamma, gamma_r, impl_->d_cur_q0, q1_dst);
                 check_cuda(cudaGetLastError(), "logup_gkr_bottom_r0_fold_unit_fp_kernel");
             } else {
                 const size_t pair_cap = impl_->active_strip_elems >> 1;
@@ -12688,6 +16065,7 @@ void CudaLogUpGkrTree::fold_layer_round(uint32_t r, ExtField gamma_r) {
             }
             impl_->cur_len = nh;
             impl_->cur_in_slab_or_strip = false;
+            if (iop_profile_enabled()) impl_->prof_add_layer_ms(iop_now_ms() - t0_prof);
             return;
         }
 
@@ -12705,10 +16083,11 @@ void CudaLogUpGkrTree::fold_layer_round(uint32_t r, ExtField gamma_r) {
             }
             impl_->cur_len = nh;
             impl_->cur_in_slab_or_strip = false;
+            if (iop_profile_enabled()) impl_->prof_add_layer_ms(iop_now_ms() - t0_prof);
             return;
         }
 
-        // Fused zero-strip-traffic multi-round fold for resident/compact unit_fp at leaf_depth == 0 (S >= 2) & leaf_depth == 1 (S >= 1)!
+        // Fused zero-strip-traffic multi-round fold for resident/compact unit_fp at leaf_depth 0 (S>=2), 1, 2, 3!
         if (!impl_->src_bundle.any_streamed) {
             if (impl_->active_leaf_depth == 0U && impl_->active_is_unit_fp && S >= 2U) {
                 ctx.upload_eq_weights_host(std::span<const ExtField>(impl_->saved_gammas.data(), S));
@@ -12716,12 +16095,14 @@ void CudaLogUpGkrTree::fold_layer_round(uint32_t r, ExtField gamma_r) {
                 const GpuLogUpColDev dev0 =
                     impl_->src_bundle.val_holders[0].prepare_strip(half_elems, 0ULL, impl_->cur_len, ctx);
                 const unsigned blocks = static_cast<unsigned>(std::min<size_t>((nh + 255ULL) / 256ULL, 65535ULL));
+                ExtField* q1_dst = impl_->active_is_msb_pair_d0 ? nullptr : impl_->d_cur_q1;
                 logup_gkr_bottom_fold_multi_unit_fp_kernel<<<blocks, 256, 0, ctx.stream>>>(
                     dev0, half_elems, nh, S, ctx.d_fold_w, impl_->src_bundle.gamma,
-                    impl_->d_cur_q0, impl_->d_cur_q1);
+                    impl_->d_cur_q0, q1_dst);
                 check_cuda(cudaGetLastError(), "logup_gkr_bottom_fold_multi_unit_fp_kernel");
                 impl_->cur_len = nh;
                 impl_->cur_in_slab_or_strip = false;
+                if (iop_profile_enabled()) impl_->prof_add_layer_ms(iop_now_ms() - t0_prof);
                 return;
             }
             if (impl_->active_leaf_depth == 1U && impl_->src_bundle.is_unit_fp_fast) {
@@ -12736,6 +16117,7 @@ void CudaLogUpGkrTree::fold_layer_round(uint32_t r, ExtField gamma_r) {
                 check_cuda(cudaGetLastError(), "logup_gkr_d1_fold_multi_unit_fp_kernel");
                 impl_->cur_len = nh;
                 impl_->cur_in_slab_or_strip = false;
+                if (iop_profile_enabled()) impl_->prof_add_layer_ms(iop_now_ms() - t0_prof);
                 return;
             }
             if (impl_->active_leaf_depth == 2U && impl_->src_bundle.is_unit_fp_fast) {
@@ -12750,6 +16132,22 @@ void CudaLogUpGkrTree::fold_layer_round(uint32_t r, ExtField gamma_r) {
                 check_cuda(cudaGetLastError(), "logup_gkr_d2_fold_multi_unit_fp_kernel");
                 impl_->cur_len = nh;
                 impl_->cur_in_slab_or_strip = false;
+                if (iop_profile_enabled()) impl_->prof_add_layer_ms(iop_now_ms() - t0_prof);
+                return;
+            }
+            if (impl_->active_leaf_depth == 3U && impl_->src_bundle.is_unit_fp_fast) {
+                ctx.upload_eq_weights_host(std::span<const ExtField>(impl_->saved_gammas.data(), S));
+                const uint64_t half_k = 1ULL << impl_->active_k;
+                const GpuLogUpColDev dev0 =
+                    impl_->src_bundle.val_holders[0].prepare_strip(half_k, 0ULL, impl_->cur_len, ctx);
+                const unsigned blocks = static_cast<unsigned>(std::min<size_t>((nh + 127ULL) / 128ULL, 65535ULL));
+                logup_gkr_d3_fold_multi_unit_fp_kernel<<<blocks, 128, 0, ctx.stream>>>(
+                    dev0, half_k, nh, S, ctx.d_fold_w, impl_->src_bundle.gamma_pows,
+                    impl_->d_cur_p0, impl_->d_cur_q0, impl_->d_cur_p1, impl_->d_cur_q1);
+                check_cuda(cudaGetLastError(), "logup_gkr_d3_fold_multi_unit_fp_kernel");
+                impl_->cur_len = nh;
+                impl_->cur_in_slab_or_strip = false;
+                if (iop_profile_enabled()) impl_->prof_add_layer_ms(iop_now_ms() - t0_prof);
                 return;
             }
         }
@@ -12847,24 +16245,40 @@ void CudaLogUpGkrTree::fold_layer_round(uint32_t r, ExtField gamma_r) {
         }
         impl_->cur_len = nh;
         impl_->cur_in_slab_or_strip = false;
+        if (iop_profile_enabled()) impl_->prof_add_layer_ms(iop_now_ms() - t0_prof);
         return;
     }
 
-    // Phase-A round 0 (from slab -> d_cur)
-    if (r == 0U) {
-        const unsigned blocks = static_cast<unsigned>(std::min<size_t>((nh + 255ULL) / 256ULL, 65535ULL));
-        logup_gkr_fold4_kernel<<<blocks, 256, 0, ctx.stream>>>(
-            impl_->slab_p0, impl_->slab_q0, impl_->slab_p1, impl_->slab_q1,
-            nh, gamma_r, impl_->d_cur_p0, impl_->d_cur_q0, impl_->d_cur_p1, impl_->d_cur_q1);
-        check_cuda(cudaGetLastError(), "gkr_tree phase_a r0 fold4");
+    // Wave-2 Deferred Resident Fold: fuse fold(r) + write nxt + eval(r+1) when staying on GPU for another round!
+    if (r + 1U < impl_->active_k && nh >= 2ULL) {
+        impl_->pending_fold = true;
+        impl_->pending_fold_from_slab = (r == 0U && !impl_->active_is_phase_b);
+        impl_->pending_fold_gamma = gamma_r;
+        impl_->pending_fold_out_len = nh;
         impl_->cur_len = nh;
         impl_->cur_in_slab_or_strip = false;
         return;
     }
 
-    // Resident ping-pong fold in HBM3e (ZERO malloc/free!)
+    // Final round (nh == 1): execute fold immediately.
+    if (r == 0U && !impl_->active_is_phase_b) {
+        logup_gkr_fold4_kernel<<<1, 256, 0, ctx.stream>>>(
+            impl_->slab_p0, impl_->slab_q0, impl_->slab_p1, impl_->slab_q1,
+            nh, gamma_r, impl_->d_cur_p0, impl_->d_cur_q0, impl_->d_cur_p1, impl_->d_cur_q1);
+        check_cuda(cudaGetLastError(), "gkr_tree phase_a r0 fold4");
+        impl_->cur_len = nh;
+        impl_->cur_in_slab_or_strip = false;
+        if (iop_profile_enabled()) impl_->prof_add_layer_ms(iop_now_ms() - t0_prof);
+        return;
+    }
+
     const unsigned blocks = static_cast<unsigned>(std::min<size_t>((nh + 255ULL) / 256ULL, 65535ULL));
-    if (impl_->active_is_unit_p) {
+    if (impl_->active_is_msb_pair_d0) {
+        fold_mle_ext_kernel<<<blocks, 256, 0, ctx.stream>>>(
+            impl_->d_cur_q0, nh, gamma_r, impl_->d_nxt_q0);
+        check_cuda(cudaGetLastError(), "gkr_tree fold1_msb_kernel");
+        std::swap(impl_->d_cur_q0, impl_->d_nxt_q0);
+    } else if (impl_->active_is_unit_p) {
         logup_gkr_fold2_kernel<<<blocks, 256, 0, ctx.stream>>>(
             impl_->d_cur_q0, impl_->d_cur_q1, nh, gamma_r, impl_->d_nxt_q0, impl_->d_nxt_q1);
         check_cuda(cudaGetLastError(), "gkr_tree fold2_kernel");
@@ -12881,17 +16295,31 @@ void CudaLogUpGkrTree::fold_layer_round(uint32_t r, ExtField gamma_r) {
         std::swap(impl_->d_cur_q1, impl_->d_nxt_q1);
     }
     impl_->cur_len = nh;
+    if (iop_profile_enabled()) impl_->prof_add_layer_ms(iop_now_ms() - t0_prof);
 }
 
 void CudaLogUpGkrTree::download_active_layer(std::vector<ExtField>& p0_out,
                                              std::vector<ExtField>& q0_out,
                                              std::vector<ExtField>& p1_out,
                                              std::vector<ExtField>& q1_out) {
+    impl_->flush_pending_fold();
     auto& ctx = iop_ctx();
     const size_t n = impl_->cur_len;
     ARCHZKP_CHECK(n >= 1 && !impl_->cur_in_slab_or_strip);
     q0_out.resize(n);
     q1_out.resize(n);
+    if (impl_->active_is_msb_pair_d0) {
+        p0_out.assign(n, ExtField::one());
+        p1_out.assign(n, ExtField::one());
+        check_cuda(cudaMemcpyAsync(q0_out.data(), impl_->d_cur_q0, n * sizeof(ExtField),
+                                   cudaMemcpyDeviceToHost, ctx.stream),
+                   "memcpy gkr dl q0 msb");
+        check_cuda(cudaStreamSynchronize(ctx.stream), "sync gkr download_active_layer msb");
+        for (size_t i = 0ULL; i < n; ++i) {
+            q1_out[i] = impl_->msb_c_aff + q0_out[i] * impl_->msb_pair_scale;
+        }
+        return;
+    }
     if (impl_->active_is_unit_p) {
         p0_out.assign(n, ExtField::one());
         p1_out.assign(n, ExtField::one());
@@ -12921,8 +16349,20 @@ void CudaLogUpGkrTree::download_active_layer(std::vector<ExtField>& p0_out,
 }
 
 std::array<ExtField, 4> CudaLogUpGkrTree::finish_layer() {
+    impl_->flush_pending_fold();
     ARCHZKP_CHECK(impl_->cur_len == 1 && !impl_->cur_in_slab_or_strip);
     auto& ctx = iop_ctx();
+    if (impl_->active_is_msb_pair_d0) {
+        check_cuda(cudaMemcpyAsync(&ctx.h_scalar_out[1], impl_->d_cur_q0, sizeof(ExtField),
+                                   cudaMemcpyDeviceToHost, ctx.stream),
+                   "memcpy fin q0 msb");
+        check_cuda(cudaStreamSynchronize(ctx.stream), "sync fin msb");
+        const ExtField q0_end = ctx.h_scalar_out[1];
+        const ExtField q1_end = impl_->msb_c_aff + q0_end * impl_->msb_pair_scale;
+        impl_->tau_guard.reset();
+        impl_->has_tau = false;
+        return {ExtField::one(), q0_end, ExtField::one(), q1_end};
+    }
     if (impl_->active_is_unit_p) {
         check_cuda(cudaMemcpyAsync(&ctx.h_scalar_out[1], impl_->d_cur_q0, sizeof(ExtField),
                                    cudaMemcpyDeviceToHost, ctx.stream),
@@ -13002,7 +16442,6 @@ void CudaLogUpGkrLayerSession::eval_round(std::span<const ExtField> eq_lo,
     const size_t half = impl_->cur_len >> 1;
     ARCHZKP_CHECK(is_pow2_u64(eq_lo.size()) && is_pow2_u64(eq_hi.size()) && eq_lo.size() * eq_hi.size() == half);
     const uint32_t log2_n_lo = log2_exact_u64(eq_lo.size());
-    const size_t lo_mask = eq_lo.size() - 1ULL;
 
     ScopedAuxInUseGuard aux_guard(ctx);
     ctx.ensure_eq_bufs(eq_lo.size(), eq_hi.size());
@@ -13013,15 +16452,14 @@ void CudaLogUpGkrLayerSession::eval_round(std::span<const ExtField> eq_lo,
                                cudaMemcpyHostToDevice, ctx.stream),
                "memcpy gkr_sess eq_hi");
 
-    const unsigned num_blocks = static_cast<unsigned>(
-        std::min<size_t>(IopGpuContext::kMaxReduceBlocks, (half + 255ULL) / 256ULL));
-    ExtField* out = num_blocks == 1U ? ctx.d_out4 : ctx.d_bout;
-    logup_gkr_round_evals_kernel<<<num_blocks, 256, 0, ctx.stream>>>(
+    const EqHiTaskGrid tg = make_eq_hi_task_grid(eq_lo.size(), eq_hi.size(), log2_n_lo, IopGpuContext::kMaxReduceBlocks);
+    ExtField* out = tg.num_blocks == 1U ? ctx.d_out4 : ctx.d_bout;
+    logup_gkr_round_evals_kernel<false><<<tg.num_blocks, 256, 0, ctx.stream>>>(
         impl_->d_cur_p0.get(), impl_->d_cur_q0.get(), impl_->d_cur_p1.get(), impl_->d_cur_q1.get(),
-        ctx.d_eq_lo, ctx.d_eq_hi, lo_mask, log2_n_lo, half, lambda_k, out);
+        ctx.d_eq_lo, ctx.d_eq_hi, tg.log2_n_lo, tg.log2_chunks, tg.chunk_len, tg.num_tasks, lambda_k, out);
     check_cuda(cudaGetLastError(), "gkr_sess round_evals_kernel");
-    if (num_blocks > 1U) {
-        reduce_block_sums_ext_k_kernel<3><<<1, 256, 0, ctx.stream>>>(ctx.d_bout, num_blocks, ctx.d_out4);
+    if (tg.num_blocks > 1U) {
+        reduce_block_sums_ext_k_kernel<3><<<1, 256, 0, ctx.stream>>>(ctx.d_bout, tg.num_blocks, ctx.d_out4);
         check_cuda(cudaGetLastError(), "gkr_sess reduce3");
     }
     check_cuda(cudaMemcpyAsync(ctx.h_scalar_out, ctx.d_out4, 3ULL * sizeof(ExtField),
@@ -13486,7 +16924,7 @@ void CudaJaggedSumCheckSession::eval_round(std::array<ExtField, 3>& evals_out) {
     const size_t pairs = (impl_->cur_len + 1ULL) >> 1;
     const unsigned blocks = static_cast<unsigned>(
         std::min<size_t>(IopGpuContext::kMaxReduceBlocks, (pairs + 255ULL) / 256ULL));
-    jagged_sc_eval_ext_ext_kernel<<<blocks, 256, 0, ctx.stream>>>(
+    jagged_sc_eval_ext_ext_kernel<false><<<blocks, 256, 0, ctx.stream>>>(
         impl_->d_cur_d.get(), impl_->d_cur_w.get(), impl_->cur_len, pairs, ctx.d_bout);
     check_cuda(cudaGetLastError(), "jagged_sc_eval_ext_ext_kernel");
     reduce_block_sums_ext_k_kernel<3><<<1, 256, 0, ctx.stream>>>(ctx.d_bout, blocks, ctx.d_out4);
@@ -13611,8 +17049,21 @@ struct CudaJaggedReductionSession::Impl {
     // Fused next-round evaluation cache (populated during fold_round when r + 1 < ell)
     uint32_t cached_eval_round = UINT32_MAX;
     bool cached_eval_on_host = false;
+    bool cached_eval_is_c2 = false;
     std::array<ExtField, 3> cached_eval_host{};
     DeviceBuf<ExtField> d_cached_eval3;  // Session-private 72 B buffer (isolated from global ctx.d_acc3!)
+
+    // Claim tracking for resident (f0, c2) SumCheck rounds (r >= stream_rounds)
+    bool has_last_eval = false;
+    uint32_t last_eval_round = UINT32_MAX;
+    std::array<ExtField, 3> last_evals{};
+    bool has_cur_claim = false;
+    uint32_t cur_claim_round = UINT32_MAX;
+    ExtField cur_claim = ExtField::zero();
+    double prof_init_ms = 0.0;
+    double prof_eval_stream_ms = 0.0;
+    double prof_fold_stream_ms = 0.0;
+    double prof_res_ms = 0.0;
 
     // Sweep-line partition metadata (100% L1-resident; replaces 768 MiB d_chunk_w!)
     uint32_t num_segs = 0U;
@@ -13629,12 +17080,15 @@ struct CudaJaggedReductionSession::Impl {
     DeviceBuf<GpuJaggedFoldW1DJob> d_fold_w_1d_jobs;
     DeviceBuf<GpuJaggedFoldEqTask> d_fold_eq_tasks;
     DeviceBuf<ExtField> d_r_eq_eff;
+    DeviceBuf<uint32_t> d_imma_eq_packed;
     DeviceBuf<GpuJaggedSeg> d_res_segs;
     DeviceBuf<uint32_t> d_res_seg_terms;
     DeviceBuf<GpuJaggedActiveTerm> d_res_terms;
     DeviceBuf<GpuJaggedPairRange> d_res_ranges;
     std::vector<uint64_t> term_r_eq_off;
+    std::vector<uint64_t> term_r_eq_blk_off;
     bool has_r_eq_eff = false;
+    bool has_r_eq_packed = false;
 
     std::vector<ExtField> h_cur_d;
     std::vector<ExtField> h_cur_w;
@@ -13660,6 +17114,15 @@ struct CudaJaggedReductionSession::Impl {
     size_t nxt_cap = 0ULL;
 
     ~Impl() {
+        if (iop_profile_enabled() && ell >= 20U &&
+            (prof_eval_stream_ms > 0.0 || prof_fold_stream_ms > 0.0 || prof_res_ms > 0.0)) {
+            std::fprintf(stderr,
+                         "[ARCHZKP_PROFILE] jagged ell=%u n_pack=%zu rs=%u chunk=%zu slots=%u "
+                         "init_ms=%.2f eval_stream_ms=%.2f fold_stream_ms=%.2f res_ms=%.2f total_ms=%.2f\n",
+                         ell, n_pack, stream_rounds, chunk_elems, compact_stage_slots,
+                         prof_init_ms, prof_eval_stream_ms, prof_fold_stream_ms, prof_res_ms,
+                         prof_init_ms + prof_eval_stream_ms + prof_fold_stream_ms + prof_res_ms);
+        }
         auto& ctx = iop_ctx();
         if (compact_source != nullptr || borrowed_folded_arena) {
             ctx.sync_streams_noexcept();
@@ -13999,14 +17462,14 @@ struct CudaJaggedReductionSession::Impl {
                                        uint32_t job_cnt,
                                        uint64_t tiles,
                                        uint32_t round_r,
-                                       const ExtField* eq_eff_ptr,
+                                       const uint32_t* eq_packed_ptr,
                                        const ExtField* eq_hi_ptr,
                                        IopGpuContext& ctx) {
         if (tiles == 0ULL) return;
         const unsigned blocks = static_cast<unsigned>(
             std::min<uint64_t>(IopGpuContext::kMaxReduceBlocks, tiles));
         jagged_imma_eval_r_kernel<Tag><<<blocks, 192, 0, ctx.stream>>>(
-            jobs_dev, job_cnt, tiles, round_r, eq_eff_ptr, eq_hi_ptr, ctx.d_bout);
+            jobs_dev, job_cnt, tiles, round_r, eq_packed_ptr, eq_hi_ptr, ctx.d_bout);
         jagged_sc_accum_block_sums_kernel<<<1, 256, 0, ctx.stream>>>(ctx.d_bout, blocks, ctx.d_acc3);
         check_cuda(cudaGetLastError(), "jagged_imma_eval_r_kernel");
     }
@@ -14021,9 +17484,15 @@ struct CudaJaggedReductionSession::Impl {
                                          IopGpuContext& ctx) {
         if (tiles == 0ULL) return;
         const unsigned blocks = static_cast<unsigned>(std::min<uint64_t>(65535ULL, tiles));
-        jagged_imma_fold_d_kernel<Tag><<<blocks, 96, 0, ctx.stream>>>(
-            jobs_dev, job_cnt, tiles, fold_bits, d_fold_w, d_dst);
-        check_cuda(cudaGetLastError(), "jagged_imma_fold_d_kernel");
+        if (fold_bits <= 5U) {
+            jagged_imma_fold_d_small_kernel<Tag><<<blocks, 96, 0, ctx.stream>>>(
+                jobs_dev, job_cnt, tiles, fold_bits, d_fold_w, d_dst);
+            check_cuda(cudaGetLastError(), "jagged_imma_fold_d_small_kernel");
+        } else {
+            jagged_imma_fold_d_kernel<Tag><<<blocks, 96, 0, ctx.stream>>>(
+                jobs_dev, job_cnt, tiles, fold_bits, d_fold_w, d_dst);
+            check_cuda(cudaGetLastError(), "jagged_imma_fold_d_kernel");
+        }
     }
 
     template <int Tag>
@@ -14042,39 +17511,60 @@ struct CudaJaggedReductionSession::Impl {
         check_cuda(cudaGetLastError(), "jagged_fold_d_narrow_kernel");
     }
 
-    // Build pre-multiplied eq_lo basis on GPU for IMMA streamed evaluation round r >= 1 (deduplicated by eq_lo_off/m_lo).
+    // Build pre-packed L2-resident IMMA byte-plane eq_lo basis for ALL streamed evaluation rounds r >= 0
+    // (deduplicated by (eq_lo_off, m_lo); eliminates sB staging & fp_to_signed_bytes_iop from jagged_imma_eval_r_kernel!).
     void prepare_imma_eval_eq_for_round(uint32_t r, IopGpuContext& ctx) {
         has_r_eq_eff = false;
+        has_r_eq_packed = false;
         term_r_eq_off.assign(plan_terms_1d.size(), UINT64_MAX);
-        if (r == 0U || plan_terms_1d.empty() || !ctx.imma_supported || !jagged_imma_binary_ready()) {
+        term_r_eq_blk_off.assign(plan_terms_1d.size(), UINT64_MAX);
+        if (plan_terms_1d.empty() || !ctx.imma_supported || !jagged_imma_binary_ready()) {
             return;
         }
         const uint64_t pair_span = 1ULL << (r + 1U);
         const uint32_t min_mlo = std::max<uint32_t>(6U, r + 1U);
-        std::vector<GpuJaggedFoldEqTask> tasks;
-        tasks.reserve(plan_terms_1d.size());
-        std::map<std::pair<uint64_t, uint32_t>, uint64_t> dedup;
+        std::vector<GpuJaggedFoldEqTask> build_tasks;
+        std::vector<GpuJaggedFoldEqTask> pack_tasks;
+        build_tasks.reserve(plan_terms_1d.size());
+        pack_tasks.reserve(plan_terms_1d.size());
+        std::map<std::pair<uint64_t, uint32_t>, std::pair<uint64_t, uint64_t>> dedup;
         uint64_t total_eq_elems = 0ULL;
         uint64_t total_items = 0ULL;
+        uint64_t total_blks = 0ULL;
         for (size_t ti = 0ULL; ti < plan_terms_1d.size(); ++ti) {
             const auto& t = plan_terms_1d[ti];
             if (t.len == 0ULL || t.start_offset >= n_pack) continue;
             if (t.m_lo < min_mlo || (t.start_offset & (pair_span - 1ULL)) != 0ULL) continue;
             const uint64_t L = 1ULL << t.m_lo;
             const uint32_t num_k = static_cast<uint32_t>(L >> (r + 1U));
-            if (num_k == 0U) continue;
-            auto [it, inserted] = dedup.emplace(std::make_pair(t.eq_lo_off, t.m_lo), total_eq_elems);
-            term_r_eq_off[ti] = it->second;
+            const uint32_t num_blks = static_cast<uint32_t>(L >> 6U);
+            if (num_k == 0U || num_blks == 0U) continue;
+            auto [it, inserted] = dedup.emplace(std::make_pair(t.eq_lo_off, t.m_lo),
+                                                std::make_pair(total_eq_elems, total_blks));
+            term_r_eq_off[ti] = it->second.first;
+            term_r_eq_blk_off[ti] = it->second.second;
             if (inserted) {
-                tasks.push_back(GpuJaggedFoldEqTask{t.eq_lo_off, total_eq_elems, total_items, num_k});
-                total_eq_elems += L;
-                total_items += num_k;
+                if (r >= 1U) {
+                    build_tasks.push_back(GpuJaggedFoldEqTask{t.eq_lo_off, total_eq_elems, total_items, num_k});
+                    pack_tasks.push_back(GpuJaggedFoldEqTask{total_eq_elems, total_blks, total_blks, num_blks});
+                    total_eq_elems += L;
+                    total_items += num_k;
+                } else {
+                    pack_tasks.push_back(GpuJaggedFoldEqTask{t.eq_lo_off, total_blks, total_blks, num_blks});
+                }
+                total_blks += num_blks;
             }
         }
-        if (tasks.empty()) return;
-        const size_t need_bytes = total_eq_elems * sizeof(ExtField) + tasks.size() * sizeof(GpuJaggedFoldEqTask);
+        if (pack_tasks.empty()) return;
+        const size_t packed_u32 = static_cast<size_t>(total_blks) * 384ULL;
+        size_t need_bytes = packed_u32 * sizeof(uint32_t) + pack_tasks.size() * sizeof(GpuJaggedFoldEqTask);
+        if (r >= 1U) {
+            need_bytes += static_cast<size_t>(total_eq_elems) * sizeof(ExtField);
+        }
         const size_t needed = need_bytes + (64ULL << 20);
-        if (total_eq_elems > d_r_eq_eff.capacity()) {
+        const bool need_grow =
+            (packed_u32 > d_imma_eq_packed.capacity()) || (r >= 1U && total_eq_elems > d_r_eq_eff.capacity());
+        if (need_grow) {
             if (cuda_iop_effective_free_vram_bytes() < needed) {
                 return;
             }
@@ -14085,16 +17575,30 @@ struct CudaJaggedReductionSession::Impl {
                 return;
             }
         }
-        ensure_buf_synced(d_r_eq_eff, static_cast<size_t>(total_eq_elems), ctx.stream, "jag_red d_r_eq_eff");
-        ensure_buf_synced(d_fold_eq_tasks, tasks.size(), ctx.stream, "jag_red d_fold_eq_tasks");
-        ctx.upload_host_to_dev(d_fold_eq_tasks.get(), tasks.data(), tasks.size() * sizeof(GpuJaggedFoldEqTask), false);
-        const size_t smem = (1ULL << r) * sizeof(ExtField);
-        const unsigned blocks = static_cast<unsigned>(std::min<uint64_t>(4096ULL, (total_items + 255ULL) / 256ULL));
-        build_jagged_imma_eval_eq_kernel<<<blocks, 256, smem, ctx.stream>>>(
-            d_fold_eq_tasks.get(), static_cast<uint32_t>(tasks.size()), total_items, r,
-            ctx.d_fold_w, d_eq_slab.get(), d_r_eq_eff.get());
-        check_cuda(cudaGetLastError(), "build_jagged_imma_eval_eq_kernel");
-        has_r_eq_eff = true;
+        ensure_buf_synced(d_imma_eq_packed, packed_u32, ctx.stream, "jag_red d_imma_eq_packed");
+        ensure_buf_synced(d_fold_eq_tasks, pack_tasks.size(), ctx.stream, "jag_red d_fold_eq_tasks");
+        if (r >= 1U) {
+            ensure_buf_synced(d_r_eq_eff, static_cast<size_t>(total_eq_elems), ctx.stream, "jag_red d_r_eq_eff");
+            ctx.upload_host_to_dev(d_fold_eq_tasks.get(), build_tasks.data(),
+                                   build_tasks.size() * sizeof(GpuJaggedFoldEqTask), false);
+            const size_t smem = (1ULL << r) * sizeof(ExtField);
+            const unsigned blocks = static_cast<unsigned>(std::min<uint64_t>(4096ULL, (total_items + 255ULL) / 256ULL));
+            build_jagged_imma_eval_eq_kernel<<<blocks, 256, smem, ctx.stream>>>(
+                d_fold_eq_tasks.get(), static_cast<uint32_t>(build_tasks.size()), total_items, r,
+                ctx.d_fold_w, d_eq_slab.get(), d_r_eq_eff.get());
+            check_cuda(cudaGetLastError(), "build_jagged_imma_eval_eq_kernel");
+            has_r_eq_eff = true;
+        }
+        ctx.upload_host_to_dev(d_fold_eq_tasks.get(), pack_tasks.data(),
+                               pack_tasks.size() * sizeof(GpuJaggedFoldEqTask), false);
+        const uint64_t pack_work = total_blks * 48ULL;
+        const unsigned pblocks = static_cast<unsigned>(std::min<uint64_t>(4096ULL, (pack_work + 255ULL) / 256ULL));
+        const ExtField* eq_src = (r == 0U) ? d_eq_slab.get() : d_r_eq_eff.get();
+        pack_jagged_imma_eval_eq_kernel<<<pblocks, 256, 0, ctx.stream>>>(
+            d_fold_eq_tasks.get(), static_cast<uint32_t>(pack_tasks.size()), total_blks,
+            eq_src, d_imma_eq_packed.get());
+        check_cuda(cudaGetLastError(), "pack_jagged_imma_eval_eq_kernel");
+        has_r_eq_packed = true;
     }
 
     // Build pre-folded eq_lo table on GPU for fast 1-mul-per-q W folding in fold_round(rs - 1) for ALL rs >= 1!
@@ -14159,7 +17663,7 @@ struct CudaJaggedReductionSession::Impl {
         const size_t pairs = (take + pair_mask) >> (r + 1U);
         const bool can_imma =
             ctx.imma_supported && jagged_imma_binary_ready() && !chunk_segs.empty() &&
-            !plan_terms_1d.empty() && (r == 0U || has_r_eq_eff);
+            !plan_terms_1d.empty() && has_r_eq_packed;
 
         auto run_full_scalar = [&]() {
             if (r == 0U) {
@@ -14226,7 +17730,7 @@ struct CudaJaggedReductionSession::Impl {
             };
 
             const bool term_ok = (t.m_lo >= min_mlo) && ((t.start_offset & (pair_span - 1ULL)) == 0ULL) &&
-                                 (r == 0U || term_r_eq_off[ti] != UINT64_MAX);
+                                 (term_r_eq_blk_off[ti] != UINT64_MAX);
             if (!term_ok) {
                 push_res(tc_beg, tc_end);
                 continue;
@@ -14236,7 +17740,7 @@ struct CudaJaggedReductionSession::Impl {
             const uint64_t L_pairs = L >> 1U;
             const uint32_t k_tile_pairs = static_cast<uint32_t>(std::min<uint64_t>(L_pairs, kJaggedImmaMaxTilePairs));
             const uint32_t num_k_tiles = static_cast<uint32_t>(L_pairs / k_tile_pairs);
-            const uint64_t eq_lo_base = (r == 0U) ? t.eq_lo_off : term_r_eq_off[ti];
+            const uint64_t eq_lo_base = term_r_eq_blk_off[ti];
 
             const auto seg_first = std::partition_point(chunk_segs.begin(), chunk_segs.end(), [&](const auto& s) {
                 return s.end <= tc_beg;
@@ -14382,11 +17886,11 @@ struct CudaJaggedReductionSession::Impl {
             }
         }
 
-        const ExtField* eq_eff_ptr = (r == 0U) ? d_eq_slab.get() : d_r_eq_eff.get();
-        launch_imma_eval_codec<0>(d_imma_jobs.get() + tag_off[0], tag_cnt[0], tag_tiles[0], r, eq_eff_ptr, d_eq_slab.get(), ctx);
-        launch_imma_eval_codec<1>(d_imma_jobs.get() + tag_off[1], tag_cnt[1], tag_tiles[1], r, eq_eff_ptr, d_eq_slab.get(), ctx);
-        launch_imma_eval_codec<2>(d_imma_jobs.get() + tag_off[2], tag_cnt[2], tag_tiles[2], r, eq_eff_ptr, d_eq_slab.get(), ctx);
-        launch_imma_eval_codec<3>(d_imma_jobs.get() + tag_off[3], tag_cnt[3], tag_tiles[3], r, eq_eff_ptr, d_eq_slab.get(), ctx);
+        const uint32_t* eq_packed_ptr = d_imma_eq_packed.get();
+        launch_imma_eval_codec<0>(d_imma_jobs.get() + tag_off[0], tag_cnt[0], tag_tiles[0], r, eq_packed_ptr, d_eq_slab.get(), ctx);
+        launch_imma_eval_codec<1>(d_imma_jobs.get() + tag_off[1], tag_cnt[1], tag_tiles[1], r, eq_packed_ptr, d_eq_slab.get(), ctx);
+        launch_imma_eval_codec<2>(d_imma_jobs.get() + tag_off[2], tag_cnt[2], tag_tiles[2], r, eq_packed_ptr, d_eq_slab.get(), ctx);
+        launch_imma_eval_codec<3>(d_imma_jobs.get() + tag_off[3], tag_cnt[3], tag_tiles[3], r, eq_packed_ptr, d_eq_slab.get(), ctx);
 
         if (total_res_pairs == 0ULL) return;
 
@@ -14425,7 +17929,7 @@ struct CudaJaggedReductionSession::Impl {
                                      std::span<const GpuJaggedSourceSeg> chunk_segs,
                                      IopGpuContext& ctx) {
         if (rs < 1U) return false;
-        const bool use_imma_d = (rs >= 5U && ctx.imma_supported && jagged_imma_binary_ready());
+        const bool use_imma_d = (rs >= 1U && ctx.imma_supported && jagged_imma_binary_ready());
 
         const uint64_t chunk_beg = static_cast<uint64_t>(off);
         const uint64_t chunk_end = chunk_beg + static_cast<uint64_t>(take);
@@ -14646,12 +18150,19 @@ struct CudaJaggedReductionSession::Impl {
             ensure_buf_synced(d_fold_w_1d_jobs, flat_waves.size(), ctx.stream, "jag_red d_fold_w_1d_jobs");
             ctx.upload_meta_to_dev(d_fold_w_1d_jobs.get(), flat_waves.data(),
                                    flat_waves.size() * sizeof(GpuJaggedFoldW1DJob));
-            for (const auto& [woff, wcnt, total_wq] : wave_spans) {
+            for (size_t wi = 0ULL; wi < wave_spans.size(); ++wi) {
+                const auto& [woff, wcnt, total_wq] = wave_spans[wi];
                 const unsigned blocks =
                     static_cast<unsigned>(std::min<uint64_t>(65535ULL, (total_wq + 255ULL) / 256ULL));
-                jagged_fold_w_prefolded_1d_kernel<<<blocks, 256, 0, ctx.stream>>>(
-                    d_fold_w_1d_jobs.get() + woff, wcnt, total_wq,
-                    d_eq_slab.get(), d_r_eq_eff.get(), w_dst);
+                if (wi == 0ULL) {
+                    jagged_fold_w_prefolded_1d_kernel<true><<<blocks, 256, 0, ctx.stream>>>(
+                        d_fold_w_1d_jobs.get() + woff, wcnt, total_wq,
+                        d_eq_slab.get(), d_r_eq_eff.get(), w_dst);
+                } else {
+                    jagged_fold_w_prefolded_1d_kernel<false><<<blocks, 256, 0, ctx.stream>>>(
+                        d_fold_w_1d_jobs.get() + woff, wcnt, total_wq,
+                        d_eq_slab.get(), d_r_eq_eff.get(), w_dst);
+                }
                 check_cuda(cudaGetLastError(), "jagged_fold_w_prefolded_1d_kernel");
             }
         }
@@ -14707,7 +18218,7 @@ struct CudaJaggedReductionSession::Impl {
             const size_t nxt_pairs = (out_count + 1ULL) >> 1;
             const unsigned blocks = static_cast<unsigned>(
                 std::min<size_t>(IopGpuContext::kMaxReduceBlocks, (nxt_pairs + 255ULL) / 256ULL));
-            jagged_sc_eval_ext_ext_kernel<<<blocks, 256, 0, ctx.stream>>>(
+            jagged_sc_eval_ext_ext_kernel<false><<<blocks, 256, 0, ctx.stream>>>(
                 d_dst, w_dst, out_count, nxt_pairs, ctx.d_bout);
             jagged_sc_accum_block_sums_kernel<<<1, 256, 0, ctx.stream>>>(ctx.d_bout, blocks, ctx.d_acc3);
             check_cuda(cudaGetLastError(), "jag_red imma fold fused next_eval");
@@ -14794,8 +18305,11 @@ struct CudaJaggedReductionSession::Impl {
             }
             const size_t num_chunks = (n_pack - 1ULL) / chunk_elems + 1ULL;
             if (compact_stage_slots == 0U) {
-                for (size_t off = 0ULL; off < n_pack; off += chunk_elems) {
-                    const size_t take = std::min(chunk_elems, n_pack - off);
+                // All compact segments are already GPU-resident: coalesce into 1 GiB-elem (2^30) chunks
+                // (31x fewer launches, CPU sweeps, meta uploads, and zero artificial 33.5M boundary splits!).
+                const size_t res_step = std::max(chunk_elems, size_t(1) << 30);
+                for (size_t off = 0ULL; off < n_pack; off += res_step) {
+                    const size_t take = std::min(res_step, n_pack - off);
                     const auto first = std::partition_point(compact_segments.begin(), compact_segments.end(),
                                                             [&](const auto& seg) { return seg.offset + seg.count <= off; });
                     const auto last = std::partition_point(first, compact_segments.end(),
@@ -15014,6 +18528,7 @@ std::unique_ptr<CudaJaggedReductionSession> CudaJaggedReductionSession::try_crea
     uint32_t forced_stream_rounds) {
     if (n_pack == 0 || ell == 0 || ell >= sizeof(size_t) * 8 || n_pack > (size_t(1) << ell) ||
         n_pack > source.m_rows() * source.k_data()) return nullptr;
+    const double t0_init = iop_profile_enabled() ? iop_now_ms() : 0.0;
     auto impl = std::make_unique<Impl>();
     impl->n_pack = n_pack;
     impl->ell = ell;
@@ -15096,6 +18611,9 @@ std::unique_ptr<CudaJaggedReductionSession> CudaJaggedReductionSession::try_crea
         }
     }
     guard.active = false;
+    if (iop_profile_enabled()) {
+        impl->prof_init_ms = iop_now_ms() - t0_init;
+    }
     return std::unique_ptr<CudaJaggedReductionSession>(new CudaJaggedReductionSession(std::move(impl)));
 }
 
@@ -15181,13 +18699,33 @@ uint32_t CudaJaggedReductionSession::stream_rounds() const noexcept {
 
 void CudaJaggedReductionSession::eval_round(uint32_t r, std::array<ExtField, 3>& evals_out) {
     ARCHZKP_CHECK(r < impl_->ell);
+    const double t0_prof = iop_profile_enabled() ? iop_now_ms() : 0.0;
+    auto record_eval = [&](const std::array<ExtField, 3>& ev) {
+        impl_->last_evals = ev;
+        impl_->last_eval_round = r;
+        impl_->has_last_eval = true;
+    };
     if (impl_->cached_eval_round == r) {
         impl_->cached_eval_round = UINT32_MAX;
+        const bool is_c2 = impl_->cached_eval_is_c2;
+        impl_->cached_eval_is_c2 = false;
         if (impl_->cached_eval_on_host) {
             impl_->cached_eval_on_host = false;
             evals_out = impl_->cached_eval_host;
         } else {
             impl_->fetch_acc3_from(impl_->d_cached_eval3.get(), evals_out);
+        }
+        if (is_c2) {
+            ARCHZKP_CHECK(impl_->has_cur_claim && impl_->cur_claim_round == r);
+            const ExtField f0 = evals_out[0];
+            const ExtField c2 = evals_out[2];
+            const ExtField f1 = impl_->cur_claim - f0;
+            const ExtField f2 = (f1 + f1) - f0 + (c2 + c2);
+            evals_out = {f0, f1, f2};
+        }
+        record_eval(evals_out);
+        if (iop_profile_enabled()) {
+            impl_->prof_res_ms += iop_now_ms() - t0_prof;
         }
         return;
     }
@@ -15212,6 +18750,10 @@ void CudaJaggedReductionSession::eval_round(uint32_t r, std::array<ExtField, 3>&
             f2 += d2 * w2;
         }
         evals_out = {f0, f1, f2};
+        record_eval(evals_out);
+        if (iop_profile_enabled()) {
+            impl_->prof_res_ms += iop_now_ms() - t0_prof;
+        }
         return;
     }
 
@@ -15222,9 +18764,9 @@ void CudaJaggedReductionSession::eval_round(uint32_t r, std::array<ExtField, 3>&
 
         if (r >= 1U) {
             ctx.upload_eq_weights_host(std::span<const ExtField>(impl_->saved_gammas.data(), r));
-            if (impl_->compact_source != nullptr) {
-                impl_->prepare_imma_eval_eq_for_round(r, ctx);
-            }
+        }
+        if (impl_->compact_source != nullptr) {
+            impl_->prepare_imma_eval_eq_for_round(r, ctx);
         }
 
         const size_t pair_mask = (size_t(1) << (r + 1U)) - 1ULL;
@@ -15260,6 +18802,10 @@ void CudaJaggedReductionSession::eval_round(uint32_t r, std::array<ExtField, 3>&
             });
         impl_->fetch_acc3(evals_out);
         impl_->staged_tail_ready = r + 1U == impl_->stream_rounds;
+        record_eval(evals_out);
+        if (iop_profile_enabled()) {
+            impl_->prof_eval_stream_ms += iop_now_ms() - t0_prof;
+        }
         return;
     }
 
@@ -15267,19 +18813,45 @@ void CudaJaggedReductionSession::eval_round(uint32_t r, std::array<ExtField, 3>&
     const size_t pairs = (impl_->cur_len + 1ULL) >> 1;
     const unsigned blocks = static_cast<unsigned>(
         std::min<size_t>(IopGpuContext::kMaxReduceBlocks, (pairs + 255ULL) / 256ULL));
-    jagged_sc_eval_ext_ext_kernel<<<blocks, 256, 0, ctx.stream>>>(
-        impl_->cur_d_ptr, impl_->cur_w_ptr, impl_->cur_len, pairs, ctx.d_bout);
+    const bool use_c2 = impl_->has_cur_claim && (impl_->cur_claim_round == r);
+    if (use_c2) {
+        jagged_sc_eval_ext_ext_kernel<true><<<blocks, 256, 0, ctx.stream>>>(
+            impl_->cur_d_ptr, impl_->cur_w_ptr, impl_->cur_len, pairs, ctx.d_bout);
+    } else {
+        jagged_sc_eval_ext_ext_kernel<false><<<blocks, 256, 0, ctx.stream>>>(
+            impl_->cur_d_ptr, impl_->cur_w_ptr, impl_->cur_len, pairs, ctx.d_bout);
+    }
     reduce_block_sums_ext_k_kernel<3><<<1, 256, 0, ctx.stream>>>(ctx.d_bout, blocks, ctx.d_out4);
     check_cuda(cudaGetLastError(), "jag_red resident eval");
     check_cuda(cudaMemcpyAsync(ctx.h_scalar_out, ctx.d_out4, 3ULL * sizeof(ExtField),
                                cudaMemcpyDeviceToHost, ctx.stream),
                "d2h jag_red resident out3");
     check_cuda(cudaStreamSynchronize(ctx.stream), "sync jag_red resident eval");
-    evals_out = {ctx.h_scalar_out[0], ctx.h_scalar_out[1], ctx.h_scalar_out[2]};
+    if (use_c2) {
+        const ExtField f0 = ctx.h_scalar_out[0];
+        const ExtField c2 = ctx.h_scalar_out[2];
+        const ExtField f1 = impl_->cur_claim - f0;
+        const ExtField f2 = (f1 + f1) - f0 + (c2 + c2);
+        evals_out = {f0, f1, f2};
+    } else {
+        evals_out = {ctx.h_scalar_out[0], ctx.h_scalar_out[1], ctx.h_scalar_out[2]};
+    }
+    record_eval(evals_out);
+    if (iop_profile_enabled()) {
+        impl_->prof_res_ms += iop_now_ms() - t0_prof;
+    }
 }
 
 void CudaJaggedReductionSession::fold_round(uint32_t r, ExtField gamma_r) {
     ARCHZKP_CHECK(r < impl_->ell);
+    const double t0_prof = iop_profile_enabled() ? iop_now_ms() : 0.0;
+    if (impl_->has_last_eval && impl_->last_eval_round == r) {
+        impl_->cur_claim = eval_quad_at_gamma(impl_->last_evals, gamma_r);
+        impl_->cur_claim_round = r + 1U;
+        impl_->has_cur_claim = true;
+    } else {
+        impl_->has_cur_claim = false;
+    }
     if (impl_->cpu_tail_active) {
         const size_t len = impl_->h_cur_d.size();
         const size_t pairs = (len + 1ULL) >> 1;
@@ -15426,6 +18998,7 @@ void CudaJaggedReductionSession::fold_round(uint32_t r, ExtField gamma_r) {
             impl_->cached_eval_host = {ctx.h_scalar_out[0], ctx.h_scalar_out[1], ctx.h_scalar_out[2]};
             impl_->cached_eval_round = r + 1U;
             impl_->cached_eval_on_host = true;
+            impl_->cached_eval_is_c2 = false;
         }
 
         impl_->d_dense_fp.reset();
@@ -15440,6 +19013,7 @@ void CudaJaggedReductionSession::fold_round(uint32_t r, ExtField gamma_r) {
         impl_->d_fold_w_1d_jobs.reset();
         impl_->d_fold_eq_tasks.reset();
         impl_->d_r_eq_eff.reset();
+        impl_->d_imma_eq_packed.reset();
         impl_->d_res_segs.reset();
         impl_->d_res_seg_terms.reset();
         impl_->d_res_terms.reset();
@@ -15460,12 +19034,16 @@ void CudaJaggedReductionSession::fold_round(uint32_t r, ExtField gamma_r) {
             impl_->nxt_w_ptr = impl_->d_nxt_w.get();
             impl_->nxt_cap = impl_->next_elems;
         }
+        if (iop_profile_enabled()) {
+            impl_->prof_fold_stream_ms += iop_now_ms() - t0_prof;
+        }
         return;
     }
 
-    // Resident HBM3 fold (fusing next-round evaluation when staying on GPU!)
+    // Resident HBM3 fold (fusing next-round evaluation with (f0, c2) claim recovery when staying on GPU!)
     const size_t pairs = (impl_->cur_len + 1ULL) >> 1;
     const bool fuse_next_eval = (r + 1U < impl_->ell) && (pairs > Impl::kCpuTailThresh);
+    const bool use_c2 = fuse_next_eval && impl_->has_cur_claim && (impl_->cur_claim_round == r + 1U);
     const size_t prefix = std::min(pairs, impl_->nxt_cap);
     const bool in_place = prefix < pairs;
     if (fuse_next_eval) {
@@ -15476,6 +19054,7 @@ void CudaJaggedReductionSession::fold_round(uint32_t r, ExtField gamma_r) {
         }
         impl_->cached_eval_round = r + 1U;
         impl_->cached_eval_on_host = false;
+        impl_->cached_eval_is_c2 = use_c2;
     }
 
     auto launch_fold = [&](size_t off, size_t count, ExtField* d_out, ExtField* w_out) {
@@ -15487,8 +19066,13 @@ void CudaJaggedReductionSession::fold_round(uint32_t r, ExtField gamma_r) {
             const size_t nxt_pairs = (count + 1) / 2;
             const unsigned blocks = static_cast<unsigned>(
                 std::min<size_t>(IopGpuContext::kMaxReduceBlocks, (nxt_pairs + 255) / 256));
-            jagged_sc_fold_eval_ext_ext_kernel<<<blocks, 256, 0, ctx.stream>>>(
-                d, w, len, count, gamma_r, d_out, w_out, ctx.d_bout);
+            if (use_c2) {
+                jagged_sc_fold_eval_ext_ext_kernel<true><<<blocks, 256, 0, ctx.stream>>>(
+                    d, w, len, count, gamma_r, d_out, w_out, ctx.d_bout);
+            } else {
+                jagged_sc_fold_eval_ext_ext_kernel<false><<<blocks, 256, 0, ctx.stream>>>(
+                    d, w, len, count, gamma_r, d_out, w_out, ctx.d_bout);
+            }
             if (in_place) {
                 jagged_sc_accum_block_sums_kernel<<<1, 256, 0, ctx.stream>>>(
                     ctx.d_bout, blocks, impl_->d_cached_eval3.get());
@@ -15523,6 +19107,10 @@ void CudaJaggedReductionSession::fold_round(uint32_t r, ExtField gamma_r) {
     }
     impl_->cur_len = pairs;
     impl_->maybe_enter_cpu_tail();
+    if (iop_profile_enabled()) {
+        check_cuda(cudaStreamSynchronize(ctx.stream), "sync jag_red prof res fold");
+        impl_->prof_res_ms += iop_now_ms() - t0_prof;
+    }
 }
 
 std::pair<ExtField, ExtField> CudaJaggedReductionSession::fetch_endpoints() {

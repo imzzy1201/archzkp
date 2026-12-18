@@ -57,6 +57,14 @@ inline bool strict_g8_timing_enabled() noexcept {
     return env != nullptr && std::strcmp(env, "1") == 0;
 }
 
+inline bool vm_profile_enabled() noexcept {
+    static const bool enabled = []() noexcept {
+        const char* env = std::getenv("ARCHZKP_PROFILE");
+        return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
+    }();
+    return enabled;
+}
+
 inline size_t align_up_256(size_t n) noexcept {
     return (n + 255ULL) & ~255ULL;
 }
@@ -538,6 +546,262 @@ inline void nt_sfence() noexcept {
 #if defined(__SSE2__)
     _mm_sfence();
 #endif
+}
+
+// Single-stream aligned non-temporal bulk zero/fill/copy helpers (1 WCB stream -> 260 GB/s DDR5, 0 RFO reads).
+inline void nt_zero_bytes(void* dst_raw, size_t nbytes) noexcept {
+    if (nbytes == 0) return;
+    auto* p = static_cast<uint8_t*>(dst_raw);
+#if defined(__AVX512F__)
+    if (nbytes >= 128ULL) {
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+        const size_t head = (64ULL - (addr & 63ULL)) & 63ULL;
+        if (head > 0) {
+            std::memset(p, 0, head);
+            p += head;
+            nbytes -= head;
+        }
+        const __m512i z = _mm512_setzero_si512();
+        while (nbytes >= 256ULL) {
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(p +   0ULL), z);
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(p +  64ULL), z);
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(p + 128ULL), z);
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(p + 192ULL), z);
+            p += 256ULL;
+            nbytes -= 256ULL;
+        }
+        while (nbytes >= 64ULL) {
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(p), z);
+            p += 64ULL;
+            nbytes -= 64ULL;
+        }
+        if (nbytes > 0) std::memset(p, 0, nbytes);
+        return;
+    }
+#elif defined(__SSE2__)
+    if (nbytes >= 64ULL) {
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+        const size_t head = (16ULL - (addr & 15ULL)) & 15ULL;
+        if (head > 0) {
+            std::memset(p, 0, head);
+            p += head;
+            nbytes -= head;
+        }
+        const __m128i z = _mm_setzero_si128();
+        while (nbytes >= 64ULL) {
+            _mm_stream_si128(reinterpret_cast<__m128i*>(p +  0ULL), z);
+            _mm_stream_si128(reinterpret_cast<__m128i*>(p + 16ULL), z);
+            _mm_stream_si128(reinterpret_cast<__m128i*>(p + 32ULL), z);
+            _mm_stream_si128(reinterpret_cast<__m128i*>(p + 48ULL), z);
+            p += 64ULL;
+            nbytes -= 64ULL;
+        }
+        while (nbytes >= 16ULL) {
+            _mm_stream_si128(reinterpret_cast<__m128i*>(p), z);
+            p += 16ULL;
+            nbytes -= 16ULL;
+        }
+        if (nbytes > 0) std::memset(p, 0, nbytes);
+        return;
+    }
+#endif
+    std::memset(p, 0, nbytes);
+}
+
+inline void nt_fill_u32_const(uint32_t* dst, size_t count, uint32_t val) noexcept {
+    if (count == 0) return;
+    if (val == 0U) {
+        nt_zero_bytes(dst, count * sizeof(uint32_t));
+        return;
+    }
+    size_t i = 0;
+#if defined(__AVX512F__)
+    if (count >= 32ULL) {
+        while (i < count && (reinterpret_cast<uintptr_t>(dst + i) & 63ULL) != 0ULL) {
+            dst[i++] = val;
+        }
+        const __m512i v = _mm512_set1_epi32(static_cast<int>(val));
+        for (; i + 64ULL <= count; i += 64ULL) {
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + i +  0ULL), v);
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + i + 16ULL), v);
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + i + 32ULL), v);
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + i + 48ULL), v);
+        }
+        for (; i + 16ULL <= count; i += 16ULL) {
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + i), v);
+        }
+    }
+#elif defined(__SSE2__)
+    if (count >= 16ULL) {
+        while (i < count && (reinterpret_cast<uintptr_t>(dst + i) & 15ULL) != 0ULL) {
+            dst[i++] = val;
+        }
+        const __m128i v = _mm_set1_epi32(static_cast<int>(val));
+        for (; i + 16ULL <= count; i += 16ULL) {
+            _mm_stream_si128(reinterpret_cast<__m128i*>(dst + i +  0ULL), v);
+            _mm_stream_si128(reinterpret_cast<__m128i*>(dst + i +  4ULL), v);
+            _mm_stream_si128(reinterpret_cast<__m128i*>(dst + i +  8ULL), v);
+            _mm_stream_si128(reinterpret_cast<__m128i*>(dst + i + 12ULL), v);
+        }
+        for (; i + 4ULL <= count; i += 4ULL) {
+            _mm_stream_si128(reinterpret_cast<__m128i*>(dst + i), v);
+        }
+    }
+#endif
+    for (; i < count; ++i) dst[i] = val;
+}
+
+inline void nt_fill_i64_const(int64_t* dst, size_t count, int64_t val) noexcept {
+    if (count == 0) return;
+    if (val == 0LL) {
+        nt_zero_bytes(dst, count * sizeof(int64_t));
+        return;
+    }
+    size_t i = 0;
+#if defined(__AVX512F__)
+    if (count >= 16ULL) {
+        while (i < count && (reinterpret_cast<uintptr_t>(dst + i) & 63ULL) != 0ULL) {
+            dst[i++] = val;
+        }
+        const __m512i v = _mm512_set1_epi64(val);
+        for (; i + 32ULL <= count; i += 32ULL) {
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + i +  0ULL), v);
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + i +  8ULL), v);
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + i + 16ULL), v);
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + i + 24ULL), v);
+        }
+        for (; i + 8ULL <= count; i += 8ULL) {
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + i), v);
+        }
+    }
+#elif defined(__SSE2__)
+    if (count >= 8ULL) {
+        while (i < count && (reinterpret_cast<uintptr_t>(dst + i) & 15ULL) != 0ULL) {
+            dst[i++] = val;
+        }
+        const __m128i v = _mm_set1_epi64x(val);
+        for (; i + 8ULL <= count; i += 8ULL) {
+            _mm_stream_si128(reinterpret_cast<__m128i*>(dst + i + 0ULL), v);
+            _mm_stream_si128(reinterpret_cast<__m128i*>(dst + i + 2ULL), v);
+            _mm_stream_si128(reinterpret_cast<__m128i*>(dst + i + 4ULL), v);
+            _mm_stream_si128(reinterpret_cast<__m128i*>(dst + i + 6ULL), v);
+        }
+        for (; i + 2ULL <= count; i += 2ULL) {
+            _mm_stream_si128(reinterpret_cast<__m128i*>(dst + i), v);
+        }
+    }
+#endif
+    for (; i < count; ++i) dst[i] = val;
+}
+
+inline void nt_copy_bytes(void* __restrict__ dst_raw, const void* __restrict__ src_raw, size_t nbytes) noexcept {
+    if (nbytes == 0) return;
+    auto* d = static_cast<uint8_t*>(dst_raw);
+    const auto* s = static_cast<const uint8_t*>(src_raw);
+#if defined(__AVX512F__)
+    if (nbytes >= 128ULL) {
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(d);
+        const size_t head = (64ULL - (addr & 63ULL)) & 63ULL;
+        if (head > 0) {
+            std::memcpy(d, s, head);
+            d += head;
+            s += head;
+            nbytes -= head;
+        }
+        while (nbytes >= 256ULL) {
+            const __m512i v0 = _mm512_loadu_si512(reinterpret_cast<const void*>(s +   0ULL));
+            const __m512i v1 = _mm512_loadu_si512(reinterpret_cast<const void*>(s +  64ULL));
+            const __m512i v2 = _mm512_loadu_si512(reinterpret_cast<const void*>(s + 128ULL));
+            const __m512i v3 = _mm512_loadu_si512(reinterpret_cast<const void*>(s + 192ULL));
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(d +   0ULL), v0);
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(d +  64ULL), v1);
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(d + 128ULL), v2);
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(d + 192ULL), v3);
+            d += 256ULL;
+            s += 256ULL;
+            nbytes -= 256ULL;
+        }
+        while (nbytes >= 64ULL) {
+            const __m512i v0 = _mm512_loadu_si512(reinterpret_cast<const void*>(s));
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(d), v0);
+            d += 64ULL;
+            s += 64ULL;
+            nbytes -= 64ULL;
+        }
+        if (nbytes > 0) std::memcpy(d, s, nbytes);
+        return;
+    }
+#elif defined(__SSE2__)
+    if (nbytes >= 64ULL) {
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(d);
+        const size_t head = (16ULL - (addr & 15ULL)) & 15ULL;
+        if (head > 0) {
+            std::memcpy(d, s, head);
+            d += head;
+            s += head;
+            nbytes -= head;
+        }
+        while (nbytes >= 64ULL) {
+            const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s +  0ULL));
+            const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s + 16ULL));
+            const __m128i v2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s + 32ULL));
+            const __m128i v3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s + 48ULL));
+            _mm_stream_si128(reinterpret_cast<__m128i*>(d +  0ULL), v0);
+            _mm_stream_si128(reinterpret_cast<__m128i*>(d + 16ULL), v1);
+            _mm_stream_si128(reinterpret_cast<__m128i*>(d + 32ULL), v2);
+            _mm_stream_si128(reinterpret_cast<__m128i*>(d + 48ULL), v3);
+            d += 64ULL;
+            s += 64ULL;
+            nbytes -= 64ULL;
+        }
+        while (nbytes >= 16ULL) {
+            const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s));
+            _mm_stream_si128(reinterpret_cast<__m128i*>(d), v0);
+            d += 16ULL;
+            s += 16ULL;
+            nbytes -= 16ULL;
+        }
+        if (nbytes > 0) std::memcpy(d, s, nbytes);
+        return;
+    }
+#endif
+    std::memcpy(d, s, nbytes);
+}
+
+inline void partition_active_idle_runs(
+    const std::vector<uint32_t>& flags,
+    uint32_t coalesce_gap,
+    std::vector<std::pair<uint32_t, uint32_t>>& active_out,
+    std::vector<std::pair<uint32_t, uint32_t>>& idle_out) {
+    active_out.clear();
+    idle_out.clear();
+    const uint32_t n = static_cast<uint32_t>(flags.size());
+    uint32_t u = 0U;
+    while (u < n) {
+        if (flags[u] == 0U) {
+            ++u;
+            continue;
+        }
+        const uint32_t beg = u;
+        while (u < n && flags[u] != 0U) {
+            ++u;
+        }
+        if (coalesce_gap > 0U && !active_out.empty() && (beg - active_out.back().second) < coalesce_gap) {
+            active_out.back().second = u;
+        } else {
+            active_out.emplace_back(beg, u);
+        }
+    }
+    uint32_t cur = 0U;
+    for (const auto& r : active_out) {
+        if (cur < r.first) {
+            idle_out.emplace_back(cur, r.first);
+        }
+        cur = r.second;
+    }
+    if (cur < n) {
+        idle_out.emplace_back(cur, n);
+    }
 }
 
 template <typename T>
@@ -3538,9 +3802,20 @@ struct CudaVmEngine::Impl {
     std::vector<uint32_t> h_active_attn_heads;
     std::vector<uint32_t> h_idle_attn_heads;
     DeviceBuf<uint32_t>   d_active_attn_heads;
+    std::vector<std::pair<uint32_t, uint32_t>> active_x_d2h_ranges;
+    std::vector<std::pair<uint32_t, uint32_t>> idle_x_d2h_ranges;
     std::vector<std::pair<uint32_t, uint32_t>> active_lin_d2h_ranges;
     std::vector<std::pair<uint32_t, uint32_t>> idle_lin_d2h_ranges;
-    std::vector<uint32_t> h_idle_lin_slots;
+    std::vector<std::pair<uint32_t, uint32_t>> active_lin_runs;
+    std::vector<std::pair<uint32_t, uint32_t>> idle_lin_runs;
+    std::vector<std::pair<uint32_t, uint32_t>> active_norm_runs;
+    std::vector<std::pair<uint32_t, uint32_t>> idle_norm_runs;
+    std::vector<std::pair<uint32_t, uint32_t>> active_rope_runs;
+    std::vector<std::pair<uint32_t, uint32_t>> idle_rope_runs;
+    std::vector<std::pair<uint32_t, uint32_t>> active_swi_runs;
+    std::vector<std::pair<uint32_t, uint32_t>> idle_swi_runs;
+    std::vector<std::pair<uint32_t, uint32_t>> active_attn_runs;
+    std::vector<std::pair<uint32_t, uint32_t>> idle_attn_runs;
 
     // Device activation bus X[S_cap, max_seq_len, D] & lazily-allocated online decode scratch
     DeviceBuf<int32_t>  d_X;
@@ -3740,35 +4015,13 @@ struct CudaVmEngine::Impl {
         const uint32_t active_mm = static_cast<uint32_t>(sched.lin_mm_wid.size());
         idle_mm_count = (model.tier.I_mm > active_mm) ? (model.tier.I_mm - active_mm) : 0U;
 
-        {
-            uint32_t u = 0U;
-            while (u < model.tier.N_lin) {
-                if (model.is_real_lin[u] == 0U) {
-                    h_idle_lin_slots.push_back(u);
-                    ++u;
-                    continue;
-                }
-                const uint32_t beg = u;
-                while (u < model.tier.N_lin && model.is_real_lin[u] == 1U) {
-                    ++u;
-                }
-                if (!active_lin_d2h_ranges.empty() && (beg - active_lin_d2h_ranges.back().second) < 16U) {
-                    active_lin_d2h_ranges.back().second = u;
-                } else {
-                    active_lin_d2h_ranges.emplace_back(beg, u);
-                }
-            }
-            uint32_t cur = 0U;
-            for (const auto& r : active_lin_d2h_ranges) {
-                if (cur < r.first) {
-                    idle_lin_d2h_ranges.emplace_back(cur, r.first);
-                }
-                cur = r.second;
-            }
-            if (cur < model.tier.N_lin) {
-                idle_lin_d2h_ranges.emplace_back(cur, model.tier.N_lin);
-            }
-        }
+        partition_active_idle_runs(model.active_drawer, 16U, active_x_d2h_ranges, idle_x_d2h_ranges);
+        partition_active_idle_runs(model.is_real_lin, 16U, active_lin_d2h_ranges, idle_lin_d2h_ranges);
+        partition_active_idle_runs(model.is_real_lin, 0U, active_lin_runs, idle_lin_runs);
+        partition_active_idle_runs(model.is_real_norm, 0U, active_norm_runs, idle_norm_runs);
+        partition_active_idle_runs(model.is_real_rope, 0U, active_rope_runs, idle_rope_runs);
+        partition_active_idle_runs(model.is_real_swiglu, 0U, active_swi_runs, idle_swi_runs);
+        partition_active_idle_runs(model.is_real_attn, 0U, active_attn_runs, idle_attn_runs);
 
         h_active_attn_heads.reserve(model.tier.B_attn);
         h_idle_attn_heads.reserve(model.tier.B_attn);
@@ -3927,14 +4180,19 @@ struct CudaVmEngine::Impl {
         }
     }
 
-    // Stream a large contiguous device array to host vector using double-buffered pinned staging (64 MiB chunks)
-    // inside ONE persistent 32-thread dispatch (ZERO inter-chunk futex wakeups -> saturates PCIe Gen5 x16 at 55 GB/s!).
-    void download_large_pinned(
-        const void* dev_src,
-        void* host_dst,
-        size_t total_bytes,
+    // Stream one or more contiguous device byte ranges [off, off + len) to matching host offsets using
+    // double-buffered pinned staging + non-temporal AVX-512 stores (0 RFO reads, saturates PCIe Gen5 x16!).
+    void download_ranges_pinned(
+        const void* dev_base,
+        void* host_base,
+        const std::vector<std::pair<size_t, size_t>>& byte_ranges,
         cudaEvent_t wait_ev = nullptr) {
+        size_t total_bytes = 0;
+        for (const auto& r : byte_ranges) {
+            total_bytes += r.second;
+        }
         if (total_bytes == 0) return;
+
         const size_t target_chunk = (total_bytes <= (256ULL << 20)) ? (32ULL << 20) : (64ULL << 20);
         const size_t max_chunk = std::min<size_t>(stage_cap_bytes, target_chunk);
         const size_t chunk_cap = std::min<size_t>(total_bytes, max_chunk);
@@ -3947,18 +4205,35 @@ struct CudaVmEngine::Impl {
             AZKP_CUDA_CHECK(cudaStreamWaitEvent(d2h_stream, wait_ev, 0));
         }
 
-        const auto* d_bytes = static_cast<const uint8_t*>(dev_src);
-        auto* h_bytes = static_cast<uint8_t*>(host_dst);
+        const auto* d_bytes = static_cast<const uint8_t*>(dev_base);
+        auto* h_bytes = static_cast<uint8_t*>(host_base);
 
-        if (total_bytes < (4ULL << 20)) {
+        std::vector<std::pair<size_t, size_t>> chunks;
+        chunks.reserve(byte_ranges.size() + total_bytes / std::max<size_t>(chunk_cap, 1ULL) + 1ULL);
+        for (const auto& r : byte_ranges) {
+            size_t pos = r.first;
+            size_t rem = r.second;
+            while (rem > 0) {
+                const size_t step = std::min<size_t>(rem, chunk_cap);
+                chunks.emplace_back(pos, step);
+                pos += step;
+                rem -= step;
+            }
+        }
+        if (chunks.empty()) return;
+
+        if (total_bytes < (4ULL << 20) && chunks.size() == 1ULL) {
+            const size_t off = chunks[0].first;
+            const size_t len = chunks[0].second;
             AZKP_CUDA_CHECK(cudaMemcpyAsync(
-                h_stage[0].ptr, d_bytes, total_bytes, cudaMemcpyDeviceToHost, d2h_stream));
+                h_stage[0].ptr, d_bytes + off, len, cudaMemcpyDeviceToHost, d2h_stream));
             AZKP_CUDA_CHECK(cudaStreamSynchronize(d2h_stream));
-            std::memcpy(h_bytes, h_stage[0].ptr, total_bytes);
+            nt_copy_bytes(h_bytes + off, h_stage[0].ptr, len);
+            nt_sfence();
             return;
         }
 
-        const size_t n_chunks = (total_bytes + chunk_cap - 1ULL) / chunk_cap;
+        const size_t n_chunks = chunks.size();
         constexpr size_t kTaskBytes = 2ULL << 20;
         struct alignas(64) PcieChunkSync {
             std::atomic<uint32_t> next_task{0U};
@@ -3967,34 +4242,36 @@ struct CudaVmEngine::Impl {
         };
         auto cstates = std::make_unique<PcieChunkSync[]>(n_chunks);
         for (size_t ch = 0; ch < n_chunks; ++ch) {
-            const size_t off = ch * chunk_cap;
-            const size_t len = std::min<size_t>(chunk_cap, total_bytes - off);
+            const size_t len = chunks[ch].second;
             cstates[ch].n_tasks = static_cast<uint32_t>((len + kTaskBytes - 1ULL) / kTaskBytes);
         }
         alignas(64) std::atomic<size_t> ready_chunk{0};
 
         host_pool.run_indexed(24U, [&](uint32_t tid, uint32_t /*active*/) {
             auto drain_chunk_tasks = [&](size_t ch) {
-                const size_t off = ch * chunk_cap;
-                const size_t len = std::min<size_t>(chunk_cap, total_bytes - off);
+                const size_t off = chunks[ch].first;
+                const size_t len = chunks[ch].second;
                 const uint32_t nt = cstates[ch].n_tasks;
                 const uint8_t* src_base = h_stage[ch & 1ULL].ptr;
                 uint8_t* dst_base = h_bytes + off;
+                bool did_any = false;
                 while (true) {
                     const uint32_t tk = cstates[ch].next_task.fetch_add(1U, std::memory_order_relaxed);
                     if (tk >= nt) break;
+                    did_any = true;
                     const size_t o0 = static_cast<size_t>(tk) * kTaskBytes;
                     const size_t o1 = std::min<size_t>(len, o0 + kTaskBytes);
-                    std::memcpy(dst_base + o0, src_base + o0, o1 - o0);
+                    nt_copy_bytes(dst_base + o0, src_base + o0, o1 - o0);
                     cstates[ch].tasks_done.fetch_add(1U, std::memory_order_release);
                 }
+                if (did_any) nt_sfence();
             };
 
             if (tid == 0U) {
                 try {
                     for (size_t ch = 0; ch < n_chunks; ++ch) {
-                        const size_t off = ch * chunk_cap;
-                        const size_t len = std::min<size_t>(chunk_cap, total_bytes - off);
+                        const size_t off = chunks[ch].first;
+                        const size_t len = chunks[ch].second;
                         const size_t slot = ch & 1ULL;
                         AZKP_CUDA_CHECK(cudaMemcpyAsync(
                             h_stage[slot].ptr, d_bytes + off, len, cudaMemcpyDeviceToHost, d2h_stream));
@@ -4044,6 +4321,17 @@ struct CudaVmEngine::Impl {
                 }
             }
         });
+    }
+
+    // Stream a large contiguous device array to host vector using double-buffered pinned staging.
+    void download_large_pinned(
+        const void* dev_src,
+        void* host_dst,
+        size_t total_bytes,
+        cudaEvent_t wait_ev = nullptr) {
+        if (total_bytes == 0) return;
+        const std::vector<std::pair<size_t, size_t>> single_range{{0ULL, total_bytes}};
+        download_ranges_pinned(dev_src, host_dst, single_range, wait_ev);
     }
 
     void launch_linear_wave(
@@ -4188,11 +4476,12 @@ struct CudaVmEngine::Impl {
             host_pool.parallel_for(stream_prev_cnt, [&](size_t b, size_t e) {
                 for (size_t sl = b; sl < e; ++sl) {
                     const uint32_t u = h_slots[off0 + sl];
-                    std::memcpy(
+                    nt_copy_bytes(
                         dst_acc + static_cast<size_t>(u) * row_elems,
                         src_base + sl * row_elems,
                         row_elems * sizeof(int64_t));
                 }
+                nt_sfence();
             });
             stream_prev_slot = -1;
         };
@@ -4647,6 +4936,31 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
         throw std::invalid_argument("Padded T exceeds CudaVmEngine max_seq_len");
     }
     const bool strict_g8 = strict_g8_timing_enabled();
+    const bool prof_vm = vm_profile_enabled();
+    using SteadyClock = std::chrono::steady_clock;
+    const auto t_vm_start = prof_vm ? SteadyClock::now() : SteadyClock::time_point{};
+    auto elapsed_ms_since = [](SteadyClock::time_point a, SteadyClock::time_point b) noexcept -> double {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    double prof_prep_ms = 0.0;
+    double prof_acc_d2h_ms = 0.0;
+    double prof_norm_d2h_ms = 0.0;
+    double prof_attn_gpu_ms = 0.0;
+    double prof_x_d2h_ms = 0.0;
+    double prof_tail_ms = 0.0;
+    auto emit_vm_profile = [&]() {
+        if (!prof_vm) return;
+        const double total_vm_run_ms = elapsed_ms_since(t_vm_start, SteadyClock::now());
+        std::fprintf(stderr,
+            "[ARCHZKP_PROFILE] vm_witness tier=%s T=%u aux=%d min=%d g8=%d "
+            "prep_ms=%.2f acc_d2h_ms=%.2f norm_d2h_ms=%.2f attn_gpu_ms=%.2f "
+            "x_d2h_ms=%.2f tail_ms=%.2f total_vm_run_ms=%.2f\n",
+            tier.tier_id.c_str(), T, materialize_aux_tables ? 1 : 0,
+            minimal_online_bus ? 1 : 0, strict_g8 ? 1 : 0,
+            prof_prep_ms, prof_acc_d2h_ms, prof_norm_d2h_ms, prof_attn_gpu_ms,
+            prof_x_d2h_ms, prof_tail_ms, total_vm_run_ms);
+        std::fflush(stderr);
+    };
 
     // Ensure compute_stream and d2h_stream are drained and sticky CUDA error cleared if an exception unwinds,
     // keeping this CudaVmEngine safe for destruction or subsequent requests.
@@ -4734,10 +5048,7 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
     const size_t norm_pack_bytes = norm_sp_b + norm_gt_b * 6ULL;
     const bool norm_single_stage = use_resident_acc && (norm_pack_bytes <= imp.d_stage[0].count);
 
-    // Zero active [S_cap, T, D] region of d_X and upload tiny O(T) token IDs
-    AZKP_CUDA_CHECK(cudaMemsetAsync(imp.d_X.ptr, 0, x_elems * sizeof(int32_t), imp.compute_stream));
-    AZKP_CUDA_CHECK(cudaMemcpyAsync(
-        imp.d_tok_ids.ptr, bus.tok.data(), T * sizeof(uint32_t), cudaMemcpyHostToDevice, imp.compute_stream));
+    const bool use_bg_resize = (x_elems * sizeof(int32_t) >= (32ULL << 20));
 
     // Helper: O(1) mmap allocation of all UninitVectors + async background resize of O_attn + GPU-overlapped THP prefault.
     struct BgResizeGuard {
@@ -4756,7 +5067,29 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
         }
     } bg_guard{imp.bg_resize};
 
+    // Launch O_attn/m_max/j_peak/Z_attn background resize IMMEDIATELY before GPU launch so it finishes
+    // well before the first Pool 4A drain_attn_compact() even when !strict_g8 skips idle complement!
+    if (materialize_aux_tables && use_bg_resize) {
+        reserve_vec_thp(bus.O_attn, attn_td);
+        reserve_vec_thp(bus.m_max, attn_t);
+        reserve_vec_thp(bus.j_peak, attn_t);
+        reserve_vec_thp(bus.Z_attn, attn_t);
+        imp.bg_resize[0].launch([&bus, attn_td, attn_t]() {
+            bus.O_attn.resize(attn_td);
+            bus.m_max.resize(attn_t);
+            bus.j_peak.resize(attn_t);
+            bus.Z_attn.resize(attn_t);
+        });
+        bg_guard.launched[0] = true;
+    }
+
+    // Zero active [S_cap, T, D] region of d_X and upload tiny O(T) token IDs
+    AZKP_CUDA_CHECK(cudaMemsetAsync(imp.d_X.ptr, 0, x_elems * sizeof(int32_t), imp.compute_stream));
+    AZKP_CUDA_CHECK(cudaMemcpyAsync(
+        imp.d_tok_ids.ptr, bus.tok.data(), T * sizeof(uint32_t), cudaMemcpyHostToDevice, imp.compute_stream));
+
     auto prepare_host_buffers_and_embed = [&](bool skip_acc_lin) {
+        const auto t_prep0 = prof_vm ? SteadyClock::now() : SteadyClock::time_point{};
         // 1. O(1) DefaultInitAllocator allocations from the coalescing 2 MiB THP arena (~0.05 ms!).
         resize_uninit_thp(bus.X, x_elems);
         const size_t y_emb_n = static_cast<size_t>(tier.B_emb_max) * T * D;
@@ -4817,23 +5150,10 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
             resize_uninit_thp(bus.E_attn, attn_tt);
         }
 
-        const bool use_bg_resize = (x_elems * sizeof(int32_t) >= (32ULL << 20));
         bus.wid_emb.resize(static_cast<size_t>(tier.B_emb_max) * T);
         bus.z_star.resize(T);
         if (materialize_aux_tables) {
             if (use_bg_resize) {
-                reserve_vec_thp(bus.O_attn, attn_td);
-                reserve_vec_thp(bus.m_max, attn_t);
-                reserve_vec_thp(bus.j_peak, attn_t);
-                reserve_vec_thp(bus.Z_attn, attn_t);
-                imp.bg_resize[0].launch([&bus, attn_td, attn_t]() {
-                    bus.O_attn.resize(attn_td);
-                    bus.m_max.resize(attn_t);
-                    bus.j_peak.resize(attn_t);
-                    bus.Z_attn.resize(attn_t);
-                });
-                bg_guard.launched[0] = true;
-
                 std::vector<std::function<void()>> small_rt;
                 small_rt.reserve(8);
                 reserve_vec_thp(bus.sigma_part, norm_t);
@@ -4895,44 +5215,16 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
             }
         });
 
-        // 5b. In resident Acc_lin mode with !strict_g8, zero idle Acc_lin (and Q_lin) ranges on host
-        //     overlapped with GPU forward pass so PCIe D2H skips them completely (bit-exact canonical 0).
-        if (materialize_aux_tables && !skip_acc_lin && !strict_g8 && !imp.idle_lin_d2h_ranges.empty()) {
-            const size_t td_n = static_cast<size_t>(T) * D;
-            for (const auto& r : imp.idle_lin_d2h_ranges) {
-                const uint32_t r_beg = r.first;
-                const uint32_t r_cnt = r.second - r.first;
-                imp.host_pool.parallel_for(r_cnt, [&](size_t b, size_t e) {
-                    alignas(64) int64_t zero_i64[128] = {};
-                    alignas(64) int32_t zero_i32[128] = {};
-                    for (size_t i = b; i < e; ++i) {
-                        const size_t u = static_cast<size_t>(r_beg) + i;
-                        int64_t* __restrict__ acc_u = bus.Acc_lin.data() + u * td_n;
-                        if (minimal_online_bus) {
-                            for (uint32_t t = 0U; t < T; ++t) {
-                                nt_store_i64_row(acc_u + static_cast<size_t>(t) * D, zero_i64, D);
-                            }
-                        } else {
-                            int32_t* __restrict__ q_u = bus.Q_lin.data() + u * td_n;
-                            for (uint32_t t = 0U; t < T; ++t) {
-                                const size_t td = static_cast<size_t>(t) * D;
-                                nt_store_i64_row(acc_u + td, zero_i64, D);
-                                nt_store_i32_row(q_u + td, zero_i32, D);
-                            }
-                        }
-                    }
-                    nt_sfence();
-                });
-            }
-        }
-
-        // 6. Prefault ONLY genuinely cold (unfaulted) arena pages up to a deterministic public GPU-overlap
-        //    budget so we use 100% of the GPU forward pass window without ever overshooting or re-faulting warm pages!
+        // 6. Prefault ONLY genuinely cold (unfaulted) arena pages overlapped with the GPU forward pass.
+        //    When !strict_g8, prefault in 16 MiB slices stopping immediately once ev_comp_done[0] completes
+        //    so Acc_lin / d_X PCIe D2H starts with zero host stall!
         if (use_bg_resize) {
             std::vector<std::pair<void*, size_t>> cold_ranges;
             cold_ranges.reserve(44);
-            size_t pf_budget = (T <= 128U) ? (256ULL << 20)
-                                           : ((T <= 256U) ? (768ULL << 20) : (1024ULL << 20));
+            size_t pf_budget = strict_g8
+                                   ? ((T <= 128U) ? (256ULL << 20)
+                                                  : ((T <= 256U) ? (768ULL << 20) : (1024ULL << 20)))
+                                   : (1024ULL << 20);
             auto add_cold = [&](void* p, size_t nb) {
                 if (pf_budget == 0 || p == nullptr || nb < (2ULL << 20)) return;
 #if defined(__linux__)
@@ -4979,8 +5271,41 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
                 add_cold(bus.delta_greedy.data(), static_cast<size_t>(T) * tok.V_pad * sizeof(int64_t));
             }
             if (!cold_ranges.empty()) {
-                prefault_ranges_thp(imp.host_pool, cold_ranges);
+                if (strict_g8) {
+                    prefault_ranges_thp(imp.host_pool, cold_ranges);
+                } else {
+                    constexpr size_t kStepBytes = 16ULL << 20;
+                    std::vector<std::pair<void*, size_t>> slice;
+                    slice.reserve(8);
+                    size_t r_idx = 0;
+                    size_t r_off = 0;
+                    while (r_idx < cold_ranges.size()) {
+                        const cudaError_t q = cudaEventQuery(imp.ev_comp_done[0]);
+                        if (q != cudaErrorNotReady) {
+                            if (q != cudaSuccess) AZKP_CUDA_CHECK(q);
+                            break;
+                        }
+                        slice.clear();
+                        size_t rem_step = kStepBytes;
+                        while (r_idx < cold_ranges.size() && rem_step > 0) {
+                            auto* base = static_cast<uint8_t*>(cold_ranges[r_idx].first);
+                            const size_t avail = cold_ranges[r_idx].second - r_off;
+                            const size_t take = std::min<size_t>(avail, rem_step);
+                            slice.emplace_back(base + r_off, take);
+                            r_off += take;
+                            rem_step -= take;
+                            if (r_off >= cold_ranges[r_idx].second) {
+                                ++r_idx;
+                                r_off = 0;
+                            }
+                        }
+                        prefault_ranges_thp(imp.host_pool, slice);
+                    }
+                }
             }
+        }
+        if (prof_vm) {
+            prof_prep_ms = elapsed_ms_since(t_prep0, SteadyClock::now());
         }
     };
 
@@ -5036,18 +5361,26 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
             // Zero ALL N_lin slots in parallel (G8 constant-work + guarantees idle slots == 0 in UninitVector!)
             imp.host_pool.parallel_for(tier.N_lin, [&](size_t u_b, size_t u_e) {
                 const size_t row_bytes = static_cast<size_t>(T) * D * sizeof(int64_t);
-                std::memset(bus.Acc_lin.data() + u_b * T * D, 0, (u_e - u_b) * row_bytes);
+                nt_zero_bytes(bus.Acc_lin.data() + u_b * T * D, (u_e - u_b) * row_bytes);
+                nt_sfence();
             });
-        } else if (!imp.h_idle_lin_slots.empty()) {
-            // Active slots are fully overwritten by drain_prev_acc; only zero idle slots to canonical 0
-            const size_t row_elems = static_cast<size_t>(T) * D;
-            const size_t row_bytes = row_elems * sizeof(int64_t);
-            imp.host_pool.parallel_for(imp.h_idle_lin_slots.size(), [&](size_t ib, size_t ie) {
-                for (size_t i = ib; i < ie; ++i) {
-                    const uint32_t u = imp.h_idle_lin_slots[i];
-                    std::memset(bus.Acc_lin.data() + static_cast<size_t>(u) * row_elems, 0, row_bytes);
+        } else if (!imp.idle_lin_runs.empty()) {
+            // Active slots are fully overwritten by drain_prev_acc; only zero idle runs to canonical 0
+            const size_t row_bytes = static_cast<size_t>(T) * D * sizeof(int64_t);
+            std::vector<std::function<void()>> ztasks;
+            for (const auto& r : imp.idle_lin_runs) {
+                auto* dst = reinterpret_cast<uint8_t*>(bus.Acc_lin.data()) + static_cast<size_t>(r.first) * row_bytes;
+                const size_t total = static_cast<size_t>(r.second - r.first) * row_bytes;
+                constexpr size_t kChunk = 8ULL << 20;
+                for (size_t off = 0; off < total; off += kChunk) {
+                    const size_t len = std::min<size_t>(kChunk, total - off);
+                    ztasks.emplace_back([dst, off, len]() {
+                        nt_zero_bytes(dst + off, len);
+                        nt_sfence();
+                    });
                 }
-            });
+            }
+            imp.host_pool.run_tasks(ztasks);
         }
         imp.run_waves_range(0U, T, T, mode, nullptr, &bus.Acc_lin);
         if (strict_g8) {
@@ -5066,8 +5399,9 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
 
     // In resident mode, stream d_acc_lin_cache FIRST inside ONE persistent lock-free work-stealing pipeline
     // (2 MiB hugepage-disjoint tasks, ZERO straggler wait on preempted workers -> saturates PCIe Gen5!).
-    // When !strict_g8, only active_lin_d2h_ranges are transferred over PCIe; idle ranges were zeroed on host.
+    // When !strict_g8, only active_lin_d2h_ranges are transferred over PCIe; idle ranges are zeroed in tail_tasks.
     if (use_resident_acc) {
+        const auto t_acc0 = prof_vm ? SteadyClock::now() : SteadyClock::time_point{};
         const size_t slot_acc_bytes = static_cast<size_t>(T) * D * sizeof(int64_t);
         const size_t target_acc_chunk = (acc_total_bytes <= (256ULL << 20)) ? (32ULL << 20) : (64ULL << 20);
         const size_t max_acc_chunk = std::min<size_t>(imp.stage_cap_bytes, target_acc_chunk);
@@ -5130,16 +5464,16 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
                         did_any = true;
                         const size_t sl_b = static_cast<size_t>(tk) * step_slots;
                         const size_t sl_e = std::min<size_t>(cnt0, sl_b + step_slots);
-                        for (size_t sl = sl_b; sl < sl_e; ++sl) {
-                            const size_t u = static_cast<size_t>(off0) + sl;
-                            const int64_t* __restrict__ src_u = stage_acc + sl * td_n;
-                            int64_t* __restrict__ acc_u = bus.Acc_lin.data() + u * td_n;
-                            if (minimal_online_bus) {
-                                for (uint32_t t = 0U; t < T; ++t) {
-                                    const size_t td = static_cast<size_t>(t) * D;
-                                    nt_store_i64_row(acc_u + td, src_u + td, D);
-                                }
-                            } else {
+                        if (minimal_online_bus) {
+                            nt_copy_bytes(
+                                bus.Acc_lin.data() + (static_cast<size_t>(off0) + sl_b) * td_n,
+                                stage_acc + sl_b * td_n,
+                                (sl_e - sl_b) * td_n * sizeof(int64_t));
+                        } else {
+                            for (size_t sl = sl_b; sl < sl_e; ++sl) {
+                                const size_t u = static_cast<size_t>(off0) + sl;
+                                const int64_t* __restrict__ src_u = stage_acc + sl * td_n;
+                                int64_t* __restrict__ acc_u = bus.Acc_lin.data() + u * td_n;
                                 int32_t* __restrict__ q_u = bus.Q_lin.data() + u * td_n;
                                 for (uint32_t t = 0U; t < T; ++t) {
                                     const size_t td = static_cast<size_t>(t) * D;
@@ -5216,143 +5550,213 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
                 }
             });
         }
+        if (prof_vm) {
+            prof_acc_d2h_ms = elapsed_ms_since(t_acc0, SteadyClock::now());
+        }
     }
+
+    const size_t x_drawer_bytes = static_cast<size_t>(T) * D * sizeof(int32_t);
+    auto build_byte_ranges = [](const std::vector<std::pair<uint32_t, uint32_t>>& slot_ranges,
+                                size_t slot_bytes) {
+        std::vector<std::pair<size_t, size_t>> out;
+        out.reserve(slot_ranges.size());
+        for (const auto& r : slot_ranges) {
+            out.emplace_back(static_cast<size_t>(r.first) * slot_bytes,
+                             static_cast<size_t>(r.second - r.first) * slot_bytes);
+        }
+        return out;
+    };
 
     if (!materialize_aux_tables) {
         // bus.X is an UninitVector (already allocated in O(1)); download d_X via pinned staging
-        imp.download_large_pinned(
-            imp.d_X.ptr, bus.X.data(), x_elems * sizeof(int32_t), imp.ev_comp_done[0]);
+        const auto t_xd0 = prof_vm ? SteadyClock::now() : SteadyClock::time_point{};
+        if (strict_g8) {
+            imp.download_large_pinned(
+                imp.d_X.ptr, bus.X.data(), x_elems * sizeof(int32_t), imp.ev_comp_done[0]);
+        } else {
+            imp.download_ranges_pinned(
+                imp.d_X.ptr, bus.X.data(),
+                build_byte_ranges(imp.active_x_d2h_ranges, x_drawer_bytes),
+                imp.ev_comp_done[0]);
+        }
+        if (prof_vm) {
+            prof_x_d2h_ms = elapsed_ms_since(t_xd0, SteadyClock::now());
+        }
 
+        const auto t_tl0 = prof_vm ? SteadyClock::now() : SteadyClock::time_point{};
         const uint32_t s_logit_base = tier.S_cap - tok.B_V;
         const uint8_t* __restrict__ valid_v = tok.valid_vocab.data();
         std::atomic<uint32_t> greedy_err{0U};
-        imp.host_pool.parallel_for(T, [&](size_t t_b, size_t t_e) {
-            alignas(64) int64_t tmp_dg[128];
-            alignas(64) int64_t zero_dg[128] = {};
-            for (size_t t_i = t_b; t_i < t_e; ++t_i) {
-                const uint32_t t = static_cast<uint32_t>(t_i);
-                const uint32_t wt = bus.win[t];
-                const uint32_t wb = wt / D;
-                const uint32_t wc = wt - wb * D;
-                const int32_t zs = bus.X[(static_cast<size_t>(s_logit_base + wb) * T + t) * D + wc];
-                bus.z_star[t] = zs;
-                const int64_t zs64 = static_cast<int64_t>(zs);
-                const uint32_t mu_u = bus.mu_chk[t];  // Public SessionDims mask (0 on prompt/pad, 1 on checked positions)
-                int32_t* __restrict__ zl_row = bus.Z_logit.data() + t_i * tok.V_pad;
-                int64_t* __restrict__ dg_row = bus.delta_greedy.data() + t_i * tok.V_pad;
-                if (mu_u == 0U) {
-                    for (uint32_t b = 0U; b < tok.B_V; ++b) {
-                        const uint32_t v0 = b * D;
-                        const int32_t* __restrict__ src = bus.X.data() + (static_cast<size_t>(s_logit_base + b) * T + t) * D;
-                        nt_store_i32_row(zl_row + v0, src,     D);
-                        nt_store_i64_row(dg_row + v0, zero_dg, D);
-                    }
-                } else {
-                    uint32_t local_err = 0U;
-                    for (uint32_t b = 0U; b < tok.B_V; ++b) {
-                        const uint32_t v0 = b * D;
-                        const int32_t* __restrict__ src = bus.X.data() + (static_cast<size_t>(s_logit_base + b) * T + t) * D;
-                        for (uint32_t c = 0U; c < D; ++c) {
-                            const uint32_t v = v0 + c;
-                            const int64_t m_chk = static_cast<int64_t>(valid_v[v]);
-                            const int64_t i_tie = (v < wt) ? 1LL : 0LL;
-                            const int64_t dg = m_chk * (zs64 - static_cast<int64_t>(src[c]) - i_tie);
-                            if (dg < 0LL) local_err = 1U;
-                            tmp_dg[c] = dg;
+        std::vector<std::function<void()>> noaux_tasks;
+        const size_t grd_step = std::max<size_t>(1ULL, (static_cast<size_t>(T) + 15ULL) / 16ULL);
+        for (size_t tb = 0; tb < T; tb += grd_step) {
+            const size_t te = std::min<size_t>(T, tb + grd_step);
+            noaux_tasks.emplace_back([&, tb, te]() {
+                alignas(64) int64_t tmp_dg[128];
+                alignas(64) int64_t zero_dg[128] = {};
+                for (size_t t_i = tb; t_i < te; ++t_i) {
+                    const uint32_t t = static_cast<uint32_t>(t_i);
+                    const uint32_t wt = bus.win[t];
+                    const uint32_t wb = wt / D;
+                    const uint32_t wc = wt - wb * D;
+                    const int32_t zs = bus.X[(static_cast<size_t>(s_logit_base + wb) * T + t) * D + wc];
+                    bus.z_star[t] = zs;
+                    const int64_t zs64 = static_cast<int64_t>(zs);
+                    const uint32_t mu_u = bus.mu_chk[t];  // Public SessionDims mask (0 on prompt/pad, 1 on checked positions)
+                    int32_t* __restrict__ zl_row = bus.Z_logit.data() + t_i * tok.V_pad;
+                    int64_t* __restrict__ dg_row = bus.delta_greedy.data() + t_i * tok.V_pad;
+                    if (mu_u == 0U) {
+                        for (uint32_t b = 0U; b < tok.B_V; ++b) {
+                            const uint32_t v0 = b * D;
+                            const int32_t* __restrict__ src = bus.X.data() + (static_cast<size_t>(s_logit_base + b) * T + t) * D;
+                            nt_store_i32_row(zl_row + v0, src,     D);
+                            nt_store_i64_row(dg_row + v0, zero_dg, D);
                         }
-                        nt_store_i32_row(zl_row + v0, src,    D);
-                        nt_store_i64_row(dg_row + v0, tmp_dg, D);
-                    }
-                    if (local_err != 0U) {
-                        greedy_err.store(1U, std::memory_order_relaxed);
+                    } else {
+                        uint32_t local_err = 0U;
+                        for (uint32_t b = 0U; b < tok.B_V; ++b) {
+                            const uint32_t v0 = b * D;
+                            const int32_t* __restrict__ src = bus.X.data() + (static_cast<size_t>(s_logit_base + b) * T + t) * D;
+                            for (uint32_t c = 0U; c < D; ++c) {
+                                const uint32_t v = v0 + c;
+                                const int64_t m_chk = static_cast<int64_t>(valid_v[v]);
+                                const int64_t i_tie = (v < wt) ? 1LL : 0LL;
+                                const int64_t dg = m_chk * (zs64 - static_cast<int64_t>(src[c]) - i_tie);
+                                if (dg < 0LL) local_err = 1U;
+                                tmp_dg[c] = dg;
+                            }
+                            nt_store_i32_row(zl_row + v0, src,    D);
+                            nt_store_i64_row(dg_row + v0, tmp_dg, D);
+                        }
+                        if (local_err != 0U) {
+                            greedy_err.store(1U, std::memory_order_relaxed);
+                        }
                     }
                 }
+                nt_sfence();
+            });
+        }
+        if (!strict_g8 && !imp.idle_x_d2h_ranges.empty()) {
+            constexpr size_t kChunk = 8ULL << 20;
+            constexpr size_t kAlign = 2ULL << 20;
+            auto* x_bytes = reinterpret_cast<uint8_t*>(bus.X.data());
+            for (const auto& r : imp.idle_x_d2h_ranges) {
+                uint8_t* p0 = x_bytes + static_cast<size_t>(r.first) * x_drawer_bytes;
+                const size_t total = static_cast<size_t>(r.second - r.first) * x_drawer_bytes;
+                size_t pos = 0;
+                while (pos < total) {
+                    size_t next = std::min<size_t>(total, pos + kChunk);
+                    if (next < total) {
+                        const uintptr_t p0_addr = reinterpret_cast<uintptr_t>(p0);
+                        const uintptr_t aligned_addr = (p0_addr + next) & ~(kAlign - 1ULL);
+                        if (aligned_addr > p0_addr + pos) {
+                            next = static_cast<size_t>(aligned_addr - p0_addr);
+                        }
+                    }
+                    uint8_t* dst = p0 + pos;
+                    const size_t len = next - pos;
+                    noaux_tasks.emplace_back([dst, len]() {
+                        nt_zero_bytes(dst, len);
+                        nt_sfence();
+                    });
+                    pos = next;
+                }
             }
-            nt_sfence();
-        });
+        }
+        imp.host_pool.run_tasks(noaux_tasks);
+        if (prof_vm) {
+            prof_tail_ms = elapsed_ms_since(t_tl0, SteadyClock::now());
+        }
         if (greedy_err.load(std::memory_order_relaxed) != 0U) {
             throw std::runtime_error("Response violates greedy argmax/tie-break in CUDA batch witness");
         }
         AZKP_CUDA_CHECK(cudaStreamSynchronize(imp.compute_stream));
         AZKP_CUDA_CHECK(cudaStreamSynchronize(imp.d2h_stream));
         stream_guard.active = false;
+        emit_vm_profile();
         return bus;
     }
 
     // Pool 3A (Compact GPU RMSNorm 2D download): runs BEFORE dlX so bg_resize[0/1] stay hidden!
-    if (norm_single_stage) {
-        AZKP_CUDA_CHECK(cudaStreamWaitEvent(imp.d2h_stream, imp.ev_comp_done[1], 0));
-        AZKP_CUDA_CHECK(cudaMemcpyAsync(
-            imp.h_stage[0].ptr, imp.d_stage[0].ptr, norm_pack_bytes, cudaMemcpyDeviceToHost, imp.d2h_stream));
-        AZKP_CUDA_CHECK(cudaStreamSynchronize(imp.d2h_stream));
-        const uint8_t* hp = imp.h_stage[0].ptr;
-        std::memcpy(bus.sigma_part.data(), hp,                               norm_t * sizeof(uint64_t));
-        std::memcpy(bus.sigma_grp.data(),  hp + norm_sp_b + norm_gt_b * 0ULL, grp_t * sizeof(uint64_t));
-        std::memcpy(bus.h_half.data(),     hp + norm_sp_b + norm_gt_b * 1ULL, grp_t * sizeof(uint64_t));
-        std::memcpy(bus.b_odd.data(),      hp + norm_sp_b + norm_gt_b * 2ULL, grp_t * sizeof(uint64_t));
-        std::memcpy(bus.rem_inv.data(),    hp + norm_sp_b + norm_gt_b * 3ULL, grp_t * sizeof(uint64_t));
-        std::memcpy(bus.Sigma_grp.data(),  hp + norm_sp_b + norm_gt_b * 4ULL, grp_t * sizeof(uint64_t));
-        std::memcpy(bus.r_inv.data(),      hp + norm_sp_b + norm_gt_b * 5ULL, grp_t * sizeof(uint64_t));
-    } else {
-        imp.d_sg_ext_cache.ensure(grp_ext);
-        imp.d_ri_cache.ensure(grp_t);
-        const uint32_t grp_ext_blocks = static_cast<uint32_t>((grp_ext + 255ULL) / 256ULL);
-        kernel_dense_norm_init_grp<<<grp_ext_blocks, 256, 0, imp.compute_stream>>>(
-            tier.G_norm, T, imp.d_eps_scaled.ptr, imp.d_sg_ext_cache.ptr);
-        AZKP_CUDA_CHECK(cudaGetLastError());
-
-        const uint32_t u_batch = static_cast<uint32_t>(std::clamp<size_t>(
-            (imp.stage_cap_bytes - 512ULL) / std::max<size_t>(static_cast<size_t>(T) * sizeof(uint64_t), 1ULL),
-            1ULL, static_cast<size_t>(tier.B_norm)));
-        imp.ensure_stage(static_cast<size_t>(u_batch) * T * sizeof(uint64_t));
-        // Wait for any in-flight G8 idle-complement D2H reads of d_stage[0] before overwriting it.
-        AZKP_CUDA_CHECK(cudaStreamWaitEvent(imp.compute_stream, imp.ev_d2h_done[0], 0));
-        for (uint32_t u_off = 0U; u_off < tier.B_norm; u_off += u_batch) {
-            const uint32_t u_cnt = std::min<uint32_t>(u_batch, tier.B_norm - u_off);
-            kernel_dense_norm_slot_part_compact<<<dim3(T, u_cnt), D, 0, imp.compute_stream>>>(
-                u_off, u_cnt, tier.B_norm, tier.G_norm, T, D,
-                imp.d_is_real_norm.ptr, imp.d_src_norm.ptr, imp.d_grp_id.ptr, imp.d_valid_norm_col.ptr,
-                imp.d_X.ptr, reinterpret_cast<uint64_t*>(imp.d_stage[0].ptr), imp.d_sg_ext_cache.ptr,
-                strict_g8 ? 0U : 1U);
-            AZKP_CUDA_CHECK(cudaGetLastError());
+    {
+        const auto t_nrm0 = prof_vm ? SteadyClock::now() : SteadyClock::time_point{};
+        if (norm_single_stage) {
+            AZKP_CUDA_CHECK(cudaStreamWaitEvent(imp.d2h_stream, imp.ev_comp_done[1], 0));
             AZKP_CUDA_CHECK(cudaMemcpyAsync(
-                bus.sigma_part.data() + static_cast<size_t>(u_off) * T, imp.d_stage[0].ptr,
-                static_cast<size_t>(u_cnt) * T * sizeof(uint64_t), cudaMemcpyDeviceToHost, imp.compute_stream));
-            AZKP_CUDA_CHECK(cudaStreamSynchronize(imp.compute_stream));
-        }
-        AZKP_CUDA_CHECK(cudaEventRecord(imp.ev_comp_done[0], imp.compute_stream));
-        imp.download_large_pinned(imp.d_sg_ext_cache.ptr, bus.Sigma_grp.data(), grp_t * sizeof(uint64_t), imp.ev_comp_done[0]);
-
-        const uint32_t g_batch = static_cast<uint32_t>(std::clamp<size_t>(
-            (imp.stage_cap_bytes - 1024ULL) / std::max<size_t>(static_cast<size_t>(T) * 32ULL, 1ULL),
-            1ULL, static_cast<size_t>(tier.G_norm)));
-        const size_t gt_b = align_up_256(static_cast<size_t>(g_batch) * T * sizeof(uint64_t));
-        imp.ensure_stage(gt_b * 4ULL);
-        for (uint32_t g_off = 0U; g_off < tier.G_norm; g_off += g_batch) {
-            const uint32_t g_cnt = std::min<uint32_t>(g_batch, tier.G_norm - g_off);
-            uint8_t* dp = imp.d_stage[0].ptr;
-            const size_t cnt_gt = static_cast<size_t>(g_cnt) * T;
-            const uint32_t grp_blocks = static_cast<uint32_t>((cnt_gt + 255ULL) / 256ULL);
-            kernel_dense_norm_grp_inv<<<grp_blocks, 256, 0, imp.compute_stream>>>(
-                g_off, g_cnt, tier.G_norm, T, imp.d_num_scale.ptr, imp.d_sg_ext_cache.ptr,
-                reinterpret_cast<uint64_t*>(dp),
-                reinterpret_cast<uint64_t*>(dp + gt_b),
-                reinterpret_cast<uint64_t*>(dp + gt_b * 2ULL),
-                imp.d_ri_cache.ptr,
-                reinterpret_cast<uint64_t*>(dp + gt_b * 3ULL));
+                imp.h_stage[0].ptr, imp.d_stage[0].ptr, norm_pack_bytes, cudaMemcpyDeviceToHost, imp.d2h_stream));
+            AZKP_CUDA_CHECK(cudaStreamSynchronize(imp.d2h_stream));
+            const uint8_t* hp = imp.h_stage[0].ptr;
+            std::memcpy(bus.sigma_part.data(), hp,                               norm_t * sizeof(uint64_t));
+            std::memcpy(bus.sigma_grp.data(),  hp + norm_sp_b + norm_gt_b * 0ULL, grp_t * sizeof(uint64_t));
+            std::memcpy(bus.h_half.data(),     hp + norm_sp_b + norm_gt_b * 1ULL, grp_t * sizeof(uint64_t));
+            std::memcpy(bus.b_odd.data(),      hp + norm_sp_b + norm_gt_b * 2ULL, grp_t * sizeof(uint64_t));
+            std::memcpy(bus.rem_inv.data(),    hp + norm_sp_b + norm_gt_b * 3ULL, grp_t * sizeof(uint64_t));
+            std::memcpy(bus.Sigma_grp.data(),  hp + norm_sp_b + norm_gt_b * 4ULL, grp_t * sizeof(uint64_t));
+            std::memcpy(bus.r_inv.data(),      hp + norm_sp_b + norm_gt_b * 5ULL, grp_t * sizeof(uint64_t));
+        } else {
+            imp.d_sg_ext_cache.ensure(grp_ext);
+            imp.d_ri_cache.ensure(grp_t);
+            const uint32_t grp_ext_blocks = static_cast<uint32_t>((grp_ext + 255ULL) / 256ULL);
+            kernel_dense_norm_init_grp<<<grp_ext_blocks, 256, 0, imp.compute_stream>>>(
+                tier.G_norm, T, imp.d_eps_scaled.ptr, imp.d_sg_ext_cache.ptr);
             AZKP_CUDA_CHECK(cudaGetLastError());
-            AZKP_CUDA_CHECK(cudaMemcpyAsync(
-                imp.h_stage[0].ptr, dp, gt_b * 3ULL + cnt_gt * sizeof(uint64_t),
-                cudaMemcpyDeviceToHost, imp.compute_stream));
-            AZKP_CUDA_CHECK(cudaStreamSynchronize(imp.compute_stream));
-            const size_t off_gt = static_cast<size_t>(g_off) * T;
-            std::memcpy(bus.sigma_grp.data() + off_gt, imp.h_stage[0].ptr, cnt_gt * sizeof(uint64_t));
-            std::memcpy(bus.h_half.data()    + off_gt, imp.h_stage[0].ptr + gt_b, cnt_gt * sizeof(uint64_t));
-            std::memcpy(bus.b_odd.data()     + off_gt, imp.h_stage[0].ptr + gt_b * 2ULL, cnt_gt * sizeof(uint64_t));
-            std::memcpy(bus.rem_inv.data()   + off_gt, imp.h_stage[0].ptr + gt_b * 3ULL, cnt_gt * sizeof(uint64_t));
+
+            const uint32_t u_batch = static_cast<uint32_t>(std::clamp<size_t>(
+                (imp.stage_cap_bytes - 512ULL) / std::max<size_t>(static_cast<size_t>(T) * sizeof(uint64_t), 1ULL),
+                1ULL, static_cast<size_t>(tier.B_norm)));
+            imp.ensure_stage(static_cast<size_t>(u_batch) * T * sizeof(uint64_t));
+            // Wait for any in-flight G8 idle-complement D2H reads of d_stage[0] before overwriting it.
+            AZKP_CUDA_CHECK(cudaStreamWaitEvent(imp.compute_stream, imp.ev_d2h_done[0], 0));
+            for (uint32_t u_off = 0U; u_off < tier.B_norm; u_off += u_batch) {
+                const uint32_t u_cnt = std::min<uint32_t>(u_batch, tier.B_norm - u_off);
+                kernel_dense_norm_slot_part_compact<<<dim3(T, u_cnt), D, 0, imp.compute_stream>>>(
+                    u_off, u_cnt, tier.B_norm, tier.G_norm, T, D,
+                    imp.d_is_real_norm.ptr, imp.d_src_norm.ptr, imp.d_grp_id.ptr, imp.d_valid_norm_col.ptr,
+                    imp.d_X.ptr, reinterpret_cast<uint64_t*>(imp.d_stage[0].ptr), imp.d_sg_ext_cache.ptr,
+                    strict_g8 ? 0U : 1U);
+                AZKP_CUDA_CHECK(cudaGetLastError());
+                AZKP_CUDA_CHECK(cudaMemcpyAsync(
+                    bus.sigma_part.data() + static_cast<size_t>(u_off) * T, imp.d_stage[0].ptr,
+                    static_cast<size_t>(u_cnt) * T * sizeof(uint64_t), cudaMemcpyDeviceToHost, imp.compute_stream));
+                AZKP_CUDA_CHECK(cudaStreamSynchronize(imp.compute_stream));
+            }
+            AZKP_CUDA_CHECK(cudaEventRecord(imp.ev_comp_done[0], imp.compute_stream));
+            imp.download_large_pinned(imp.d_sg_ext_cache.ptr, bus.Sigma_grp.data(), grp_t * sizeof(uint64_t), imp.ev_comp_done[0]);
+
+            const uint32_t g_batch = static_cast<uint32_t>(std::clamp<size_t>(
+                (imp.stage_cap_bytes - 1024ULL) / std::max<size_t>(static_cast<size_t>(T) * 32ULL, 1ULL),
+                1ULL, static_cast<size_t>(tier.G_norm)));
+            const size_t gt_b = align_up_256(static_cast<size_t>(g_batch) * T * sizeof(uint64_t));
+            imp.ensure_stage(gt_b * 4ULL);
+            for (uint32_t g_off = 0U; g_off < tier.G_norm; g_off += g_batch) {
+                const uint32_t g_cnt = std::min<uint32_t>(g_batch, tier.G_norm - g_off);
+                uint8_t* dp = imp.d_stage[0].ptr;
+                const size_t cnt_gt = static_cast<size_t>(g_cnt) * T;
+                const uint32_t grp_blocks = static_cast<uint32_t>((cnt_gt + 255ULL) / 256ULL);
+                kernel_dense_norm_grp_inv<<<grp_blocks, 256, 0, imp.compute_stream>>>(
+                    g_off, g_cnt, tier.G_norm, T, imp.d_num_scale.ptr, imp.d_sg_ext_cache.ptr,
+                    reinterpret_cast<uint64_t*>(dp),
+                    reinterpret_cast<uint64_t*>(dp + gt_b),
+                    reinterpret_cast<uint64_t*>(dp + gt_b * 2ULL),
+                    imp.d_ri_cache.ptr,
+                    reinterpret_cast<uint64_t*>(dp + gt_b * 3ULL));
+                AZKP_CUDA_CHECK(cudaGetLastError());
+                AZKP_CUDA_CHECK(cudaMemcpyAsync(
+                    imp.h_stage[0].ptr, dp, gt_b * 3ULL + cnt_gt * sizeof(uint64_t),
+                    cudaMemcpyDeviceToHost, imp.compute_stream));
+                AZKP_CUDA_CHECK(cudaStreamSynchronize(imp.compute_stream));
+                const size_t off_gt = static_cast<size_t>(g_off) * T;
+                std::memcpy(bus.sigma_grp.data() + off_gt, imp.h_stage[0].ptr, cnt_gt * sizeof(uint64_t));
+                std::memcpy(bus.h_half.data()    + off_gt, imp.h_stage[0].ptr + gt_b, cnt_gt * sizeof(uint64_t));
+                std::memcpy(bus.b_odd.data()     + off_gt, imp.h_stage[0].ptr + gt_b * 2ULL, cnt_gt * sizeof(uint64_t));
+                std::memcpy(bus.rem_inv.data()   + off_gt, imp.h_stage[0].ptr + gt_b * 3ULL, cnt_gt * sizeof(uint64_t));
+            }
+            AZKP_CUDA_CHECK(cudaEventRecord(imp.ev_comp_done[0], imp.compute_stream));
+            imp.download_large_pinned(imp.d_ri_cache.ptr, bus.r_inv.data(), grp_t * sizeof(uint64_t), imp.ev_comp_done[0]);
         }
-        AZKP_CUDA_CHECK(cudaEventRecord(imp.ev_comp_done[0], imp.compute_stream));
-        imp.download_large_pinned(imp.d_ri_cache.ptr, bus.r_inv.data(), grp_t * sizeof(uint64_t), imp.ev_comp_done[0]);
+        if (prof_vm) {
+            prof_norm_d2h_ms = elapsed_ms_since(t_nrm0, SteadyClock::now());
+        }
     }
 
     // Pool 4A (Compact GPU Attention + 19 GPU-derived arrays) runs BEFORE dlX!
@@ -5361,6 +5765,7 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
     // idle heads are materialized with bit-exact canonical constants in the host tail pass.
     // (Q_attn, K_attn, V_attn, Q_hat are expanded right after dlX in the unified host-X work-stealing pass.)
     {
+        const auto t_at0 = prof_vm ? SteadyClock::now() : SteadyClock::time_point{};
         const uint32_t attn_gpu_total =
             strict_g8 ? tier.B_attn : static_cast<uint32_t>(imp.h_active_attn_heads.size());
         const uint32_t* d_attn_indices = strict_g8 ? nullptr : imp.d_active_attn_heads.ptr;
@@ -5369,7 +5774,10 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
             static_cast<size_t>(T) * T * 8ULL +
             static_cast<size_t>(T) * D * 8ULL +
             static_cast<size_t>(T) * 20ULL;
-        const size_t target_batch_bytes = imp.stage_cap_bytes - 2048ULL;
+        size_t target_batch_bytes = imp.stage_cap_bytes - 2048ULL;
+        if (!strict_g8 && bytes_per_head * 64ULL <= (32ULL << 20)) {
+            target_batch_bytes = std::min<size_t>(target_batch_bytes, 32ULL << 20);
+        }
         const uint32_t h_batch = static_cast<uint32_t>(std::clamp<size_t>(
             target_batch_bytes / std::max<size_t>(bytes_per_head, 1ULL),
             1ULL,
@@ -5728,22 +6136,41 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
         }
         drain_attn_compact();
         }
+        if (prof_vm) {
+            prof_attn_gpu_ms = elapsed_ms_since(t_at0, SteadyClock::now());
+        }
     }
 
-    // bus.X is an UninitVector (allocated in O(1)); download d_X!
-    imp.download_large_pinned(imp.d_X.ptr, bus.X.data(), x_elems * sizeof(int32_t), nullptr);
+    // bus.X is an UninitVector (allocated in O(1)); download d_X (active ranges only when !strict_g8)!
+    {
+        const auto t_xd0 = prof_vm ? SteadyClock::now() : SteadyClock::time_point{};
+        if (strict_g8) {
+            imp.download_large_pinned(imp.d_X.ptr, bus.X.data(), x_elems * sizeof(int32_t), nullptr);
+        } else {
+            imp.download_ranges_pinned(
+                imp.d_X.ptr, bus.X.data(),
+                build_byte_ranges(imp.active_x_d2h_ranges, x_drawer_bytes),
+                nullptr);
+        }
+        if (prof_vm) {
+            prof_x_d2h_ms = elapsed_ms_since(t_xd0, SteadyClock::now());
+        }
+    }
 
-    // Unified Hugepage-Aligned Dynamic Work-Stealing Dispatch over ALL 6 bus.X-dependent host pools:
+    // Unified Hugepage-Aligned Dynamic Work-Stealing Dispatch over ALL bus.X-dependent host pools:
     //   1. LinearPool Stage 2 (full witness bus)
     //   2. Pool 1B Greedy (Z_logit, delta_greedy, z_star)
     //   3. Pool 3C SwiGLU (U_gate, V_up, S_silu, Y_swiglu)
     //   4. Pool 3A RMSNorm 3D (U_norm, U_eff, N_mid, Y_norm, r_slot)
     //   5. Pool 3B RoPE (U_rope, Y_rope, q_rot..s_rot)
     //   6. Pool 4B Attention Q/K/V/Q_hat
-    // ONE single barrier, 0 cross-VMA hugepage collisions, 0 tail stragglers, 100% branchless G8-safe!
+    //   7. When !strict_g8: 2 MiB-aligned single-stream bulk zero/fill/template-copy tasks for all idle runs!
+    // ONE single barrier, 0 cross-VMA hugepage collisions, 0 WCB thrashing, 100% branchless G8-safe when strict_g8!
     bg_guard.wait_slot(0);
     {
+        const auto t_tl0 = prof_vm ? SteadyClock::now() : SteadyClock::time_point{};
         const size_t td_n = static_cast<size_t>(T) * D;
+        const size_t tt_n = static_cast<size_t>(T) * T;
         const uint32_t half = D >> 1U;
         const size_t th_n = static_cast<size_t>(T) * half;
         const uint32_t s_logit_base = tier.S_cap - tok.B_V;
@@ -5754,8 +6181,6 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
         std::atomic<uint32_t> greedy_err{0U};
 
         auto run_lin2_slice = [&](size_t u_begin, size_t u_end) {
-            alignas(64) int32_t zero_i32[128] = {};
-            alignas(64) int64_t zero_i64[128] = {};
             if (use_resident_acc) {
                 alignas(64) int64_t tmp_z[128];
                 alignas(64) int32_t tmp_y[128];
@@ -5764,15 +6189,6 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
                     int32_t* __restrict__ res_u = bus.Res_lin.data() + u_base;
                     int64_t* __restrict__ z_u   = bus.Z_lin.data()   + u_base;
                     int32_t* __restrict__ y_u   = bus.Y_lin.data()   + u_base;
-                    if (!strict_g8 && m.is_real_lin[u] == 0U) {
-                        for (uint32_t t = 0U; t < T; ++t) {
-                            const size_t td = static_cast<size_t>(t) * D;
-                            nt_store_i32_row(res_u + td, zero_i32, D);
-                            nt_store_i64_row(z_u   + td, zero_i64, D);
-                            nt_store_i32_row(y_u   + td, zero_i32, D);
-                        }
-                        continue;
-                    }
                     const int64_t re = static_cast<int64_t>(m.res_en[u]);
                     const int32_t* __restrict__ beta_u = m.beta.data() + u * D;
                     const int32_t* __restrict__ res_slot_base = bus.X.data() + static_cast<size_t>(m.src_res[u]) * td_n;
@@ -5802,16 +6218,6 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
                     int32_t* __restrict__ res_u = bus.Res_lin.data() + u_base;
                     int64_t* __restrict__ z_u   = bus.Z_lin.data()   + u_base;
                     int32_t* __restrict__ y_u   = bus.Y_lin.data()   + u_base;
-                    if (!strict_g8 && m.is_real_lin[u] == 0U) {
-                        for (uint32_t t = 0U; t < T; ++t) {
-                            const size_t td = static_cast<size_t>(t) * D;
-                            nt_store_i32_row(q_u   + td, zero_i32, D);
-                            nt_store_i32_row(res_u + td, zero_i32, D);
-                            nt_store_i64_row(z_u   + td, zero_i64, D);
-                            nt_store_i32_row(y_u   + td, zero_i32, D);
-                        }
-                        continue;
-                    }
                     const int64_t re = static_cast<int64_t>(m.res_en[u]);
                     const int32_t* __restrict__ beta_u = m.beta.data() + u * D;
                     const int32_t* __restrict__ res_slot_base = bus.X.data() + static_cast<size_t>(m.src_res[u]) * td_n;
@@ -5828,7 +6234,7 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
                             tmp_z[c] = z;
                             tmp_y[c] = static_cast<int32_t>(clamp_int24(z));
                         }
-                        nt_store_i32_row(q_u + td, tmp_q, D);
+                        nt_store_i32_row(q_u   + td, tmp_q, D);
                         nt_store_i32_row(res_u + td, rsrc,  D);
                         nt_store_i64_row(z_u   + td, tmp_z, D);
                         nt_store_i32_row(y_u   + td, tmp_y, D);
@@ -5839,7 +6245,6 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
         };
 
         auto run_attn_qkv_slice = [&](size_t h_b, size_t h_e) {
-            alignas(64) int32_t zero_i32[128] = {};
             alignas(64) int32_t b_qh[128];
             for (size_t h = h_b; h < h_e; ++h) {
                 const size_t td_h = h * td_n;
@@ -5847,16 +6252,6 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
                 int32_t* __restrict__ ka_h = bus.K_attn.data() + td_h;
                 int32_t* __restrict__ va_h = bus.V_attn.data() + td_h;
                 int32_t* __restrict__ qh_h = bus.Q_hat.data()  + td_h;
-                if (!strict_g8 && m.is_real_attn[h] == 0U) {
-                    for (uint32_t t = 0U; t < T; ++t) {
-                        const size_t td_t = static_cast<size_t>(t) * D;
-                        nt_store_i32_row(qa_h + td_t, zero_i32, D);
-                        nt_store_i32_row(ka_h + td_t, zero_i32, D);
-                        nt_store_i32_row(va_h + td_t, zero_i32, D);
-                        nt_store_i32_row(qh_h + td_t, zero_i32, D);
-                    }
-                    continue;
-                }
                 const int64_t qs = static_cast<int64_t>(m.q_scale[h]);
                 const int32_t* __restrict__ x_q = bus.X.data() + static_cast<size_t>(m.src_Q[h]) * td_n;
                 const int32_t* __restrict__ x_k = bus.X.data() + static_cast<size_t>(m.src_K[h]) * td_n;
@@ -5878,77 +6273,7 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
             nt_sfence();
         };
 
-        auto run_idle_attn_slice = [&](size_t ib, size_t ie) {
-            const uint32_t exp0 = static_cast<uint32_t>(imp.h_exp18_lut[0]);
-            const int64_t exp0_i64 = static_cast<int64_t>(exp0);
-            const uint64_t exp0_u64 = static_cast<uint64_t>(exp0);
-            alignas(64) int64_t  zero_i64[128] = {};
-            alignas(64) int32_t  zero_i32[128] = {};
-            alignas(64) uint64_t rem_row[128];
-            for (uint32_t c = 0U; c < D; ++c) rem_row[c] = exp0_u64;
-
-            constexpr uint32_t JB = 64U;
-            alignas(64) uint32_t z_u32[JB] = {};
-            alignas(64) int64_t  z_i64[JB] = {};
-            alignas(64) int64_t  rqk_const[JB];
-            alignas(64) uint32_t rexp_const[JB];
-            for (uint32_t k = 0U; k < JB; ++k) {
-                rqk_const[k] = Q12_HALF;
-                rexp_const[k] = exp0;
-            }
-            alignas(64) uint32_t b_mw[JB], b_bo[JB], b_do[JB], b_ea[JB];
-            const size_t tt_n = static_cast<size_t>(T) * T;
-
-            for (size_t idx = ib; idx < ie; ++idx) {
-                const size_t h = static_cast<size_t>(imp.h_idle_attn_heads[idx]);
-                const size_t td_h = h * td_n;
-                const size_t t_h = h * T;
-                const size_t tt_h = h * tt_n;
-                for (uint32_t t = 0U; t < T; ++t) {
-                    bus.m_max[t_h + t]  = 0LL;
-                    bus.j_peak[t_h + t] = t;
-                    bus.Z_attn[t_h + t] = exp0_i64;
-                    const size_t td_off = td_h + static_cast<size_t>(t) * D;
-                    nt_store_i64_row(bus.Acc_attn.data() + td_off, zero_i64, D);
-                    nt_store_i32_row(bus.O_attn.data()   + td_off, zero_i32, D);
-                    nt_store_u64_row(bus.rem_attn.data() + td_off, rem_row,  D);
-
-                    const size_t tt_row = tt_h + static_cast<size_t>(t) * T;
-                    for (uint32_t j0 = 0U; j0 < T; j0 += JB) {
-                        const uint32_t jn = std::min<uint32_t>(JB, T - j0);
-                        for (uint32_t k = 0U; k < jn; ++k) {
-                            const uint32_t j = j0 + k;
-                            const uint32_t is_diag = (j == t) ? 1U : 0U;
-                            const uint32_t is_lt   = (j < t) ? 1U : 0U;
-                            b_mw[k] = is_diag;
-                            b_bo[k] = is_lt;
-                            b_do[k] = is_lt ? (t - j - 1U) : 0U;
-                            b_ea[k] = is_diag ? exp0 : 0U;
-                        }
-                        const size_t go = tt_row + j0;
-                        nt_store_u32_row(bus.M_win.data()   + go, b_mw,       jn);
-                        if (!minimal_online_bus) {
-                            nt_store_u32_row(bus.b_out.data()  + go, b_bo,    jn);
-                            nt_store_u32_row(bus.m_keep.data() + go, b_mw,    jn);
-                        }
-                        nt_store_u32_row(bus.d_in.data()    + go, z_u32,      jn);
-                        nt_store_u32_row(bus.d_out.data()   + go, b_do,       jn);
-                        nt_store_i64_row(bus.S_qk.data()    + go, z_i64,      jn);
-                        nt_store_i64_row(bus.r_qk.data()    + go, rqk_const,  jn);
-                        nt_store_i64_row(bus.u_diff.data()  + go, z_i64,      jn);
-                        nt_store_u32_row(bus.b_big.data()   + go, z_u32,      jn);
-                        nt_store_u32_row(bus.u_idx.data()   + go, z_u32,      jn);
-                        nt_store_i64_row(bus.d_big.data()   + go, z_i64,      jn);
-                        nt_store_u32_row(bus.raw_exp.data() + go, rexp_const, jn);
-                        nt_store_u32_row(bus.E_attn.data()  + go, b_ea,       jn);
-                    }
-                }
-            }
-            nt_sfence();
-        };
-
         auto run_norm_slice = [&](size_t u_b, size_t u_e) {
-            alignas(64) int32_t zero_i32[128] = {};
             alignas(64) int32_t b_ue[128], b_nm[128], b_yn[128];
             for (size_t u = u_b; u < u_e; ++u) {
                 const uint32_t g = m.grp_id[u];
@@ -5958,17 +6283,6 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
                 int32_t*  __restrict__ ue_u    = bus.U_eff.data()  + u * td_n;
                 int32_t*  __restrict__ nm_u    = bus.N_mid.data()  + u * td_n;
                 int32_t*  __restrict__ yn_u    = bus.Y_norm.data() + u * td_n;
-                if (!strict_g8 && m.is_real_norm[u] == 0U) {
-                    std::memcpy(rslot_u, rinv_g, static_cast<size_t>(T) * sizeof(uint64_t));
-                    for (uint32_t t = 0U; t < T; ++t) {
-                        const size_t td = static_cast<size_t>(t) * D;
-                        nt_store_i32_row(un_u + td, zero_i32, D);
-                        nt_store_i32_row(ue_u + td, zero_i32, D);
-                        nt_store_i32_row(nm_u + td, zero_i32, D);
-                        nt_store_i32_row(yn_u + td, zero_i32, D);
-                    }
-                    continue;
-                }
                 const uint32_t* __restrict__ vcol = m.valid_norm_col.data() + u * D;
                 const int32_t*  __restrict__ gam  = m.gamma.data() + u * D;
                 const int32_t*  __restrict__ x_src_u = bus.X.data() + static_cast<size_t>(m.src_norm[u]) * td_n;
@@ -6042,13 +6356,6 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
         };
 
         auto run_rope_slice = [&](size_t u_b, size_t u_e) {
-            alignas(64) int32_t  zero_i32[128] = {};
-            alignas(64) uint32_t zero_u32[64]  = {};
-            alignas(64) int32_t  idle_crw[64], idle_srw[64];
-            for (uint32_t mi = 0U; mi < half; ++mi) {
-                idle_crw[mi] = cos_lut[0];
-                idle_srw[mi] = sin_lut[0];
-            }
             alignas(64) uint32_t b_qr[64], b_pr[64], b_lr[64];
             alignas(64) int32_t  b_crw[64], b_srw[64], b_crt[64], b_srt[64];
             alignas(64) int32_t  b_yr[128];
@@ -6062,22 +6369,6 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
                 int32_t*  __restrict__ srw_u = bus.s_raw.data()   + u * th_n;
                 int32_t*  __restrict__ crt_u = bus.c_rot.data()   + u * th_n;
                 int32_t*  __restrict__ srt_u = bus.s_rot.data()   + u * th_n;
-                if (!strict_g8 && m.is_real_rope[u] == 0U) {
-                    for (uint32_t t = 0U; t < T; ++t) {
-                        const size_t td = static_cast<size_t>(t) * D;
-                        const size_t bh = static_cast<size_t>(t) * half;
-                        nt_store_i32_row(ur_u  + td, zero_i32, D);
-                        nt_store_i32_row(yr_u  + td, zero_i32, D);
-                        nt_store_u32_row(qr_u  + bh, zero_u32, half);
-                        nt_store_u32_row(pr_u  + bh, zero_u32, half);
-                        nt_store_u32_row(lr_u  + bh, zero_u32, half);
-                        nt_store_i32_row(crw_u + bh, idle_crw, half);
-                        nt_store_i32_row(srw_u + bh, idle_srw, half);
-                        nt_store_i32_row(crt_u + bh, zero_i32, half);
-                        nt_store_i32_row(srt_u + bh, zero_i32, half);
-                    }
-                    continue;
-                }
                 const uint32_t* __restrict__ om = m.Omega.data() + u * half;
                 const int64_t amp = static_cast<int64_t>(m.rope_amp[u]);
                 const int32_t* __restrict__ x_src_u = bus.X.data() + static_cast<size_t>(m.src_rope[u]) * td_n;
@@ -6121,10 +6412,6 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
         };
 
         auto run_swi_slice = [&](size_t u_b, size_t u_e) {
-            alignas(64) int32_t zero_i32[128] = {};
-            alignas(64) int32_t silu0_row[128];
-            const int32_t silu0 = host_lookup_silu_fast(silu_lut, 0);
-            for (uint32_t c = 0U; c < D; ++c) silu0_row[c] = silu0;
             alignas(64) int32_t b_ss[128], b_ys[128];
             for (size_t u = u_b; u < u_e; ++u) {
                 const size_t base = u * td_n;
@@ -6132,16 +6419,6 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
                 int32_t* __restrict__ vu_u = bus.V_up.data()     + base;
                 int32_t* __restrict__ ss_u = bus.S_silu.data()   + base;
                 int32_t* __restrict__ ys_u = bus.Y_swiglu.data() + base;
-                if (!strict_g8 && m.is_real_swiglu[u] == 0U) {
-                    for (uint32_t t = 0U; t < T; ++t) {
-                        const size_t td = static_cast<size_t>(t) * D;
-                        nt_store_i32_row(ug_u + td, zero_i32,  D);
-                        nt_store_i32_row(vu_u + td, zero_i32,  D);
-                        nt_store_i32_row(ss_u + td, silu0_row, D);
-                        nt_store_i32_row(ys_u + td, zero_i32,  D);
-                    }
-                    continue;
-                }
                 const int32_t* __restrict__ sg_u = bus.X.data() + static_cast<size_t>(m.src_gate[u]) * td_n;
                 const int32_t* __restrict__ su_u = bus.X.data() + static_cast<size_t>(m.src_up[u]) * td_n;
                 for (uint32_t t = 0U; t < T; ++t) {
@@ -6162,25 +6439,21 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
             nt_sfence();
         };
 
+        // L2-hot T x T idle attention templates (kept alive across imp.host_pool.run_tasks(tail_tasks)!)
+        std::vector<uint32_t> tpl_mwin;
+        std::vector<uint32_t> tpl_dout;
+        std::vector<uint32_t> tpl_eattn;
+        std::vector<uint32_t> tpl_bout;
+
         std::vector<std::function<void()>> tail_tasks;
-        tail_tasks.reserve(160);
+        tail_tasks.reserve(512);
         const size_t slot_b_i32 = td_n * sizeof(int32_t);
         const size_t hp_slots = std::max<size_t>(1ULL, (2ULL << 20) / std::max<size_t>(slot_b_i32, 1ULL));
-        auto round_up_mult = [](size_t v, size_t m) -> size_t {
-            return ((std::max<size_t>(v, 1ULL) + m - 1ULL) / m) * m;
+        auto round_up_mult = [](size_t v, size_t m_val) -> size_t {
+            return ((std::max<size_t>(v, 1ULL) + m_val - 1ULL) / m_val) * m_val;
         };
 
-        // 1. LinearPool Stage 2 (exact 2 MiB-aligned multiples of hp_slots -> 0 hugepage boundary collisions!)
-        if (!minimal_online_bus) {
-            const size_t lin_step = (tier.N_lin >= hp_slots * 16ULL)
-                                        ? round_up_mult((static_cast<size_t>(tier.N_lin) + 63ULL) / 64ULL, hp_slots)
-                                        : std::max<size_t>(1ULL, (static_cast<size_t>(tier.N_lin) + 15ULL) / 16ULL);
-            for (size_t ub = 0; ub < tier.N_lin; ub += lin_step) {
-                const size_t ue = std::min<size_t>(tier.N_lin, ub + lin_step);
-                tail_tasks.emplace_back([&, ub, ue]() { run_lin2_slice(ub, ue); });
-            }
-        }
-        // 2. Greedy (exact 2 MiB-aligned token chunks)
+        // Greedy (always full [0, T), exact 2 MiB-aligned token chunks)
         const size_t tok_b_i32 = static_cast<size_t>(tok.V_pad) * sizeof(int32_t);
         const size_t hp_toks = std::max<size_t>(1ULL, (2ULL << 20) / std::max<size_t>(tok_b_i32, 1ULL));
         const size_t grd_step = (T >= hp_toks * 8ULL)
@@ -6190,48 +6463,415 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
             const size_t te = std::min<size_t>(T, tb + grd_step);
             tail_tasks.emplace_back([&, tb, te]() { run_greedy_slice(tb, te); });
         }
-        // 3. SwiGLU (exact 2 MiB-aligned chunks)
-        const size_t swi_step = (tier.B_swiglu >= hp_slots * 8ULL)
-                                    ? round_up_mult((static_cast<size_t>(tier.B_swiglu) + 15ULL) / 16ULL, hp_slots)
-                                    : std::max<size_t>(1ULL, (static_cast<size_t>(tier.B_swiglu) + 7ULL) / 8ULL);
-        for (size_t ub = 0; ub < tier.B_swiglu; ub += swi_step) {
-            const size_t ue = std::min<size_t>(tier.B_swiglu, ub + swi_step);
-            tail_tasks.emplace_back([&, ub, ue]() { run_swi_slice(ub, ue); });
-        }
-        // 4. RMSNorm 3D (exact 2 MiB-aligned chunks)
-        const size_t nrm_step = (tier.B_norm >= hp_slots * 8ULL)
-                                    ? round_up_mult((static_cast<size_t>(tier.B_norm) + 15ULL) / 16ULL, hp_slots)
-                                    : std::max<size_t>(1ULL, (static_cast<size_t>(tier.B_norm) + 7ULL) / 8ULL);
-        for (size_t ub = 0; ub < tier.B_norm; ub += nrm_step) {
-            const size_t ue = std::min<size_t>(tier.B_norm, ub + nrm_step);
-            tail_tasks.emplace_back([&, ub, ue]() { run_norm_slice(ub, ue); });
-        }
-        // 5. RoPE (exact 2 MiB-aligned chunks)
-        const size_t rop_step = (tier.B_rope >= hp_slots * 8ULL)
-                                    ? round_up_mult((static_cast<size_t>(tier.B_rope) + 15ULL) / 16ULL, hp_slots)
-                                    : std::max<size_t>(1ULL, (static_cast<size_t>(tier.B_rope) + 7ULL) / 8ULL);
-        for (size_t ub = 0; ub < tier.B_rope; ub += rop_step) {
-            const size_t ue = std::min<size_t>(tier.B_rope, ub + rop_step);
-            tail_tasks.emplace_back([&, ub, ue]() { run_rope_slice(ub, ue); });
-        }
-        // 6. Attention Q/K/V/Q_hat (exact 2 MiB-aligned chunks)
-        const size_t qkv_step = (tier.B_attn >= hp_slots * 4ULL)
-                                    ? round_up_mult((static_cast<size_t>(tier.B_attn) + 7ULL) / 8ULL, hp_slots)
-                                    : std::max<size_t>(1ULL, (static_cast<size_t>(tier.B_attn) + 7ULL) / 8ULL);
-        for (size_t hb = 0; hb < tier.B_attn; hb += qkv_step) {
-            const size_t he = std::min<size_t>(tier.B_attn, hb + qkv_step);
-            tail_tasks.emplace_back([&, hb, he]() { run_attn_qkv_slice(hb, he); });
-        }
-        // 7. Idle Attention heads canonical materialization (only when !strict_g8 skipped them on GPU)
-        if (!strict_g8 && !imp.h_idle_attn_heads.empty()) {
-            const size_t n_idle = imp.h_idle_attn_heads.size();
-            const size_t idle_step = std::max<size_t>(1ULL, (n_idle + 31ULL) / 32ULL);
-            for (size_t ib = 0; ib < n_idle; ib += idle_step) {
-                const size_t ie = std::min<size_t>(n_idle, ib + idle_step);
-                tail_tasks.emplace_back([&, ib, ie]() { run_idle_attn_slice(ib, ie); });
+
+        if (strict_g8) {
+            // Strict G8 constant-work: branchless full-container [0, N) tasks
+            if (!minimal_online_bus) {
+                const size_t lin_step = (tier.N_lin >= hp_slots * 16ULL)
+                                            ? round_up_mult((static_cast<size_t>(tier.N_lin) + 63ULL) / 64ULL, hp_slots)
+                                            : std::max<size_t>(1ULL, (static_cast<size_t>(tier.N_lin) + 15ULL) / 16ULL);
+                for (size_t ub = 0; ub < tier.N_lin; ub += lin_step) {
+                    const size_t ue = std::min<size_t>(tier.N_lin, ub + lin_step);
+                    tail_tasks.emplace_back([&, ub, ue]() { run_lin2_slice(ub, ue); });
+                }
+            }
+            const size_t swi_step = (tier.B_swiglu >= hp_slots * 8ULL)
+                                        ? round_up_mult((static_cast<size_t>(tier.B_swiglu) + 15ULL) / 16ULL, hp_slots)
+                                        : std::max<size_t>(1ULL, (static_cast<size_t>(tier.B_swiglu) + 7ULL) / 8ULL);
+            for (size_t ub = 0; ub < tier.B_swiglu; ub += swi_step) {
+                const size_t ue = std::min<size_t>(tier.B_swiglu, ub + swi_step);
+                tail_tasks.emplace_back([&, ub, ue]() { run_swi_slice(ub, ue); });
+            }
+            const size_t nrm_step = (tier.B_norm >= hp_slots * 8ULL)
+                                        ? round_up_mult((static_cast<size_t>(tier.B_norm) + 15ULL) / 16ULL, hp_slots)
+                                        : std::max<size_t>(1ULL, (static_cast<size_t>(tier.B_norm) + 7ULL) / 8ULL);
+            for (size_t ub = 0; ub < tier.B_norm; ub += nrm_step) {
+                const size_t ue = std::min<size_t>(tier.B_norm, ub + nrm_step);
+                tail_tasks.emplace_back([&, ub, ue]() { run_norm_slice(ub, ue); });
+            }
+            const size_t rop_step = (tier.B_rope >= hp_slots * 8ULL)
+                                        ? round_up_mult((static_cast<size_t>(tier.B_rope) + 15ULL) / 16ULL, hp_slots)
+                                        : std::max<size_t>(1ULL, (static_cast<size_t>(tier.B_rope) + 7ULL) / 8ULL);
+            for (size_t ub = 0; ub < tier.B_rope; ub += rop_step) {
+                const size_t ue = std::min<size_t>(tier.B_rope, ub + rop_step);
+                tail_tasks.emplace_back([&, ub, ue]() { run_rope_slice(ub, ue); });
+            }
+            const size_t qkv_step = (tier.B_attn >= hp_slots * 4ULL)
+                                        ? round_up_mult((static_cast<size_t>(tier.B_attn) + 7ULL) / 8ULL, hp_slots)
+                                        : std::max<size_t>(1ULL, (static_cast<size_t>(tier.B_attn) + 7ULL) / 8ULL);
+            for (size_t hb = 0; hb < tier.B_attn; hb += qkv_step) {
+                const size_t he = std::min<size_t>(tier.B_attn, hb + qkv_step);
+                tail_tasks.emplace_back([&, hb, he]() { run_attn_qkv_slice(hb, he); });
+            }
+        } else {
+            // Fast !strict_g8 path:
+            // (A) Active runs only for compute kernels (zero idle checks, 2 MiB-aligned chunks)
+            auto push_active_runs = [&](const std::vector<std::pair<uint32_t, uint32_t>>& runs,
+                                        size_t target_div,
+                                        auto&& fn) {
+                size_t total_act = 0;
+                for (const auto& r : runs) total_act += (r.second - r.first);
+                if (total_act == 0) return;
+                const bool use_hp = (total_act >= hp_slots * 4ULL);
+                const size_t step = use_hp
+                                        ? round_up_mult((total_act + target_div - 1ULL) / target_div, hp_slots)
+                                        : std::max<size_t>(1ULL, (total_act + 7ULL) / 8ULL);
+                for (const auto& r : runs) {
+                    size_t ub = r.first;
+                    const size_t r_end = r.second;
+                    while (ub < r_end) {
+                        size_t ue = use_hp ? (((ub / step) + 1ULL) * step) : (ub + step);
+                        if (ue <= ub) ue = ub + step;
+                        ue = std::min<size_t>(r_end, ue);
+                        tail_tasks.emplace_back([&fn, ub, ue]() { fn(ub, ue); });
+                        ub = ue;
+                    }
+                }
+            };
+
+            if (!minimal_online_bus) {
+                push_active_runs(imp.active_lin_runs, 64ULL, run_lin2_slice);
+            }
+            push_active_runs(imp.active_swi_runs, 16ULL, run_swi_slice);
+            push_active_runs(imp.active_norm_runs, 16ULL, run_norm_slice);
+            push_active_runs(imp.active_rope_runs, 16ULL, run_rope_slice);
+            push_active_runs(imp.active_attn_runs, 8ULL, run_attn_qkv_slice);
+
+            // (B) 2 MiB-aligned single-stream bulk zero / fill / template-copy helpers for all idle runs
+            //     (1 WCB stream/core -> ~260 GB/s DDR5, 0 THP page-fault lock collisions!)
+            constexpr size_t kBulkChunk = 8ULL << 20;
+            constexpr size_t kBulkAlign = 2ULL << 20;
+
+            auto push_zero_runs = [&](void* base_ptr,
+                                      size_t slot_bytes,
+                                      const std::vector<std::pair<uint32_t, uint32_t>>& runs) {
+                if (base_ptr == nullptr || slot_bytes == 0) return;
+                auto* base = static_cast<uint8_t*>(base_ptr);
+                for (const auto& r : runs) {
+                    uint8_t* p0 = base + static_cast<size_t>(r.first) * slot_bytes;
+                    const size_t total = static_cast<size_t>(r.second - r.first) * slot_bytes;
+                    size_t pos = 0;
+                    while (pos < total) {
+                        size_t next = std::min<size_t>(total, pos + kBulkChunk);
+                        if (next < total) {
+                            const uintptr_t p0_addr = reinterpret_cast<uintptr_t>(p0);
+                            const uintptr_t aligned_addr = (p0_addr + next) & ~(kBulkAlign - 1ULL);
+                            if (aligned_addr > p0_addr + pos) {
+                                next = static_cast<size_t>(aligned_addr - p0_addr);
+                            }
+                        }
+                        uint8_t* dst = p0 + pos;
+                        const size_t len = next - pos;
+                        tail_tasks.emplace_back([dst, len]() {
+                            nt_zero_bytes(dst, len);
+                            nt_sfence();
+                        });
+                        pos = next;
+                    }
+                }
+            };
+
+            auto push_fill_u32_runs = [&](uint32_t* base_ptr,
+                                          size_t slot_elems,
+                                          uint32_t val,
+                                          const std::vector<std::pair<uint32_t, uint32_t>>& runs) {
+                if (base_ptr == nullptr || slot_elems == 0) return;
+                if (val == 0U) {
+                    push_zero_runs(base_ptr, slot_elems * sizeof(uint32_t), runs);
+                    return;
+                }
+                constexpr size_t kChunkElems = kBulkChunk / sizeof(uint32_t);
+                for (const auto& r : runs) {
+                    uint32_t* p0 = base_ptr + static_cast<size_t>(r.first) * slot_elems;
+                    const size_t total = static_cast<size_t>(r.second - r.first) * slot_elems;
+                    size_t pos = 0;
+                    while (pos < total) {
+                        size_t next = std::min<size_t>(total, pos + kChunkElems);
+                        if (next < total) {
+                            const uintptr_t p0_addr = reinterpret_cast<uintptr_t>(p0);
+                            const uintptr_t cur_addr = p0_addr + pos * sizeof(uint32_t);
+                            const uintptr_t aligned_addr = (p0_addr + next * sizeof(uint32_t)) & ~(kBulkAlign - 1ULL);
+                            if (aligned_addr > cur_addr) {
+                                next = static_cast<size_t>(aligned_addr - p0_addr) / sizeof(uint32_t);
+                            }
+                        }
+                        uint32_t* dst = p0 + pos;
+                        const size_t cnt = next - pos;
+                        tail_tasks.emplace_back([dst, cnt, val]() {
+                            nt_fill_u32_const(dst, cnt, val);
+                            nt_sfence();
+                        });
+                        pos = next;
+                    }
+                }
+            };
+
+            auto push_fill_i64_runs = [&](int64_t* base_ptr,
+                                          size_t slot_elems,
+                                          int64_t val,
+                                          const std::vector<std::pair<uint32_t, uint32_t>>& runs) {
+                if (base_ptr == nullptr || slot_elems == 0) return;
+                if (val == 0LL) {
+                    push_zero_runs(base_ptr, slot_elems * sizeof(int64_t), runs);
+                    return;
+                }
+                constexpr size_t kChunkElems = kBulkChunk / sizeof(int64_t);
+                for (const auto& r : runs) {
+                    int64_t* p0 = base_ptr + static_cast<size_t>(r.first) * slot_elems;
+                    const size_t total = static_cast<size_t>(r.second - r.first) * slot_elems;
+                    size_t pos = 0;
+                    while (pos < total) {
+                        size_t next = std::min<size_t>(total, pos + kChunkElems);
+                        if (next < total) {
+                            const uintptr_t p0_addr = reinterpret_cast<uintptr_t>(p0);
+                            const uintptr_t cur_addr = p0_addr + pos * sizeof(int64_t);
+                            const uintptr_t aligned_addr = (p0_addr + next * sizeof(int64_t)) & ~(kBulkAlign - 1ULL);
+                            if (aligned_addr > cur_addr) {
+                                next = static_cast<size_t>(aligned_addr - p0_addr) / sizeof(int64_t);
+                            }
+                        }
+                        int64_t* dst = p0 + pos;
+                        const size_t cnt = next - pos;
+                        tail_tasks.emplace_back([dst, cnt, val]() {
+                            nt_fill_i64_const(dst, cnt, val);
+                            nt_sfence();
+                        });
+                        pos = next;
+                    }
+                }
+            };
+
+            // 1. Idle X drawers -> canonical 0
+            push_zero_runs(bus.X.data(), x_drawer_bytes, imp.idle_x_d2h_ranges);
+
+            // 2. Idle LinearPool slots -> canonical 0
+            if (use_resident_acc) {
+                push_zero_runs(bus.Acc_lin.data(), td_n * sizeof(int64_t), imp.idle_lin_d2h_ranges);
+                if (!minimal_online_bus) {
+                    push_zero_runs(bus.Q_lin.data(), td_n * sizeof(int32_t), imp.idle_lin_d2h_ranges);
+                }
+            }
+            if (!minimal_online_bus) {
+                if (!use_resident_acc) {
+                    push_zero_runs(bus.Q_lin.data(), td_n * sizeof(int32_t), imp.idle_lin_runs);
+                }
+                push_zero_runs(bus.Res_lin.data(), td_n * sizeof(int32_t), imp.idle_lin_runs);
+                push_zero_runs(bus.Z_lin.data(), td_n * sizeof(int64_t), imp.idle_lin_runs);
+                push_zero_runs(bus.Y_lin.data(), td_n * sizeof(int32_t), imp.idle_lin_runs);
+            }
+
+            // 3. Idle RMSNorm slots -> U_norm/U_eff/N_mid/Y_norm = 0, r_slot[u,t] = r_inv[grp_id[u], t]
+            if (!imp.idle_norm_runs.empty()) {
+                push_zero_runs(bus.U_norm.data(), td_n * sizeof(int32_t), imp.idle_norm_runs);
+                push_zero_runs(bus.U_eff.data(), td_n * sizeof(int32_t), imp.idle_norm_runs);
+                push_zero_runs(bus.N_mid.data(), td_n * sizeof(int32_t), imp.idle_norm_runs);
+                push_zero_runs(bus.Y_norm.data(), td_n * sizeof(int32_t), imp.idle_norm_runs);
+                for (const auto& r : imp.idle_norm_runs) {
+                    const uint32_t rb = r.first;
+                    const uint32_t re = r.second;
+                    const uint32_t step_u = std::max<uint32_t>(1U, (re - rb + 7U) / 8U);
+                    for (uint32_t ub = rb; ub < re; ub += step_u) {
+                        const uint32_t ue = std::min<uint32_t>(re, ub + step_u);
+                        tail_tasks.emplace_back([&, ub, ue]() {
+                            for (uint32_t u = ub; u < ue; ++u) {
+                                const uint32_t g = m.grp_id[u];
+                                std::memcpy(
+                                    bus.r_slot.data() + static_cast<size_t>(u) * T,
+                                    bus.r_inv.data() + static_cast<size_t>(g) * T,
+                                    static_cast<size_t>(T) * sizeof(uint64_t));
+                            }
+                        });
+                    }
+                }
+            }
+
+            // 4. Idle RoPE slots -> U_rope/Y_rope/q_rot/phi_rot/lo_rot/c_rot/s_rot = 0, c_raw = cos[0], s_raw = sin[0]
+            if (!imp.idle_rope_runs.empty()) {
+                push_zero_runs(bus.U_rope.data(), td_n * sizeof(int32_t), imp.idle_rope_runs);
+                push_zero_runs(bus.Y_rope.data(), td_n * sizeof(int32_t), imp.idle_rope_runs);
+                push_zero_runs(bus.q_rot.data(), th_n * sizeof(uint32_t), imp.idle_rope_runs);
+                push_zero_runs(bus.phi_rot.data(), th_n * sizeof(uint32_t), imp.idle_rope_runs);
+                push_zero_runs(bus.lo_rot.data(), th_n * sizeof(uint32_t), imp.idle_rope_runs);
+                push_fill_u32_runs(
+                    reinterpret_cast<uint32_t*>(bus.c_raw.data()), th_n,
+                    static_cast<uint32_t>(cos_lut[0]), imp.idle_rope_runs);
+                push_fill_u32_runs(
+                    reinterpret_cast<uint32_t*>(bus.s_raw.data()), th_n,
+                    static_cast<uint32_t>(sin_lut[0]), imp.idle_rope_runs);
+                push_zero_runs(bus.c_rot.data(), th_n * sizeof(int32_t), imp.idle_rope_runs);
+                push_zero_runs(bus.s_rot.data(), th_n * sizeof(int32_t), imp.idle_rope_runs);
+            }
+
+            // 5. Idle SwiGLU slots -> U_gate/V_up/Y_swiglu = 0, S_silu = silu_lut(0)
+            if (!imp.idle_swi_runs.empty()) {
+                const uint32_t silu0_u32 = static_cast<uint32_t>(host_lookup_silu_fast(silu_lut, 0));
+                push_zero_runs(bus.U_gate.data(), td_n * sizeof(int32_t), imp.idle_swi_runs);
+                push_zero_runs(bus.V_up.data(), td_n * sizeof(int32_t), imp.idle_swi_runs);
+                push_fill_u32_runs(
+                    reinterpret_cast<uint32_t*>(bus.S_silu.data()), td_n, silu0_u32, imp.idle_swi_runs);
+                push_zero_runs(bus.Y_swiglu.data(), td_n * sizeof(int32_t), imp.idle_swi_runs);
+            }
+
+            // 6. Idle Attention heads -> 1-array-at-a-time 2 MiB-aligned single-stream bulk tasks!
+            //    (O_attn and m_max are std::vector already zero-initialized by resize() -> 0 writes needed!)
+            if (!imp.idle_attn_runs.empty()) {
+                const uint32_t exp0 = static_cast<uint32_t>(imp.h_exp18_lut[0]);
+                const int64_t exp0_i64 = static_cast<int64_t>(exp0);
+
+                // 6a. 11 zero UninitVectors
+                push_zero_runs(bus.Q_attn.data(),   td_n * sizeof(int32_t), imp.idle_attn_runs);
+                push_zero_runs(bus.K_attn.data(),   td_n * sizeof(int32_t), imp.idle_attn_runs);
+                push_zero_runs(bus.V_attn.data(),   td_n * sizeof(int32_t), imp.idle_attn_runs);
+                push_zero_runs(bus.Q_hat.data(),    td_n * sizeof(int32_t), imp.idle_attn_runs);
+                push_zero_runs(bus.Acc_attn.data(), td_n * sizeof(int64_t), imp.idle_attn_runs);
+                push_zero_runs(bus.d_in.data(),     tt_n * sizeof(uint32_t), imp.idle_attn_runs);
+                push_zero_runs(bus.S_qk.data(),     tt_n * sizeof(int64_t),  imp.idle_attn_runs);
+                push_zero_runs(bus.u_diff.data(),   tt_n * sizeof(int64_t),  imp.idle_attn_runs);
+                push_zero_runs(bus.b_big.data(),    tt_n * sizeof(uint32_t), imp.idle_attn_runs);
+                push_zero_runs(bus.u_idx.data(),    tt_n * sizeof(uint32_t), imp.idle_attn_runs);
+                push_zero_runs(bus.d_big.data(),    tt_n * sizeof(int64_t),  imp.idle_attn_runs);
+
+                // 6b. 3 constant non-zero UninitVectors
+                push_fill_i64_runs(
+                    reinterpret_cast<int64_t*>(bus.rem_attn.data()), td_n, exp0_i64, imp.idle_attn_runs);
+                push_fill_i64_runs(bus.r_qk.data(), tt_n, Q12_HALF, imp.idle_attn_runs);
+                push_fill_u32_runs(bus.raw_exp.data(), tt_n, exp0, imp.idle_attn_runs);
+
+                // 6c. 1D std::vectors: j_peak[h,t] = t, Z_attn[h,t] = exp0
+                for (const auto& r : imp.idle_attn_runs) {
+                    const uint32_t rb = r.first;
+                    const uint32_t re = r.second;
+                    const uint32_t step_h = std::max<uint32_t>(1U, (re - rb + 7U) / 8U);
+                    for (uint32_t hb = rb; hb < re; hb += step_h) {
+                        const uint32_t he = std::min<uint32_t>(re, hb + step_h);
+                        tail_tasks.emplace_back([&, hb, he, exp0_i64]() {
+                            for (uint32_t h = hb; h < he; ++h) {
+                                uint32_t* jp = bus.j_peak.data() + static_cast<size_t>(h) * T;
+                                int64_t*  za = bus.Z_attn.data() + static_cast<size_t>(h) * T;
+                                for (uint32_t t = 0U; t < T; ++t) {
+                                    jp[t] = t;
+                                    za[t] = exp0_i64;
+                                }
+                            }
+                        });
+                    }
+                }
+
+                // 6d. Patterned T x T UninitVectors (M_win, d_out, E_attn; plus b_out, m_keep if !minimal_online_bus)
+                const size_t tt_bytes = tt_n * sizeof(uint32_t);
+                const size_t hp_tt_heads = std::max<size_t>(1ULL, kBulkAlign / std::max<size_t>(tt_bytes, 1ULL));
+                const size_t chunk_tt_heads = round_up_mult(
+                    std::max<size_t>(1ULL, kBulkChunk / std::max<size_t>(tt_bytes, 1ULL)), hp_tt_heads);
+                if (T <= 1024U) {
+                    tpl_mwin.assign(tt_n, 0U);
+                    tpl_dout.assign(tt_n, 0U);
+                    tpl_eattn.assign(tt_n, 0U);
+                    if (!minimal_online_bus) {
+                        tpl_bout.assign(tt_n, 0U);
+                    }
+                    for (uint32_t t = 0U; t < T; ++t) {
+                        const size_t row = static_cast<size_t>(t) * T;
+                        tpl_mwin[row + t] = 1U;
+                        tpl_eattn[row + t] = exp0;
+                        for (uint32_t j = 0U; j < t; ++j) {
+                            tpl_dout[row + j] = t - j - 1U;
+                            if (!minimal_online_bus) {
+                                tpl_bout[row + j] = 1U;
+                            }
+                        }
+                    }
+                    auto push_tpl_copy_runs = [&](uint32_t* dst_base, const uint32_t* tpl_ptr) {
+                        for (const auto& r : imp.idle_attn_runs) {
+                            size_t hb = r.first;
+                            const size_t r_end = r.second;
+                            while (hb < r_end) {
+                                size_t he = ((hb / chunk_tt_heads) + 1ULL) * chunk_tt_heads;
+                                if (he <= hb) he = hb + chunk_tt_heads;
+                                he = std::min<size_t>(r_end, he);
+                                tail_tasks.emplace_back([dst_base, tpl_ptr, hb, he, tt_n, tt_bytes]() {
+                                    for (size_t h = hb; h < he; ++h) {
+                                        nt_copy_bytes(dst_base + h * tt_n, tpl_ptr, tt_bytes);
+                                    }
+                                    nt_sfence();
+                                });
+                                hb = he;
+                            }
+                        }
+                    };
+                    push_tpl_copy_runs(bus.M_win.data(), tpl_mwin.data());
+                    push_tpl_copy_runs(bus.d_out.data(), tpl_dout.data());
+                    push_tpl_copy_runs(bus.E_attn.data(), tpl_eattn.data());
+                    if (!minimal_online_bus) {
+                        push_tpl_copy_runs(bus.b_out.data(), tpl_bout.data());
+                        push_tpl_copy_runs(bus.m_keep.data(), tpl_mwin.data());
+                    }
+                } else {
+                    // T > 1024 fallback: 1-array-at-a-time streaming without large host templates
+                    auto push_diag_runs = [&](uint32_t* dst_base, uint32_t diag_val) {
+                        for (const auto& r : imp.idle_attn_runs) {
+                            for (uint32_t h = r.first; h < r.second; ++h) {
+                                uint32_t* dst_h = dst_base + static_cast<size_t>(h) * tt_n;
+                                tail_tasks.emplace_back([dst_h, tt_bytes, T, diag_val]() {
+                                    nt_zero_bytes(dst_h, tt_bytes);
+                                    nt_sfence();
+                                    for (uint32_t t = 0U; t < T; ++t) {
+                                        dst_h[static_cast<size_t>(t) * T + t] = diag_val;
+                                    }
+                                });
+                            }
+                        }
+                    };
+                    push_diag_runs(bus.M_win.data(), 1U);
+                    push_diag_runs(bus.E_attn.data(), exp0);
+                    if (!minimal_online_bus) {
+                        push_diag_runs(bus.m_keep.data(), 1U);
+                    }
+                    for (const auto& r : imp.idle_attn_runs) {
+                        for (uint32_t h = r.first; h < r.second; ++h) {
+                            uint32_t* dst_do = bus.d_out.data() + static_cast<size_t>(h) * tt_n;
+                            tail_tasks.emplace_back([dst_do, T]() {
+                                constexpr uint32_t JB = 64U;
+                                alignas(64) uint32_t buf[JB];
+                                for (uint32_t t = 0U; t < T; ++t) {
+                                    uint32_t* row = dst_do + static_cast<size_t>(t) * T;
+                                    for (uint32_t j0 = 0U; j0 < T; j0 += JB) {
+                                        const uint32_t jn = std::min<uint32_t>(JB, T - j0);
+                                        for (uint32_t k = 0U; k < jn; ++k) {
+                                            const uint32_t j = j0 + k;
+                                            buf[k] = (j < t) ? (t - j - 1U) : 0U;
+                                        }
+                                        nt_store_u32_row(row + j0, buf, jn);
+                                    }
+                                }
+                                nt_sfence();
+                            });
+                            if (!minimal_online_bus) {
+                                uint32_t* dst_bo = bus.b_out.data() + static_cast<size_t>(h) * tt_n;
+                                tail_tasks.emplace_back([dst_bo, T]() {
+                                    constexpr uint32_t JB = 64U;
+                                    alignas(64) uint32_t buf[JB];
+                                    for (uint32_t t = 0U; t < T; ++t) {
+                                        uint32_t* row = dst_bo + static_cast<size_t>(t) * T;
+                                        for (uint32_t j0 = 0U; j0 < T; j0 += JB) {
+                                            const uint32_t jn = std::min<uint32_t>(JB, T - j0);
+                                            for (uint32_t k = 0U; k < jn; ++k) {
+                                                buf[k] = (j0 + k < t) ? 1U : 0U;
+                                            }
+                                            nt_store_u32_row(row + j0, buf, jn);
+                                        }
+                                    }
+                                    nt_sfence();
+                                });
+                            }
+                        }
+                    }
+                }
             }
         }
         imp.host_pool.run_tasks(tail_tasks);
+        if (prof_vm) {
+            prof_tail_ms = elapsed_ms_since(t_tl0, SteadyClock::now());
+        }
 
         if (greedy_err.load(std::memory_order_relaxed) != 0U) {
             throw std::runtime_error("Response violates greedy argmax/tie-break in CUDA batch witness");
@@ -6241,6 +6881,7 @@ BatchWitnessBus CudaVmEngine::run_batch_witness(
     AZKP_CUDA_CHECK(cudaStreamSynchronize(imp.compute_stream));
     AZKP_CUDA_CHECK(cudaStreamSynchronize(imp.d2h_stream));
     stream_guard.active = false;
+    emit_vm_profile();
     return bus;
 }
 
