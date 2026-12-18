@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -22,6 +23,48 @@
 namespace {
 
 using namespace archzkp;
+
+struct ScopedEnvVar {
+    std::string name;
+    bool had_prev = false;
+    std::string prev_val;
+
+    ScopedEnvVar(const char* env_name, const char* value) : name(env_name) {
+        if (const char* cur = std::getenv(env_name); cur != nullptr) {
+            had_prev = true;
+            prev_val = cur;
+        }
+        set_raw(value);
+    }
+
+    ~ScopedEnvVar() {
+        if (had_prev) {
+            set_raw(prev_val.c_str());
+        } else {
+            unset_raw();
+        }
+    }
+
+    ScopedEnvVar(const ScopedEnvVar&) = delete;
+    ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
+
+private:
+    void set_raw(const char* v) const {
+#if defined(_WIN32)
+        (void)_putenv_s(name.c_str(), v ? v : "");
+#else
+        (void)::setenv(name.c_str(), v ? v : "", 1);
+#endif
+    }
+
+    void unset_raw() const {
+#if defined(_WIN32)
+        (void)_putenv_s(name.c_str(), "");
+#else
+        (void)::unsetenv(name.c_str());
+#endif
+    }
+};
 
 void pack_int20_to_3b(int32_t w, uint8_t* dst) {
     ARCHZKP_CHECK(w >= INT20_MIN && w <= INT20_MAX);
@@ -434,10 +477,17 @@ void verify_model_parity(
     assert_witness_equal(cpu_bus, imma_bus, label + "/imma");
     assert_witness_equal(imma_bus, imma_bus_repeat, label + "/imma_repeat");
 
+    {
+        ScopedEnvVar strict_g8("ARCHZKP_STRICT_G8_TIMING", "1");
+        const auto imma_strict = engine.run_batch_witness(
+            prompt, cpu_gen.response_tokens, max_new_tokens, CudaLinearKernelMode::PTX_IMMA_3X3, check_aux);
+        assert_witness_equal(cpu_bus, imma_strict, label + "/imma_strict_g8");
+    }
+
     std::cout << "  [BIT-EXACT PASS] " << label
               << " | CUDA Dense=" << std::fixed << std::setprecision(2) << cuda_gen.tokens_per_sec << " tok/s"
               << " | H100 IMMA=" << imma_gen.tokens_per_sec << " tok/s"
-              << " (CPU == CUDA == IMMA 100% bit-identical, race-free idle sink verified!)\n";
+              << " (CPU == CUDA == IMMA == STRICT_G8 100% bit-identical!)\n";
 }
 
 void test_security_hardening_regressions() {
@@ -810,12 +860,72 @@ void test_head_tiled_pool4_witness_parity() {
               << " > h_batch=" << h_batch << ", 5 batches, all witness fields bit-identical)\n";
 }
 
+// Verify single CudaVmEngine reuse across heterogeneous T <= max_seq_len and live toggle of
+// ARCHZKP_STRICT_G8_TIMING (0 vs 1) for both full and minimal_online_bus=true witness buses.
+void test_heterogeneous_t_and_idle_skip_parity() {
+    if (!cuda_vm_available()) {
+        std::cout << "[SKIP] test_heterogeneous_t_and_idle_skip_parity (no CUDA GPU available)\n";
+        return;
+    }
+    StaticModelBundle m;
+    TokenizerSpec tok;
+    build_builtin_tiny_fixture(m, tok);
+    for (uint32_t u = 0; u < m.tier.N_lin; ++u) {
+        if (m.is_real_lin[u] == 1U && m.dst_lin[u] == 126U) {
+            m.beta[static_cast<size_t>(u) * m.tier.D + 1U] = -500000;
+        }
+    }
+    m.validate(tok);
+
+    // Construct ONE engine at max_T = 64 and run heterogeneous T = 16, 8, 32, 4, 64 back-to-back!
+    CudaVmEngine engine(m, tok, 64U);
+    const std::vector<std::pair<uint32_t, uint32_t>> cases = {
+        {10U, 4U},   // L_seq = 13 -> T = 16
+        {4U,  3U},   // L_seq = 6  -> T = 8
+        {20U, 6U},   // L_seq = 25 -> T = 32
+        {2U,  2U},   // L_seq = 3  -> T = 4
+        {40U, 8U},   // L_seq = 47 -> T = 64
+    };
+    for (const auto& [p_len, mnt] : cases) {
+        std::vector<uint32_t> prompt(p_len);
+        for (uint32_t i = 0; i < p_len; ++i) {
+            prompt[i] = 2U + ((i * 7U + p_len) % 26U);
+        }
+        const auto cpu_gen = generate_greedy_cpu(m, tok, prompt, mnt);
+        const auto cpu_bus = run_batch_witness_cpu(m, tok, prompt, cpu_gen.response_tokens, mnt, true);
+
+        for (auto mode : {CudaLinearKernelMode::PTX_IMMA_3X3, CudaLinearKernelMode::DENSE_SCALAR}) {
+            BatchWitnessBus fast_bus;
+            BatchWitnessBus fast_min_bus;
+            {
+                ScopedEnvVar fast_env("ARCHZKP_STRICT_G8_TIMING", "0");
+                fast_bus = engine.run_batch_witness(prompt, cpu_gen.response_tokens, mnt, mode, true, false);
+                fast_min_bus = engine.run_batch_witness(prompt, cpu_gen.response_tokens, mnt, mode, true, true);
+            }
+            BatchWitnessBus strict_bus;
+            BatchWitnessBus strict_min_bus;
+            {
+                ScopedEnvVar strict_env("ARCHZKP_STRICT_G8_TIMING", "1");
+                strict_bus = engine.run_batch_witness(prompt, cpu_gen.response_tokens, mnt, mode, true, false);
+                strict_min_bus = engine.run_batch_witness(prompt, cpu_gen.response_tokens, mnt, mode, true, true);
+            }
+            assert_inactive_drawers_zero(m, fast_bus);
+            assert_inactive_drawers_zero(m, strict_bus);
+            assert_witness_equal(cpu_bus, fast_bus, "het_t_fast");
+            assert_witness_equal(cpu_bus, strict_bus, "het_t_strict");
+            assert_witness_equal(fast_min_bus, strict_min_bus, "het_t_minimal_bus");
+        }
+    }
+    std::cout << "[PASS] Heterogeneous T={16,8,32,4,64} reuse on single CudaVmEngine & idle-skip == strict-G8 == CPU parity\n";
+}
+
 // H-1 (G8): Constant-work timing test on 1.5B container (40 vs 102,400 active micro-ops at T=64)
 void test_g8_constant_work_1b() {
     if (!cuda_vm_available()) {
         std::cout << "[SKIP] test_g8_constant_work_1b (no CUDA GPU available)\n";
         return;
     }
+    ScopedEnvVar g8_env("ARCHZKP_STRICT_G8_TIMING", "1");
     const auto tier = TierConfig::get("1.5B");
     const uint32_t D = tier.D;  // 128
     const auto& luts = PublicLuts::instance();
@@ -959,6 +1069,7 @@ int main(int argc, char** argv) {
         test_security_hardening_regressions();
         test_swa_oblivious_full_causal_parity();
         test_head_tiled_pool4_witness_parity();
+        test_heterogeneous_t_and_idle_skip_parity();
 
         // Always run built-in self-contained TINY fixture
         {

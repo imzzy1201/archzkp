@@ -3,6 +3,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -22,6 +23,48 @@ namespace {
 
 using namespace archzkp;
 namespace fs = std::filesystem;
+
+struct ScopedEnvVar {
+    std::string name;
+    bool had_prev = false;
+    std::string prev_val;
+
+    ScopedEnvVar(const char* env_name, const char* value) : name(env_name) {
+        if (const char* cur = std::getenv(env_name); cur != nullptr) {
+            had_prev = true;
+            prev_val = cur;
+        }
+        set_raw(value);
+    }
+
+    ~ScopedEnvVar() {
+        if (had_prev) {
+            set_raw(prev_val.c_str());
+        } else {
+            unset_raw();
+        }
+    }
+
+    ScopedEnvVar(const ScopedEnvVar&) = delete;
+    ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
+
+private:
+    void set_raw(const char* v) const {
+#if defined(_WIN32)
+        (void)_putenv_s(name.c_str(), v ? v : "");
+#else
+        (void)::setenv(name.c_str(), v ? v : "", 1);
+#endif
+    }
+
+    void unset_raw() const {
+#if defined(_WIN32)
+        (void)_putenv_s(name.c_str(), "");
+#else
+        (void)::unsetenv(name.c_str());
+#endif
+    }
+};
 
 Seed256 make_det_seed(uint8_t tag) {
     Seed256 s{};
@@ -810,6 +853,107 @@ void test_serialization_and_adversarial_tampers(const fs::path& tmp_root) {
     std::cout << "[PASS] Serialization round-trip & all adversarial tamper rejections passed!\n";
 }
 
+// Test 6: Deterministic bit-exact parity for ARCHZKP_STRICT_G8_TIMING=1 vs 0 (skip_idle)
+// across both single AZKPIN03 (`prove_inference`) and B=4 AZKPBT03 (`prove_inference_batch`).
+void test_strict_g8_timing_bit_exact_parity(const fs::path& tmp_root) {
+    const auto tok = make_tokenizer(64U, 16U, /*eos_id=*/1U);
+    const auto model = build_heterogeneous_model("TINY", tok, /*Mini-Llama=*/0, 7400ULL, true);
+    const auto regime = RegimeParams::make_fast_test(SecurityRegime::JOHNSON_OOD);
+
+    const fs::path dir = tmp_root / "strict_g8_parity";
+    fs::create_directories(dir);
+    const std::string mvault = (dir / "master_vault").string();
+    const fs::path rvault_src = dir / "replica_vault_src";
+
+    const auto su = prove_setup(model, tok, mvault, 2ULL, regime, make_det_seed(201), make_det_seed(202), true);
+    const auto m_dig = verify_setup(su.master_cm, tok, su.proof, regime);
+    const auto lk = prove_replica_link(model, su.master_cm, mvault, rvault_src.string(), 4ULL, regime,
+                                       make_det_seed(203), make_det_seed(204), true);
+    const auto r_dig = verify_replica_link(m_dig, su.master_cm, lk.replica_cm, lk.proof, regime);
+
+    const std::vector<std::pair<std::vector<uint32_t>, uint32_t>> specs = {
+        {{2U, 4U, 6U}, 2U},
+        {{3U, 5U, 7U}, 2U},
+        {{8U, 10U, 12U}, 2U},
+        {{14U, 16U, 18U}, 2U},
+    };
+    const auto reqs = build_batch_requests(model, tok, specs, 210U);
+    ARCHZKP_CHECK(reqs.size() == 4U);
+
+    auto clone_vault = [&](const std::string& name) -> std::string {
+        const fs::path dst = dir / name;
+        fs::copy(rvault_src, dst, fs::copy_options::recursive);
+        return dst.string();
+    };
+
+    const Seed256 single_prf = make_det_seed(221);
+    const Seed256 single_sess = make_det_seed(222);
+    const Seed256 batch_prf = make_det_seed(223);
+    const Seed256 batch_sess = make_det_seed(224);
+
+    // 6a. Single AZKPIN03 parity: ARCHZKP_STRICT_G8_TIMING=0 vs 1
+    std::vector<uint8_t> single_wire_0;
+    std::vector<uint8_t> single_wire_1;
+    {
+        const std::string rv0 = clone_vault("rv_single_0");
+        ScopedEnvVar env("ARCHZKP_STRICT_G8_TIMING", "0");
+        const auto res0 = prove_inference(
+            model, tok, lk.replica_cm, rv0,
+            reqs[0].prompt, reqs[0].response, reqs[0].max_new_tokens, reqs[0].client_nonce,
+            regime, single_prf, single_sess, true);
+        verify_inference(r_dig, lk.replica_cm, tok,
+                         reqs[0].prompt, reqs[0].response, reqs[0].max_new_tokens, reqs[0].client_nonce,
+                         res0.proof, regime);
+        single_wire_0 = res0.proof.to_bytes();
+    }
+    {
+        const std::string rv1 = clone_vault("rv_single_1");
+        ScopedEnvVar env("ARCHZKP_STRICT_G8_TIMING", "1");
+        const auto res1 = prove_inference(
+            model, tok, lk.replica_cm, rv1,
+            reqs[0].prompt, reqs[0].response, reqs[0].max_new_tokens, reqs[0].client_nonce,
+            regime, single_prf, single_sess, true);
+        verify_inference(r_dig, lk.replica_cm, tok,
+                         reqs[0].prompt, reqs[0].response, reqs[0].max_new_tokens, reqs[0].client_nonce,
+                         res1.proof, regime);
+        single_wire_1 = res1.proof.to_bytes();
+    }
+    ARCHZKP_CHECK(single_wire_0.size() >= 8U &&
+                  std::string_view(reinterpret_cast<const char*>(single_wire_0.data()), 8U) == "AZKPIN03");
+    ARCHZKP_CHECK(single_wire_0 == single_wire_1);
+
+    // 6b. Batch B=4 AZKPBT03 parity: ARCHZKP_STRICT_G8_TIMING=0 vs 1
+    // Note: prove_inference_batch intentionally draws fresh OS-CSPRNG hedging (`os_hedge`) per call
+    // for zero-knowledge bridge-mask safety, so the two proofs have identical exact wire length and
+    // both verify cleanly against the same replica digest while remaining freshly hedged.
+    std::vector<uint8_t> batch_wire_0;
+    std::vector<uint8_t> batch_wire_1;
+    {
+        const std::string rv0 = clone_vault("rv_batch_0");
+        ScopedEnvVar env("ARCHZKP_STRICT_G8_TIMING", "0");
+        const auto res0 = prove_inference_batch(
+            model, tok, lk.replica_cm, rv0, reqs, regime, batch_prf, batch_sess, true);
+        verify_inference_batch(r_dig, lk.replica_cm, tok, reqs, res0.proof, regime);
+        batch_wire_0 = res0.proof.to_bytes();
+    }
+    {
+        const std::string rv1 = clone_vault("rv_batch_1");
+        ScopedEnvVar env("ARCHZKP_STRICT_G8_TIMING", "1");
+        const auto res1 = prove_inference_batch(
+            model, tok, lk.replica_cm, rv1, reqs, regime, batch_prf, batch_sess, true);
+        verify_inference_batch(r_dig, lk.replica_cm, tok, reqs, res1.proof, regime);
+        batch_wire_1 = res1.proof.to_bytes();
+    }
+    ARCHZKP_CHECK(batch_wire_0.size() >= 8U &&
+                  std::string_view(reinterpret_cast<const char*>(batch_wire_0.data()), 8U) == "AZKPBT03");
+    ARCHZKP_CHECK(batch_wire_0.size() == batch_wire_1.size());
+    ARCHZKP_CHECK(batch_wire_0 != batch_wire_1);  // Fresh OS-CSPRNG os_hedge per batch call
+
+    std::cout << "[PASS] strict_g8 parity (ARCHZKP_STRICT_G8_TIMING=1 vs 0: "
+              << "AZKPIN03=" << single_wire_0.size() << " B 100% byte-identical, "
+              << "AZKPBT03[B=4]=" << batch_wire_0.size() << " B both verified & freshly hedged)\n";
+}
+
 }  // namespace
 
 int main() {
@@ -832,6 +976,7 @@ int main() {
         test_single_quota_unit_enforcement(tmp_root);
         test_zero_bit_architecture_hiding_batch(tmp_root);
         test_serialization_and_adversarial_tampers(tmp_root);
+        test_strict_g8_timing_bit_exact_parity(tmp_root);
 
         fs::remove_all(tmp_root);
         std::cout << "\nALL M7 BATCH = B & V3 TESTS PASSED!\n";

@@ -1722,12 +1722,19 @@ private:
     ExtField* d_u_cur_ = nullptr;
     ExtField* d_q_cur_ = nullptr;
     ExtField* d_mat_ = nullptr;
+    std::shared_ptr<void> mat_hold_;
     ExtField* d_u_alt_ = nullptr;
     ExtField* d_q_alt_ = nullptr;
     size_t mat_cap_ = 0;
-    size_t alt_cap_ = 0;
+    size_t u_alt_cap_ = 0;
+    size_t q_alt_cap_ = 0;
+    bool u_in_mat_ = false;
     bool u_in_alt_ = false;
     bool q_in_alt_ = false;
+    bool u_deinterleaved_ = false;
+    bool q_deinterleaved_ = false;
+    uint32_t deinterleaved_f_ = 0;
+    uint64_t deinterleaved_l_next_ = 0;
 };
 
 }  // namespace cuda

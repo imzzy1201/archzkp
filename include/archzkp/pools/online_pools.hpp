@@ -610,6 +610,76 @@ BatchStageAVerifierOutput verify_online_pools_batch_stage_a(
     Transcript& tr_b,
     std::optional<uint32_t> max_new_tokens_opt = std::nullopt);
 
+// ============================================================================
+// Cached Per-Model Active/Idle Descriptors & Multiplicity Base Counts
+// ============================================================================
+
+struct PoolsSlotRun {
+    uint32_t start = 0U;
+    uint32_t count = 0U;
+};
+
+struct PoolsModelDescriptors {
+    uint32_t T = 0U;
+
+    // Compact active-slot index lists
+    std::vector<uint32_t> active_drawer_ids;
+    std::vector<uint32_t> active_emb_ids;
+    std::vector<uint32_t> active_lin_ids;
+    std::vector<uint32_t> active_norm_ids;
+    std::vector<uint32_t> active_grp_ids;
+    std::vector<uint32_t> active_rope_ids;
+    std::vector<uint32_t> active_swiglu_ids;
+    std::vector<uint32_t> active_attn_ids;
+    std::vector<uint32_t> active_mm_ids;
+
+    // Contiguous active/idle runs [start, count) for zero-overhead coalesced GPU/host packing
+    std::vector<PoolsSlotRun> active_drawer_runs;
+    std::vector<PoolsSlotRun> active_emb_runs;
+    std::vector<PoolsSlotRun> active_lin_runs;
+    std::vector<PoolsSlotRun> idle_lin_runs;
+    std::vector<PoolsSlotRun> active_norm_runs;
+    std::vector<PoolsSlotRun> idle_norm_runs;
+    std::vector<PoolsSlotRun> active_rope_runs;
+    std::vector<PoolsSlotRun> idle_rope_runs;
+    std::vector<PoolsSlotRun> active_swiglu_runs;
+    std::vector<PoolsSlotRun> idle_swiglu_runs;
+    std::vector<PoolsSlotRun> active_attn_runs;
+    std::vector<PoolsSlotRun> idle_attn_runs;
+
+    uint32_t num_idle_lin = 0U;
+    uint32_t num_idle_norm = 0U;
+    uint32_t num_idle_rope = 0U;
+    uint32_t num_idle_swiglu = 0U;
+    uint32_t num_idle_attn = 0U;
+
+    // Precomputed static multiplicity columns (independent of bus/T)
+    std::vector<uint32_t> base_m_lin_src_x;  // (S_cap,)
+    std::vector<uint32_t> base_m_lin_wid;    // (R_cap,)
+    std::vector<uint32_t> base_m_lin_slot;   // (N_lin,)
+    std::vector<uint32_t> base_m_norm_grp;   // (G_norm,)
+    std::vector<uint32_t> base_m_bus_reads;  // (S_cap,)
+
+    // Precomputed exact idle-slot histogram base counts over [U16(65536), U12(4096), U8(256)]
+    static constexpr uint32_t kHistBins = T_U16_SIZE + T_U12_SIZE + 256U;
+    std::vector<uint64_t> idle_hist_base_counts;  // (kHistBins,)
+    std::array<uint64_t, 3> idle_range_cells{};   // [u16_idle_cells, u12_idle_cells, u8_idle_cells]
+
+    // Static first_op[r] = min { i : wid[i] == r } (or I_mm if unused)
+    std::vector<uint32_t> first_op;  // (R_cap,)
+
+    // Verified non-zero weight block IDs in ST_W (verified by scanning actual W bytes!)
+    bool has_nonzero_w_blocks = false;
+    std::vector<uint32_t> nonzero_w_block_ids;
+};
+
+// Thread-safe per-(static_root/struct_digest, tier_id, T) descriptor cache.
+std::shared_ptr<const PoolsModelDescriptors> get_or_build_pools_model_descriptors(
+    const StaticModelBundle& model,
+    uint32_t T,
+    const Digest256* static_root_opt = nullptr,
+    const JointMasterTree* static_tree_opt = nullptr);
+
 }  // namespace detail
 
 // ============================================================================
@@ -641,7 +711,8 @@ void cuda_auth_fold_i32_bc(std::span<const int32_t> src_abc,
                            uint32_t C,
                            std::span<const ExtField> eq_b,
                            std::span<const ExtField> eq_c,
-                           std::span<ExtField> out_a);
+                           std::span<ExtField> out_a,
+                           std::span<const uint32_t> active_ids = {});
 
 // Stream-fold 3D int64 tensor Acc[A, B, C] over axes {1, 2} with eq_b[B], eq_c[C] -> out[A].
 void cuda_auth_fold_i64_bc(std::span<const int64_t> src_abc,
@@ -913,7 +984,8 @@ void cuda_auth_fold_w_to_tree2(const Fp* d_st_w,
                               std::span<ExtField> out_emb,
                               std::span<ExtField> out_mm,
                               std::span<const uint32_t> first_op,
-                              GpuLinBarCache& cache);
+                              GpuLinBarCache& cache,
+                              std::span<const uint32_t> nonzero_blocks = {});
 
 bool cuda_try_auth_fold_w_to_tree2(const Fp* d_st_w,
                                   std::span<const uint8_t> w_packed,
@@ -924,7 +996,8 @@ bool cuda_try_auth_fold_w_to_tree2(const Fp* d_st_w,
                                   std::span<ExtField> out_emb,
                                   std::span<ExtField> out_mm,
                                   std::span<const uint32_t> first_op,
-                                  GpuLinBarCache& cache);
+                                  GpuLinBarCache& cache,
+                                  std::span<const uint32_t> nonzero_blocks = {});
 
 // Worktree B (src/cuda/pools_stream.cu). Same fold and first_op convention,
 // reading first_op.size() * D * D weights from the source at elem_offset.
@@ -937,7 +1010,14 @@ bool cuda_auth_fold_w_to_tree2(const CompactFpRowSource& source,
                               std::span<ExtField> out_emb,
                               std::span<ExtField> out_mm,
                               std::span<const uint32_t> first_op,
-                              GpuLinBarCache& cache);
+                              GpuLinBarCache& cache,
+                              std::span<const uint32_t> nonzero_blocks = {});
+
+// Scan HBM-resident packed int20 ST_W blocks on GPU to collect verified non-zero block IDs.
+bool cuda_scan_nonzero_w_blocks_dev(const uint8_t* d_w_packed,
+                                    uint32_t R_cap,
+                                    uint32_t D,
+                                    std::vector<uint32_t>& nonzero_ids_out);
 
 // Gather the device folds into operation order for the MatMul zerocheck.
 bool cuda_retain_lin_mm_bars(const GpuLinBarCache& folds,
@@ -959,7 +1039,8 @@ void cuda_auth_fold_x_bar_b(std::span<const int32_t> x_src,
                             uint32_t D,
                             std::span<const ExtField> eq_t,
                             std::span<ExtField> out_sd,
-                            GpuLinBarCache* retain_x_cache_opt = nullptr);
+                            GpuLinBarCache* retain_x_cache_opt = nullptr,
+                            std::span<const uint32_t> active_ids = {});
 
 // Zero-H2D 1-axis fold reading directly from HBM-resident Tree-1 T1_X (Fp[S_cap * T * D]).
 void cuda_auth_fold_x_bar_dev_fp_b(const Fp* d_x_fp,
@@ -968,7 +1049,8 @@ void cuda_auth_fold_x_bar_dev_fp_b(const Fp* d_x_fp,
                                    uint32_t D,
                                    std::span<const ExtField> eq_t,
                                    std::span<ExtField> out_sd,
-                                   GpuLinBarCache* retain_x_cache_opt = nullptr);
+                                   GpuLinBarCache* retain_x_cache_opt = nullptr,
+                                   std::span<const uint32_t> active_ids = {});
 
 // Zero-H2D 2-axis fold reading directly from HBM-resident Tree-1 Fp tensor [A, B, C] over axes (1, 2).
 void cuda_auth_fold_dev_fp_bc(const Fp* d_src_abc,
@@ -977,7 +1059,39 @@ void cuda_auth_fold_dev_fp_bc(const Fp* d_src_abc,
                               uint32_t C,
                               std::span<const ExtField> eq_b,
                               std::span<const ExtField> eq_c,
-                              std::span<ExtField> out_a);
+                              std::span<ExtField> out_a,
+                              std::span<const uint32_t> active_ids = {});
+
+// Zero-H2D 1-axis c-fold directly over HBM-resident Tree-1 Fp / I32_MOD_P tensor [A, B, C].
+void cuda_auth_fold_dev_fp_c(const Fp* d_src_abc,
+                             uint32_t A,
+                             uint32_t B,
+                             uint32_t C,
+                             std::span<const ExtField> eq_c,
+                             std::span<ExtField> out_ab,
+                             std::span<const uint32_t> active_ids = {});
+
+void cuda_auth_fold_dev_i32_c(const int32_t* d_src_abc,
+                              uint32_t A,
+                              uint32_t B,
+                              uint32_t C,
+                              std::span<const ExtField> eq_c,
+                              std::span<ExtField> out_ab,
+                              std::span<const uint32_t> active_ids = {});
+
+// Batched zero-H2D 2-axis BusWiring fold sharing a single (eq_b, eq_c) upload and single sync.
+struct BusWiringDevFoldTask {
+    const void* d_src = nullptr;
+    bool is_fp = false;
+    uint32_t A = 0U;
+    std::span<const uint32_t> active_ids;
+    std::span<ExtField> out_a;
+};
+void cuda_auth_fold_bus_wiring_dev_batch(std::span<const BusWiringDevFoldTask> tasks,
+                                         uint32_t B,
+                                         uint32_t C,
+                                         std::span<const ExtField> eq_b,
+                                         std::span<const ExtField> eq_c);
 
 // Compute T2_P_MM[i] = sum_k x_bar[src_X[i], k] * w_bar[wid[i], k] directly from GPU-cached x_bar & w_bar.
 bool cuda_compute_lin_p_mm_from_cache(const GpuLinBarCache& cache,
@@ -985,21 +1099,35 @@ bool cuda_compute_lin_p_mm_from_cache(const GpuLinBarCache& cache,
                                       uint32_t D,
                                       std::span<const uint32_t> src_X,
                                       std::span<const uint32_t> wid,
-                                      std::span<ExtField> out_p_mm);
+                                      std::span<ExtField> out_p_mm,
+                                      std::span<const uint32_t> active_mm_ids = {});
 
 // Fold GPU-cached x_bar[S_cap, D] over axis 1 with eq_k[D] -> out_x_tilde[S_cap].
 bool cuda_fold_x_tilde_from_cache(const GpuLinBarCache& cache,
                                   uint32_t S_cap,
                                   uint32_t D,
                                   std::span<const ExtField> eq_k,
-                                  std::span<ExtField> out_x_tilde);
+                                  std::span<ExtField> out_x_tilde,
+                                  std::span<const uint32_t> active_ids = {});
 
 // Fold GPU-cached w_bar[R_cap, D] over axis 1 with eq_k[D] -> out_wb_tilde[R_cap].
 bool cuda_fold_wb_tilde_from_cache(const GpuLinBarCache& cache,
                                    uint32_t R_cap,
                                    uint32_t D,
                                    std::span<const ExtField> eq_k,
-                                   std::span<ExtField> out_wb_tilde);
+                                   std::span<ExtField> out_wb_tilde,
+                                   std::span<const uint32_t> nonzero_blocks = {});
+
+// Single-sync fused Tree 3 fold of both x_bar and w_bar from GPU cache.
+bool cuda_fold_tree3_from_cache(const GpuLinBarCache& cache,
+                                uint32_t S_cap,
+                                uint32_t R_cap,
+                                uint32_t D,
+                                std::span<const ExtField> eq_k,
+                                std::span<ExtField> out_x_tilde,
+                                std::span<ExtField> out_wb_tilde,
+                                std::span<const uint32_t> active_drawer_ids = {},
+                                std::span<const uint32_t> nonzero_w_blocks = {});
 
 // GPU fold X_logit_t_fold[t] = sum_{v=0}^{V_tok-1} eq_bv[v/D] * eq_lc[v%D] * X_sub[v/D, t, v%D] for X_sub[B_V, T, D].
 // Returns false if free VRAM is too tight so caller can fall back to CPU.
@@ -1068,7 +1196,8 @@ bool cuda_pack_tree1_compact(const StaticModelBundle& model,
                              std::vector<int32_t>& logits,
                              std::shared_ptr<const CompactFpRowSource>& source,
                              GpuTree1FnPlanes& fn_planes,
-                             size_t device_budget = SIZE_MAX);
+                             size_t device_budget = SIZE_MAX,
+                             const detail::PoolsModelDescriptors* desc_opt = nullptr);
 
 // Native slab and peak workspace needed before the Pool 2 weight fold completes.
 size_t cuda_tree1_native_pack_vram_bytes(const TierConfig& tier, uint32_t T,

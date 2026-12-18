@@ -3,13 +3,17 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cuda_runtime.h>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -221,14 +225,6 @@ std::shared_ptr<void> make_gpu_buf_shared(void* raw_dev_ptr, size_t alloc_bytes,
     return std::shared_ptr<void>(raw_dev_ptr, [alloc_bytes, dev](void* p) noexcept {
         if (p != nullptr) {
             pcs_gpu_arena_free(p, alloc_bytes, dev);
-        }
-    });
-}
-
-std::shared_ptr<void> make_gpu_buf_shared(void* raw_dev_ptr) {
-    return std::shared_ptr<void>(raw_dev_ptr, [](void* p) noexcept {
-        if (p != nullptr) {
-            (void)cudaFree(p);
         }
     });
 }
@@ -1647,6 +1643,188 @@ __global__ void combine_rows_accum_ext_kernel(const ExtField* __restrict__ coeff
     accum_out[c] = acc;
 }
 
+struct CompactCombineRowDesc {
+    const uint8_t* bytes;
+    ExtField w;
+    FpCodec codec;
+};
+
+struct CompactCombineDualRowDesc {
+    const uint8_t* bytes;
+    ExtField w0;
+    ExtField w1;
+    FpCodec codec;
+};
+
+template <bool kOverwrite>
+__global__ __launch_bounds__(256)
+void combine_compact_full_rows_fp_kernel(const CompactCombineRowDesc* __restrict__ d_rows,
+                                         uint32_t num_rows,
+                                         size_t k_data,
+                                         ExtField* __restrict__ accum_out) {
+    const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (size_t c = tid; c < k_data; c += stride) {
+        detail::WideAcc a0{}, a1{}, a2{};
+        for (uint32_t i = 0U; i < num_rows; ++i) {
+            const CompactCombineRowDesc rd = d_rows[i];
+            const uint64_t v = decode_compact_value(rd.bytes, c, rd.codec);
+            a0.add_mul(rd.w.c0.v, v);
+            a1.add_mul(rd.w.c1.v, v);
+            a2.add_mul(rd.w.c2.v, v);
+        }
+        const ExtField sum(Fp::from_raw_unchecked(a0.reduce_raw()),
+                           Fp::from_raw_unchecked(a1.reduce_raw()),
+                           Fp::from_raw_unchecked(a2.reduce_raw()));
+        if constexpr (kOverwrite) {
+            accum_out[c] = sum;
+        } else {
+            accum_out[c] += sum;
+        }
+    }
+}
+
+template <bool kOverwrite>
+__global__ __launch_bounds__(256)
+void combine_compact_full_rows_fp_dual_kernel(const CompactCombineDualRowDesc* __restrict__ d_rows,
+                                              uint32_t num_rows,
+                                              size_t k_data,
+                                              ExtField* __restrict__ accum_out0,
+                                              ExtField* __restrict__ accum_out1) {
+    const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (size_t c = tid; c < k_data; c += stride) {
+        detail::WideAcc a0{}, a1{}, a2{};
+        detail::WideAcc b0{}, b1{}, b2{};
+        for (uint32_t i = 0U; i < num_rows; ++i) {
+            const CompactCombineDualRowDesc rd = d_rows[i];
+            const uint64_t v = decode_compact_value(rd.bytes, c, rd.codec);
+            a0.add_mul(rd.w0.c0.v, v);
+            a1.add_mul(rd.w0.c1.v, v);
+            a2.add_mul(rd.w0.c2.v, v);
+            b0.add_mul(rd.w1.c0.v, v);
+            b1.add_mul(rd.w1.c1.v, v);
+            b2.add_mul(rd.w1.c2.v, v);
+        }
+        const ExtField s0(Fp::from_raw_unchecked(a0.reduce_raw()),
+                          Fp::from_raw_unchecked(a1.reduce_raw()),
+                          Fp::from_raw_unchecked(a2.reduce_raw()));
+        const ExtField s1(Fp::from_raw_unchecked(b0.reduce_raw()),
+                          Fp::from_raw_unchecked(b1.reduce_raw()),
+                          Fp::from_raw_unchecked(b2.reduce_raw()));
+        if constexpr (kOverwrite) {
+            accum_out0[c] = s0;
+            accum_out1[c] = s1;
+        } else {
+            accum_out0[c] += s0;
+            accum_out1[c] += s1;
+        }
+    }
+}
+
+__global__ __launch_bounds__(256)
+void combine_compact_slice_fp_kernel(const uint8_t* __restrict__ bytes,
+                                     size_t col_start,
+                                     size_t col_len,
+                                     ExtField w,
+                                     FpCodec codec,
+                                     ExtField* __restrict__ accum_out) {
+    const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (size_t i = tid; i < col_len; i += stride) {
+        const uint64_t v = decode_compact_value(bytes, i, codec);
+        const Fp fv = Fp::from_raw_unchecked(v);
+        accum_out[col_start + i] += w * fv;
+    }
+}
+
+__global__ __launch_bounds__(256)
+void combine_compact_slice_fp_dual_kernel(const uint8_t* __restrict__ bytes,
+                                          size_t col_start,
+                                          size_t col_len,
+                                          ExtField w0,
+                                          ExtField w1,
+                                          FpCodec codec,
+                                          ExtField* __restrict__ accum_out0,
+                                          ExtField* __restrict__ accum_out1) {
+    const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (size_t i = tid; i < col_len; i += stride) {
+        const uint64_t v = decode_compact_value(bytes, i, codec);
+        const Fp fv = Fp::from_raw_unchecked(v);
+        accum_out0[col_start + i] += w0 * fv;
+        accum_out1[col_start + i] += w1 * fv;
+    }
+}
+
+__global__ __launch_bounds__(256)
+void combine_compact_strided_rows_fp_kernel(const uint8_t* __restrict__ bytes,
+                                            size_t num_rows,
+                                            size_t k_data,
+                                            size_t elem_width,
+                                            const ExtField* __restrict__ w_chunk,
+                                            FpCodec codec,
+                                            ExtField* __restrict__ accum_out) {
+    const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    const size_t row_bytes = k_data * elem_width;
+    for (size_t c = tid; c < k_data; c += stride) {
+        detail::WideAcc a0{}, a1{}, a2{};
+        for (size_t r = 0; r < num_rows; ++r) {
+            const uint64_t v = decode_compact_value(bytes + r * row_bytes, c, codec);
+            const ExtField w = w_chunk[r];
+            a0.add_mul(w.c0.v, v);
+            a1.add_mul(w.c1.v, v);
+            a2.add_mul(w.c2.v, v);
+        }
+        ExtField acc = accum_out[c];
+        acc.c0 += Fp::from_raw_unchecked(a0.reduce_raw());
+        acc.c1 += Fp::from_raw_unchecked(a1.reduce_raw());
+        acc.c2 += Fp::from_raw_unchecked(a2.reduce_raw());
+        accum_out[c] = acc;
+    }
+}
+
+__global__ __launch_bounds__(256)
+void combine_compact_strided_rows_fp_dual_kernel(const uint8_t* __restrict__ bytes,
+                                                 size_t num_rows,
+                                                 size_t k_data,
+                                                 size_t elem_width,
+                                                 const ExtField* __restrict__ w0_chunk,
+                                                 const ExtField* __restrict__ w1_chunk,
+                                                 FpCodec codec,
+                                                 ExtField* __restrict__ accum_out0,
+                                                 ExtField* __restrict__ accum_out1) {
+    const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    const size_t row_bytes = k_data * elem_width;
+    for (size_t c = tid; c < k_data; c += stride) {
+        detail::WideAcc a0{}, a1{}, a2{};
+        detail::WideAcc b0{}, b1{}, b2{};
+        for (size_t r = 0; r < num_rows; ++r) {
+            const uint64_t v = decode_compact_value(bytes + r * row_bytes, c, codec);
+            const ExtField w0 = w0_chunk[r];
+            const ExtField w1 = w1_chunk[r];
+            a0.add_mul(w0.c0.v, v);
+            a1.add_mul(w0.c1.v, v);
+            a2.add_mul(w0.c2.v, v);
+            b0.add_mul(w1.c0.v, v);
+            b1.add_mul(w1.c1.v, v);
+            b2.add_mul(w1.c2.v, v);
+        }
+        ExtField acc0 = accum_out0[c];
+        acc0.c0 += Fp::from_raw_unchecked(a0.reduce_raw());
+        acc0.c1 += Fp::from_raw_unchecked(a1.reduce_raw());
+        acc0.c2 += Fp::from_raw_unchecked(a2.reduce_raw());
+        accum_out0[c] = acc0;
+        ExtField acc1 = accum_out1[c];
+        acc1.c0 += Fp::from_raw_unchecked(b0.reduce_raw());
+        acc1.c1 += Fp::from_raw_unchecked(b1.reduce_raw());
+        acc1.c2 += Fp::from_raw_unchecked(b2.reduce_raw());
+        accum_out1[c] = acc1;
+    }
+}
+
 // ============================================================================
 // Keyed BLAKE3-256 / BLAKE3-XOF-512 PRF Helpers & Kernels (0 B register spills!)
 // ============================================================================
@@ -2326,42 +2504,6 @@ __global__ void unpack_data_and_zero_pad_kernel(const T* __restrict__ d_data_pac
     }
 }
 
-__global__ void fill_strided_fp_blinders_kernel(KeyedBlake3Init ks,
-                                                uint32_t tree_id,
-                                                uint64_t row_start,
-                                                uint64_t num_rows,
-                                                uint64_t k_data,
-                                                uint64_t b_tail,
-                                                uint64_t k_msg,
-                                                Fp* __restrict__ d_coeffs) {
-    const uint64_t total = num_rows * b_tail;
-    const uint64_t tid = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
-    for (uint64_t idx = tid; idx < total; idx += stride) {
-        const uint64_t r = idx / b_tail;
-        const uint64_t j = idx - r * b_tail;
-        d_coeffs[r * k_msg + k_data + j] = dev_derive_fp_blinder(ks, tree_id, row_start + r, j);
-    }
-}
-
-__global__ void fill_strided_ext_blinders_kernel(KeyedBlake3Init ks,
-                                                 uint32_t tree_id,
-                                                 uint64_t row_start,
-                                                 uint64_t num_rows,
-                                                 uint64_t k_data,
-                                                 uint64_t b_tail,
-                                                 uint64_t k_msg,
-                                                 ExtField* __restrict__ d_coeffs) {
-    const uint64_t total = num_rows * b_tail;
-    const uint64_t tid = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
-    for (uint64_t idx = tid; idx < total; idx += stride) {
-        const uint64_t r = idx / b_tail;
-        const uint64_t j = idx - r * b_tail;
-        d_coeffs[r * k_msg + k_data + j] = dev_derive_ext_row_blinder(ks, tree_id, row_start + r, j);
-    }
-}
-
 // Protocol V3 Coset-Folded Tail Blinding helpers:
 // Save unmodified data prefix A_r[0..b_tail) (zero-filled for j >= k_data) so coset c
 // folds P_r(X) = A_r(X) + X^{k_msg} R_r(X) via coeff[j] = A_r[j] + omega_{rate_inv}^c * R_r[j].
@@ -2399,25 +2541,156 @@ __global__ void fold_tail_into_coeffs_kernel(const T* __restrict__ d_base_prefix
     }
 }
 
-__global__ void fold_strided_ext_coeffs_kernel(const ExtField* __restrict__ d_src_kpoly,
-                                               ExtField* __restrict__ d_dst_kmsg,
-                                               uint32_t num_rows,
-                                               uint64_t k_msg,
-                                               uint64_t b_tail,
-                                               Fp coset_shift) {
-    const uint64_t k_poly = k_msg + b_tail;
-    const uint64_t total = static_cast<uint64_t>(num_rows) * k_msg;
+__global__ __launch_bounds__(256) void fold_tail_into_pretransposed_coeffs_kernel(
+    const Fp* __restrict__ d_base_prefix,
+    const Fp* __restrict__ d_tail,
+    Fp* __restrict__ d_coeffs_packed,
+    uint64_t num_rows,
+    uint64_t b_tail,
+    uint64_t packed_stride,
+    uint64_t active_rows,
+    uint32_t log_n2,
+    Fp coset_shift) {
+    const uint64_t total = num_rows * b_tail;
+    const uint64_t n2_mask = (1ULL << log_n2) - 1ULL;
     const uint64_t tid = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
     for (uint64_t idx = tid; idx < total; idx += stride) {
-        const uint64_t r = idx / k_msg;
-        const uint64_t j = idx - r * k_msg;
-        const uint64_t src_row = r * k_poly;
-        ExtField v = d_src_kpoly[src_row + j];
-        if (j < b_tail) {
-            v += d_src_kpoly[src_row + k_msg + j] * coset_shift;
+        const uint64_t r = idx / b_tail;
+        const uint64_t j = idx - r * b_tail;
+        const uint64_t col = j & n2_mask;
+        const uint64_t row_in_n1 = j >> log_n2;
+        d_coeffs_packed[r * packed_stride + col * active_rows + row_in_n1] =
+            d_base_prefix[idx] + d_tail[idx] * coset_shift;
+    }
+}
+
+// Fused 32x32 SMEM-tiled direct decode + pretranspose from device-resident CompactFpRowSource segments
+// into ntt.cu pretransposed layout d_packed[r * packed_stride + col * active_rows + row_in_n1],
+// simultaneously saving [0..b_tail) into d_base_prefix (eliminates d_in_stage + 139 GiB HBM3 traffic!).
+__global__ __launch_bounds__(256) void pack_resident_compact_fp_rs_kernel(
+    const CompactSegmentDesc* __restrict__ segs,
+    uint32_t num_segs,
+    uint64_t row_start,
+    uint64_t cr,
+    uint64_t k_data,
+    uint64_t b_tail,
+    uint64_t packed_stride,
+    uint64_t active_rows,
+    uint32_t log_n2,
+    Fp* __restrict__ d_packed,
+    Fp* __restrict__ d_base_prefix) {
+    __shared__ Fp s_tile[32][33];
+
+    const uint64_t n2 = 1ULL << log_n2;
+    const uint64_t tiles_x = (n2 + 31ULL) >> 5U;
+    const uint64_t tiles_y = (active_rows + 31ULL) >> 5U;
+    const uint64_t tiles_per_row = tiles_x * tiles_y;
+    const uint64_t total_tiles = cr * tiles_per_row;
+
+    auto find_seg = [&](uint64_t pos) -> uint32_t {
+        uint32_t lo = 0U;
+        uint32_t hi = num_segs;
+        while (lo + 1U < hi) {
+            const uint32_t mid = lo + ((hi - lo) >> 1U);
+            if (static_cast<uint64_t>(segs[mid].offset) <= pos) lo = mid;
+            else hi = mid;
         }
-        d_dst_kmsg[idx] = v;
+        return lo;
+    };
+
+    for (uint64_t tile = static_cast<uint64_t>(blockIdx.x); tile < total_tiles; tile += gridDim.x) {
+        const uint64_t r = tile / tiles_per_row;
+        const uint64_t rem = tile - r * tiles_per_row;
+        const uint64_t ty = rem / tiles_x;
+        const uint64_t tx = rem - ty * tiles_x;
+        const uint64_t row_base_g = (row_start + r) * k_data;
+        const uint64_t x_in = (tx << 5U) + threadIdx.x;
+        const uint64_t y_in_base = (ty << 5U) + threadIdx.y;
+
+        #pragma unroll
+        for (uint32_t off = 0U; off < 32U; off += 8U) {
+            const uint64_t y = y_in_base + off;
+            const uint64_t j_base = (y << log_n2) + (tx << 5U);
+            // Warp-uniform check (blockDim.x == 32 -> all 32 lanes share threadIdx.y, ty, tx).
+            const bool strip_valid = (y < active_rows) && (j_base < k_data);
+            uint32_t seg_idx = 0U;
+            if (strip_valid) {
+                if (threadIdx.x == 0U) {
+                    seg_idx = find_seg(row_base_g + j_base);
+                }
+                seg_idx = __shfl_sync(0xFFFFFFFFU, seg_idx, 0);
+            }
+            Fp val = Fp::zero();
+            if (strip_valid && x_in < n2) {
+                const uint64_t j = j_base + threadIdx.x;
+                if (j < k_data) {
+                    const uint64_t gpos = row_base_g + j;
+                    uint32_t s = seg_idx;
+                    if (gpos >= static_cast<uint64_t>(segs[s].offset) + static_cast<uint64_t>(segs[s].count)) {
+                        s = find_seg(gpos);
+                    }
+                    const CompactSegmentDesc seg = segs[s];
+                    val.v = decode_compact_value(seg.bytes, static_cast<size_t>(gpos - seg.offset), seg.codec);
+                    if (d_base_prefix != nullptr && j < b_tail) {
+                        d_base_prefix[r * b_tail + j] = val;
+                    }
+                }
+            }
+            s_tile[threadIdx.y + off][threadIdx.x] = val;
+        }
+        __syncthreads();
+
+        const uint64_t x_out = (ty << 5U) + threadIdx.x;
+        const uint64_t y_out_base = (tx << 5U) + threadIdx.y;
+        Fp* dst_mat = d_packed + r * packed_stride;
+        #pragma unroll
+        for (uint32_t off = 0U; off < 32U; off += 8U) {
+            const uint64_t col_o = y_out_base + off;
+            if (col_o < n2 && x_out < active_rows) {
+                dst_mat[col_o * active_rows + x_out] = s_tile[threadIdx.x][threadIdx.y + off];
+            }
+        }
+        __syncthreads();
+    }
+}
+
+__global__ __launch_bounds__(256) void copy_strided_ext_prefix_kernel(
+    const ExtField* __restrict__ d_src_kpoly,
+    ExtField* __restrict__ d_dst_kmsg,
+    uint32_t num_rows,
+    uint64_t k_msg,
+    uint32_t log_k_msg,
+    uint64_t b_tail) {
+    const uint64_t k_poly = k_msg + b_tail;
+    const uint64_t k_mask = k_msg - 1ULL;
+    const uint64_t total = static_cast<uint64_t>(num_rows) << log_k_msg;
+    const uint64_t tid = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (uint64_t idx = tid; idx < total; idx += stride) {
+        const uint64_t r = idx >> log_k_msg;
+        const uint64_t j = idx & k_mask;
+        d_dst_kmsg[idx] = d_src_kpoly[r * k_poly + j];
+    }
+}
+
+__global__ __launch_bounds__(256) void fold_strided_ext_tail_only_kernel(
+    const ExtField* __restrict__ d_src_kpoly,
+    ExtField* __restrict__ d_dst_kmsg,
+    uint32_t num_rows,
+    uint64_t k_msg,
+    uint32_t log_k_msg,
+    uint64_t b_tail,
+    Fp coset_shift) {
+    const uint64_t k_poly = k_msg + b_tail;
+    const uint64_t total = static_cast<uint64_t>(num_rows) * b_tail;
+    const uint64_t tid = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (uint64_t idx = tid; idx < total; idx += stride) {
+        const uint64_t r = idx / b_tail;
+        const uint64_t j = idx - r * b_tail;
+        const uint64_t src_row = r * k_poly;
+        d_dst_kmsg[(r << log_k_msg) + j] = d_src_kpoly[src_row + j] + d_src_kpoly[src_row + k_msg + j] * coset_shift;
     }
 }
 
@@ -2836,18 +3109,11 @@ __global__ void hash_master_cosets_chunk_ext_kernel(uint32_t tree_id,
     uint32_t cv_stack_len = 0U;
     uint64_t hdr_words = 0ULL;
     uint64_t salt_lo = 0ULL, salt_hi = 0ULL;
-    uint64_t pm_c0 = 0ULL, pm_c1 = 0ULL, pm_c2 = 0ULL;
 
     if (is_first) {
         dev_init_b3_cv(cv);
         hdr_words = has_pmask ? 11ULL : 8ULL;
         dev_derive_column_salt_words(ks, tree_id, global_col, salt_lo, salt_hi);
-        if (has_pmask) {
-            const ExtField pm = d_pmask_cw[global_col & zk_mask];
-            pm_c0 = pm.c0.v;
-            pm_c1 = pm.c1.v;
-            pm_c2 = pm.c2.v;
-        }
     } else {
         chunk_counter = prev_bytes >> 10U;
         block_in_chunk = static_cast<uint32_t>((prev_bytes >> 6U) & 15ULL);
@@ -2879,35 +3145,60 @@ __global__ void hash_master_cosets_chunk_ext_kernel(uint32_t tree_id,
         local_slot;
     const uint64_t total_words = hdr_words + 3ULL * chunk_rows;
 
-    auto load_ext_word = [&](uint64_t wi) -> uint64_t {
-        if (wi >= total_words) return 0ULL;
-        if (is_first && wi < hdr_words) {
-            if (wi == 0ULL) return 0x32464C504B5A4100ULL;  // 0x00 || "AZKPLF2" LE64
-            if (wi == 1ULL) return static_cast<uint64_t>(tree_id) | (static_cast<uint64_t>(flags) << 32);
-            if (wi == 2ULL) return m_rows;
-            if (wi == 3ULL) return k_msg;
-            if (wi == 4ULL) return full_n_code;
-            if (wi == 5ULL) return global_col;
-            if (wi == 6ULL) return salt_lo;
-            if (wi == 7ULL) return salt_hi;
-            if (wi == 8ULL) return pm_c0;
-            if (wi == 9ULL) return pm_c1;
-            return pm_c2;
+    uint64_t cur_row = 0ULL;
+    uint64_t cur_off = cw_col_off;
+    uint32_t cur_limb = 0U;
+    uint64_t buf_c1 = 0ULL, buf_c2 = 0ULL;
+    auto next_ext_word = [&]() -> uint64_t {
+        if (cur_limb == 0U) {
+            if (cur_row >= chunk_rows) return 0ULL;
+            const ExtField e = d_coset_cw[cur_off];
+            cur_off += row_stride;
+            ++cur_row;
+            buf_c1 = e.c1.v;
+            buf_c2 = e.c2.v;
+            cur_limb = 1U;
+            return e.c0.v;
         }
-        const uint64_t rel = wi - hdr_words;
-        const uint64_t r = rel / 3ULL;
-        const uint32_t limb = static_cast<uint32_t>(rel - r * 3ULL);
-        const ExtField e = d_coset_cw[r * row_stride + cw_col_off];
-        return (limb == 0U) ? e.c0.v : ((limb == 1U) ? e.c1.v : e.c2.v);
+        if (cur_limb == 1U) {
+            cur_limb = 2U;
+            return buf_c1;
+        }
+        cur_limb = 0U;
+        return buf_c2;
     };
 
     for (uint64_t base = 0ULL; base < total_words; base += 8ULL) {
+        uint64_t w64[8];
+        if (is_first && base == 0ULL) {
+            w64[0] = 0x32464C504B5A4100ULL;  // 0x00 || "AZKPLF2" LE64
+            w64[1] = static_cast<uint64_t>(tree_id) | (static_cast<uint64_t>(flags) << 32);
+            w64[2] = m_rows;
+            w64[3] = k_msg;
+            w64[4] = full_n_code;
+            w64[5] = global_col;
+            w64[6] = salt_lo;
+            w64[7] = salt_hi;
+        } else if (is_first && has_pmask && base == 8ULL) {
+            const ExtField pm = d_pmask_cw[global_col & zk_mask];
+            w64[0] = pm.c0.v;
+            w64[1] = pm.c1.v;
+            w64[2] = pm.c2.v;
+            #pragma unroll
+            for (int k = 3; k < 8; ++k) {
+                w64[k] = next_ext_word();
+            }
+        } else {
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                w64[k] = next_ext_word();
+            }
+        }
         uint32_t m[16];
         #pragma unroll
         for (int k = 0; k < 8; ++k) {
-            const uint64_t x = load_ext_word(base + static_cast<uint64_t>(k));
-            m[2 * k]     = static_cast<uint32_t>(x);
-            m[2 * k + 1] = static_cast<uint32_t>(x >> 32);
+            m[2 * k]     = static_cast<uint32_t>(w64[k]);
+            m[2 * k + 1] = static_cast<uint32_t>(w64[k] >> 32);
         }
 
         const bool is_end = (base + 8ULL >= total_words);
@@ -3057,11 +3348,6 @@ __global__ void hash_aux_cosets_ext_kernel(uint32_t tree_tag,
     uint64_t salt_lo = 0ULL, salt_hi = 0ULL;
     dev_derive_column_salt_words(ks, tree_tag, global_col, salt_lo, salt_hi);
 
-    const uint64_t w0 = 0x325841504B5A4100ULL;  // 0x00 || "AZKPAX2" LE64
-    const uint64_t w1 = static_cast<uint64_t>(tree_tag) | (static_cast<uint64_t>(num_rows) << 32);
-    const uint64_t w2 = full_n_code;
-    const uint64_t w3 = global_col;
-
     const uint64_t row_stride = coset_outer_cw ? k_msg : (static_cast<uint64_t>(coset_count) << log_k_msg);
     const uint64_t cw_col_off =
         (coset_outer_cw ? ((static_cast<uint64_t>(gc) * static_cast<uint64_t>(num_rows)) << log_k_msg)
@@ -3069,19 +3355,27 @@ __global__ void hash_aux_cosets_ext_kernel(uint32_t tree_tag,
         local_slot;
     const uint64_t total_words = 6ULL + 3ULL * static_cast<uint64_t>(num_rows);
 
-    auto load_aux_word = [&](uint64_t wi) -> uint64_t {
-        if (wi >= total_words) return 0ULL;
-        if (wi == 0ULL) return w0;
-        if (wi == 1ULL) return w1;
-        if (wi == 2ULL) return w2;
-        if (wi == 3ULL) return w3;
-        if (wi == 4ULL) return salt_lo;
-        if (wi == 5ULL) return salt_hi;
-        const uint64_t rel = wi - 6ULL;
-        const uint64_t r = rel / 3ULL;
-        const uint32_t limb = static_cast<uint32_t>(rel - r * 3ULL);
-        const ExtField e = d_coset_cw[r * row_stride + cw_col_off];
-        return (limb == 0U) ? e.c0.v : ((limb == 1U) ? e.c1.v : e.c2.v);
+    uint32_t cur_row = 0U;
+    uint64_t cur_off = cw_col_off;
+    uint32_t cur_limb = 0U;
+    uint64_t buf_c1 = 0ULL, buf_c2 = 0ULL;
+    auto next_ext_word = [&]() -> uint64_t {
+        if (cur_limb == 0U) {
+            if (cur_row >= num_rows) return 0ULL;
+            const ExtField e = d_coset_cw[cur_off];
+            cur_off += row_stride;
+            ++cur_row;
+            buf_c1 = e.c1.v;
+            buf_c2 = e.c2.v;
+            cur_limb = 1U;
+            return e.c0.v;
+        }
+        if (cur_limb == 1U) {
+            cur_limb = 2U;
+            return buf_c1;
+        }
+        cur_limb = 0U;
+        return buf_c2;
     };
 
     uint32_t cv[8];
@@ -3091,12 +3385,27 @@ __global__ void hash_aux_cosets_ext_kernel(uint32_t tree_tag,
     uint32_t cv_stack_len = 0U;
 
     for (uint64_t base = 0ULL; base < total_words; base += 8ULL) {
+        uint64_t w64[8];
+        if (base == 0ULL) {
+            w64[0] = 0x325841504B5A4100ULL;  // 0x00 || "AZKPAX2" LE64
+            w64[1] = static_cast<uint64_t>(tree_tag) | (static_cast<uint64_t>(num_rows) << 32);
+            w64[2] = full_n_code;
+            w64[3] = global_col;
+            w64[4] = salt_lo;
+            w64[5] = salt_hi;
+            w64[6] = next_ext_word();
+            w64[7] = next_ext_word();
+        } else {
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                w64[k] = next_ext_word();
+            }
+        }
         uint32_t m[16];
         #pragma unroll
         for (int k = 0; k < 8; ++k) {
-            const uint64_t x = load_aux_word(base + static_cast<uint64_t>(k));
-            m[2 * k]     = static_cast<uint32_t>(x);
-            m[2 * k + 1] = static_cast<uint32_t>(x >> 32);
+            m[2 * k]     = static_cast<uint32_t>(w64[k]);
+            m[2 * k + 1] = static_cast<uint32_t>(w64[k] >> 32);
         }
         const bool is_final = (base + 8ULL >= total_words);
         const uint32_t blk_bytes = static_cast<uint32_t>((is_final ? (total_words - base) : 8ULL) * 8ULL);
@@ -3650,100 +3959,742 @@ __global__ void build_vandermonde_planes_kernel(const Fp* __restrict__ d_xs,
     }
 }
 
-// Precompute [num_tiles, q] IMMA tile scale powers: d_tile_pows[tile * q + c] = d_xs[c]^(base_exp + tile * kImmaTileK).
-// Eliminates redundant per-thread pow() calls across all 16-row blocks in imma_vandermonde_tiles_fp_kernel!
-__global__ void build_imma_tile_pows_kernel(const Fp* __restrict__ d_xs,
-                                            uint32_t q,
-                                            uint64_t base_exp,
-                                            uint32_t num_tiles,
-                                            Fp* __restrict__ d_tile_pows) {
-    constexpr uint32_t kTilesPerBlk = 64U;
-    const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= q) return;
-    const uint32_t t_start = blockIdx.y * kTilesPerBlk;
-    if (t_start >= num_tiles) return;
-    const uint32_t t_end = (t_start + kTilesPerBlk < num_tiles) ? (t_start + kTilesPerBlk) : num_tiles;
+// ============================================================================
+// Narrow-Codec 16-Tile-Per-Block Hopper INT8 IMMA Engine (0 B spills!)
+//   - Direct u8.s8 / s8.s8 IMMA over CompactFpRowSource (U8=1x8, U16/INT20_BIAS=2x8,
+//     PACKED_INT20_SIGNED=3x8, U32/I32_MOD_P=4x8, FP64=8x8) with ZERO 64-bit inflation.
+//   - 16-tile grouping achieves 100% Tensor Core utilization even for m_rows == 1.
+//   - Warp-level uniform-row reduction + multi-group register accumulation + commutative
+//     Goldilocks atomic_add_fp eliminates d_partials completely (0 B partial buffer!).
+//   - ExtField IMMA evaluates 3 Fp limbs directly into d_out.{c0,c1,c2}.
+//   - Kronecker TensorDot IMMA contracts 2 ExtField queries per n_blk directly over compact bytes.
+// ============================================================================
 
-    const Fp x = d_xs[c];
-    const uint64_t first_exp = base_exp + static_cast<uint64_t>(t_start) * kImmaTileK;
-    Fp cur = (first_exp > 0ULL) ? x.pow(first_exp) : Fp::one();
-    const Fp step = (t_start + 1U < t_end) ? x.pow(static_cast<uint64_t>(kImmaTileK)) : Fp::one();
-    for (uint32_t t = t_start; t < t_end; ++t) {
-        d_tile_pows[static_cast<size_t>(t) * q + c] = cur;
-        if (t + 1U < t_end) {
-            cur *= step;
-        }
+static_assert(static_cast<int64_t>(kImmaTileK) * 128LL * 255LL <= INT32_MAX,
+              "U8 IMMA diagonal accumulator fits in int32");
+static_assert(static_cast<int64_t>(kImmaTileK) * 128LL * (2LL * 255LL) <= INT32_MAX,
+              "U16/INT20_BIAS IMMA diagonal accumulator fits in int32");
+static_assert(static_cast<int64_t>(kImmaTileK) * 128LL * (2LL * 255LL + 128LL) <= INT32_MAX,
+              "PACKED_INT20_SIGNED IMMA diagonal accumulator fits in int32");
+static_assert(static_cast<int64_t>(kImmaTileK) * 128LL * (3LL * 255LL + 128LL) <= INT32_MAX,
+              "I32_MOD_P IMMA diagonal accumulator fits in int32");
+static_assert(static_cast<int64_t>(kImmaTileK) * 128LL * (4LL * 255LL) <= INT32_MAX,
+              "U32 IMMA diagonal accumulator fits in int32");
+static_assert(static_cast<int64_t>(kImmaTileK) * 128LL * (8LL * 128LL) <= INT32_MAX,
+              "FP64 IMMA diagonal accumulator fits in int32");
+constexpr int64_t kImmaMaxDiagAbs = static_cast<int64_t>(kImmaTileK) * 128LL * (8LL * 128LL);
+constexpr int64_t kImmaMaxWordAbs = kImmaMaxDiagAbs * (1LL + 256LL + 65536LL + 16777216LL);
+static_assert(3LL * kImmaMaxWordAbs < INT64_MAX,
+              "Goldilocks recombination part_a = w0 - w2 - w3 fits in int64");
+static_assert(2LL * kImmaMaxWordAbs < INT64_MAX,
+              "Goldilocks recombination part_b = w1 + w2 fits in int64");
+static_assert(static_cast<uint64_t>(3LL * kImmaMaxWordAbs) < GOLDILOCKS_P,
+              "Goldilocks recombination |part_a| < P");
+static_assert(sizeof(ExtField) == 3ULL * sizeof(Fp), "ExtField must be 3 packed Fp limbs");
+static_assert(offsetof(ExtField, c0) == 0ULL &&
+              offsetof(ExtField, c1) == sizeof(Fp) &&
+              offsetof(ExtField, c2) == 2ULL * sizeof(Fp),
+              "ExtField limb layout must be contiguous [c0, c1, c2]");
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+__device__ __forceinline__ void mma_acc_m16n8k32_u8_s8_pcs(
+    int32_t& d0, int32_t& d1, int32_t& d2, int32_t& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+#endif
+
+__device__ __forceinline__ void atomic_add_fp(Fp* addr, Fp delta) {
+    if (delta.v == 0ULL) return;
+    unsigned long long* uaddr = reinterpret_cast<unsigned long long*>(addr);
+    unsigned long long old_val = *uaddr;
+    for (;;) {
+        const Fp sum = Fp::from_raw_unchecked(old_val) + delta;
+        const unsigned long long prev = atomicCAS(uaddr, old_val, sum.v);
+        if (prev == old_val) break;
+        old_val = prev;
     }
 }
 
-// Hopper IMMA.16832 8x8 INT8 limb-sliced Vandermonde tile evaluator (16 rows per block, 8 columns per warp).
-// Uses 15-diagonal int32 accumulation (max |D_7| <= 4096 * 8 * 128^2 = 2^29 < INT32_MAX) and 1 Goldilocks reduction.
-__global__ void imma_vandermonde_tiles_fp_kernel(const Fp* __restrict__ coeffs,
-                                                 uint32_t cnt,
-                                                 uint64_t len,
-                                                 const Fp* __restrict__ d_tile_pows,
-                                                 const uint32_t* __restrict__ d_V_planes,
-                                                 uint32_t q,
-                                                 uint32_t n_blks,
-                                                 uint32_t num_tiles,
-                                                 Fp* __restrict__ partials_out) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-    __shared__ uint32_t sA[8][16][9];
+// Factored radix-256 power table [4][256][q]: slice s holds (x_c^(256^s))^b for b in [0, 256).
+// Covers arbitrary exponents < 2^32 with 1-3 L2 reads (zero per-tile x.pow() inside IMMA kernels).
+__global__ void build_imma_pow_rad256_kernel(const Fp* __restrict__ d_xs,
+                                             uint32_t q,
+                                             Fp* __restrict__ d_pow_tbl) {
+    const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= q) return;
+    Fp base = d_xs[c];
+    for (uint32_t s = 0U; s < 4U; ++s) {
+        Fp cur = Fp::one();
+        const size_t slice_off = static_cast<size_t>(s) * 256ULL * q;
+        for (uint32_t b = 0U; b < 256U; ++b) {
+            d_pow_tbl[slice_off + static_cast<size_t>(b) * q + c] = cur;
+            cur *= base;
+        }
+        base = cur;  // base^256
+    }
+}
 
-    const uint32_t tile = blockIdx.x;
-    const uint32_t m_base = blockIdx.y * 16U;
-    const uint32_t n_blk_base = blockIdx.z * (blockDim.x / 32U);
+__device__ __forceinline__ Fp dev_imma_pow_rad256(const Fp* __restrict__ d_pow_tbl,
+                                                  const Fp* __restrict__ d_xs,
+                                                  uint32_t q,
+                                                  uint32_t c,
+                                                  uint64_t exp) {
+    if (exp == 0ULL) return Fp::one();
+    const uint32_t b0 = static_cast<uint32_t>(exp) & 255U;
+    const uint32_t b1 = static_cast<uint32_t>(exp >> 8U) & 255U;
+    const uint32_t b2 = static_cast<uint32_t>(exp >> 16U) & 255U;
+    const uint32_t b3 = static_cast<uint32_t>(exp >> 24U) & 255U;
+    Fp res = (b0 != 0U) ? d_pow_tbl[static_cast<size_t>(b0) * q + c] : Fp::one();
+    if (b1 != 0U) res *= d_pow_tbl[static_cast<size_t>(256U + b1) * q + c];
+    if (b2 != 0U) res *= d_pow_tbl[static_cast<size_t>(512U + b2) * q + c];
+    if (b3 != 0U) res *= d_pow_tbl[static_cast<size_t>(768U + b3) * q + c];
+    if ((exp >> 32U) != 0ULL) res *= d_xs[c].pow(exp & ~0xFFFFFFFFULL);
+    return res;
+}
+
+struct ImmaCodecRun {
+    const uint8_t* base_ptr;
+    uint64_t row_stride_elems;
+    uint64_t row_len_elems;
+    uint64_t exp_base;
+    uint32_t start_row;
+    uint32_t tiles_per_row;
+    uint64_t end_tile;
+};
+
+constexpr uint32_t codec_imma_planes(FpCodec codec) noexcept {
+    switch (codec) {
+        case FpCodec::U8: return 1U;
+        case FpCodec::U16:
+        case FpCodec::PACKED_INT20_BIAS_LO16:
+        case FpCodec::PACKED_INT20_BIAS_HI4: return 2U;
+        case FpCodec::PACKED_INT20_SIGNED: return 3U;
+        case FpCodec::U32:
+        case FpCodec::I32_MOD_P: return 4U;
+        case FpCodec::FP64: return 8U;
+        case FpCodec::IMPLICIT_ZERO: return 0U;
+    }
+    return 0U;
+}
+
+constexpr size_t codec_imma_elem_width(FpCodec codec) noexcept {
+    switch (codec) {
+        case FpCodec::U8: return 1ULL;
+        case FpCodec::U16: return 2ULL;
+        case FpCodec::PACKED_INT20_SIGNED:
+        case FpCodec::PACKED_INT20_BIAS_LO16:
+        case FpCodec::PACKED_INT20_BIAS_HI4: return 3ULL;
+        case FpCodec::U32:
+        case FpCodec::I32_MOD_P: return 4ULL;
+        case FpCodec::FP64: return 8ULL;
+        case FpCodec::IMPLICIT_ZERO: return 0ULL;
+    }
+    return 0ULL;
+}
+
+constexpr bool codec_imma_plane_is_signed(FpCodec codec, uint32_t plane) noexcept {
+    switch (codec) {
+        case FpCodec::FP64: return true;
+        case FpCodec::PACKED_INT20_SIGNED: return plane == 2U;
+        case FpCodec::I32_MOD_P: return plane == 3U;
+        default: return false;
+    }
+}
+
+template <FpCodec kCodec, uint32_t kPlanes>
+__device__ __forceinline__ void imma_load_4_compact_to_sA(
+    const uint8_t* ptr, uint32_t gk, uint32_t tile_len,
+    uint32_t (&sA)[kPlanes][16][9], uint32_t load_r, uint32_t load_kg) {
+    if (gk >= tile_len || ptr == nullptr) {
+        #pragma unroll
+        for (uint32_t p = 0U; p < kPlanes; ++p) {
+            sA[p][load_r][load_kg] = 0U;
+        }
+        return;
+    }
+    const uint32_t rem = tile_len - gk;
+    if constexpr (kCodec == FpCodec::U8) {
+        const uint8_t* src = ptr + gk;
+        uint32_t p0 = 0U;
+        if (rem >= 4U && ((reinterpret_cast<uintptr_t>(src) & 3U) == 0U)) {
+            p0 = *reinterpret_cast<const uint32_t*>(src);
+        } else {
+            p0 = static_cast<uint32_t>(src[0]);
+            if (rem > 1U) p0 |= static_cast<uint32_t>(src[1]) << 8;
+            if (rem > 2U) p0 |= static_cast<uint32_t>(src[2]) << 16;
+            if (rem > 3U) p0 |= static_cast<uint32_t>(src[3]) << 24;
+        }
+        sA[0][load_r][load_kg] = p0;
+    } else if constexpr (kCodec == FpCodec::U16) {
+        const uint8_t* src = ptr + static_cast<size_t>(gk) * 2ULL;
+        uint32_t p0 = 0U, p1 = 0U;
+        if (rem >= 4U && ((reinterpret_cast<uintptr_t>(src) & 3U) == 0U)) {
+            const uint32_t w01 = *reinterpret_cast<const uint32_t*>(src);
+            const uint32_t w23 = *reinterpret_cast<const uint32_t*>(src + 4);
+            p0 = __byte_perm(w01, w23, 0x6420U);
+            p1 = __byte_perm(w01, w23, 0x7531U);
+        } else {
+            p0 = static_cast<uint32_t>(src[0]);
+            p1 = static_cast<uint32_t>(src[1]);
+            if (rem > 1U) {
+                p0 |= static_cast<uint32_t>(src[2]) << 8;
+                p1 |= static_cast<uint32_t>(src[3]) << 8;
+            }
+            if (rem > 2U) {
+                p0 |= static_cast<uint32_t>(src[4]) << 16;
+                p1 |= static_cast<uint32_t>(src[5]) << 16;
+            }
+            if (rem > 3U) {
+                p0 |= static_cast<uint32_t>(src[6]) << 24;
+                p1 |= static_cast<uint32_t>(src[7]) << 24;
+            }
+        }
+        sA[0][load_r][load_kg] = p0;
+        sA[1][load_r][load_kg] = p1;
+    } else if constexpr (kCodec == FpCodec::PACKED_INT20_BIAS_LO16) {
+        const uint8_t* src = ptr + static_cast<size_t>(gk) * 3ULL;
+        uint32_t p0 = 0U, p1 = 0U;
+        if (rem >= 4U && ((reinterpret_cast<uintptr_t>(src) & 3U) == 0U)) {
+            const uint32_t u0 = *reinterpret_cast<const uint32_t*>(src);
+            const uint32_t u1 = *reinterpret_cast<const uint32_t*>(src + 4);
+            const uint32_t u2 = *reinterpret_cast<const uint32_t*>(src + 8);
+            const uint32_t a = __byte_perm(u0, u1, 0x0630U);
+            p0 = __byte_perm(a, u2, 0x5210U);
+            const uint32_t b = __byte_perm(u0, u1, 0x0741U);
+            p1 = __byte_perm(b, u2, 0x6210U);
+        } else {
+            p0 = static_cast<uint32_t>(src[0]);
+            p1 = static_cast<uint32_t>(src[1]);
+            if (rem > 1U) {
+                p0 |= static_cast<uint32_t>(src[3]) << 8;
+                p1 |= static_cast<uint32_t>(src[4]) << 8;
+            }
+            if (rem > 2U) {
+                p0 |= static_cast<uint32_t>(src[6]) << 16;
+                p1 |= static_cast<uint32_t>(src[7]) << 16;
+            }
+            if (rem > 3U) {
+                p0 |= static_cast<uint32_t>(src[9]) << 24;
+                p1 |= static_cast<uint32_t>(src[10]) << 24;
+            }
+        }
+        sA[0][load_r][load_kg] = p0;
+        sA[1][load_r][load_kg] = p1;
+    } else if constexpr (kCodec == FpCodec::PACKED_INT20_BIAS_HI4) {
+        const uint8_t* src = ptr + static_cast<size_t>(gk) * 3ULL;
+        uint32_t p0 = 0U, p1 = 0U;
+        const uint32_t n = (rem < 4U) ? rem : 4U;
+        #pragma unroll
+        for (uint32_t j = 0U; j < 4U; ++j) {
+            if (j < n) {
+                const uint16_t v = static_cast<uint16_t>(
+                    static_cast<int32_t>(static_cast<int8_t>(src[3U * j + 2U])) + 8);
+                p0 |= static_cast<uint32_t>(v & 0xFFU) << (8U * j);
+                p1 |= static_cast<uint32_t>(v >> 8U) << (8U * j);
+            }
+        }
+        sA[0][load_r][load_kg] = p0;
+        sA[1][load_r][load_kg] = p1;
+    } else if constexpr (kCodec == FpCodec::PACKED_INT20_SIGNED) {
+        const uint8_t* src = ptr + static_cast<size_t>(gk) * 3ULL;
+        uint32_t p0 = 0U, p1 = 0U, p2 = 0U;
+        if (rem >= 4U && ((reinterpret_cast<uintptr_t>(src) & 3U) == 0U)) {
+            const uint32_t u0 = *reinterpret_cast<const uint32_t*>(src);
+            const uint32_t u1 = *reinterpret_cast<const uint32_t*>(src + 4);
+            const uint32_t u2 = *reinterpret_cast<const uint32_t*>(src + 8);
+            const uint32_t a = __byte_perm(u0, u1, 0x0630U);
+            p0 = __byte_perm(a, u2, 0x5210U);
+            const uint32_t b = __byte_perm(u0, u1, 0x0741U);
+            p1 = __byte_perm(b, u2, 0x6210U);
+            const uint32_t c = __byte_perm(u0, u1, 0x0052U);
+            p2 = __byte_perm(c, u2, 0x7410U);
+        } else {
+            p0 = static_cast<uint32_t>(src[0]);
+            p1 = static_cast<uint32_t>(src[1]);
+            p2 = static_cast<uint32_t>(src[2]);
+            if (rem > 1U) {
+                p0 |= static_cast<uint32_t>(src[3]) << 8;
+                p1 |= static_cast<uint32_t>(src[4]) << 8;
+                p2 |= static_cast<uint32_t>(src[5]) << 8;
+            }
+            if (rem > 2U) {
+                p0 |= static_cast<uint32_t>(src[6]) << 16;
+                p1 |= static_cast<uint32_t>(src[7]) << 16;
+                p2 |= static_cast<uint32_t>(src[8]) << 16;
+            }
+            if (rem > 3U) {
+                p0 |= static_cast<uint32_t>(src[9]) << 24;
+                p1 |= static_cast<uint32_t>(src[10]) << 24;
+                p2 |= static_cast<uint32_t>(src[11]) << 24;
+            }
+        }
+        sA[0][load_r][load_kg] = p0;
+        sA[1][load_r][load_kg] = p1;
+        sA[2][load_r][load_kg] = p2;
+    } else if constexpr (kCodec == FpCodec::U32 || kCodec == FpCodec::I32_MOD_P) {
+        const uint8_t* src = ptr + static_cast<size_t>(gk) * 4ULL;
+        uint32_t l0 = 0U, l1 = 0U, l2 = 0U, l3 = 0U;
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(src);
+        if (rem >= 4U && ((addr & 15U) == 0U)) {
+            const uint4 v = *reinterpret_cast<const uint4*>(src);
+            l0 = v.x; l1 = v.y; l2 = v.z; l3 = v.w;
+        } else if (rem >= 4U && ((addr & 3U) == 0U)) {
+            const uint32_t* w = reinterpret_cast<const uint32_t*>(src);
+            l0 = w[0]; l1 = w[1]; l2 = w[2]; l3 = w[3];
+        } else {
+            l0 = load_compact_integer<uint32_t, false>(src, 0U);
+            if (rem > 1U) l1 = load_compact_integer<uint32_t, false>(src, 1U);
+            if (rem > 2U) l2 = load_compact_integer<uint32_t, false>(src, 2U);
+            if (rem > 3U) l3 = load_compact_integer<uint32_t, false>(src, 3U);
+        }
+        const uint32_t t01_01 = __byte_perm(l0, l1, 0x5140U);
+        const uint32_t t23_01 = __byte_perm(l2, l3, 0x5140U);
+        sA[0][load_r][load_kg] = __byte_perm(t01_01, t23_01, 0x5410U);
+        sA[1][load_r][load_kg] = __byte_perm(t01_01, t23_01, 0x7632U);
+        const uint32_t t01_23 = __byte_perm(l0, l1, 0x7362U);
+        const uint32_t t23_23 = __byte_perm(l2, l3, 0x7362U);
+        sA[2][load_r][load_kg] = __byte_perm(t01_23, t23_23, 0x5410U);
+        sA[3][load_r][load_kg] = __byte_perm(t01_23, t23_23, 0x7632U);
+    } else if constexpr (kCodec == FpCodec::FP64) {
+        const uint8_t* src = ptr + static_cast<size_t>(gk) * 8ULL;
+        uint64_t f0 = 0ULL, f1 = 0ULL, f2 = 0ULL, f3 = 0ULL;
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(src);
+        if (rem >= 4U && ((addr & 15U) == 0U)) {
+            const ulonglong2 v01 = *reinterpret_cast<const ulonglong2*>(src);
+            const ulonglong2 v23 = *reinterpret_cast<const ulonglong2*>(src + 16);
+            f0 = v01.x; f1 = v01.y; f2 = v23.x; f3 = v23.y;
+        } else if (rem >= 4U && ((addr & 7U) == 0U)) {
+            const uint64_t* w = reinterpret_cast<const uint64_t*>(src);
+            f0 = w[0]; f1 = w[1]; f2 = w[2]; f3 = w[3];
+        } else {
+            f0 = decode_compact_value(src, 0U, FpCodec::FP64);
+            if (rem > 1U) f1 = decode_compact_value(src, 1U, FpCodec::FP64);
+            if (rem > 2U) f2 = decode_compact_value(src, 2U, FpCodec::FP64);
+            if (rem > 3U) f3 = decode_compact_value(src, 3U, FpCodec::FP64);
+        }
+        uint32_t p0, p1, p2, p3, p4, p5, p6, p7;
+        pack_4u64_to_8planes(fp_to_signed_bytes(f0), fp_to_signed_bytes(f1),
+                             fp_to_signed_bytes(f2), fp_to_signed_bytes(f3),
+                             p0, p1, p2, p3, p4, p5, p6, p7);
+        sA[0][load_r][load_kg] = p0;
+        sA[1][load_r][load_kg] = p1;
+        sA[2][load_r][load_kg] = p2;
+        sA[3][load_r][load_kg] = p3;
+        sA[4][load_r][load_kg] = p4;
+        sA[5][load_r][load_kg] = p5;
+        sA[6][load_r][load_kg] = p6;
+        sA[7][load_r][load_kg] = p7;
+    }
+}
+
+template <FpCodec kCodec>
+__global__ __launch_bounds__(128, 2)
+void imma_compact_tiles_fp_kernel(const ImmaCodecRun* __restrict__ d_runs,
+                                  uint32_t num_runs,
+                                  uint64_t total_tiles,
+                                  uint32_t groups_per_block,
+                                  const Fp* __restrict__ d_pow_tbl,
+                                  const Fp* __restrict__ d_xs,
+                                  const uint32_t* __restrict__ d_V_planes,
+                                  uint32_t q,
+                                  uint32_t n_blks,
+                                  uint64_t m_rows,
+                                  Fp* __restrict__ d_out) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    constexpr uint32_t kPlanes = codec_imma_planes(kCodec);
+    constexpr size_t kWidth = codec_imma_elem_width(kCodec);
+    __shared__ uint32_t sA[kPlanes][16][9];
+    __shared__ const uint8_t* s_tile_ptr[16];
+    __shared__ uint32_t s_tile_row[16];
+    __shared__ uint32_t s_tile_len[16];
+    __shared__ uint64_t s_tile_exp[16];
+    __shared__ uint32_t s_max_len;
+    __shared__ uint32_t s_uniform_row;
+
+    const uint64_t total_groups = (total_tiles + 15ULL) >> 4U;
+    const uint64_t group_begin = static_cast<uint64_t>(blockIdx.x) * static_cast<uint64_t>(groups_per_block);
+    if (group_begin >= total_groups) return;
+    const uint64_t group_end = (group_begin + static_cast<uint64_t>(groups_per_block) < total_groups)
+                                   ? (group_begin + static_cast<uint64_t>(groups_per_block))
+                                   : total_groups;
 
     const uint32_t tid = threadIdx.x;
     const uint32_t warp_id = tid >> 5U;
     const uint32_t lane = tid & 31U;
     const uint32_t g_id = lane >> 2U;
     const uint32_t t_grp = lane & 3U;
+    const uint32_t n_blk = blockIdx.y * kImmaQueryWarps + warp_id;
+    const uint32_t c0 = n_blk * 8U + t_grp * 2U;
+    const uint32_t c1 = c0 + 1U;
 
-    const uint32_t n_blk = n_blk_base + warp_id;
-    const uint64_t tile_start = static_cast<uint64_t>(tile) * kImmaTileK;
-    const bool len_aligned4 = ((len & 3ULL) == 0ULL);
+    uint32_t pending_row = UINT32_MAX;
+    Fp acc0 = Fp::zero();
+    Fp acc1 = Fp::zero();
 
-    int32_t d0[4] = {0, 0, 0, 0};
-    int32_t d1[4] = {0, 0, 0, 0};
-    int32_t d2[4] = {0, 0, 0, 0};
-    int32_t d3[4] = {0, 0, 0, 0};
-    int32_t d4[4] = {0, 0, 0, 0};
-    int32_t d5[4] = {0, 0, 0, 0};
-    int32_t d6[4] = {0, 0, 0, 0};
-    int32_t d7[4] = {0, 0, 0, 0};
-    int32_t d8[4] = {0, 0, 0, 0};
-    int32_t d9[4] = {0, 0, 0, 0};
-    int32_t d10[4] = {0, 0, 0, 0};
-    int32_t d11[4] = {0, 0, 0, 0};
-    int32_t d12[4] = {0, 0, 0, 0};
-    int32_t d13[4] = {0, 0, 0, 0};
-    int32_t d14[4] = {0, 0, 0, 0};
+    for (uint64_t grp = group_begin; grp < group_end; ++grp) {
+        if (tid < 16U) {
+            const uint64_t global_t = (grp << 4U) + static_cast<uint64_t>(tid);
+            uint32_t my_len = 0U;
+            uint32_t my_row = 0U;
+            if (global_t < total_tiles) {
+                uint32_t lo = 0U, hi = num_runs;
+                while (lo < hi) {
+                    const uint32_t mid = lo + ((hi - lo) >> 1U);
+                    if (global_t < d_runs[mid].end_tile) hi = mid;
+                    else lo = mid + 1U;
+                }
+                const ImmaCodecRun run = d_runs[lo];
+                const uint64_t prev_end = (lo == 0U) ? 0ULL : d_runs[lo - 1U].end_tile;
+                const uint64_t local_t = global_t - prev_end;
+                const uint64_t dr = local_t / static_cast<uint64_t>(run.tiles_per_row);
+                const uint64_t dt = local_t - dr * static_cast<uint64_t>(run.tiles_per_row);
+                const uint64_t col_in_run = dt * static_cast<uint64_t>(kImmaTileK);
+                const uint64_t rem_in_row = run.row_len_elems - col_in_run;
+                my_len = (rem_in_row < static_cast<uint64_t>(kImmaTileK))
+                             ? static_cast<uint32_t>(rem_in_row)
+                             : kImmaTileK;
+                my_row = run.start_row + static_cast<uint32_t>(dr);
+                s_tile_ptr[tid] = run.base_ptr + (dr * run.row_stride_elems + col_in_run) * kWidth;
+                s_tile_row[tid] = my_row;
+                s_tile_len[tid] = my_len;
+                s_tile_exp[tid] = run.exp_base + col_in_run;
+            } else {
+                s_tile_ptr[tid] = nullptr;
+                s_tile_row[tid] = 0U;
+                s_tile_len[tid] = 0U;
+                s_tile_exp[tid] = 0ULL;
+            }
+            uint32_t max_l = my_len;
+            #pragma unroll
+            for (int off = 8; off > 0; off >>= 1) {
+                const uint32_t ol = __shfl_down_sync(0xFFFFU, max_l, off, 16);
+                if (ol > max_l) max_l = ol;
+            }
+            const uint32_t r0_bcast = __shfl_sync(0xFFFFU, my_row, 0, 16);
+            const bool match = (my_len == 0U) || (my_row == r0_bcast);
+            const uint32_t mask = __ballot_sync(0xFFFFU, match);
+            if (tid == 0U) {
+                s_max_len = max_l;
+                s_uniform_row = ((mask & 0xFFFFU) == 0xFFFFU && my_len > 0U) ? r0_bcast : UINT32_MAX;
+            }
+        }
+        __syncthreads();
 
-    for (uint32_t kt = 0U; kt < kImmaNumKt; ++kt) {
-        const uint64_t k0 = tile_start + static_cast<uint64_t>(kt) * 32ULL;
-        if (k0 >= len) break;
+        const uint32_t max_len = s_max_len;
+        const uint32_t num_kt = (max_len + 31U) >> 5U;
 
-        // The first four warps load one coefficient tile for all query warps.
-        if (tid < 128U) {
+        int32_t d0[4] = {0, 0, 0, 0};
+        int32_t d1[4] = {0, 0, 0, 0};
+        int32_t d2[4] = {0, 0, 0, 0};
+        int32_t d3[4] = {0, 0, 0, 0};
+        int32_t d4[4] = {0, 0, 0, 0};
+        int32_t d5[4] = {0, 0, 0, 0};
+        int32_t d6[4] = {0, 0, 0, 0};
+        int32_t d7[4] = {0, 0, 0, 0};
+        int32_t d8[4] = {0, 0, 0, 0};
+        int32_t d9[4] = {0, 0, 0, 0};
+        int32_t d10[4] = {0, 0, 0, 0};
+        int32_t d11[4] = {0, 0, 0, 0};
+        int32_t d12[4] = {0, 0, 0, 0};
+        int32_t d13[4] = {0, 0, 0, 0};
+        int32_t d14[4] = {0, 0, 0, 0};
+
+        for (uint32_t kt = 0U; kt < num_kt; ++kt) {
             const uint32_t load_r = tid >> 3U;
             const uint32_t load_kg = tid & 7U;
-            const uint32_t gr = m_base + load_r;
-            uint64_t f0 = 0ULL, f1 = 0ULL, f2 = 0ULL, f3 = 0ULL;
-            const uint64_t gk = k0 + static_cast<uint64_t>(load_kg) * 4ULL;
-            if (gr < cnt && gk < len) {
-                const Fp* row_ptr = coeffs + static_cast<uint64_t>(gr) * len + gk;
-                if (len_aligned4 && gk + 4ULL <= len) {
-                    const ulonglong2 v01 = *reinterpret_cast<const ulonglong2*>(row_ptr);
-                    const ulonglong2 v23 = *reinterpret_cast<const ulonglong2*>(row_ptr + 2);
-                    f0 = v01.x; f1 = v01.y; f2 = v23.x; f3 = v23.y;
-                } else {
-                    const uint64_t rem = len - gk;
-                    f0 = row_ptr[0].v;
-                    if (rem > 1ULL) f1 = row_ptr[1].v;
-                    if (rem > 2ULL) f2 = row_ptr[2].v;
-                    if (rem > 3ULL) f3 = row_ptr[3].v;
+            const uint32_t gk = (kt << 5U) + (load_kg << 2U);
+            imma_load_4_compact_to_sA<kCodec, kPlanes>(
+                s_tile_ptr[load_r], gk, s_tile_len[load_r], sA, load_r, load_kg);
+            __syncthreads();
+
+            if (n_blk < n_blks) {
+                const size_t v_base = (static_cast<size_t>(kt) * n_blks + n_blk) * 512ULL +
+                                      static_cast<size_t>(g_id) * 8ULL;
+                const uint32_t b0_0 = d_V_planes[v_base + 0ULL * 64ULL + t_grp];
+                const uint32_t b1_0 = d_V_planes[v_base + 0ULL * 64ULL + 4U + t_grp];
+                const uint32_t b0_1 = d_V_planes[v_base + 1ULL * 64ULL + t_grp];
+                const uint32_t b1_1 = d_V_planes[v_base + 1ULL * 64ULL + 4U + t_grp];
+                const uint32_t b0_2 = d_V_planes[v_base + 2ULL * 64ULL + t_grp];
+                const uint32_t b1_2 = d_V_planes[v_base + 2ULL * 64ULL + 4U + t_grp];
+                const uint32_t b0_3 = d_V_planes[v_base + 3ULL * 64ULL + t_grp];
+                const uint32_t b1_3 = d_V_planes[v_base + 3ULL * 64ULL + 4U + t_grp];
+                const uint32_t b0_4 = d_V_planes[v_base + 4ULL * 64ULL + t_grp];
+                const uint32_t b1_4 = d_V_planes[v_base + 4ULL * 64ULL + 4U + t_grp];
+                const uint32_t b0_5 = d_V_planes[v_base + 5ULL * 64ULL + t_grp];
+                const uint32_t b1_5 = d_V_planes[v_base + 5ULL * 64ULL + 4U + t_grp];
+                const uint32_t b0_6 = d_V_planes[v_base + 6ULL * 64ULL + t_grp];
+                const uint32_t b1_6 = d_V_planes[v_base + 6ULL * 64ULL + 4U + t_grp];
+                const uint32_t b0_7 = d_V_planes[v_base + 7ULL * 64ULL + t_grp];
+                const uint32_t b1_7 = d_V_planes[v_base + 7ULL * 64ULL + 4U + t_grp];
+
+                #define PCS_COMPACT_IMMA_ROW(I, D0, D1, D2, D3, D4, D5, D6, D7) do {                         \
+                    const uint32_t a0 = sA[(I)][g_id][t_grp];                                                \
+                    const uint32_t a1 = sA[(I)][g_id + 8U][t_grp];                                           \
+                    const uint32_t a2 = sA[(I)][g_id][4U + t_grp];                                           \
+                    const uint32_t a3 = sA[(I)][g_id + 8U][4U + t_grp];                                      \
+                    if constexpr (codec_imma_plane_is_signed(kCodec, (I))) {                                 \
+                        mma_acc_m16n8k32_s8_s8_pcs((D0)[0], (D0)[1], (D0)[2], (D0)[3], a0, a1, a2, a3, b0_0, b1_0); \
+                        mma_acc_m16n8k32_s8_s8_pcs((D1)[0], (D1)[1], (D1)[2], (D1)[3], a0, a1, a2, a3, b0_1, b1_1); \
+                        mma_acc_m16n8k32_s8_s8_pcs((D2)[0], (D2)[1], (D2)[2], (D2)[3], a0, a1, a2, a3, b0_2, b1_2); \
+                        mma_acc_m16n8k32_s8_s8_pcs((D3)[0], (D3)[1], (D3)[2], (D3)[3], a0, a1, a2, a3, b0_3, b1_3); \
+                        mma_acc_m16n8k32_s8_s8_pcs((D4)[0], (D4)[1], (D4)[2], (D4)[3], a0, a1, a2, a3, b0_4, b1_4); \
+                        mma_acc_m16n8k32_s8_s8_pcs((D5)[0], (D5)[1], (D5)[2], (D5)[3], a0, a1, a2, a3, b0_5, b1_5); \
+                        mma_acc_m16n8k32_s8_s8_pcs((D6)[0], (D6)[1], (D6)[2], (D6)[3], a0, a1, a2, a3, b0_6, b1_6); \
+                        mma_acc_m16n8k32_s8_s8_pcs((D7)[0], (D7)[1], (D7)[2], (D7)[3], a0, a1, a2, a3, b0_7, b1_7); \
+                    } else {                                                                                 \
+                        mma_acc_m16n8k32_u8_s8_pcs((D0)[0], (D0)[1], (D0)[2], (D0)[3], a0, a1, a2, a3, b0_0, b1_0); \
+                        mma_acc_m16n8k32_u8_s8_pcs((D1)[0], (D1)[1], (D1)[2], (D1)[3], a0, a1, a2, a3, b0_1, b1_1); \
+                        mma_acc_m16n8k32_u8_s8_pcs((D2)[0], (D2)[1], (D2)[2], (D2)[3], a0, a1, a2, a3, b0_2, b1_2); \
+                        mma_acc_m16n8k32_u8_s8_pcs((D3)[0], (D3)[1], (D3)[2], (D3)[3], a0, a1, a2, a3, b0_3, b1_3); \
+                        mma_acc_m16n8k32_u8_s8_pcs((D4)[0], (D4)[1], (D4)[2], (D4)[3], a0, a1, a2, a3, b0_4, b1_4); \
+                        mma_acc_m16n8k32_u8_s8_pcs((D5)[0], (D5)[1], (D5)[2], (D5)[3], a0, a1, a2, a3, b0_5, b1_5); \
+                        mma_acc_m16n8k32_u8_s8_pcs((D6)[0], (D6)[1], (D6)[2], (D6)[3], a0, a1, a2, a3, b0_6, b1_6); \
+                        mma_acc_m16n8k32_u8_s8_pcs((D7)[0], (D7)[1], (D7)[2], (D7)[3], a0, a1, a2, a3, b0_7, b1_7); \
+                    }                                                                                        \
+                } while (0)
+
+                if constexpr (kPlanes >= 1U) PCS_COMPACT_IMMA_ROW(0, d0, d1, d2, d3, d4, d5, d6, d7);
+                if constexpr (kPlanes >= 2U) PCS_COMPACT_IMMA_ROW(1, d1, d2, d3, d4, d5, d6, d7, d8);
+                if constexpr (kPlanes >= 3U) PCS_COMPACT_IMMA_ROW(2, d2, d3, d4, d5, d6, d7, d8, d9);
+                if constexpr (kPlanes >= 4U) PCS_COMPACT_IMMA_ROW(3, d3, d4, d5, d6, d7, d8, d9, d10);
+                if constexpr (kPlanes >= 5U) PCS_COMPACT_IMMA_ROW(4, d4, d5, d6, d7, d8, d9, d10, d11);
+                if constexpr (kPlanes >= 6U) PCS_COMPACT_IMMA_ROW(5, d5, d6, d7, d8, d9, d10, d11, d12);
+                if constexpr (kPlanes >= 7U) PCS_COMPACT_IMMA_ROW(6, d6, d7, d8, d9, d10, d11, d12, d13);
+                if constexpr (kPlanes >= 8U) PCS_COMPACT_IMMA_ROW(7, d7, d8, d9, d10, d11, d12, d13, d14);
+                #undef PCS_COMPACT_IMMA_ROW
+            }
+            __syncthreads();
+        }
+
+        if (n_blk < n_blks) {
+            const uint32_t len_a = s_tile_len[g_id];
+            const uint32_t len_b = s_tile_len[g_id + 8U];
+            const uint64_t exp_a = s_tile_exp[g_id];
+            const uint64_t exp_b = s_tile_exp[g_id + 8U];
+
+            Fp v0 = Fp::zero(), v1 = Fp::zero(), v2 = Fp::zero(), v3 = Fp::zero();
+            if (len_a > 0U && c0 < q) {
+                v0 = recombine_15diags_mod_p(
+                         d0[0], d1[0], d2[0], d3[0], d4[0], d5[0], d6[0], d7[0],
+                         (kPlanes >= 2U) ? d8[0] : 0, (kPlanes >= 3U) ? d9[0] : 0,
+                         (kPlanes >= 4U) ? d10[0] : 0, (kPlanes >= 5U) ? d11[0] : 0,
+                         (kPlanes >= 6U) ? d12[0] : 0, (kPlanes >= 7U) ? d13[0] : 0,
+                         (kPlanes >= 8U) ? d14[0] : 0) *
+                     dev_imma_pow_rad256(d_pow_tbl, d_xs, q, c0, exp_a);
+            }
+            if (len_a > 0U && c1 < q) {
+                v1 = recombine_15diags_mod_p(
+                         d0[1], d1[1], d2[1], d3[1], d4[1], d5[1], d6[1], d7[1],
+                         (kPlanes >= 2U) ? d8[1] : 0, (kPlanes >= 3U) ? d9[1] : 0,
+                         (kPlanes >= 4U) ? d10[1] : 0, (kPlanes >= 5U) ? d11[1] : 0,
+                         (kPlanes >= 6U) ? d12[1] : 0, (kPlanes >= 7U) ? d13[1] : 0,
+                         (kPlanes >= 8U) ? d14[1] : 0) *
+                     dev_imma_pow_rad256(d_pow_tbl, d_xs, q, c1, exp_a);
+            }
+            if (len_b > 0U && c0 < q) {
+                v2 = recombine_15diags_mod_p(
+                         d0[2], d1[2], d2[2], d3[2], d4[2], d5[2], d6[2], d7[2],
+                         (kPlanes >= 2U) ? d8[2] : 0, (kPlanes >= 3U) ? d9[2] : 0,
+                         (kPlanes >= 4U) ? d10[2] : 0, (kPlanes >= 5U) ? d11[2] : 0,
+                         (kPlanes >= 6U) ? d12[2] : 0, (kPlanes >= 7U) ? d13[2] : 0,
+                         (kPlanes >= 8U) ? d14[2] : 0) *
+                     dev_imma_pow_rad256(d_pow_tbl, d_xs, q, c0, exp_b);
+            }
+            if (len_b > 0U && c1 < q) {
+                v3 = recombine_15diags_mod_p(
+                         d0[3], d1[3], d2[3], d3[3], d4[3], d5[3], d6[3], d7[3],
+                         (kPlanes >= 2U) ? d8[3] : 0, (kPlanes >= 3U) ? d9[3] : 0,
+                         (kPlanes >= 4U) ? d10[3] : 0, (kPlanes >= 5U) ? d11[3] : 0,
+                         (kPlanes >= 6U) ? d12[3] : 0, (kPlanes >= 7U) ? d13[3] : 0,
+                         (kPlanes >= 8U) ? d14[3] : 0) *
+                     dev_imma_pow_rad256(d_pow_tbl, d_xs, q, c1, exp_b);
+            }
+
+            const uint32_t urow = s_uniform_row;
+            if (urow != UINT32_MAX) {
+                Fp sum0 = v0 + v2;
+                Fp sum1 = v1 + v3;
+                sum0 += Fp::from_raw_unchecked(__shfl_down_sync(0xFFFFFFFFU, sum0.v, 16));
+                sum1 += Fp::from_raw_unchecked(__shfl_down_sync(0xFFFFFFFFU, sum1.v, 16));
+                sum0 += Fp::from_raw_unchecked(__shfl_down_sync(0xFFFFFFFFU, sum0.v, 8));
+                sum1 += Fp::from_raw_unchecked(__shfl_down_sync(0xFFFFFFFFU, sum1.v, 8));
+                sum0 += Fp::from_raw_unchecked(__shfl_down_sync(0xFFFFFFFFU, sum0.v, 4));
+                sum1 += Fp::from_raw_unchecked(__shfl_down_sync(0xFFFFFFFFU, sum1.v, 4));
+                if (g_id == 0U) {
+                    if (pending_row == urow) {
+                        acc0 += sum0;
+                        acc1 += sum1;
+                    } else {
+                        if (pending_row != UINT32_MAX) {
+                            if (c0 < q) atomic_add_fp(d_out + static_cast<size_t>(c0) * m_rows + pending_row, acc0);
+                            if (c1 < q) atomic_add_fp(d_out + static_cast<size_t>(c1) * m_rows + pending_row, acc1);
+                        }
+                        pending_row = urow;
+                        acc0 = sum0;
+                        acc1 = sum1;
+                    }
                 }
+            } else {
+                if (g_id == 0U && pending_row != UINT32_MAX) {
+                    if (c0 < q) atomic_add_fp(d_out + static_cast<size_t>(c0) * m_rows + pending_row, acc0);
+                    if (c1 < q) atomic_add_fp(d_out + static_cast<size_t>(c1) * m_rows + pending_row, acc1);
+                    pending_row = UINT32_MAX;
+                    acc0 = Fp::zero();
+                    acc1 = Fp::zero();
+                }
+                if (len_a > 0U) {
+                    const uint32_t r0 = s_tile_row[g_id];
+                    if (c0 < q) atomic_add_fp(d_out + static_cast<size_t>(c0) * m_rows + r0, v0);
+                    if (c1 < q) atomic_add_fp(d_out + static_cast<size_t>(c1) * m_rows + r0, v1);
+                }
+                if (len_b > 0U) {
+                    const uint32_t r1 = s_tile_row[g_id + 8U];
+                    if (c0 < q) atomic_add_fp(d_out + static_cast<size_t>(c0) * m_rows + r1, v2);
+                    if (c1 < q) atomic_add_fp(d_out + static_cast<size_t>(c1) * m_rows + r1, v3);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (n_blk < n_blks && g_id == 0U && pending_row != UINT32_MAX) {
+        if (c0 < q) atomic_add_fp(d_out + static_cast<size_t>(c0) * m_rows + pending_row, acc0);
+        if (c1 < q) atomic_add_fp(d_out + static_cast<size_t>(c1) * m_rows + pending_row, acc1);
+    }
+#else
+    (void)d_runs; (void)num_runs; (void)total_tiles; (void)groups_per_block;
+    (void)d_pow_tbl; (void)d_xs; (void)d_V_planes; (void)q; (void)n_blks;
+    (void)m_rows; (void)d_out;
+#endif
+}
+
+// ExtField 16-tile-per-block Hopper IMMA kernel: evaluates 3 Fp limbs directly into d_out.{c0,c1,c2}.
+// Zero d_partials, 100% Tensor Core utilization even for 1-row polynomials (e.g. b0_open!).
+__global__ __launch_bounds__(128, 2)
+void imma_ext_tiles_kernel(const ExtField* __restrict__ d_ext_rows,
+                           uint32_t cnt,
+                           uint64_t row_len,
+                           uint64_t base_exp,
+                           uint32_t row_out_offset,
+                           uint64_t m_rows_total,
+                           uint32_t tiles_per_row,
+                           uint32_t groups_per_block,
+                           const Fp* __restrict__ d_pow_tbl,
+                           const Fp* __restrict__ d_xs,
+                           const uint32_t* __restrict__ d_V_planes,
+                           uint32_t q,
+                           uint32_t n_blks,
+                           ExtField* __restrict__ d_out) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    __shared__ uint32_t sA[8][16][9];
+    __shared__ const uint64_t* s_tile_ptr[16];
+    __shared__ uint32_t s_tile_lrow[16];
+    __shared__ uint32_t s_tile_len[16];
+    __shared__ uint64_t s_tile_exp[16];
+    __shared__ uint32_t s_max_len;
+    __shared__ uint32_t s_uniform_lrow;
+
+    const uint64_t total_tiles = 3ULL * static_cast<uint64_t>(cnt) * static_cast<uint64_t>(tiles_per_row);
+    const uint64_t total_groups = (total_tiles + 15ULL) >> 4U;
+    const uint64_t group_begin = static_cast<uint64_t>(blockIdx.x) * static_cast<uint64_t>(groups_per_block);
+    if (group_begin >= total_groups) return;
+    const uint64_t group_end = (group_begin + static_cast<uint64_t>(groups_per_block) < total_groups)
+                                   ? (group_begin + static_cast<uint64_t>(groups_per_block))
+                                   : total_groups;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp_id = tid >> 5U;
+    const uint32_t lane = tid & 31U;
+    const uint32_t g_id = lane >> 2U;
+    const uint32_t t_grp = lane & 3U;
+    const uint32_t n_blk = blockIdx.y * kImmaQueryWarps + warp_id;
+    const uint32_t c0 = n_blk * 8U + t_grp * 2U;
+    const uint32_t c1 = c0 + 1U;
+    const uint64_t out_col_stride = 3ULL * m_rows_total;
+    Fp* const d_out_limbs = reinterpret_cast<Fp*>(d_out);
+
+    uint32_t pending_lrow = UINT32_MAX;
+    Fp acc0 = Fp::zero();
+    Fp acc1 = Fp::zero();
+
+    for (uint64_t grp = group_begin; grp < group_end; ++grp) {
+        if (tid < 16U) {
+            const uint64_t global_t = (grp << 4U) + static_cast<uint64_t>(tid);
+            uint32_t my_len = 0U;
+            uint32_t my_lrow = 0U;
+            if (global_t < total_tiles) {
+                const uint64_t local_lrow = global_t / static_cast<uint64_t>(tiles_per_row);
+                const uint64_t dt = global_t - local_lrow * static_cast<uint64_t>(tiles_per_row);
+                const uint64_t r_loc = local_lrow / 3ULL;
+                const uint32_t limb = static_cast<uint32_t>(local_lrow - r_loc * 3ULL);
+                const uint64_t col = dt * static_cast<uint64_t>(kImmaTileK);
+                const uint64_t rem = row_len - col;
+                my_len = (rem < static_cast<uint64_t>(kImmaTileK)) ? static_cast<uint32_t>(rem) : kImmaTileK;
+                my_lrow = (row_out_offset + static_cast<uint32_t>(r_loc)) * 3U + limb;
+                s_tile_ptr[tid] = reinterpret_cast<const uint64_t*>(d_ext_rows + r_loc * row_len + col) + limb;
+                s_tile_lrow[tid] = my_lrow;
+                s_tile_len[tid] = my_len;
+                s_tile_exp[tid] = base_exp + col;
+            } else {
+                s_tile_ptr[tid] = nullptr;
+                s_tile_lrow[tid] = 0U;
+                s_tile_len[tid] = 0U;
+                s_tile_exp[tid] = 0ULL;
+            }
+            uint32_t max_l = my_len;
+            #pragma unroll
+            for (int off = 8; off > 0; off >>= 1) {
+                const uint32_t ol = __shfl_down_sync(0xFFFFU, max_l, off, 16);
+                if (ol > max_l) max_l = ol;
+            }
+            const uint32_t r0_bcast = __shfl_sync(0xFFFFU, my_lrow, 0, 16);
+            const bool match = (my_len == 0U) || (my_lrow == r0_bcast);
+            const uint32_t mask = __ballot_sync(0xFFFFU, match);
+            if (tid == 0U) {
+                s_max_len = max_l;
+                s_uniform_lrow = ((mask & 0xFFFFU) == 0xFFFFU && my_len > 0U) ? r0_bcast : UINT32_MAX;
+            }
+        }
+        __syncthreads();
+
+        const uint32_t max_len = s_max_len;
+        const uint32_t num_kt = (max_len + 31U) >> 5U;
+
+        int32_t d0[4] = {0, 0, 0, 0};
+        int32_t d1[4] = {0, 0, 0, 0};
+        int32_t d2[4] = {0, 0, 0, 0};
+        int32_t d3[4] = {0, 0, 0, 0};
+        int32_t d4[4] = {0, 0, 0, 0};
+        int32_t d5[4] = {0, 0, 0, 0};
+        int32_t d6[4] = {0, 0, 0, 0};
+        int32_t d7[4] = {0, 0, 0, 0};
+        int32_t d8[4] = {0, 0, 0, 0};
+        int32_t d9[4] = {0, 0, 0, 0};
+        int32_t d10[4] = {0, 0, 0, 0};
+        int32_t d11[4] = {0, 0, 0, 0};
+        int32_t d12[4] = {0, 0, 0, 0};
+        int32_t d13[4] = {0, 0, 0, 0};
+        int32_t d14[4] = {0, 0, 0, 0};
+
+        for (uint32_t kt = 0U; kt < num_kt; ++kt) {
+            const uint32_t load_r = tid >> 3U;
+            const uint32_t load_kg = tid & 7U;
+            const uint32_t gk = (kt << 5U) + (load_kg << 2U);
+            const uint32_t tlen = s_tile_len[load_r];
+            uint64_t f0 = 0ULL, f1 = 0ULL, f2 = 0ULL, f3 = 0ULL;
+            if (gk < tlen) {
+                const uint32_t rem = tlen - gk;
+                const uint64_t* base_u64 = s_tile_ptr[load_r] + static_cast<size_t>(gk) * 3ULL;
+                f0 = base_u64[0];
+                if (rem > 1U) f1 = base_u64[3];
+                if (rem > 2U) f2 = base_u64[6];
+                if (rem > 3U) f3 = base_u64[9];
             }
             uint32_t p0, p1, p2, p3, p4, p5, p6, p7;
             pack_4u64_to_8planes(fp_to_signed_bytes(f0), fp_to_signed_bytes(f1),
@@ -3757,95 +4708,555 @@ __global__ void imma_vandermonde_tiles_fp_kernel(const Fp* __restrict__ coeffs,
             sA[5][load_r][load_kg] = p5;
             sA[6][load_r][load_kg] = p6;
             sA[7][load_r][load_kg] = p7;
+            __syncthreads();
+
+            if (n_blk < n_blks) {
+                const size_t v_base = (static_cast<size_t>(kt) * n_blks + n_blk) * 512ULL +
+                                      static_cast<size_t>(g_id) * 8ULL;
+                const uint32_t b0_0 = d_V_planes[v_base + 0ULL * 64ULL + t_grp];
+                const uint32_t b1_0 = d_V_planes[v_base + 0ULL * 64ULL + 4U + t_grp];
+                const uint32_t b0_1 = d_V_planes[v_base + 1ULL * 64ULL + t_grp];
+                const uint32_t b1_1 = d_V_planes[v_base + 1ULL * 64ULL + 4U + t_grp];
+                const uint32_t b0_2 = d_V_planes[v_base + 2ULL * 64ULL + t_grp];
+                const uint32_t b1_2 = d_V_planes[v_base + 2ULL * 64ULL + 4U + t_grp];
+                const uint32_t b0_3 = d_V_planes[v_base + 3ULL * 64ULL + t_grp];
+                const uint32_t b1_3 = d_V_planes[v_base + 3ULL * 64ULL + 4U + t_grp];
+                const uint32_t b0_4 = d_V_planes[v_base + 4ULL * 64ULL + t_grp];
+                const uint32_t b1_4 = d_V_planes[v_base + 4ULL * 64ULL + 4U + t_grp];
+                const uint32_t b0_5 = d_V_planes[v_base + 5ULL * 64ULL + t_grp];
+                const uint32_t b1_5 = d_V_planes[v_base + 5ULL * 64ULL + 4U + t_grp];
+                const uint32_t b0_6 = d_V_planes[v_base + 6ULL * 64ULL + t_grp];
+                const uint32_t b1_6 = d_V_planes[v_base + 6ULL * 64ULL + 4U + t_grp];
+                const uint32_t b0_7 = d_V_planes[v_base + 7ULL * 64ULL + t_grp];
+                const uint32_t b1_7 = d_V_planes[v_base + 7ULL * 64ULL + 4U + t_grp];
+
+                #define PCS_EXT_IMMA_ROW(I, D0, D1, D2, D3, D4, D5, D6, D7) do {                         \
+                    const uint32_t a0 = sA[(I)][g_id][t_grp];                                            \
+                    const uint32_t a1 = sA[(I)][g_id + 8U][t_grp];                                       \
+                    const uint32_t a2 = sA[(I)][g_id][4U + t_grp];                                       \
+                    const uint32_t a3 = sA[(I)][g_id + 8U][4U + t_grp];                                  \
+                    mma_acc_m16n8k32_s8_s8_pcs((D0)[0], (D0)[1], (D0)[2], (D0)[3], a0, a1, a2, a3, b0_0, b1_0); \
+                    mma_acc_m16n8k32_s8_s8_pcs((D1)[0], (D1)[1], (D1)[2], (D1)[3], a0, a1, a2, a3, b0_1, b1_1); \
+                    mma_acc_m16n8k32_s8_s8_pcs((D2)[0], (D2)[1], (D2)[2], (D2)[3], a0, a1, a2, a3, b0_2, b1_2); \
+                    mma_acc_m16n8k32_s8_s8_pcs((D3)[0], (D3)[1], (D3)[2], (D3)[3], a0, a1, a2, a3, b0_3, b1_3); \
+                    mma_acc_m16n8k32_s8_s8_pcs((D4)[0], (D4)[1], (D4)[2], (D4)[3], a0, a1, a2, a3, b0_4, b1_4); \
+                    mma_acc_m16n8k32_s8_s8_pcs((D5)[0], (D5)[1], (D5)[2], (D5)[3], a0, a1, a2, a3, b0_5, b1_5); \
+                    mma_acc_m16n8k32_s8_s8_pcs((D6)[0], (D6)[1], (D6)[2], (D6)[3], a0, a1, a2, a3, b0_6, b1_6); \
+                    mma_acc_m16n8k32_s8_s8_pcs((D7)[0], (D7)[1], (D7)[2], (D7)[3], a0, a1, a2, a3, b0_7, b1_7); \
+                } while (0)
+
+                PCS_EXT_IMMA_ROW(0, d0, d1, d2, d3, d4, d5, d6, d7);
+                PCS_EXT_IMMA_ROW(1, d1, d2, d3, d4, d5, d6, d7, d8);
+                PCS_EXT_IMMA_ROW(2, d2, d3, d4, d5, d6, d7, d8, d9);
+                PCS_EXT_IMMA_ROW(3, d3, d4, d5, d6, d7, d8, d9, d10);
+                PCS_EXT_IMMA_ROW(4, d4, d5, d6, d7, d8, d9, d10, d11);
+                PCS_EXT_IMMA_ROW(5, d5, d6, d7, d8, d9, d10, d11, d12);
+                PCS_EXT_IMMA_ROW(6, d6, d7, d8, d9, d10, d11, d12, d13);
+                PCS_EXT_IMMA_ROW(7, d7, d8, d9, d10, d11, d12, d13, d14);
+                #undef PCS_EXT_IMMA_ROW
+            }
+            __syncthreads();
         }
-        __syncthreads();
 
         if (n_blk < n_blks) {
-            const size_t v_base = (static_cast<size_t>(kt) * n_blks + n_blk) * 512ULL +
-                                  static_cast<size_t>(g_id) * 8ULL;
-            const uint32_t b0_0 = d_V_planes[v_base + 0ULL * 64ULL + t_grp];
-            const uint32_t b1_0 = d_V_planes[v_base + 0ULL * 64ULL + 4U + t_grp];
-            const uint32_t b0_1 = d_V_planes[v_base + 1ULL * 64ULL + t_grp];
-            const uint32_t b1_1 = d_V_planes[v_base + 1ULL * 64ULL + 4U + t_grp];
-            const uint32_t b0_2 = d_V_planes[v_base + 2ULL * 64ULL + t_grp];
-            const uint32_t b1_2 = d_V_planes[v_base + 2ULL * 64ULL + 4U + t_grp];
-            const uint32_t b0_3 = d_V_planes[v_base + 3ULL * 64ULL + t_grp];
-            const uint32_t b1_3 = d_V_planes[v_base + 3ULL * 64ULL + 4U + t_grp];
-            const uint32_t b0_4 = d_V_planes[v_base + 4ULL * 64ULL + t_grp];
-            const uint32_t b1_4 = d_V_planes[v_base + 4ULL * 64ULL + 4U + t_grp];
-            const uint32_t b0_5 = d_V_planes[v_base + 5ULL * 64ULL + t_grp];
-            const uint32_t b1_5 = d_V_planes[v_base + 5ULL * 64ULL + 4U + t_grp];
-            const uint32_t b0_6 = d_V_planes[v_base + 6ULL * 64ULL + t_grp];
-            const uint32_t b1_6 = d_V_planes[v_base + 6ULL * 64ULL + 4U + t_grp];
-            const uint32_t b0_7 = d_V_planes[v_base + 7ULL * 64ULL + t_grp];
-            const uint32_t b1_7 = d_V_planes[v_base + 7ULL * 64ULL + 4U + t_grp];
+            const uint32_t len_a = s_tile_len[g_id];
+            const uint32_t len_b = s_tile_len[g_id + 8U];
+            const uint64_t exp_a = s_tile_exp[g_id];
+            const uint64_t exp_b = s_tile_exp[g_id + 8U];
 
-            #define PCS_IMMA_ROW(I, D0, D1, D2, D3, D4, D5, D6, D7) do {                     \
-                const uint32_t a0 = sA[(I)][g_id][t_grp];                                    \
-                const uint32_t a1 = sA[(I)][g_id + 8U][t_grp];                               \
-                const uint32_t a2 = sA[(I)][g_id][4U + t_grp];                               \
-                const uint32_t a3 = sA[(I)][g_id + 8U][4U + t_grp];                          \
-                mma_acc_m16n8k32_s8_s8_pcs((D0)[0], (D0)[1], (D0)[2], (D0)[3], a0, a1, a2, a3, b0_0, b1_0); \
-                mma_acc_m16n8k32_s8_s8_pcs((D1)[0], (D1)[1], (D1)[2], (D1)[3], a0, a1, a2, a3, b0_1, b1_1); \
-                mma_acc_m16n8k32_s8_s8_pcs((D2)[0], (D2)[1], (D2)[2], (D2)[3], a0, a1, a2, a3, b0_2, b1_2); \
-                mma_acc_m16n8k32_s8_s8_pcs((D3)[0], (D3)[1], (D3)[2], (D3)[3], a0, a1, a2, a3, b0_3, b1_3); \
-                mma_acc_m16n8k32_s8_s8_pcs((D4)[0], (D4)[1], (D4)[2], (D4)[3], a0, a1, a2, a3, b0_4, b1_4); \
-                mma_acc_m16n8k32_s8_s8_pcs((D5)[0], (D5)[1], (D5)[2], (D5)[3], a0, a1, a2, a3, b0_5, b1_5); \
-                mma_acc_m16n8k32_s8_s8_pcs((D6)[0], (D6)[1], (D6)[2], (D6)[3], a0, a1, a2, a3, b0_6, b1_6); \
-                mma_acc_m16n8k32_s8_s8_pcs((D7)[0], (D7)[1], (D7)[2], (D7)[3], a0, a1, a2, a3, b0_7, b1_7); \
-            } while (0)
+            Fp v0 = Fp::zero(), v1 = Fp::zero(), v2 = Fp::zero(), v3 = Fp::zero();
+            if (len_a > 0U && c0 < q) {
+                v0 = recombine_15diags_mod_p(
+                         d0[0], d1[0], d2[0], d3[0], d4[0], d5[0], d6[0], d7[0],
+                         d8[0], d9[0], d10[0], d11[0], d12[0], d13[0], d14[0]) *
+                     dev_imma_pow_rad256(d_pow_tbl, d_xs, q, c0, exp_a);
+            }
+            if (len_a > 0U && c1 < q) {
+                v1 = recombine_15diags_mod_p(
+                         d0[1], d1[1], d2[1], d3[1], d4[1], d5[1], d6[1], d7[1],
+                         d8[1], d9[1], d10[1], d11[1], d12[1], d13[1], d14[1]) *
+                     dev_imma_pow_rad256(d_pow_tbl, d_xs, q, c1, exp_a);
+            }
+            if (len_b > 0U && c0 < q) {
+                v2 = recombine_15diags_mod_p(
+                         d0[2], d1[2], d2[2], d3[2], d4[2], d5[2], d6[2], d7[2],
+                         d8[2], d9[2], d10[2], d11[2], d12[2], d13[2], d14[2]) *
+                     dev_imma_pow_rad256(d_pow_tbl, d_xs, q, c0, exp_b);
+            }
+            if (len_b > 0U && c1 < q) {
+                v3 = recombine_15diags_mod_p(
+                         d0[3], d1[3], d2[3], d3[3], d4[3], d5[3], d6[3], d7[3],
+                         d8[3], d9[3], d10[3], d11[3], d12[3], d13[3], d14[3]) *
+                     dev_imma_pow_rad256(d_pow_tbl, d_xs, q, c1, exp_b);
+            }
 
-            PCS_IMMA_ROW(0, d0, d1, d2, d3, d4, d5, d6, d7);
-            PCS_IMMA_ROW(1, d1, d2, d3, d4, d5, d6, d7, d8);
-            PCS_IMMA_ROW(2, d2, d3, d4, d5, d6, d7, d8, d9);
-            PCS_IMMA_ROW(3, d3, d4, d5, d6, d7, d8, d9, d10);
-            PCS_IMMA_ROW(4, d4, d5, d6, d7, d8, d9, d10, d11);
-            PCS_IMMA_ROW(5, d5, d6, d7, d8, d9, d10, d11, d12);
-            PCS_IMMA_ROW(6, d6, d7, d8, d9, d10, d11, d12, d13);
-            PCS_IMMA_ROW(7, d7, d8, d9, d10, d11, d12, d13, d14);
-            #undef PCS_IMMA_ROW
+            const uint32_t ulrow = s_uniform_lrow;
+            if (ulrow != UINT32_MAX) {
+                Fp sum0 = v0 + v2;
+                Fp sum1 = v1 + v3;
+                sum0 += Fp::from_raw_unchecked(__shfl_down_sync(0xFFFFFFFFU, sum0.v, 16));
+                sum1 += Fp::from_raw_unchecked(__shfl_down_sync(0xFFFFFFFFU, sum1.v, 16));
+                sum0 += Fp::from_raw_unchecked(__shfl_down_sync(0xFFFFFFFFU, sum0.v, 8));
+                sum1 += Fp::from_raw_unchecked(__shfl_down_sync(0xFFFFFFFFU, sum1.v, 8));
+                sum0 += Fp::from_raw_unchecked(__shfl_down_sync(0xFFFFFFFFU, sum0.v, 4));
+                sum1 += Fp::from_raw_unchecked(__shfl_down_sync(0xFFFFFFFFU, sum1.v, 4));
+                if (g_id == 0U) {
+                    if (pending_lrow == ulrow) {
+                        acc0 += sum0;
+                        acc1 += sum1;
+                    } else {
+                        if (pending_lrow != UINT32_MAX) {
+                            if (c0 < q) atomic_add_fp(d_out_limbs + static_cast<size_t>(c0) * out_col_stride + pending_lrow, acc0);
+                            if (c1 < q) atomic_add_fp(d_out_limbs + static_cast<size_t>(c1) * out_col_stride + pending_lrow, acc1);
+                        }
+                        pending_lrow = ulrow;
+                        acc0 = sum0;
+                        acc1 = sum1;
+                    }
+                }
+            } else {
+                if (g_id == 0U && pending_lrow != UINT32_MAX) {
+                    if (c0 < q) atomic_add_fp(d_out_limbs + static_cast<size_t>(c0) * out_col_stride + pending_lrow, acc0);
+                    if (c1 < q) atomic_add_fp(d_out_limbs + static_cast<size_t>(c1) * out_col_stride + pending_lrow, acc1);
+                    pending_lrow = UINT32_MAX;
+                    acc0 = Fp::zero();
+                    acc1 = Fp::zero();
+                }
+                if (len_a > 0U) {
+                    const uint32_t lr0 = s_tile_lrow[g_id];
+                    if (c0 < q) atomic_add_fp(d_out_limbs + static_cast<size_t>(c0) * out_col_stride + lr0, v0);
+                    if (c1 < q) atomic_add_fp(d_out_limbs + static_cast<size_t>(c1) * out_col_stride + lr0, v1);
+                }
+                if (len_b > 0U) {
+                    const uint32_t lr1 = s_tile_lrow[g_id + 8U];
+                    if (c0 < q) atomic_add_fp(d_out_limbs + static_cast<size_t>(c0) * out_col_stride + lr1, v2);
+                    if (c1 < q) atomic_add_fp(d_out_limbs + static_cast<size_t>(c1) * out_col_stride + lr1, v3);
+                }
+            }
         }
         __syncthreads();
     }
 
-    if (n_blk < n_blks) {
-        const uint32_t c0 = n_blk * 8U + t_grp * 2U;
-        const uint32_t c1 = c0 + 1U;
-        const uint32_t r0 = m_base + g_id;
-        const uint32_t r1 = r0 + 8U;
-        const size_t pow_row = static_cast<size_t>(tile) * q;
-        const Fp sc0 = (c0 < q) ? d_tile_pows[pow_row + c0] : Fp::one();
-        const Fp sc1 = (c1 < q) ? d_tile_pows[pow_row + c1] : Fp::one();
-
-        if (r0 < cnt && c0 < q) {
-            const Fp v0 = recombine_15diags_mod_p(
-                d0[0], d1[0], d2[0], d3[0], d4[0], d5[0], d6[0], d7[0],
-                d8[0], d9[0], d10[0], d11[0], d12[0], d13[0], d14[0]);
-            partials_out[(static_cast<uint64_t>(r0) * num_tiles + tile) * q + c0] = v0 * sc0;
-        }
-        if (r0 < cnt && c1 < q) {
-            const Fp v1 = recombine_15diags_mod_p(
-                d0[1], d1[1], d2[1], d3[1], d4[1], d5[1], d6[1], d7[1],
-                d8[1], d9[1], d10[1], d11[1], d12[1], d13[1], d14[1]);
-            partials_out[(static_cast<uint64_t>(r0) * num_tiles + tile) * q + c1] = v1 * sc1;
-        }
-        if (r1 < cnt && c0 < q) {
-            const Fp v2 = recombine_15diags_mod_p(
-                d0[2], d1[2], d2[2], d3[2], d4[2], d5[2], d6[2], d7[2],
-                d8[2], d9[2], d10[2], d11[2], d12[2], d13[2], d14[2]);
-            partials_out[(static_cast<uint64_t>(r1) * num_tiles + tile) * q + c0] = v2 * sc0;
-        }
-        if (r1 < cnt && c1 < q) {
-            const Fp v3 = recombine_15diags_mod_p(
-                d0[3], d1[3], d2[3], d3[3], d4[3], d5[3], d6[3], d7[3],
-                d8[3], d9[3], d10[3], d11[3], d12[3], d13[3], d14[3]);
-            partials_out[(static_cast<uint64_t>(r1) * num_tiles + tile) * q + c1] = v3 * sc1;
-        }
+    if (n_blk < n_blks && g_id == 0U && pending_lrow != UINT32_MAX) {
+        if (c0 < q) atomic_add_fp(d_out_limbs + static_cast<size_t>(c0) * out_col_stride + pending_lrow, acc0);
+        if (c1 < q) atomic_add_fp(d_out_limbs + static_cast<size_t>(c1) * out_col_stride + pending_lrow, acc1);
     }
 #else
-    (void)coeffs; (void)cnt; (void)len; (void)d_tile_pows;
-    (void)d_V_planes; (void)q; (void)n_blks; (void)num_tiles; (void)partials_out;
+    (void)d_ext_rows; (void)cnt; (void)row_len; (void)base_exp; (void)row_out_offset;
+    (void)m_rows_total; (void)tiles_per_row; (void)groups_per_block;
+    (void)d_pow_tbl; (void)d_xs; (void)d_V_planes; (void)q; (void)n_blks; (void)d_out;
 #endif
+}
+
+// Precompute L2-resident 8-plane signed-byte B-matrix for Kronecker TensorDot IMMA:
+// Packs 2 ExtField queries per n_blk (8 Fp cols: [q0.c0, q0.c1, q0.c2, 0, q1.c0, q1.c1, q1.c2, 0]).
+// d_eq_lo12 has shape [batch_q, 4096] (eq_lo for low 12 bits of active_pt).
+__global__ void build_tensor_eq_planes_kernel(const ExtField* __restrict__ d_eq_lo12,
+                                              uint32_t batch_q,
+                                              uint32_t n_blks,
+                                              uint32_t* __restrict__ d_B_planes) {
+    const uint32_t q_pad = n_blks * 8U;
+    const uint32_t total = kImmaNumKt * q_pad;
+    const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    const uint32_t kt = idx / q_pad;
+    const uint32_t col = idx - kt * q_pad;
+    const uint32_t n_blk = col >> 3U;
+    const uint32_t g = col & 7U;
+    const uint32_t qb = (n_blk << 1U) + (g >> 2U);
+    const uint32_t limb = g & 3U;
+    const size_t base = (static_cast<size_t>(kt) * n_blks + n_blk) * 512ULL + static_cast<size_t>(g) * 8ULL;
+
+    if (qb >= batch_q || limb == 3U) {
+        #pragma unroll
+        for (uint32_t p = 0U; p < 8U; ++p) {
+            #pragma unroll
+            for (uint32_t kg = 0U; kg < 8U; ++kg) {
+                d_B_planes[base + static_cast<size_t>(p) * 64ULL + kg] = 0U;
+            }
+        }
+        return;
+    }
+
+    const uint64_t* src_u64 = reinterpret_cast<const uint64_t*>(
+        d_eq_lo12 + static_cast<size_t>(qb) * kImmaTileK + static_cast<size_t>(kt) * 32ULL) + limb;
+    for (uint32_t kg = 0U; kg < 8U; ++kg) {
+        const size_t k_off = static_cast<size_t>(kg) * 12ULL;
+        const uint64_t s0 = fp_to_signed_bytes(src_u64[k_off + 0ULL]);
+        const uint64_t s1 = fp_to_signed_bytes(src_u64[k_off + 3ULL]);
+        const uint64_t s2 = fp_to_signed_bytes(src_u64[k_off + 6ULL]);
+        const uint64_t s3 = fp_to_signed_bytes(src_u64[k_off + 9ULL]);
+        uint32_t p0, p1, p2, p3, p4, p5, p6, p7;
+        pack_4u64_to_8planes(s0, s1, s2, s3, p0, p1, p2, p3, p4, p5, p6, p7);
+        d_B_planes[base + 0ULL * 64ULL + kg] = p0;
+        d_B_planes[base + 1ULL * 64ULL + kg] = p1;
+        d_B_planes[base + 2ULL * 64ULL + kg] = p2;
+        d_B_planes[base + 3ULL * 64ULL + kg] = p3;
+        d_B_planes[base + 4ULL * 64ULL + kg] = p4;
+        d_B_planes[base + 5ULL * 64ULL + kg] = p5;
+        d_B_planes[base + 6ULL * 64ULL + kg] = p6;
+        d_B_planes[base + 7ULL * 64ULL + kg] = p7;
+    }
+}
+
+// Narrow-Codec 16-Tile-Per-Block Kronecker TensorDot IMMA kernel (active_bits >= 12):
+// Contracts 4096-aligned compact tiles directly against 2*n_blks ExtField queries in ONE HBM3 pass!
+// ImmaCodecRun.exp_base holds starting tile_hi index (in [0, n_hi12)), incremented by +1 per 4096-tile.
+template <FpCodec kCodec>
+__global__ __launch_bounds__(128, 2)
+void imma_tensor_dots_compact_kernel(const ImmaCodecRun* __restrict__ d_runs,
+                                     uint32_t num_runs,
+                                     uint64_t total_tiles,
+                                     uint32_t groups_per_block,
+                                     const uint32_t* __restrict__ d_B_planes,
+                                     const ExtField* __restrict__ d_eq_hi12,
+                                     uint64_t n_hi12,
+                                     const uint32_t* __restrict__ d_orig_qis,
+                                     uint32_t batch_q,
+                                     uint32_t n_blks,
+                                     uint64_t m_rows,
+                                     ExtField* __restrict__ d_all_dots) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    constexpr uint32_t kPlanes = codec_imma_planes(kCodec);
+    constexpr size_t kWidth = codec_imma_elem_width(kCodec);
+    __shared__ uint32_t sA[kPlanes][16][9];
+    __shared__ const uint8_t* s_tile_ptr[16];
+    __shared__ uint32_t s_tile_row[16];
+    __shared__ uint32_t s_tile_len[16];
+    __shared__ uint64_t s_tile_hi[16];
+    __shared__ uint32_t s_uniform_row;
+
+    const uint64_t total_groups = (total_tiles + 15ULL) >> 4U;
+    const uint64_t group_begin = static_cast<uint64_t>(blockIdx.x) * static_cast<uint64_t>(groups_per_block);
+    if (group_begin >= total_groups) return;
+    const uint64_t group_end = (group_begin + static_cast<uint64_t>(groups_per_block) < total_groups)
+                                   ? (group_begin + static_cast<uint64_t>(groups_per_block))
+                                   : total_groups;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp_id = tid >> 5U;
+    const uint32_t lane = tid & 31U;
+    const uint32_t g_id = lane >> 2U;
+    const uint32_t t_grp = lane & 3U;
+    const uint32_t n_blk = blockIdx.y * kImmaQueryWarps + warp_id;
+    const uint32_t qb = (n_blk << 1U) + (t_grp >> 1U);
+    const bool is_even_t = ((t_grp & 1U) == 0U);
+    const uint32_t orig_qi = (n_blk < n_blks && is_even_t && qb < batch_q) ? d_orig_qis[qb] : 0U;
+
+    uint32_t pending_row = UINT32_MAX;
+    ExtField acc_e = ExtField::zero();
+
+    for (uint64_t grp = group_begin; grp < group_end; ++grp) {
+        if (tid < 16U) {
+            const uint64_t global_t = (grp << 4U) + static_cast<uint64_t>(tid);
+            uint32_t my_len = 0U;
+            uint32_t my_row = 0U;
+            if (global_t < total_tiles) {
+                uint32_t lo = 0U, hi = num_runs;
+                while (lo < hi) {
+                    const uint32_t mid = lo + ((hi - lo) >> 1U);
+                    if (global_t < d_runs[mid].end_tile) hi = mid;
+                    else lo = mid + 1U;
+                }
+                const ImmaCodecRun run = d_runs[lo];
+                const uint64_t prev_end = (lo == 0U) ? 0ULL : d_runs[lo - 1U].end_tile;
+                const uint64_t local_t = global_t - prev_end;
+                const uint64_t dr = local_t / static_cast<uint64_t>(run.tiles_per_row);
+                const uint64_t dt = local_t - dr * static_cast<uint64_t>(run.tiles_per_row);
+                const uint64_t col_in_run = dt * static_cast<uint64_t>(kImmaTileK);
+                my_len = kImmaTileK;
+                my_row = run.start_row + static_cast<uint32_t>(dr);
+                s_tile_ptr[tid] = run.base_ptr + (dr * run.row_stride_elems + col_in_run) * kWidth;
+                s_tile_row[tid] = my_row;
+                s_tile_len[tid] = my_len;
+                s_tile_hi[tid] = run.exp_base + dt;
+            } else {
+                s_tile_ptr[tid] = nullptr;
+                s_tile_row[tid] = 0U;
+                s_tile_len[tid] = 0U;
+                s_tile_hi[tid] = 0ULL;
+            }
+            const uint32_t r0_bcast = __shfl_sync(0xFFFFU, my_row, 0, 16);
+            const bool match = (my_len == 0U) || (my_row == r0_bcast);
+            const uint32_t mask = __ballot_sync(0xFFFFU, match);
+            if (tid == 0U) {
+                s_uniform_row = ((mask & 0xFFFFU) == 0xFFFFU && my_len > 0U) ? r0_bcast : UINT32_MAX;
+            }
+        }
+        __syncthreads();
+
+        int32_t d0[4] = {0, 0, 0, 0};
+        int32_t d1[4] = {0, 0, 0, 0};
+        int32_t d2[4] = {0, 0, 0, 0};
+        int32_t d3[4] = {0, 0, 0, 0};
+        int32_t d4[4] = {0, 0, 0, 0};
+        int32_t d5[4] = {0, 0, 0, 0};
+        int32_t d6[4] = {0, 0, 0, 0};
+        int32_t d7[4] = {0, 0, 0, 0};
+        int32_t d8[4] = {0, 0, 0, 0};
+        int32_t d9[4] = {0, 0, 0, 0};
+        int32_t d10[4] = {0, 0, 0, 0};
+        int32_t d11[4] = {0, 0, 0, 0};
+        int32_t d12[4] = {0, 0, 0, 0};
+        int32_t d13[4] = {0, 0, 0, 0};
+        int32_t d14[4] = {0, 0, 0, 0};
+
+        for (uint32_t kt = 0U; kt < kImmaNumKt; ++kt) {
+            const uint32_t load_r = tid >> 3U;
+            const uint32_t load_kg = tid & 7U;
+            const uint32_t gk = (kt << 5U) + (load_kg << 2U);
+            imma_load_4_compact_to_sA<kCodec, kPlanes>(
+                s_tile_ptr[load_r], gk, s_tile_len[load_r], sA, load_r, load_kg);
+            __syncthreads();
+
+            if (n_blk < n_blks) {
+                const size_t v_base = (static_cast<size_t>(kt) * n_blks + n_blk) * 512ULL +
+                                      static_cast<size_t>(g_id) * 8ULL;
+                const uint32_t b0_0 = d_B_planes[v_base + 0ULL * 64ULL + t_grp];
+                const uint32_t b1_0 = d_B_planes[v_base + 0ULL * 64ULL + 4U + t_grp];
+                const uint32_t b0_1 = d_B_planes[v_base + 1ULL * 64ULL + t_grp];
+                const uint32_t b1_1 = d_B_planes[v_base + 1ULL * 64ULL + 4U + t_grp];
+                const uint32_t b0_2 = d_B_planes[v_base + 2ULL * 64ULL + t_grp];
+                const uint32_t b1_2 = d_B_planes[v_base + 2ULL * 64ULL + 4U + t_grp];
+                const uint32_t b0_3 = d_B_planes[v_base + 3ULL * 64ULL + t_grp];
+                const uint32_t b1_3 = d_B_planes[v_base + 3ULL * 64ULL + 4U + t_grp];
+                const uint32_t b0_4 = d_B_planes[v_base + 4ULL * 64ULL + t_grp];
+                const uint32_t b1_4 = d_B_planes[v_base + 4ULL * 64ULL + 4U + t_grp];
+                const uint32_t b0_5 = d_B_planes[v_base + 5ULL * 64ULL + t_grp];
+                const uint32_t b1_5 = d_B_planes[v_base + 5ULL * 64ULL + 4U + t_grp];
+                const uint32_t b0_6 = d_B_planes[v_base + 6ULL * 64ULL + t_grp];
+                const uint32_t b1_6 = d_B_planes[v_base + 6ULL * 64ULL + 4U + t_grp];
+                const uint32_t b0_7 = d_B_planes[v_base + 7ULL * 64ULL + t_grp];
+                const uint32_t b1_7 = d_B_planes[v_base + 7ULL * 64ULL + 4U + t_grp];
+
+                #define PCS_TDOT_IMMA_ROW(I, D0, D1, D2, D3, D4, D5, D6, D7) do {                           \
+                    const uint32_t a0 = sA[(I)][g_id][t_grp];                                                \
+                    const uint32_t a1 = sA[(I)][g_id + 8U][t_grp];                                           \
+                    const uint32_t a2 = sA[(I)][g_id][4U + t_grp];                                           \
+                    const uint32_t a3 = sA[(I)][g_id + 8U][4U + t_grp];                                      \
+                    if constexpr (codec_imma_plane_is_signed(kCodec, (I))) {                                 \
+                        mma_acc_m16n8k32_s8_s8_pcs((D0)[0], (D0)[1], (D0)[2], (D0)[3], a0, a1, a2, a3, b0_0, b1_0); \
+                        mma_acc_m16n8k32_s8_s8_pcs((D1)[0], (D1)[1], (D1)[2], (D1)[3], a0, a1, a2, a3, b0_1, b1_1); \
+                        mma_acc_m16n8k32_s8_s8_pcs((D2)[0], (D2)[1], (D2)[2], (D2)[3], a0, a1, a2, a3, b0_2, b1_2); \
+                        mma_acc_m16n8k32_s8_s8_pcs((D3)[0], (D3)[1], (D3)[2], (D3)[3], a0, a1, a2, a3, b0_3, b1_3); \
+                        mma_acc_m16n8k32_s8_s8_pcs((D4)[0], (D4)[1], (D4)[2], (D4)[3], a0, a1, a2, a3, b0_4, b1_4); \
+                        mma_acc_m16n8k32_s8_s8_pcs((D5)[0], (D5)[1], (D5)[2], (D5)[3], a0, a1, a2, a3, b0_5, b1_5); \
+                        mma_acc_m16n8k32_s8_s8_pcs((D6)[0], (D6)[1], (D6)[2], (D6)[3], a0, a1, a2, a3, b0_6, b1_6); \
+                        mma_acc_m16n8k32_s8_s8_pcs((D7)[0], (D7)[1], (D7)[2], (D7)[3], a0, a1, a2, a3, b0_7, b1_7); \
+                    } else {                                                                                 \
+                        mma_acc_m16n8k32_u8_s8_pcs((D0)[0], (D0)[1], (D0)[2], (D0)[3], a0, a1, a2, a3, b0_0, b1_0); \
+                        mma_acc_m16n8k32_u8_s8_pcs((D1)[0], (D1)[1], (D1)[2], (D1)[3], a0, a1, a2, a3, b0_1, b1_1); \
+                        mma_acc_m16n8k32_u8_s8_pcs((D2)[0], (D2)[1], (D2)[2], (D2)[3], a0, a1, a2, a3, b0_2, b1_2); \
+                        mma_acc_m16n8k32_u8_s8_pcs((D3)[0], (D3)[1], (D3)[2], (D3)[3], a0, a1, a2, a3, b0_3, b1_3); \
+                        mma_acc_m16n8k32_u8_s8_pcs((D4)[0], (D4)[1], (D4)[2], (D4)[3], a0, a1, a2, a3, b0_4, b1_4); \
+                        mma_acc_m16n8k32_u8_s8_pcs((D5)[0], (D5)[1], (D5)[2], (D5)[3], a0, a1, a2, a3, b0_5, b1_5); \
+                        mma_acc_m16n8k32_u8_s8_pcs((D6)[0], (D6)[1], (D6)[2], (D6)[3], a0, a1, a2, a3, b0_6, b1_6); \
+                        mma_acc_m16n8k32_u8_s8_pcs((D7)[0], (D7)[1], (D7)[2], (D7)[3], a0, a1, a2, a3, b0_7, b1_7); \
+                    }                                                                                        \
+                } while (0)
+
+                if constexpr (kPlanes >= 1U) PCS_TDOT_IMMA_ROW(0, d0, d1, d2, d3, d4, d5, d6, d7);
+                if constexpr (kPlanes >= 2U) PCS_TDOT_IMMA_ROW(1, d1, d2, d3, d4, d5, d6, d7, d8);
+                if constexpr (kPlanes >= 3U) PCS_TDOT_IMMA_ROW(2, d2, d3, d4, d5, d6, d7, d8, d9);
+                if constexpr (kPlanes >= 4U) PCS_TDOT_IMMA_ROW(3, d3, d4, d5, d6, d7, d8, d9, d10);
+                if constexpr (kPlanes >= 5U) PCS_TDOT_IMMA_ROW(4, d4, d5, d6, d7, d8, d9, d10, d11);
+                if constexpr (kPlanes >= 6U) PCS_TDOT_IMMA_ROW(5, d5, d6, d7, d8, d9, d10, d11, d12);
+                if constexpr (kPlanes >= 7U) PCS_TDOT_IMMA_ROW(6, d6, d7, d8, d9, d10, d11, d12, d13);
+                if constexpr (kPlanes >= 8U) PCS_TDOT_IMMA_ROW(7, d7, d8, d9, d10, d11, d12, d13, d14);
+                #undef PCS_TDOT_IMMA_ROW
+            }
+            __syncthreads();
+        }
+
+        if (n_blk < n_blks) {
+            const uint32_t len_a = s_tile_len[g_id];
+            const uint32_t len_b = s_tile_len[g_id + 8U];
+
+            Fp v0 = Fp::zero(), v1 = Fp::zero(), v2 = Fp::zero(), v3 = Fp::zero();
+            if (len_a > 0U && qb < batch_q) {
+                v0 = recombine_15diags_mod_p(
+                    d0[0], d1[0], d2[0], d3[0], d4[0], d5[0], d6[0], d7[0],
+                    (kPlanes >= 2U) ? d8[0] : 0, (kPlanes >= 3U) ? d9[0] : 0,
+                    (kPlanes >= 4U) ? d10[0] : 0, (kPlanes >= 5U) ? d11[0] : 0,
+                    (kPlanes >= 6U) ? d12[0] : 0, (kPlanes >= 7U) ? d13[0] : 0,
+                    (kPlanes >= 8U) ? d14[0] : 0);
+                if (is_even_t) {
+                    v1 = recombine_15diags_mod_p(
+                        d0[1], d1[1], d2[1], d3[1], d4[1], d5[1], d6[1], d7[1],
+                        (kPlanes >= 2U) ? d8[1] : 0, (kPlanes >= 3U) ? d9[1] : 0,
+                        (kPlanes >= 4U) ? d10[1] : 0, (kPlanes >= 5U) ? d11[1] : 0,
+                        (kPlanes >= 6U) ? d12[1] : 0, (kPlanes >= 7U) ? d13[1] : 0,
+                        (kPlanes >= 8U) ? d14[1] : 0);
+                }
+            }
+            if (len_b > 0U && qb < batch_q) {
+                v2 = recombine_15diags_mod_p(
+                    d0[2], d1[2], d2[2], d3[2], d4[2], d5[2], d6[2], d7[2],
+                    (kPlanes >= 2U) ? d8[2] : 0, (kPlanes >= 3U) ? d9[2] : 0,
+                    (kPlanes >= 4U) ? d10[2] : 0, (kPlanes >= 5U) ? d11[2] : 0,
+                    (kPlanes >= 6U) ? d12[2] : 0, (kPlanes >= 7U) ? d13[2] : 0,
+                    (kPlanes >= 8U) ? d14[2] : 0);
+                if (is_even_t) {
+                    v3 = recombine_15diags_mod_p(
+                        d0[3], d1[3], d2[3], d3[3], d4[3], d5[3], d6[3], d7[3],
+                        (kPlanes >= 2U) ? d8[3] : 0, (kPlanes >= 3U) ? d9[3] : 0,
+                        (kPlanes >= 4U) ? d10[3] : 0, (kPlanes >= 5U) ? d11[3] : 0,
+                        (kPlanes >= 6U) ? d12[3] : 0, (kPlanes >= 7U) ? d13[3] : 0,
+                        (kPlanes >= 8U) ? d14[3] : 0);
+                }
+            }
+
+            // Exchange c2 limb from odd t_grp (1 -> 0, 3 -> 2) within identical g_id.
+            const uint64_t u2_a_raw = __shfl_xor_sync(0xFFFFFFFFU, v0.v, 1);
+            const uint64_t u2_b_raw = __shfl_xor_sync(0xFFFFFFFFU, v2.v, 1);
+
+            ExtField e_a = ExtField::zero();
+            ExtField e_b = ExtField::zero();
+            if (is_even_t && qb < batch_q) {
+                if (len_a > 0U) {
+                    const ExtField eh = d_eq_hi12[static_cast<size_t>(qb) * n_hi12 + s_tile_hi[g_id]];
+                    e_a = ExtField(v0, v1, Fp::from_raw_unchecked(u2_a_raw)) * eh;
+                }
+                if (len_b > 0U) {
+                    const ExtField eh = d_eq_hi12[static_cast<size_t>(qb) * n_hi12 + s_tile_hi[g_id + 8U]];
+                    e_b = ExtField(v2, v3, Fp::from_raw_unchecked(u2_b_raw)) * eh;
+                }
+            }
+
+            const uint32_t urow = s_uniform_row;
+            if (urow != UINT32_MAX) {
+                ExtField esum = e_a + e_b;
+                esum.c0 += Fp::from_raw_unchecked(__shfl_down_sync(0xFFFFFFFFU, esum.c0.v, 16));
+                esum.c1 += Fp::from_raw_unchecked(__shfl_down_sync(0xFFFFFFFFU, esum.c1.v, 16));
+                esum.c2 += Fp::from_raw_unchecked(__shfl_down_sync(0xFFFFFFFFU, esum.c2.v, 16));
+                esum.c0 += Fp::from_raw_unchecked(__shfl_down_sync(0xFFFFFFFFU, esum.c0.v, 8));
+                esum.c1 += Fp::from_raw_unchecked(__shfl_down_sync(0xFFFFFFFFU, esum.c1.v, 8));
+                esum.c2 += Fp::from_raw_unchecked(__shfl_down_sync(0xFFFFFFFFU, esum.c2.v, 8));
+                esum.c0 += Fp::from_raw_unchecked(__shfl_down_sync(0xFFFFFFFFU, esum.c0.v, 4));
+                esum.c1 += Fp::from_raw_unchecked(__shfl_down_sync(0xFFFFFFFFU, esum.c1.v, 4));
+                esum.c2 += Fp::from_raw_unchecked(__shfl_down_sync(0xFFFFFFFFU, esum.c2.v, 4));
+                if (g_id == 0U && is_even_t && qb < batch_q) {
+                    if (pending_row == urow) {
+                        acc_e += esum;
+                    } else {
+                        if (pending_row != UINT32_MAX) {
+                            ExtField* dst = d_all_dots + static_cast<size_t>(orig_qi) * m_rows + pending_row;
+                            atomic_add_fp(&dst->c0, acc_e.c0);
+                            atomic_add_fp(&dst->c1, acc_e.c1);
+                            atomic_add_fp(&dst->c2, acc_e.c2);
+                        }
+                        pending_row = urow;
+                        acc_e = esum;
+                    }
+                }
+            } else {
+                if (g_id == 0U && is_even_t && qb < batch_q && pending_row != UINT32_MAX) {
+                    ExtField* dst = d_all_dots + static_cast<size_t>(orig_qi) * m_rows + pending_row;
+                    atomic_add_fp(&dst->c0, acc_e.c0);
+                    atomic_add_fp(&dst->c1, acc_e.c1);
+                    atomic_add_fp(&dst->c2, acc_e.c2);
+                    pending_row = UINT32_MAX;
+                    acc_e = ExtField::zero();
+                }
+                if (is_even_t && qb < batch_q) {
+                    if (len_a > 0U) {
+                        ExtField* dst = d_all_dots + static_cast<size_t>(orig_qi) * m_rows + s_tile_row[g_id];
+                        atomic_add_fp(&dst->c0, e_a.c0);
+                        atomic_add_fp(&dst->c1, e_a.c1);
+                        atomic_add_fp(&dst->c2, e_a.c2);
+                    }
+                    if (len_b > 0U) {
+                        ExtField* dst = d_all_dots + static_cast<size_t>(orig_qi) * m_rows + s_tile_row[g_id + 8U];
+                        atomic_add_fp(&dst->c0, e_b.c0);
+                        atomic_add_fp(&dst->c1, e_b.c1);
+                        atomic_add_fp(&dst->c2, e_b.c2);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (n_blk < n_blks && g_id == 0U && is_even_t && qb < batch_q && pending_row != UINT32_MAX) {
+        ExtField* dst = d_all_dots + static_cast<size_t>(orig_qi) * m_rows + pending_row;
+        atomic_add_fp(&dst->c0, acc_e.c0);
+        atomic_add_fp(&dst->c1, acc_e.c1);
+        atomic_add_fp(&dst->c2, acc_e.c2);
+    }
+#else
+    (void)d_runs; (void)num_runs; (void)total_tiles; (void)groups_per_block;
+    (void)d_B_planes; (void)d_eq_hi12; (void)n_hi12; (void)d_orig_qis;
+    (void)batch_q; (void)n_blks; (void)m_rows; (void)d_all_dots;
+#endif
+}
+
+// Scalar exact fallback for partial/boundary compact slices in IMMA TensorDot (zero alignment assumptions).
+struct TensorDotPartialSpan {
+    const uint8_t* ptr;
+    uint32_t row;
+    uint32_t tile_hi;
+    uint32_t lo_start;
+    uint32_t len;
+    FpCodec codec;
+};
+
+__global__ __launch_bounds__(256)
+void tensor_dot_partial_spans_kernel(const TensorDotPartialSpan* __restrict__ d_spans,
+                                                uint32_t num_spans,
+                                                const ExtField* __restrict__ d_eq_lo12,
+                                                const ExtField* __restrict__ d_eq_hi12,
+                                                uint64_t n_hi12,
+                                                const uint32_t* __restrict__ d_orig_qis,
+                                                uint32_t batch_q,
+                                                uint64_t m_rows,
+                                                ExtField* __restrict__ d_all_dots) {
+    const uint32_t si = blockIdx.x;
+    const uint32_t qb = blockIdx.y;
+    if (si >= num_spans || qb >= batch_q) return;
+    const TensorDotPartialSpan sp = d_spans[si];
+    const ExtField* eq_lo = d_eq_lo12 + static_cast<size_t>(qb) * kImmaTileK + sp.lo_start;
+    detail::WideAcc a0{}, a1{}, a2{};
+    for (uint32_t j = threadIdx.x; j < sp.len; j += blockDim.x) {
+        const uint64_t v = decode_compact_value(sp.ptr, j, sp.codec);
+        const ExtField el = eq_lo[j];
+        a0.add_mul(el.c0.v, v);
+        a1.add_mul(el.c1.v, v);
+        a2.add_mul(el.c2.v, v);
+    }
+    ExtField local(Fp::from_raw_unchecked(a0.reduce_raw()),
+                   Fp::from_raw_unchecked(a1.reduce_raw()),
+                   Fp::from_raw_unchecked(a2.reduce_raw()));
+    local = dev_warp_reduce_ext(local);
+    __shared__ uint64_t s_warp[8 * 3];
+    const uint32_t lane = threadIdx.x & 31U;
+    const uint32_t warp = threadIdx.x >> 5U;
+    if (lane == 0U) {
+        s_warp[3U * warp + 0U] = local.c0.v;
+        s_warp[3U * warp + 1U] = local.c1.v;
+        s_warp[3U * warp + 2U] = local.c2.v;
+    }
+    __syncthreads();
+    if (warp == 0U) {
+        const uint32_t nwarps = blockDim.x >> 5U;
+        ExtField v = (lane < nwarps)
+                         ? ExtField(Fp::from_raw_unchecked(s_warp[3U * lane + 0U]),
+                                    Fp::from_raw_unchecked(s_warp[3U * lane + 1U]),
+                                    Fp::from_raw_unchecked(s_warp[3U * lane + 2U]))
+                         : ExtField::zero();
+        for (int off = 4; off > 0; off >>= 1) {
+            v.c0 += Fp::from_raw_unchecked(__shfl_down_sync(0xFFFFFFFFU, v.c0.v, off));
+            v.c1 += Fp::from_raw_unchecked(__shfl_down_sync(0xFFFFFFFFU, v.c1.v, off));
+            v.c2 += Fp::from_raw_unchecked(__shfl_down_sync(0xFFFFFFFFU, v.c2.v, off));
+        }
+        if (lane == 0U) {
+            const ExtField contrib = v * d_eq_hi12[static_cast<size_t>(qb) * n_hi12 + sp.tile_hi];
+            ExtField* dst = d_all_dots + static_cast<size_t>(d_orig_qis[qb]) * m_rows + sp.row;
+            atomic_add_fp(&dst->c0, contrib.c0);
+            atomic_add_fp(&dst->c1, contrib.c1);
+            atomic_add_fp(&dst->c2, contrib.c2);
+        }
+    }
 }
 
 // ============================================================================
@@ -4325,67 +5736,55 @@ __global__ void add_geom_powers_ext_kernel(ExtField* __restrict__ d_q,
     }
 }
 
-// Coalesced SMEM-tiled stride-F deinterleave for (u_cur, q_cur):
-//   u_mat[s * k_next + c] = u_cur[c * F + s], q_rows[s * k_next + c] = q_cur[c * F + s]
-__global__ void cs_deinterleave_uq_tiled16_kernel(const ExtField* __restrict__ u_cur,
-                                                  const ExtField* __restrict__ q_cur,
-                                                  size_t k_next,
-                                                  uint32_t log_f,
-                                                  ExtField* __restrict__ u_mat,
-                                                  ExtField* __restrict__ q_rows) {
+// Coalesced SMEM-tiled stride-F deinterleave for a single vector (u_cur OR q_cur):
+//   dst[s * l_next + c] = src[c * F + s], handles arbitrary l_next >= 1 (including l_next % 16 != 0!).
+__global__ __launch_bounds__(256) void cs_deinterleave_single_tiled16_kernel(
+    const ExtField* __restrict__ src,
+    size_t l_next,
+    uint32_t log_f,
+    ExtField* __restrict__ dst) {
     __shared__ ExtField s_tile[16][17];
     const uint32_t F = 1U << log_f;
     const uint32_t f_mask = F - 1U;
     const uint32_t tile_elems = 16U * F;
-    const size_t num_tiles = k_next >> 4U;
+    const size_t num_tiles = (l_next + 15ULL) >> 4U;
 
     for (size_t tile = blockIdx.x; tile < num_tiles; tile += gridDim.x) {
         const size_t c_base = tile << 4U;
         const size_t in_base = c_base << log_f;
+        const uint32_t c_cnt = static_cast<uint32_t>(
+            (l_next - c_base < 16ULL) ? (l_next - c_base) : 16ULL);
+        const uint32_t valid_elems = c_cnt << log_f;
 
-        if (threadIdx.x < tile_elems) {
+        if (threadIdx.x < valid_elems) {
             const uint32_t c_loc = threadIdx.x >> log_f;
             const uint32_t s = threadIdx.x & f_mask;
-            s_tile[c_loc][s] = u_cur[in_base + threadIdx.x];
+            s_tile[c_loc][s] = src[in_base + threadIdx.x];
         }
         __syncthreads();
         if (threadIdx.x < tile_elems) {
             const uint32_t s = threadIdx.x >> 4U;
             const uint32_t c_loc = threadIdx.x & 15U;
-            u_mat[static_cast<size_t>(s) * k_next + c_base + c_loc] = s_tile[c_loc][s];
-        }
-        __syncthreads();
-
-        if (threadIdx.x < tile_elems) {
-            const uint32_t c_loc = threadIdx.x >> log_f;
-            const uint32_t s = threadIdx.x & f_mask;
-            s_tile[c_loc][s] = q_cur[in_base + threadIdx.x];
-        }
-        __syncthreads();
-        if (threadIdx.x < tile_elems) {
-            const uint32_t s = threadIdx.x >> 4U;
-            const uint32_t c_loc = threadIdx.x & 15U;
-            q_rows[static_cast<size_t>(s) * k_next + c_base + c_loc] = s_tile[c_loc][s];
+            if (c_loc < c_cnt) {
+                dst[static_cast<size_t>(s) * l_next + c_base + c_loc] = s_tile[c_loc][s];
+            }
         }
         __syncthreads();
     }
 }
 
-__global__ void cs_deinterleave_uq_generic_kernel(const ExtField* __restrict__ u_cur,
-                                                  const ExtField* __restrict__ q_cur,
-                                                  size_t k_next,
-                                                  uint32_t F,
-                                                  ExtField* __restrict__ u_mat,
-                                                  ExtField* __restrict__ q_rows) {
-    const size_t total = static_cast<size_t>(F) * k_next;
+__global__ __launch_bounds__(256) void cs_deinterleave_single_generic_kernel(
+    const ExtField* __restrict__ src,
+    size_t l_next,
+    uint32_t F,
+    ExtField* __restrict__ dst) {
+    const size_t total = static_cast<size_t>(F) * l_next;
     const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
     for (size_t idx = tid; idx < total; idx += stride) {
-        const size_t s = idx / k_next;
-        const size_t c = idx - s * k_next;
-        const size_t src = c * F + s;
-        u_mat[idx] = u_cur[src];
-        q_rows[idx] = q_cur[src];
+        const size_t s = idx / l_next;
+        const size_t c = idx - s * l_next;
+        dst[idx] = src[c * F + s];
     }
 }
 
@@ -4465,27 +5864,27 @@ __global__ void cs_fold_sc_evals_kernel(const ExtField* __restrict__ u_rows,
     }
 }
 
-__global__ void cs_fold_rows_kernel(const ExtField* __restrict__ u_src,
-                                    const ExtField* __restrict__ q_src,
-                                    uint32_t half_rows,
-                                    size_t k_next,
-                                    ExtField gb,
-                                    ExtField* __restrict__ u_dst,
-                                    ExtField* __restrict__ q_dst) {
-    const size_t total = static_cast<size_t>(half_rows) * k_next;
+__global__ __launch_bounds__(256) void cs_fold_rows_kernel(const ExtField* __restrict__ u_src,
+                                                           const ExtField* __restrict__ q_src,
+                                                           uint32_t half_rows,
+                                                           size_t k_next,
+                                                           ExtField gb,
+                                                           ExtField* __restrict__ u_dst,
+                                                           ExtField* __restrict__ q_dst) {
     const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
-    for (size_t flat = tid; flat < total; flat += stride) {
-        const size_t idx = flat / k_next;
-        const size_t c = flat - idx * k_next;
-        const size_t o0 = (2ULL * idx) * k_next + c;
-        const size_t o1 = (2ULL * idx + 1ULL) * k_next + c;
-        const ExtField u0 = u_src[o0];
-        const ExtField u1 = u_src[o1];
-        const ExtField q0 = q_src[o0];
-        const ExtField q1 = q_src[o1];
-        u_dst[flat] = u0 + gb * (u1 - u0);
-        q_dst[flat] = q0 + gb * (q1 - q0);
+    for (size_t c = tid; c < k_next; c += stride) {
+        for (uint32_t idx = 0U; idx < half_rows; ++idx) {
+            const size_t o0 = static_cast<size_t>(2U * idx) * k_next + c;
+            const size_t o1 = static_cast<size_t>(2U * idx + 1U) * k_next + c;
+            const size_t dst = static_cast<size_t>(idx) * k_next + c;
+            const ExtField u0 = u_src[o0];
+            const ExtField u1 = u_src[o1];
+            const ExtField q0 = q_src[o0];
+            const ExtField q1 = q_src[o1];
+            u_dst[dst] = u0 + gb * (u1 - u0);
+            q_dst[dst] = q0 + gb * (q1 - q0);
+        }
     }
 }
 
@@ -4538,28 +5937,41 @@ Digest256 build_merkle_inplace_device(uint8_t* d_tree, uint64_t n_code) {
 Digest256 build_merkle_half_inplace_device(uint8_t* d_buf, uint64_t n_code) {
     ARCHZKP_CHECK(n_code >= 2ULL && is_pow2_u64(n_code));
     const uint64_t half = n_code >> 1U;
-    uint64_t chunk = std::min<uint64_t>(half, 1ULL << 22);  // <= 128 MiB tmp
+    // Seed only the final <= 32 MiB chunk through d_tmp; all earlier batches have
+    // 2 * i_done <= half + (i_done - cnt) <=> cnt <= done, so source [2*i0, 2*i_done)
+    // and destination [half+i0, half+i_done) are strictly disjoint for direct writes!
+    uint64_t seed = std::min<uint64_t>(half, 1ULL << 20);  // <= 32 MiB tmp
     const uint64_t free_vram = static_cast<uint64_t>(cuda_query_free_vram_bytes());
-    while (chunk > (1ULL << 16) && (chunk * 32ULL + (64ULL << 20)) > free_vram) {
-        chunk >>= 1U;
+    while (seed > (1ULL << 14) && (seed * 32ULL + (64ULL << 20)) > free_vram) {
+        seed >>= 1U;
     }
-    DeviceBuf<uint8_t> d_tmp(static_cast<size_t>(chunk) * 32ULL, "malloc treekeep half tmp");
-    // Descending chunks guarantee half + i_prev >= half + i0 + chunk > 2*(i0 + chunk) - 1
-    // so previously written parent nodes never clobber unread leaf pairs!
-    for (uint64_t rem = half; rem > 0ULL; rem -= chunk) {
-        const uint64_t i0 = rem - chunk;
-        const unsigned grid = static_cast<unsigned>((chunk + 255ULL) / 256ULL);
+    {
+        DeviceBuf<uint8_t> d_tmp(static_cast<size_t>(seed) * 32ULL, "malloc treekeep half tmp");
+        const uint64_t i0 = half - seed;
+        const unsigned grid = static_cast<unsigned>((seed + 255ULL) / 256ULL);
         merkle_reduce_leaf_pair_pcs_kernel<<<grid, 256>>>(
             reinterpret_cast<const uint32_t*>(d_buf + (2ULL * i0) * 32ULL),
-            chunk,
+            seed,
             reinterpret_cast<uint32_t*>(d_tmp.get()));
-        check_cuda(cudaGetLastError(), "merkle_reduce_leaf_pair_pcs_kernel");
-        check_cuda(cudaMemcpy(d_buf + (half + i0) * 32ULL, d_tmp.get(),
-                              static_cast<size_t>(chunk) * 32ULL, cudaMemcpyDeviceToDevice),
-                   "D2D treekeep half level");
+        check_cuda(cudaGetLastError(), "merkle_reduce_leaf_pair_pcs_kernel seed");
+        check_cuda(cudaMemcpyAsync(d_buf + (half + i0) * 32ULL, d_tmp.get(),
+                                   static_cast<size_t>(seed) * 32ULL, cudaMemcpyDeviceToDevice, 0),
+                   "D2D treekeep half seed");
+        check_cuda(cudaStreamSynchronize(0), "sync treekeep half seed");
     }
-    check_cuda(cudaStreamSynchronize(0), "sync treekeep half level D2D");
-    d_tmp.reset();
+    uint64_t done = seed;
+    while (done < half) {
+        const uint64_t i_done = half - done;
+        const uint64_t cnt = std::min<uint64_t>(done, i_done);
+        const uint64_t i0 = i_done - cnt;
+        const unsigned grid = static_cast<unsigned>((cnt + 255ULL) / 256ULL);
+        merkle_reduce_leaf_pair_pcs_kernel<<<grid, 256>>>(
+            reinterpret_cast<const uint32_t*>(d_buf + (2ULL * i0) * 32ULL),
+            cnt,
+            reinterpret_cast<uint32_t*>(d_buf + (half + i0) * 32ULL));
+        check_cuda(cudaGetLastError(), "merkle_reduce_leaf_pair_pcs_kernel direct");
+        done += cnt;
+    }
     return build_merkle_inplace_device(d_buf, half);
 }
 
@@ -4927,10 +6339,10 @@ struct CommitChunkPlan {
 constexpr uint64_t kMasterCommitHeadroom = 2ULL << 30;
 
 size_t master_fp_packed_stride(const JointMatrixLayout& layout) {
-    // V3 Coset-Folded Tail Blinding modifies [0..b_tail) per coset, so pretransposed packing applies only when b_tail == 0.
-    if (layout.b_tail > 0ULL) return 0;
+    // Supports V3 Coset-Folded Tail Blinding whenever b_tail <= k_data (in-place update of [0..b_tail) in pretransposed layout!).
+    if (layout.k_data == 0 || layout.b_tail > layout.k_data) return 0;
     const uint64_t active = std::min(layout.k_data, layout.k_msg);
-    if (layout.k_data == 0 || (layout.rate_inv <= 1 && active > 3 * layout.k_msg / 4)) return 0;
+    if (layout.rate_inv <= 1 && active > 3 * layout.k_msg / 4) return 0;
     return cuda_fp_rs_packed_stride(active, layout.k_msg);
 }
 
@@ -6021,6 +7433,362 @@ void cuda_fill_ext_stream_blinders(const Seed256& prf_seed,
     }
 }
 
+namespace {
+
+__global__ void gather_dual_open_data_kernel(const Fp* __restrict__ d_src,
+                                             const uint32_t* __restrict__ d_col_map,
+                                             uint32_t q_dst,
+                                             uint64_t m_rows,
+                                             Fp* __restrict__ d_dst) {
+    const uint64_t total = static_cast<uint64_t>(q_dst) * m_rows;
+    const uint64_t tid = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (uint64_t idx = tid; idx < total; idx += stride) {
+        const uint64_t k = idx / m_rows;
+        const uint64_t r = idx - k * m_rows;
+        const uint32_t src_col = d_col_map[k];
+        d_dst[idx] = d_src[static_cast<uint64_t>(src_col) * m_rows + r];
+    }
+}
+
+void append_imma_flat_range_runs(std::vector<ImmaCodecRun>& runs,
+                                 const uint8_t* dev_ptr,
+                                 uint64_t elem_offset,
+                                 uint64_t elem_count,
+                                 uint64_t k_data,
+                                 size_t elem_width) {
+    if (elem_count == 0ULL || k_data == 0ULL) return;
+    uint64_t cur = elem_offset;
+    const uint64_t end = elem_offset + elem_count;
+    uint64_t total_tiles = runs.empty() ? 0ULL : runs.back().end_tile;
+    const uint8_t* cur_ptr = dev_ptr;
+
+    // 1. Optional partial first row
+    const uint64_t first_col = cur % k_data;
+    if (first_col != 0ULL) {
+        const uint64_t take = std::min<uint64_t>(end - cur, k_data - first_col);
+        const uint32_t tpr = static_cast<uint32_t>((take + kImmaTileK - 1ULL) / kImmaTileK);
+        total_tiles += tpr;
+        runs.push_back(ImmaCodecRun{
+            cur_ptr, take, take, first_col, static_cast<uint32_t>(cur / k_data), tpr, total_tiles});
+        cur += take;
+        cur_ptr += static_cast<size_t>(take) * elem_width;
+    }
+
+    // 2. Full middle rows (one run covers all consecutive full rows!)
+    if (cur < end && (end - cur) >= k_data) {
+        const uint64_t full_rows = (end - cur) / k_data;
+        const uint32_t tpr = static_cast<uint32_t>((k_data + kImmaTileK - 1ULL) / kImmaTileK);
+        total_tiles += full_rows * static_cast<uint64_t>(tpr);
+        runs.push_back(ImmaCodecRun{
+            cur_ptr, k_data, k_data, 0ULL, static_cast<uint32_t>(cur / k_data), tpr, total_tiles});
+        const uint64_t taken = full_rows * k_data;
+        cur += taken;
+        cur_ptr += static_cast<size_t>(taken) * elem_width;
+    }
+
+    // 3. Optional partial last row
+    if (cur < end) {
+        const uint64_t take = end - cur;
+        const uint32_t tpr = static_cast<uint32_t>((take + kImmaTileK - 1ULL) / kImmaTileK);
+        total_tiles += tpr;
+        runs.push_back(ImmaCodecRun{
+            cur_ptr, take, take, 0ULL, static_cast<uint32_t>(cur / k_data), tpr, total_tiles});
+    }
+}
+
+uint32_t choose_imma_groups_per_block(uint64_t total_groups) noexcept {
+    if (total_groups <= 256ULL) return 1U;
+    if (total_groups <= 2048ULL) return 4U;
+    return 8U;
+}
+
+void launch_imma_compact_codec(FpCodec codec,
+                               const ImmaCodecRun* d_runs,
+                               uint32_t num_runs,
+                               uint64_t total_tiles,
+                               const Fp* d_pow_tbl,
+                               const Fp* d_xs,
+                               const uint32_t* d_V_planes,
+                               uint32_t q,
+                               uint32_t n_blks,
+                               uint64_t m_rows,
+                               Fp* d_out,
+                               cudaStream_t stream) {
+    if (num_runs == 0U || total_tiles == 0ULL || q == 0U || m_rows == 0ULL) return;
+    const uint64_t total_groups = (total_tiles + 15ULL) >> 4U;
+    const uint32_t gpb = choose_imma_groups_per_block(total_groups);
+    const uint64_t blocks_x = (total_groups + gpb - 1ULL) / gpb;
+    const uint32_t blocks_y = (n_blks + kImmaQueryWarps - 1U) / kImmaQueryWarps;
+    const dim3 grid(static_cast<unsigned>(blocks_x), blocks_y);
+    const unsigned threads = 32U * kImmaQueryWarps;
+    switch (codec) {
+        case FpCodec::U8:
+            imma_compact_tiles_fp_kernel<FpCodec::U8><<<grid, threads, 0, stream>>>(
+                d_runs, num_runs, total_tiles, gpb, d_pow_tbl, d_xs, d_V_planes, q, n_blks, m_rows, d_out);
+            break;
+        case FpCodec::U16:
+            imma_compact_tiles_fp_kernel<FpCodec::U16><<<grid, threads, 0, stream>>>(
+                d_runs, num_runs, total_tiles, gpb, d_pow_tbl, d_xs, d_V_planes, q, n_blks, m_rows, d_out);
+            break;
+        case FpCodec::U32:
+            imma_compact_tiles_fp_kernel<FpCodec::U32><<<grid, threads, 0, stream>>>(
+                d_runs, num_runs, total_tiles, gpb, d_pow_tbl, d_xs, d_V_planes, q, n_blks, m_rows, d_out);
+            break;
+        case FpCodec::I32_MOD_P:
+            imma_compact_tiles_fp_kernel<FpCodec::I32_MOD_P><<<grid, threads, 0, stream>>>(
+                d_runs, num_runs, total_tiles, gpb, d_pow_tbl, d_xs, d_V_planes, q, n_blks, m_rows, d_out);
+            break;
+        case FpCodec::PACKED_INT20_SIGNED:
+            imma_compact_tiles_fp_kernel<FpCodec::PACKED_INT20_SIGNED><<<grid, threads, 0, stream>>>(
+                d_runs, num_runs, total_tiles, gpb, d_pow_tbl, d_xs, d_V_planes, q, n_blks, m_rows, d_out);
+            break;
+        case FpCodec::PACKED_INT20_BIAS_LO16:
+            imma_compact_tiles_fp_kernel<FpCodec::PACKED_INT20_BIAS_LO16><<<grid, threads, 0, stream>>>(
+                d_runs, num_runs, total_tiles, gpb, d_pow_tbl, d_xs, d_V_planes, q, n_blks, m_rows, d_out);
+            break;
+        case FpCodec::PACKED_INT20_BIAS_HI4:
+            imma_compact_tiles_fp_kernel<FpCodec::PACKED_INT20_BIAS_HI4><<<grid, threads, 0, stream>>>(
+                d_runs, num_runs, total_tiles, gpb, d_pow_tbl, d_xs, d_V_planes, q, n_blks, m_rows, d_out);
+            break;
+        case FpCodec::FP64:
+            imma_compact_tiles_fp_kernel<FpCodec::FP64><<<grid, threads, 0, stream>>>(
+                d_runs, num_runs, total_tiles, gpb, d_pow_tbl, d_xs, d_V_planes, q, n_blks, m_rows, d_out);
+            break;
+        case FpCodec::IMPLICIT_ZERO:
+            return;
+    }
+    check_cuda(cudaGetLastError(), "imma_compact_tiles_fp_kernel");
+}
+
+void eval_fp_matrix_imma_to_device(std::span<const Fp> data_fp_row_major,
+                                   uint64_t m_rows,
+                                   uint64_t k_data,
+                                   const Fp* d_data_opt,
+                                   const CompactFpRowSource* compact_source,
+                                   const Fp* d_pow_tbl,
+                                   const Fp* d_xs,
+                                   const uint32_t* d_V_planes,
+                                   uint32_t q,
+                                   uint32_t n_blks,
+                                   Fp* d_out,
+                                   cudaStream_t compute_stream,
+                                   cudaStream_t copy_stream) {
+    if (m_rows == 0ULL || k_data == 0ULL || q == 0U) return;
+
+    struct HostSegJob {
+        const uint8_t* bytes;
+        uint64_t elem_offset;
+        uint64_t elem_count;
+        FpCodec codec;
+    };
+
+    std::vector<HostSegJob> host_jobs;
+    if (d_data_opt != nullptr) {
+        std::vector<ImmaCodecRun> runs;
+        append_imma_flat_range_runs(
+            runs, reinterpret_cast<const uint8_t*>(d_data_opt), 0ULL, m_rows * k_data, k_data, sizeof(Fp));
+        DeviceBuf<ImmaCodecRun> d_runs(runs.size(), "malloc imma_open d_runs_dense");
+        check_cuda(cudaMemcpyAsync(d_runs.get(), runs.data(), runs.size() * sizeof(ImmaCodecRun),
+                                   cudaMemcpyHostToDevice, compute_stream),
+                   "H2D imma_open d_runs_dense");
+        launch_imma_compact_codec(
+            FpCodec::FP64, d_runs.get(), static_cast<uint32_t>(runs.size()), runs.back().end_tile,
+            d_pow_tbl, d_xs, d_V_planes, q, n_blks, m_rows, d_out, compute_stream);
+        check_cuda(cudaStreamSynchronize(compute_stream), "sync imma_open dense");
+        return;
+    }
+
+    if (compact_source != nullptr) {
+        const size_t total_elems = static_cast<size_t>(m_rows * k_data);
+        auto read = compact_source->lock_device_segments_in_range(0, total_elems);
+        StreamPairSyncGuard read_sync_guard{compute_stream, nullptr};
+        const auto segs = read.segments();
+        bool any_dev = false;
+        std::vector<ImmaCodecRun> res_runs[8];
+        for (const auto& seg : segs) {
+            if (seg.codec == FpCodec::IMPLICIT_ZERO || seg.count == 0) continue;
+            const size_t width = CompactFpRowSource::bytes_per_element(seg.codec);
+            const size_t start = std::min(seg.offset, total_elems);
+            const size_t stop = std::min(seg.offset + seg.count, total_elems);
+            if (stop <= start) continue;
+            const size_t len = stop - start;
+            if (seg.device_bytes != nullptr) {
+                any_dev = true;
+                const uint8_t* ptr = static_cast<const uint8_t*>(seg.device_bytes) + (start - seg.offset) * width;
+                append_imma_flat_range_runs(
+                    res_runs[static_cast<uint8_t>(seg.codec)], ptr, start, len, k_data, width);
+            } else {
+                const uint8_t* ptr = seg.bytes.data() + (start - seg.offset) * width;
+                host_jobs.push_back(HostSegJob{ptr, start, len, seg.codec});
+            }
+        }
+        if (any_dev) {
+            read.mark_cuda_work();
+            std::vector<ImmaCodecRun> flat_runs;
+            uint32_t codec_off[8] = {};
+            uint32_t codec_cnt[8] = {};
+            uint64_t codec_tiles[8] = {};
+            for (int ci = 0; ci < 8; ++ci) {
+                codec_off[ci] = static_cast<uint32_t>(flat_runs.size());
+                codec_cnt[ci] = static_cast<uint32_t>(res_runs[ci].size());
+                if (!res_runs[ci].empty()) {
+                    codec_tiles[ci] = res_runs[ci].back().end_tile;
+                    flat_runs.insert(flat_runs.end(), res_runs[ci].begin(), res_runs[ci].end());
+                }
+            }
+            DeviceBuf<ImmaCodecRun> d_runs_all(flat_runs.size(), "malloc imma_open d_runs_res");
+            check_cuda(cudaMemcpyAsync(d_runs_all.get(), flat_runs.data(),
+                                       flat_runs.size() * sizeof(ImmaCodecRun),
+                                       cudaMemcpyHostToDevice, compute_stream),
+                       "H2D imma_open d_runs_res");
+            for (int ci = 0; ci < 8; ++ci) {
+                if (codec_cnt[ci] == 0U) continue;
+                launch_imma_compact_codec(
+                    static_cast<FpCodec>(ci), d_runs_all.get() + codec_off[ci], codec_cnt[ci],
+                    codec_tiles[ci], d_pow_tbl, d_xs, d_V_planes, q, n_blks, m_rows, d_out, compute_stream);
+            }
+            check_cuda(cudaStreamSynchronize(compute_stream), "sync imma_open resident compact");
+        }
+        read_sync_guard.release();
+    } else {
+        host_jobs.push_back(HostSegJob{
+            reinterpret_cast<const uint8_t*>(data_fp_row_major.data()),
+            0ULL, m_rows * k_data, FpCodec::FP64});
+    }
+
+    if (host_jobs.empty()) return;
+
+    size_t max_job_bytes = 0;
+    size_t total_host_bytes = 0;
+    for (const auto& j : host_jobs) {
+        const size_t b = static_cast<size_t>(j.elem_count) * CompactFpRowSource::bytes_per_element(j.codec);
+        max_job_bytes = std::max(max_job_bytes, b);
+        total_host_bytes += b;
+    }
+    const size_t free_vram = cuda_query_free_vram_bytes();
+    const size_t max_slot = std::min<size_t>(64ULL << 20, std::max<size_t>(1ULL << 20, free_vram / 8ULL));
+    const size_t slot_bytes = std::max<size_t>(kImmaTileK * 8ULL, std::min(max_slot, max_job_bytes));
+    const bool use_dbuf = (total_host_bytes > slot_bytes) && (2ULL * slot_bytes + (64ULL << 20) <= free_vram);
+
+    DeviceBuf<uint8_t> d_stage[2];
+    DeviceBuf<ImmaCodecRun> d_stage_runs[2];
+    d_stage[0] = DeviceBuf<uint8_t>(slot_bytes, "malloc imma_open compact stage0");
+    d_stage_runs[0] = DeviceBuf<ImmaCodecRun>(3, "malloc imma_open runs stage0");
+    if (use_dbuf) {
+        d_stage[1] = DeviceBuf<uint8_t>(slot_bytes, "malloc imma_open compact stage1");
+        d_stage_runs[1] = DeviceBuf<ImmaCodecRun>(3, "malloc imma_open runs stage1");
+    }
+    ScopedCudaEvent h2d_done[2];
+    ScopedCudaEvent compute_done[2];
+    bool slot_used[2] = {false, false};
+    std::vector<ImmaCodecRun> h_runs_slot[2];
+    h_runs_slot[0].reserve(3);
+    h_runs_slot[1].reserve(3);
+
+    int cur_slot = 0;
+    for (const auto& job : host_jobs) {
+        const size_t width = CompactFpRowSource::bytes_per_element(job.codec);
+        const uint64_t step_elems = std::max<uint64_t>(1ULL, static_cast<uint64_t>(slot_bytes / width));
+        for (uint64_t off = 0ULL; off < job.elem_count; off += step_elems) {
+            const uint64_t take = std::min<uint64_t>(step_elems, job.elem_count - off);
+            const size_t copy_bytes = static_cast<size_t>(take) * width;
+            const int s = use_dbuf ? cur_slot : 0;
+            if (slot_used[s]) {
+                check_cuda(cudaStreamWaitEvent(copy_stream, compute_done[s].get(), 0),
+                           "wait imma_open compact compute_done");
+            }
+            h2d_fast_stream(d_stage[s].get(), job.bytes + static_cast<size_t>(off) * width,
+                            copy_bytes, copy_stream, "H2D imma_open compact chunk");
+            h_runs_slot[s].clear();
+            append_imma_flat_range_runs(
+                h_runs_slot[s], d_stage[s].get(), job.elem_offset + off, take, k_data, width);
+            check_cuda(cudaMemcpyAsync(d_stage_runs[s].get(), h_runs_slot[s].data(),
+                                       h_runs_slot[s].size() * sizeof(ImmaCodecRun),
+                                       cudaMemcpyHostToDevice, copy_stream),
+                       "H2D imma_open stage runs");
+            check_cuda(cudaEventRecord(h2d_done[s].get(), copy_stream), "record imma_open compact h2d");
+            check_cuda(cudaStreamWaitEvent(compute_stream, h2d_done[s].get(), 0), "wait imma_open compact h2d");
+            launch_imma_compact_codec(
+                job.codec, d_stage_runs[s].get(), static_cast<uint32_t>(h_runs_slot[s].size()),
+                h_runs_slot[s].back().end_tile, d_pow_tbl, d_xs, d_V_planes,
+                q, n_blks, m_rows, d_out, compute_stream);
+            check_cuda(cudaEventRecord(compute_done[s].get(), compute_stream), "record imma_open compact compute");
+            slot_used[s] = true;
+            cur_slot ^= 1;
+        }
+    }
+    check_cuda(cudaStreamSynchronize(copy_stream), "sync imma_open host copy");
+    check_cuda(cudaStreamSynchronize(compute_stream), "sync imma_open host compute");
+}
+
+void eval_fp_blinders_imma_to_device(const KeyedBlake3Init& ks,
+                                     uint32_t tree_id,
+                                     uint64_t m_rows,
+                                     uint64_t b_tail,
+                                     uint64_t eff_tail_off,
+                                     const Fp* d_pow_tbl,
+                                     const Fp* d_xs,
+                                     const uint32_t* d_V_planes,
+                                     uint32_t q,
+                                     uint32_t n_blks,
+                                     Fp* d_out,
+                                     cudaStream_t stream) {
+    if (m_rows == 0ULL || b_tail == 0ULL || q == 0U) return;
+    const uint64_t max_tail_elems = 16ULL << 20;  // <= 128 MiB
+    const uint64_t chunk_rows = std::min<uint64_t>(m_rows, std::max<uint64_t>(1ULL, max_tail_elems / b_tail));
+    DeviceBuf<Fp> d_tail(static_cast<size_t>(chunk_rows * b_tail), "malloc imma_open d_tail");
+    DeviceBuf<ImmaCodecRun> d_run(1, "malloc imma_open d_tail_run");
+    const uint32_t tpr = static_cast<uint32_t>((b_tail + kImmaTileK - 1ULL) / kImmaTileK);
+
+    ImmaCodecRun h_run{};
+    for (uint64_t r0 = 0ULL; r0 < m_rows; r0 += chunk_rows) {
+        const uint64_t cnt = std::min<uint64_t>(chunk_rows, m_rows - r0);
+        const uint64_t total_tail = cnt * b_tail;
+        const unsigned fblocks = static_cast<unsigned>(std::min<uint64_t>((total_tail + 255ULL) / 256ULL, 65535ULL));
+        fill_fp_blinders_kernel<<<fblocks, 256, 0, stream>>>(ks, tree_id, r0, cnt, b_tail, d_tail.get());
+        check_cuda(cudaGetLastError(), "fill_fp_blinders_kernel imma");
+        h_run = ImmaCodecRun{
+            reinterpret_cast<const uint8_t*>(d_tail.get()),
+            b_tail, b_tail, eff_tail_off, static_cast<uint32_t>(r0), tpr, cnt * static_cast<uint64_t>(tpr)};
+        check_cuda(cudaMemcpyAsync(d_run.get(), &h_run, sizeof(ImmaCodecRun), cudaMemcpyHostToDevice, stream),
+                   "H2D imma_open tail run");
+        launch_imma_compact_codec(
+            FpCodec::FP64, d_run.get(), 1U, h_run.end_tile,
+            d_pow_tbl, d_xs, d_V_planes, q, n_blks, m_rows, d_out, stream);
+        check_cuda(cudaStreamSynchronize(stream), "sync imma_open tail chunk");
+    }
+}
+
+void launch_imma_ext_rows(const ExtField* d_ext_rows,
+                          uint32_t cnt,
+                          uint64_t row_len,
+                          uint64_t base_exp,
+                          uint32_t row_out_offset,
+                          uint64_t m_rows_total,
+                          const Fp* d_pow_tbl,
+                          const Fp* d_xs,
+                          const uint32_t* d_V_planes,
+                          uint32_t q,
+                          uint32_t n_blks,
+                          ExtField* d_out,
+                          cudaStream_t stream) {
+    if (cnt == 0U || row_len == 0ULL || q == 0U) return;
+    const uint32_t tpr = static_cast<uint32_t>((row_len + kImmaTileK - 1ULL) / kImmaTileK);
+    const uint64_t total_tiles = 3ULL * static_cast<uint64_t>(cnt) * static_cast<uint64_t>(tpr);
+    const uint64_t total_groups = (total_tiles + 15ULL) >> 4U;
+    const uint32_t gpb = choose_imma_groups_per_block(total_groups);
+    const uint64_t blocks_x = (total_groups + gpb - 1ULL) / gpb;
+    const uint32_t blocks_y = (n_blks + kImmaQueryWarps - 1U) / kImmaQueryWarps;
+    const dim3 grid(static_cast<unsigned>(blocks_x), blocks_y);
+    imma_ext_tiles_kernel<<<grid, 32U * kImmaQueryWarps, 0, stream>>>(
+        d_ext_rows, cnt, row_len, base_exp, row_out_offset, m_rows_total, tpr, gpb,
+        d_pow_tbl, d_xs, d_V_planes, q, n_blks, d_out);
+    check_cuda(cudaGetLastError(), "imma_ext_tiles_kernel");
+}
+
+}  // namespace
+
 void cuda_open_columns_fp(const Seed256& prf_seed,
                           uint32_t tree_id,
                           std::span<const Fp> data_fp_row_major,
@@ -6054,12 +7822,63 @@ void cuda_open_columns_fp(const Seed256& prf_seed,
     ARCHZKP_CHECK(fp_cols_out.size() == static_cast<size_t>(q) * static_cast<size_t>(m_rows));
 
     const KeyedBlake3Init ks = make_keyed_blake3_init(prf_seed);
-    const bool can_imma = device_supports_imma_sm80() && (m_rows >= 8ULL);
-    const bool use_imma_data = can_imma && (k_data >= 256ULL);
-    const bool use_imma_tail = can_imma && (b_tail >= 256ULL);
 
-    const uint32_t tile_k_data = use_imma_data ? kImmaTileK : kHornerTileElemsFp;
-    const uint32_t tile_k_tail = use_imma_tail ? kImmaTileK : kHornerTileElemsFp;
+    // Narrow-codec 16-tile-per-block INT8 IMMA fast path (sm_80+ / Hopper H100):
+    // Zero 64-bit Fp inflation, zero d_partials, 100% Tensor Core utilization even for m_rows == 1!
+    if (device_supports_imma_sm80()) {
+        if (k_data == 0ULL && b_tail == 0ULL) {
+            std::fill(fp_cols_out.begin(), fp_cols_out.end(), Fp::zero());
+            return;
+        }
+        ScopedCudaStream compute_stream(cudaStreamNonBlocking);
+        ScopedCudaStream copy_stream(cudaStreamNonBlocking);
+        const uint32_t n_blks = (q + 7U) / 8U;
+        DeviceBuf<Fp> d_xs(q, "malloc imma_open d_xs");
+        DeviceBuf<uint32_t> d_V_planes(static_cast<size_t>(kImmaNumKt) * n_blks * 512ULL,
+                                       "malloc imma_open d_V_planes");
+        DeviceBuf<Fp> d_pow_tbl(static_cast<size_t>(1024ULL) * q, "malloc imma_open d_pow_tbl");
+        DeviceBuf<Fp> d_out(static_cast<size_t>(q) * static_cast<size_t>(m_rows), "malloc imma_open d_out");
+        StreamPairSyncGuard sync_guard{compute_stream.get(), copy_stream.get()};
+
+        check_cuda(cudaMemsetAsync(d_out.get(), 0, static_cast<size_t>(q) * static_cast<size_t>(m_rows) * sizeof(Fp),
+                                   compute_stream.get()),
+                   "memset imma_open d_out");
+        check_cuda(cudaMemcpyAsync(d_xs.get(), eval_xs.data(), q * sizeof(Fp),
+                                   cudaMemcpyHostToDevice, compute_stream.get()),
+                   "H2D imma_open d_xs");
+        const unsigned vblocks = (kImmaNumKt * n_blks * 8U + 255U) / 256U;
+        build_vandermonde_planes_kernel<<<vblocks, 256, 0, compute_stream.get()>>>(
+            d_xs.get(), q, n_blks, d_V_planes.get());
+        check_cuda(cudaGetLastError(), "build_vandermonde_planes_kernel imma_open");
+        build_imma_pow_rad256_kernel<<<(q + 255U) / 256U, 256, 0, compute_stream.get()>>>(
+            d_xs.get(), q, d_pow_tbl.get());
+        check_cuda(cudaGetLastError(), "build_imma_pow_rad256_kernel imma_open");
+
+        if (k_data > 0ULL) {
+            eval_fp_matrix_imma_to_device(
+                data_fp_row_major, m_rows, k_data, d_data_opt, compact_source,
+                d_pow_tbl.get(), d_xs.get(), d_V_planes.get(), q, n_blks,
+                d_out.get(), compute_stream.get(), copy_stream.get());
+        }
+        if (b_tail > 0ULL) {
+            eval_fp_blinders_imma_to_device(
+                ks, tree_id, m_rows, b_tail, eff_tail_off,
+                d_pow_tbl.get(), d_xs.get(), d_V_planes.get(), q, n_blks,
+                d_out.get(), compute_stream.get());
+        }
+        check_cuda(cudaMemcpyAsync(fp_cols_out.data(), d_out.get(),
+                                   static_cast<size_t>(q) * static_cast<size_t>(m_rows) * sizeof(Fp),
+                                   cudaMemcpyDeviceToHost, compute_stream.get()),
+                   "D2H imma_open d_out");
+        check_cuda(cudaStreamSynchronize(compute_stream.get()), "sync imma_open final");
+        check_cuda(cudaStreamSynchronize(copy_stream.get()), "sync imma_open copy final");
+        sync_guard.release();
+        return;
+    }
+
+    // Scalar Horner fallback for pre-Ampere GPUs (sm < 80).
+    const uint32_t tile_k_data = kHornerTileElemsFp;
+    const uint32_t tile_k_tail = kHornerTileElemsFp;
     const uint32_t num_tiles_data =
         (k_data > 0ULL) ? static_cast<uint32_t>((k_data + tile_k_data - 1ULL) / tile_k_data) : 0U;
     const uint32_t num_tiles_tail =
@@ -6070,7 +7889,6 @@ void cuda_open_columns_fp(const Seed256& prf_seed,
     const size_t free_vram = cuda_query_free_vram_bytes();
     const uint64_t max_chunk_bytes =
         std::min<uint64_t>(std::max<uint64_t>(256ULL << 20, free_vram / 6ULL), 2ULL << 30);
-    // Account for 2 staging slots when streaming multi-chunk from host so VRAM cap never grows.
     const uint64_t per_row_bytes_1 =
         std::max<uint64_t>(1ULL, ((has_res_data ? 0ULL : k_data) + b_tail + static_cast<uint64_t>(max_tiles) * q) * sizeof(Fp));
     uint64_t chunk_cap = std::min<uint64_t>(
@@ -6083,31 +7901,13 @@ void cuda_open_columns_fp(const Seed256& prf_seed,
         chunk_cap = std::min<uint64_t>(
             m_rows, std::min<uint64_t>(32768ULL, std::max<uint64_t>(1ULL, max_chunk_bytes / per_row_bytes_2)));
     }
-    if (can_imma && chunk_cap > 16ULL && chunk_cap < m_rows) {
-        chunk_cap = (chunk_cap / 16ULL) * 16ULL;
-    }
 
     ScopedCudaStream compute_stream(cudaStreamNonBlocking);
     ScopedCudaStream copy_stream(cudaStreamNonBlocking);
     ScopedCudaEvent h2d_done[2];
     ScopedCudaEvent compute_done[2];
 
-    const uint32_t n_blks = (q + 7U) / 8U;
     DeviceBuf<Fp> d_xs(q, "malloc open_fp d_xs");
-    DeviceBuf<uint32_t> d_V_planes;
-    DeviceBuf<Fp> d_tile_pows_data;
-    DeviceBuf<Fp> d_tile_pows_tail;
-    if (use_imma_data || use_imma_tail) {
-        d_V_planes = DeviceBuf<uint32_t>(static_cast<size_t>(kImmaNumKt) * n_blks * 512ULL,
-                                         "malloc open_fp d_V_planes");
-    }
-    if (use_imma_data && num_tiles_data > 0U) {
-        d_tile_pows_data = DeviceBuf<Fp>(static_cast<size_t>(num_tiles_data) * q, "malloc open_fp d_tile_pows_data");
-    }
-    if (use_imma_tail && num_tiles_tail > 0U) {
-        d_tile_pows_tail = DeviceBuf<Fp>(static_cast<size_t>(num_tiles_tail) * q, "malloc open_fp d_tile_pows_tail");
-    }
-
     DeviceBuf<Fp> d_data_slots[2];
     if (!has_res_data && k_data > 0ULL) {
         d_data_slots[0] = DeviceBuf<Fp>(static_cast<size_t>(chunk_cap * k_data), "malloc open_fp d_data0");
@@ -6124,31 +7924,10 @@ void cuda_open_columns_fp(const Seed256& prf_seed,
     check_cuda(cudaMemcpyAsync(d_xs.get(), eval_xs.data(), q * sizeof(Fp),
                                cudaMemcpyHostToDevice, compute_stream.get()),
                "H2D open_fp d_xs");
-    if (use_imma_data || use_imma_tail) {
-        const uint32_t total_v = kImmaNumKt * n_blks * 8U;
-        const unsigned vblocks = (total_v + 255U) / 256U;
-        build_vandermonde_planes_kernel<<<vblocks, 256, 0, compute_stream.get()>>>(
-            d_xs.get(), q, n_blks, d_V_planes.get());
-        check_cuda(cudaGetLastError(), "build_vandermonde_planes_kernel");
-    }
-    if (use_imma_data && num_tiles_data > 0U) {
-        const dim3 pgrid((q + 255U) / 256U, (num_tiles_data + 63U) / 64U);
-        build_imma_tile_pows_kernel<<<pgrid, 256, 0, compute_stream.get()>>>(
-            d_xs.get(), q, 0ULL, num_tiles_data, d_tile_pows_data.get());
-        check_cuda(cudaGetLastError(), "build_imma_tile_pows_kernel data");
-    }
-    if (use_imma_tail && num_tiles_tail > 0U) {
-        const dim3 pgrid((q + 255U) / 256U, (num_tiles_tail + 63U) / 64U);
-        build_imma_tile_pows_kernel<<<pgrid, 256, 0, compute_stream.get()>>>(
-            d_xs.get(), q, eff_tail_off, num_tiles_tail, d_tile_pows_tail.get());
-        check_cuda(cudaGetLastError(), "build_imma_tile_pows_kernel tail");
-    }
 
     const uint32_t block_x = (q <= 128U) ? 128U : 256U;
     const uint32_t grid_z = (q + block_x - 1U) / block_x;
-    const uint32_t imma_grid_z = (n_blks + kImmaQueryWarps - 1) / kImmaQueryWarps;
 
-    // Pre-stage chunk 0 on copy_stream when double-buffering from host.
     if (use_double_buf) {
         const uint32_t cnt0 = static_cast<uint32_t>(std::min<uint64_t>(chunk_cap, m_rows));
         row_upload.copy(d_data_slots[0].get(), 0, cnt0, copy_stream.get(), "H2D open_fp data0");
@@ -6173,18 +7952,10 @@ void cuda_open_columns_fp(const Seed256& prf_seed,
                     row_upload.copy(d_data_slots[0].get(), r0, cnt, compute_stream.get(), "H2D open_fp data");
                 }
             }
-            if (use_imma_data) {
-                const dim3 grid(num_tiles_data, (cnt + 15U) / 16U, imma_grid_z);
-                imma_vandermonde_tiles_fp_kernel<<<grid, 32U * kImmaQueryWarps, 0, compute_stream.get()>>>(
-                    chunk_d_ptr, cnt, k_data, d_tile_pows_data.get(), d_V_planes.get(),
-                    q, n_blks, num_tiles_data, d_partials.get());
-                check_cuda(cudaGetLastError(), "imma_vandermonde_tiles_fp_kernel data");
-            } else {
-                const dim3 grid(num_tiles_data, cnt, grid_z);
-                horner_tiles_fp_kernel<<<grid, block_x, 0, compute_stream.get()>>>(
-                    chunk_d_ptr, k_data, 0ULL, d_xs.get(), q, num_tiles_data, d_partials.get());
-                check_cuda(cudaGetLastError(), "horner_tiles_fp_kernel data");
-            }
+            const dim3 grid(num_tiles_data, cnt, grid_z);
+            horner_tiles_fp_kernel<<<grid, block_x, 0, compute_stream.get()>>>(
+                chunk_d_ptr, k_data, 0ULL, d_xs.get(), q, num_tiles_data, d_partials.get());
+            check_cuda(cudaGetLastError(), "horner_tiles_fp_kernel data");
             if (use_double_buf) {
                 check_cuda(cudaEventRecord(compute_done[cur].get(), compute_stream.get()),
                            "record open_fp compute_done");
@@ -6202,18 +7973,10 @@ void cuda_open_columns_fp(const Seed256& prf_seed,
             fill_fp_blinders_kernel<<<fblocks, 256, 0, compute_stream.get()>>>(
                 ks, tree_id, r0, cnt, b_tail, d_tail.get());
             check_cuda(cudaGetLastError(), "fill_fp_blinders_kernel open");
-            if (use_imma_tail) {
-                const dim3 grid(num_tiles_tail, (cnt + 15U) / 16U, imma_grid_z);
-                imma_vandermonde_tiles_fp_kernel<<<grid, 32U * kImmaQueryWarps, 0, compute_stream.get()>>>(
-                    d_tail.get(), cnt, b_tail, d_tile_pows_tail.get(), d_V_planes.get(),
-                    q, n_blks, num_tiles_tail, d_partials.get());
-                check_cuda(cudaGetLastError(), "imma_vandermonde_tiles_fp_kernel tail");
-            } else {
-                const dim3 grid(num_tiles_tail, cnt, grid_z);
-                horner_tiles_fp_kernel<<<grid, block_x, 0, compute_stream.get()>>>(
-                    d_tail.get(), b_tail, eff_tail_off, d_xs.get(), q, num_tiles_tail, d_partials.get());
-                check_cuda(cudaGetLastError(), "horner_tiles_fp_kernel tail");
-            }
+            const dim3 grid(num_tiles_tail, cnt, grid_z);
+            horner_tiles_fp_kernel<<<grid, block_x, 0, compute_stream.get()>>>(
+                d_tail.get(), b_tail, eff_tail_off, d_xs.get(), q, num_tiles_tail, d_partials.get());
+            check_cuda(cudaGetLastError(), "horner_tiles_fp_kernel tail");
             sum_horner_partials_fp_kernel<<<cnt * q, 128, 0, compute_stream.get()>>>(
                 d_partials.get(), num_tiles_tail, q, cnt, have_val, d_out_chunk.get(), 0U, nullptr);
             check_cuda(cudaGetLastError(), "sum_horner_partials_fp_kernel tail");
@@ -6227,7 +7990,6 @@ void cuda_open_columns_fp(const Seed256& prf_seed,
                        "D2H open_fp out");
         }
 
-        // Overlap next chunk's H2D on copy_stream while compute_stream evaluates current chunk + tail + D2H!
         if (use_double_buf && (r0 + chunk_cap < m_rows)) {
             const uint64_t r_next = r0 + chunk_cap;
             const uint32_t cnt_next = static_cast<uint32_t>(std::min<uint64_t>(chunk_cap, m_rows - r_next));
@@ -6328,16 +8090,118 @@ void cuda_open_columns_fp_dual(const Seed256& prf_seed0,
     const std::span<const Fp> xs_spans[2] = {eval_xs0, eval_xs1};
     const std::span<Fp> out_spans[2] = {fp_cols_out0, fp_cols_out1};
 
-    const bool can_imma = device_supports_imma_sm80() && (m_rows >= 8ULL);
-    const bool use_imma_data = can_imma && (k_data >= 256ULL);
-    const bool use_imma_tail[2] = {can_imma && (b_tail0 >= 256ULL), can_imma && (b_tail1 >= 256ULL)};
+    // Narrow-codec 16-tile-per-block INT8 IMMA dual fast path: single compact sweep over deduplicated xs!
+    if (device_supports_imma_sm80()) {
+        std::vector<Fp> data_xs;
+        std::vector<uint32_t> data_columns[2];
+        for (int t = 0; t < 2; ++t) {
+            data_columns[t].reserve(q[t]);
+            for (Fp x : xs_spans[t]) {
+                const auto it = std::find(data_xs.begin(), data_xs.end(), x);
+                const size_t col = static_cast<size_t>(it - data_xs.begin());
+                if (it == data_xs.end()) data_xs.push_back(x);
+                data_columns[t].push_back(static_cast<uint32_t>(col));
+            }
+        }
+        const uint32_t q_data = static_cast<uint32_t>(data_xs.size());
+        const uint32_t data_n_blks = (q_data + 7U) / 8U;
 
-    const uint32_t tile_k_data = use_imma_data ? kImmaTileK : kHornerTileElemsFp;
+        ScopedCudaStream compute_stream(cudaStreamNonBlocking);
+        ScopedCudaStream copy_stream(cudaStreamNonBlocking);
+        StreamPairSyncGuard sync_guard{compute_stream.get(), copy_stream.get()};
+
+        DeviceBuf<Fp> d_out[2];
+        for (int t = 0; t < 2; ++t) {
+            d_out[t] = DeviceBuf<Fp>(static_cast<size_t>(q[t]) * static_cast<size_t>(m_rows), "malloc imma_dual d_out");
+        }
+
+        if (k_data > 0ULL) {
+            DeviceBuf<Fp> d_data_xs(q_data, "malloc imma_dual d_data_xs");
+            DeviceBuf<uint32_t> d_data_planes(static_cast<size_t>(kImmaNumKt) * data_n_blks * 512ULL,
+                                              "malloc imma_dual d_data_planes");
+            DeviceBuf<Fp> d_data_pow(static_cast<size_t>(1024ULL) * q_data, "malloc imma_dual d_data_pow");
+            DeviceBuf<Fp> d_data_out(static_cast<size_t>(q_data) * static_cast<size_t>(m_rows),
+                                     "malloc imma_dual d_data_out");
+            check_cuda(cudaMemsetAsync(d_data_out.get(), 0,
+                                       static_cast<size_t>(q_data) * static_cast<size_t>(m_rows) * sizeof(Fp),
+                                       compute_stream.get()),
+                       "memset imma_dual d_data_out");
+            check_cuda(cudaMemcpyAsync(d_data_xs.get(), data_xs.data(), q_data * sizeof(Fp),
+                                       cudaMemcpyHostToDevice, compute_stream.get()),
+                       "H2D imma_dual d_data_xs");
+            const unsigned vblocks = (kImmaNumKt * data_n_blks * 8U + 255U) / 256U;
+            build_vandermonde_planes_kernel<<<vblocks, 256, 0, compute_stream.get()>>>(
+                d_data_xs.get(), q_data, data_n_blks, d_data_planes.get());
+            check_cuda(cudaGetLastError(), "build_vandermonde_planes_kernel imma_dual");
+            build_imma_pow_rad256_kernel<<<(q_data + 255U) / 256U, 256, 0, compute_stream.get()>>>(
+                d_data_xs.get(), q_data, d_data_pow.get());
+            check_cuda(cudaGetLastError(), "build_imma_pow_rad256_kernel imma_dual");
+
+            eval_fp_matrix_imma_to_device(
+                data_fp_row_major, m_rows, k_data, d_data_opt, compact_source,
+                d_data_pow.get(), d_data_xs.get(), d_data_planes.get(), q_data, data_n_blks,
+                d_data_out.get(), compute_stream.get(), copy_stream.get());
+
+            for (int t = 0; t < 2; ++t) {
+                DeviceBuf<uint32_t> d_map(q[t], "malloc imma_dual d_map");
+                check_cuda(cudaMemcpyAsync(d_map.get(), data_columns[t].data(), q[t] * sizeof(uint32_t),
+                                           cudaMemcpyHostToDevice, compute_stream.get()),
+                           "H2D imma_dual d_map");
+                const uint64_t total_elems = static_cast<uint64_t>(q[t]) * m_rows;
+                const unsigned ggrid = static_cast<unsigned>(std::min<uint64_t>((total_elems + 255ULL) / 256ULL, 65535ULL));
+                gather_dual_open_data_kernel<<<ggrid, 256, 0, compute_stream.get()>>>(
+                    d_data_out.get(), d_map.get(), q[t], m_rows, d_out[t].get());
+                check_cuda(cudaGetLastError(), "gather_dual_open_data_kernel");
+                check_cuda(cudaStreamSynchronize(compute_stream.get()), "sync imma_dual gather");
+            }
+        } else {
+            for (int t = 0; t < 2; ++t) {
+                check_cuda(cudaMemsetAsync(d_out[t].get(), 0,
+                                           static_cast<size_t>(q[t]) * static_cast<size_t>(m_rows) * sizeof(Fp),
+                                           compute_stream.get()),
+                           "memset imma_dual d_out");
+            }
+        }
+
+        for (int t = 0; t < 2; ++t) {
+            if (b_tails[t] > 0ULL) {
+                const uint32_t nt_blks = (q[t] + 7U) / 8U;
+                DeviceBuf<Fp> d_xs_t(q[t], "malloc imma_dual tail d_xs");
+                DeviceBuf<uint32_t> d_V_t(static_cast<size_t>(kImmaNumKt) * nt_blks * 512ULL,
+                                          "malloc imma_dual tail d_V");
+                DeviceBuf<Fp> d_pow_t(static_cast<size_t>(1024ULL) * q[t], "malloc imma_dual tail d_pow");
+                check_cuda(cudaMemcpyAsync(d_xs_t.get(), xs_spans[t].data(), q[t] * sizeof(Fp),
+                                           cudaMemcpyHostToDevice, compute_stream.get()),
+                           "H2D imma_dual tail d_xs");
+                const unsigned vblocks = (kImmaNumKt * nt_blks * 8U + 255U) / 256U;
+                build_vandermonde_planes_kernel<<<vblocks, 256, 0, compute_stream.get()>>>(
+                    d_xs_t.get(), q[t], nt_blks, d_V_t.get());
+                check_cuda(cudaGetLastError(), "build_vandermonde_planes_kernel imma_dual tail");
+                build_imma_pow_rad256_kernel<<<(q[t] + 255U) / 256U, 256, 0, compute_stream.get()>>>(
+                    d_xs_t.get(), q[t], d_pow_t.get());
+                check_cuda(cudaGetLastError(), "build_imma_pow_rad256_kernel imma_dual tail");
+                eval_fp_blinders_imma_to_device(
+                    ks[t], tree_ids[t], m_rows, b_tails[t], eff_tail_off[t],
+                    d_pow_t.get(), d_xs_t.get(), d_V_t.get(), q[t], nt_blks,
+                    d_out[t].get(), compute_stream.get());
+            }
+            check_cuda(cudaMemcpyAsync(out_spans[t].data(), d_out[t].get(),
+                                       static_cast<size_t>(q[t]) * static_cast<size_t>(m_rows) * sizeof(Fp),
+                                       cudaMemcpyDeviceToHost, compute_stream.get()),
+                       "D2H imma_dual d_out");
+        }
+        check_cuda(cudaStreamSynchronize(compute_stream.get()), "sync imma_dual final");
+        check_cuda(cudaStreamSynchronize(copy_stream.get()), "sync imma_dual copy final");
+        sync_guard.release();
+        return;
+    }
+
+    // Scalar Horner fallback for pre-Ampere GPUs (sm < 80).
+    const uint32_t tile_k_data = kHornerTileElemsFp;
     const uint32_t num_tiles_data =
         (k_data > 0ULL) ? static_cast<uint32_t>((k_data + tile_k_data - 1ULL) / tile_k_data) : 0U;
     std::vector<Fp> data_xs;
     std::vector<uint32_t> data_columns[2];
-    bool reuse_data_planes[2] = {};
     if (num_tiles_data != 0) {
         for (int t = 0; t < 2; ++t) {
             data_columns[t].reserve(q[t]);
@@ -6348,17 +8212,12 @@ void cuda_open_columns_fp_dual(const Seed256& prf_seed0,
                 data_columns[t].push_back(static_cast<uint32_t>(column));
             }
         }
-        for (int t = 0; t < 2; ++t) {
-            reuse_data_planes[t] = use_imma_data &&
-                std::equal(data_xs.begin(), data_xs.end(), xs_spans[t].begin(), xs_spans[t].end());
-        }
     }
     const auto q_data = static_cast<uint32_t>(data_xs.size());
-    const uint32_t data_n_blks = (q_data + 7U) / 8U;
     uint32_t num_tiles_tail[2] = {0U, 0U};
     uint64_t max_part_per_row = static_cast<uint64_t>(num_tiles_data) * q_data;
     for (int t = 0; t < 2; ++t) {
-        const uint32_t tk = use_imma_tail[t] ? kImmaTileK : kHornerTileElemsFp;
+        const uint32_t tk = kHornerTileElemsFp;
         num_tiles_tail[t] = (b_tails[t] > 0ULL) ? static_cast<uint32_t>((b_tails[t] + tk - 1ULL) / tk) : 0U;
         max_part_per_row = std::max(max_part_per_row, static_cast<uint64_t>(num_tiles_tail[t]) * q[t]);
     }
@@ -6380,9 +8239,6 @@ void cuda_open_columns_fp_dual(const Seed256& prf_seed0,
         chunk_cap = std::min<uint64_t>(
             m_rows, std::min<uint64_t>(32768ULL, std::max<uint64_t>(1ULL, max_chunk_bytes / per_row_bytes_2)));
     }
-    if (can_imma && chunk_cap > 16ULL && chunk_cap < m_rows) {
-        chunk_cap = (chunk_cap / 16ULL) * 16ULL;
-    }
 
     ScopedCudaStream compute_stream(cudaStreamNonBlocking);
     ScopedCudaStream copy_stream(cudaStreamNonBlocking);
@@ -6391,38 +8247,15 @@ void cuda_open_columns_fp_dual(const Seed256& prf_seed0,
 
     DeviceBuf<Fp> d_data_xs(q_data, "malloc shared opening points");
     DeviceBuf<uint32_t> d_data_columns[2];
-    DeviceBuf<uint32_t> d_data_planes;
-    DeviceBuf<Fp> d_data_pows;
-    if (use_imma_data) {
-        d_data_planes = DeviceBuf<uint32_t>(static_cast<size_t>(kImmaNumKt) * data_n_blks * 512,
-                                            "malloc shared opening planes");
-        d_data_pows = DeviceBuf<Fp>(static_cast<size_t>(num_tiles_data) * q_data, "malloc shared opening powers");
-    }
-
     DeviceBuf<Fp> d_xs[2];
-    DeviceBuf<uint32_t> d_V_planes[2];
-    DeviceBuf<Fp> d_tile_pows_tail[2];
-    uint32_t n_blks[2] = {0U, 0U};
     uint32_t block_x[2] = {128U, 128U};
     uint32_t grid_z[2] = {1U, 1U};
-    uint32_t imma_grid_z[2] = {1U, 1U};
 
     for (int t = 0; t < 2; ++t) {
         d_xs[t] = DeviceBuf<Fp>(q[t], "malloc open_fp_dual d_xs");
-        n_blks[t] = (q[t] + 7U) / 8U;
         block_x[t] = (q[t] <= 128U) ? 128U : 256U;
         grid_z[t] = (q[t] + block_x[t] - 1U) / block_x[t];
-        imma_grid_z[t] = (n_blks[t] + kImmaQueryWarps - 1) / kImmaQueryWarps;
         d_data_columns[t] = DeviceBuf<uint32_t>(data_columns[t].size(), "malloc shared opening column map");
-
-        if (use_imma_tail[t] && !reuse_data_planes[t]) {
-            d_V_planes[t] = DeviceBuf<uint32_t>(static_cast<size_t>(kImmaNumKt) * n_blks[t] * 512ULL,
-                                                "malloc open_fp_dual d_V_planes");
-        }
-        if (use_imma_tail[t] && num_tiles_tail[t] > 0U) {
-            d_tile_pows_tail[t] = DeviceBuf<Fp>(static_cast<size_t>(num_tiles_tail[t]) * q[t],
-                                                "malloc open_fp_dual d_tile_pows_tail");
-        }
     }
 
     DeviceBuf<Fp> d_data_slots[2];
@@ -6450,35 +8283,12 @@ void cuda_open_columns_fp_dual(const Seed256& prf_seed0,
                                        q[t] * sizeof(uint32_t), cudaMemcpyHostToDevice, compute_stream.get()),
                        "H2D shared opening column map");
         }
-        if (use_imma_data) {
-            const unsigned vblocks = (kImmaNumKt * data_n_blks * 8U + 255U) / 256U;
-            build_vandermonde_planes_kernel<<<vblocks, 256, 0, compute_stream.get()>>>(
-                d_data_xs.get(), q_data, data_n_blks, d_data_planes.get());
-            check_cuda(cudaGetLastError(), "build shared opening planes");
-            const dim3 pgrid((q_data + 255U) / 256U, (num_tiles_data + 63U) / 64U);
-            build_imma_tile_pows_kernel<<<pgrid, 256, 0, compute_stream.get()>>>(
-                d_data_xs.get(), q_data, 0ULL, num_tiles_data, d_data_pows.get());
-            check_cuda(cudaGetLastError(), "build shared opening powers");
-        }
     }
 
     for (int t = 0; t < 2; ++t) {
         check_cuda(cudaMemcpyAsync(d_xs[t].get(), xs_spans[t].data(), q[t] * sizeof(Fp),
                                    cudaMemcpyHostToDevice, compute_stream.get()),
                    "H2D open_fp_dual d_xs");
-        if (use_imma_tail[t] && !reuse_data_planes[t]) {
-            const uint32_t total_v = kImmaNumKt * n_blks[t] * 8U;
-            const unsigned vblocks = (total_v + 255U) / 256U;
-            build_vandermonde_planes_kernel<<<vblocks, 256, 0, compute_stream.get()>>>(
-                d_xs[t].get(), q[t], n_blks[t], d_V_planes[t].get());
-            check_cuda(cudaGetLastError(), "build_vandermonde_planes_kernel dual");
-        }
-        if (use_imma_tail[t] && num_tiles_tail[t] > 0U) {
-            const dim3 pgrid((q[t] + 255U) / 256U, (num_tiles_tail[t] + 63U) / 64U);
-            build_imma_tile_pows_kernel<<<pgrid, 256, 0, compute_stream.get()>>>(
-                d_xs[t].get(), q[t], eff_tail_off[t], num_tiles_tail[t], d_tile_pows_tail[t].get());
-            check_cuda(cudaGetLastError(), "build_imma_tile_pows_kernel dual tail");
-        }
     }
 
     if (use_double_buf) {
@@ -6505,20 +8315,11 @@ void cuda_open_columns_fp_dual(const Seed256& prf_seed0,
                     row_upload.copy(d_data_slots[0].get(), r0, cnt, compute_stream.get(), "H2D open_fp_dual data");
                 }
             }
-            if (use_imma_data) {
-                const dim3 grid(num_tiles_data, (cnt + 15U) / 16U,
-                                (data_n_blks + kImmaQueryWarps - 1) / kImmaQueryWarps);
-                imma_vandermonde_tiles_fp_kernel<<<grid, 32U * kImmaQueryWarps, 0, compute_stream.get()>>>(
-                    chunk_d_ptr, cnt, k_data, d_data_pows.get(), d_data_planes.get(),
-                    q_data, data_n_blks, num_tiles_data, d_partials.get());
-                check_cuda(cudaGetLastError(), "imma_vandermonde_tiles_fp_kernel shared data");
-            } else {
-                const unsigned threads = q_data <= 128U ? 128U : 256U;
-                const dim3 grid(num_tiles_data, cnt, (q_data + threads - 1) / threads);
-                horner_tiles_fp_kernel<<<grid, threads, 0, compute_stream.get()>>>(
-                    chunk_d_ptr, k_data, 0ULL, d_data_xs.get(), q_data, num_tiles_data, d_partials.get());
-                check_cuda(cudaGetLastError(), "horner_tiles_fp_kernel shared data");
-            }
+            const unsigned threads = q_data <= 128U ? 128U : 256U;
+            const dim3 grid(num_tiles_data, cnt, (q_data + threads - 1) / threads);
+            horner_tiles_fp_kernel<<<grid, threads, 0, compute_stream.get()>>>(
+                chunk_d_ptr, k_data, 0ULL, d_data_xs.get(), q_data, num_tiles_data, d_partials.get());
+            check_cuda(cudaGetLastError(), "horner_tiles_fp_kernel shared data");
             for (int t = 0; t < 2; ++t) {
                 sum_horner_partials_fp_kernel<<<cnt * q[t], 128, 0, compute_stream.get()>>>(
                     d_partials.get(), num_tiles_data, q[t], cnt, false, d_out_chunk[t].get(),
@@ -6540,19 +8341,10 @@ void cuda_open_columns_fp_dual(const Seed256& prf_seed0,
                 fill_fp_blinders_kernel<<<fblocks, 256, 0, compute_stream.get()>>>(
                     ks[t], tree_ids[t], r0, cnt, b_tails[t], d_tail.get());
                 check_cuda(cudaGetLastError(), "fill_fp_blinders_kernel open_dual");
-                if (use_imma_tail[t]) {
-                    const dim3 grid(num_tiles_tail[t], (cnt + 15U) / 16U, imma_grid_z[t]);
-                    const auto* planes = reuse_data_planes[t] ? d_data_planes.get() : d_V_planes[t].get();
-                    imma_vandermonde_tiles_fp_kernel<<<grid, 32U * kImmaQueryWarps, 0, compute_stream.get()>>>(
-                        d_tail.get(), cnt, b_tails[t], d_tile_pows_tail[t].get(), planes,
-                        q[t], n_blks[t], num_tiles_tail[t], d_partials.get());
-                    check_cuda(cudaGetLastError(), "imma_vandermonde_tiles_fp_kernel dual tail");
-                } else {
-                    const dim3 grid(num_tiles_tail[t], cnt, grid_z[t]);
-                    horner_tiles_fp_kernel<<<grid, block_x[t], 0, compute_stream.get()>>>(
-                        d_tail.get(), b_tails[t], eff_tail_off[t], d_xs[t].get(), q[t], num_tiles_tail[t], d_partials.get());
-                    check_cuda(cudaGetLastError(), "horner_tiles_fp_kernel dual tail");
-                }
+                const dim3 grid(num_tiles_tail[t], cnt, grid_z[t]);
+                horner_tiles_fp_kernel<<<grid, block_x[t], 0, compute_stream.get()>>>(
+                    d_tail.get(), b_tails[t], eff_tail_off[t], d_xs[t].get(), q[t], num_tiles_tail[t], d_partials.get());
+                check_cuda(cudaGetLastError(), "horner_tiles_fp_kernel dual tail");
                 sum_horner_partials_fp_kernel<<<cnt * q[t], 128, 0, compute_stream.get()>>>(
                     d_partials.get(), num_tiles_tail[t], q[t], cnt, have_val[t], d_out_chunk[t].get(), 0U, nullptr);
                 check_cuda(cudaGetLastError(), "sum_horner_partials_fp_kernel dual tail");
@@ -6615,6 +8407,44 @@ void cuda_eval_rows_ext_device(const ExtField* d_coeffs,
         return;
     }
 
+    if (device_supports_imma_sm80()) {
+        ScopedCudaStream stream(cudaStreamNonBlocking);
+        StreamPairSyncGuard sync_guard{stream.get(), nullptr};
+        const uint32_t n_blks = (q + 7U) / 8U;
+        DeviceBuf<Fp> d_xs(q, "malloc imma_eval_ext d_xs");
+        DeviceBuf<uint32_t> d_V_planes(static_cast<size_t>(kImmaNumKt) * n_blks * 512ULL,
+                                       "malloc imma_eval_ext d_V_planes");
+        DeviceBuf<Fp> d_pow_tbl(static_cast<size_t>(1024ULL) * q, "malloc imma_eval_ext d_pow_tbl");
+        DeviceBuf<ExtField> d_out(static_cast<size_t>(q) * static_cast<size_t>(num_rows), "malloc imma_eval_ext d_out");
+
+        check_cuda(cudaMemsetAsync(d_out.get(), 0,
+                                   static_cast<size_t>(q) * static_cast<size_t>(num_rows) * sizeof(ExtField),
+                                   stream.get()),
+                   "memset imma_eval_ext d_out");
+        check_cuda(cudaMemcpyAsync(d_xs.get(), eval_xs.data(), q * sizeof(Fp),
+                                   cudaMemcpyHostToDevice, stream.get()),
+                   "H2D imma_eval_ext d_xs");
+        const unsigned vblocks = (kImmaNumKt * n_blks * 8U + 255U) / 256U;
+        build_vandermonde_planes_kernel<<<vblocks, 256, 0, stream.get()>>>(
+            d_xs.get(), q, n_blks, d_V_planes.get());
+        check_cuda(cudaGetLastError(), "build_vandermonde_planes_kernel imma_eval_ext");
+        build_imma_pow_rad256_kernel<<<(q + 255U) / 256U, 256, 0, stream.get()>>>(
+            d_xs.get(), q, d_pow_tbl.get());
+        check_cuda(cudaGetLastError(), "build_imma_pow_rad256_kernel imma_eval_ext");
+
+        launch_imma_ext_rows(
+            d_coeffs, static_cast<uint32_t>(num_rows), k_len, 0ULL, 0U, num_rows,
+            d_pow_tbl.get(), d_xs.get(), d_V_planes.get(), q, n_blks, d_out.get(), stream.get());
+
+        check_cuda(cudaMemcpyAsync(cols_out.data(), d_out.get(),
+                                   static_cast<size_t>(q) * static_cast<size_t>(num_rows) * sizeof(ExtField),
+                                   cudaMemcpyDeviceToHost, stream.get()),
+                   "D2H imma_eval_ext d_out");
+        check_cuda(cudaStreamSynchronize(stream.get()), "sync imma_eval_ext");
+        sync_guard.release();
+        return;
+    }
+
     const uint32_t num_tiles = static_cast<uint32_t>((k_len + kHornerTileElemsExt - 1ULL) / kHornerTileElemsExt);
     const size_t free_vram = cuda_query_free_vram_bytes();
     const uint64_t partials_budget = std::min<uint64_t>(std::max<uint64_t>(128ULL << 20, free_vram / 8ULL), 1ULL << 30);
@@ -6669,6 +8499,159 @@ bool cuda_open_columns_ext(const Seed256& prf_seed,
     ARCHZKP_CHECK(ext_cols_out.size() == static_cast<size_t>(q) * static_cast<size_t>(m_rows));
 
     const KeyedBlake3Init ks = make_keyed_blake3_init(prf_seed);
+
+    if (device_supports_imma_sm80()) {
+        if (k_data == 0ULL && b_tail == 0ULL) {
+            std::fill(ext_cols_out.begin(), ext_cols_out.end(), ExtField::zero());
+            return true;
+        }
+        const bool has_res_data = (d_data_opt != nullptr);
+        const uint32_t n_blks = (q + 7U) / 8U;
+        const uint64_t free_vram = cuda_query_free_vram_bytes();
+        const uint64_t v_bytes = static_cast<uint64_t>(kImmaNumKt) * n_blks * 512ULL * sizeof(uint32_t);
+        const uint64_t pow_bytes = 1024ULL * q * sizeof(Fp);
+        const uint64_t out_bytes = static_cast<uint64_t>(q) * m_rows * sizeof(ExtField);
+        const uint64_t min_stage = (!has_res_data && k_data > 0ULL) ? (static_cast<uint64_t>(kImmaTileK) * sizeof(ExtField)) : 0ULL;
+        const uint64_t min_tail = (b_tail > 0ULL) ? (b_tail * sizeof(ExtField)) : 0ULL;
+        const uint64_t fixed_need = q * sizeof(Fp) + v_bytes + pow_bytes + out_bytes + min_stage + min_tail;
+        if (free_vram < fixed_need + (192ULL << 20)) return false;
+
+        ScopedCudaStream compute_stream(cudaStreamNonBlocking);
+        ScopedCudaStream copy_stream(cudaStreamNonBlocking);
+        StreamPairSyncGuard sync_guard{compute_stream.get(), copy_stream.get()};
+
+        DeviceBuf<Fp> d_xs(q, "malloc imma_open_ext d_xs");
+        DeviceBuf<uint32_t> d_V_planes(static_cast<size_t>(kImmaNumKt) * n_blks * 512ULL,
+                                       "malloc imma_open_ext d_V_planes");
+        DeviceBuf<Fp> d_pow_tbl(static_cast<size_t>(1024ULL) * q, "malloc imma_open_ext d_pow_tbl");
+        DeviceBuf<ExtField> d_out(static_cast<size_t>(q) * static_cast<size_t>(m_rows), "malloc imma_open_ext d_out");
+
+        check_cuda(cudaMemsetAsync(d_out.get(), 0, static_cast<size_t>(out_bytes), compute_stream.get()),
+                   "memset imma_open_ext d_out");
+        check_cuda(cudaMemcpyAsync(d_xs.get(), eval_xs.data(), q * sizeof(Fp),
+                                   cudaMemcpyHostToDevice, compute_stream.get()),
+                   "H2D imma_open_ext d_xs");
+        const unsigned vblocks = (kImmaNumKt * n_blks * 8U + 255U) / 256U;
+        build_vandermonde_planes_kernel<<<vblocks, 256, 0, compute_stream.get()>>>(
+            d_xs.get(), q, n_blks, d_V_planes.get());
+        check_cuda(cudaGetLastError(), "build_vandermonde_planes_kernel imma_open_ext");
+        build_imma_pow_rad256_kernel<<<(q + 255U) / 256U, 256, 0, compute_stream.get()>>>(
+            d_xs.get(), q, d_pow_tbl.get());
+        check_cuda(cudaGetLastError(), "build_imma_pow_rad256_kernel imma_open_ext");
+
+        if (k_data > 0ULL) {
+            if (has_res_data) {
+                launch_imma_ext_rows(
+                    d_data_opt, static_cast<uint32_t>(m_rows), k_data, 0ULL, 0U, m_rows,
+                    d_pow_tbl.get(), d_xs.get(), d_V_planes.get(), q, n_blks,
+                    d_out.get(), compute_stream.get());
+            } else {
+                const uint64_t avail = cuda_query_free_vram_bytes();
+                const uint64_t target_slot_bytes = std::min<uint64_t>(64ULL << 20, std::max<uint64_t>(4ULL << 20, avail / 6ULL));
+                const uint64_t max_slot_elems = std::max<uint64_t>(kImmaTileK, target_slot_bytes / sizeof(ExtField));
+                const bool whole_rows = (k_data <= max_slot_elems);
+                const uint64_t slot_elems = whole_rows
+                                                ? (std::min<uint64_t>(m_rows, max_slot_elems / k_data) * k_data)
+                                                : ((max_slot_elems / kImmaTileK) * kImmaTileK);
+                const uint64_t total_data_elems = m_rows * k_data;
+                const bool use_dbuf = (total_data_elems > slot_elems) &&
+                                      (2ULL * slot_elems * sizeof(ExtField) + (128ULL << 20) <= avail);
+                DeviceBuf<ExtField> d_stage[2];
+                d_stage[0] = DeviceBuf<ExtField>(static_cast<size_t>(slot_elems), "malloc imma_open_ext stage0");
+                if (use_dbuf) {
+                    d_stage[1] = DeviceBuf<ExtField>(static_cast<size_t>(slot_elems), "malloc imma_open_ext stage1");
+                }
+                ScopedCudaEvent h2d_done[2];
+                ScopedCudaEvent compute_done[2];
+                bool slot_used[2] = {false, false};
+                int cur_slot = 0;
+
+                if (whole_rows) {
+                    const uint64_t chunk_rows = slot_elems / k_data;
+                    for (uint64_t r0 = 0ULL; r0 < m_rows; r0 += chunk_rows) {
+                        const uint32_t cnt = static_cast<uint32_t>(std::min<uint64_t>(chunk_rows, m_rows - r0));
+                        const int s = use_dbuf ? cur_slot : 0;
+                        if (slot_used[s]) {
+                            check_cuda(cudaStreamWaitEvent(copy_stream.get(), compute_done[s].get(), 0),
+                                       "wait imma_open_ext compute_done");
+                        }
+                        h2d_fast_stream(d_stage[s].get(),
+                                        data_ext_row_major.data() + static_cast<size_t>(r0 * k_data),
+                                        static_cast<size_t>(cnt * k_data) * sizeof(ExtField),
+                                        copy_stream.get(), "H2D imma_open_ext rows");
+                        check_cuda(cudaEventRecord(h2d_done[s].get(), copy_stream.get()), "record imma_open_ext h2d");
+                        check_cuda(cudaStreamWaitEvent(compute_stream.get(), h2d_done[s].get(), 0),
+                                   "wait imma_open_ext h2d");
+                        launch_imma_ext_rows(
+                            d_stage[s].get(), cnt, k_data, 0ULL, static_cast<uint32_t>(r0), m_rows,
+                            d_pow_tbl.get(), d_xs.get(), d_V_planes.get(), q, n_blks,
+                            d_out.get(), compute_stream.get());
+                        check_cuda(cudaEventRecord(compute_done[s].get(), compute_stream.get()),
+                                   "record imma_open_ext compute");
+                        slot_used[s] = true;
+                        cur_slot ^= 1;
+                    }
+                } else {
+                    for (uint64_t r = 0ULL; r < m_rows; ++r) {
+                        for (uint64_t col = 0ULL; col < k_data; col += slot_elems) {
+                            const uint64_t take = std::min<uint64_t>(slot_elems, k_data - col);
+                            const int s = use_dbuf ? cur_slot : 0;
+                            if (slot_used[s]) {
+                                check_cuda(cudaStreamWaitEvent(copy_stream.get(), compute_done[s].get(), 0),
+                                           "wait imma_open_ext slice compute_done");
+                            }
+                            h2d_fast_stream(d_stage[s].get(),
+                                            data_ext_row_major.data() + static_cast<size_t>(r * k_data + col),
+                                            static_cast<size_t>(take) * sizeof(ExtField),
+                                            copy_stream.get(), "H2D imma_open_ext slice");
+                            check_cuda(cudaEventRecord(h2d_done[s].get(), copy_stream.get()),
+                                       "record imma_open_ext slice h2d");
+                            check_cuda(cudaStreamWaitEvent(compute_stream.get(), h2d_done[s].get(), 0),
+                                       "wait imma_open_ext slice h2d");
+                            launch_imma_ext_rows(
+                                d_stage[s].get(), 1U, take, col, static_cast<uint32_t>(r), m_rows,
+                                d_pow_tbl.get(), d_xs.get(), d_V_planes.get(), q, n_blks,
+                                d_out.get(), compute_stream.get());
+                            check_cuda(cudaEventRecord(compute_done[s].get(), compute_stream.get()),
+                                       "record imma_open_ext slice compute");
+                            slot_used[s] = true;
+                            cur_slot ^= 1;
+                        }
+                    }
+                }
+                check_cuda(cudaStreamSynchronize(copy_stream.get()), "sync imma_open_ext copy");
+                check_cuda(cudaStreamSynchronize(compute_stream.get()), "sync imma_open_ext compute");
+            }
+        }
+
+        if (b_tail > 0ULL) {
+            const uint64_t max_tail_elems = (64ULL << 20) / sizeof(ExtField);
+            const uint64_t chunk_rows = std::min<uint64_t>(m_rows, std::max<uint64_t>(1ULL, max_tail_elems / b_tail));
+            DeviceBuf<ExtField> d_tail(static_cast<size_t>(chunk_rows * b_tail), "malloc imma_open_ext d_tail");
+            for (uint64_t r0 = 0ULL; r0 < m_rows; r0 += chunk_rows) {
+                const uint32_t cnt = static_cast<uint32_t>(std::min<uint64_t>(chunk_rows, m_rows - r0));
+                const uint64_t total_tail = static_cast<uint64_t>(cnt) * b_tail;
+                const unsigned fblocks = static_cast<unsigned>(std::min<uint64_t>((total_tail + 255ULL) / 256ULL, 65535ULL));
+                fill_ext_blinders_kernel<<<fblocks, 256, 0, compute_stream.get()>>>(
+                    ks, tree_id, r0, cnt, b_tail, d_tail.get());
+                check_cuda(cudaGetLastError(), "fill_ext_blinders_kernel imma");
+                launch_imma_ext_rows(
+                    d_tail.get(), cnt, b_tail, eff_tail_off, static_cast<uint32_t>(r0), m_rows,
+                    d_pow_tbl.get(), d_xs.get(), d_V_planes.get(), q, n_blks,
+                    d_out.get(), compute_stream.get());
+                check_cuda(cudaStreamSynchronize(compute_stream.get()), "sync imma_open_ext tail chunk");
+            }
+        }
+
+        check_cuda(cudaMemcpyAsync(ext_cols_out.data(), d_out.get(), static_cast<size_t>(out_bytes),
+                                   cudaMemcpyDeviceToHost, compute_stream.get()),
+                   "D2H imma_open_ext d_out");
+        check_cuda(cudaStreamSynchronize(compute_stream.get()), "sync imma_open_ext final");
+        check_cuda(cudaStreamSynchronize(copy_stream.get()), "sync imma_open_ext copy final");
+        sync_guard.release();
+        return true;
+    }
+
     const uint32_t num_tiles_data =
         (k_data > 0ULL) ? static_cast<uint32_t>((k_data + kHornerTileElemsExt - 1ULL) / kHornerTileElemsExt) : 0U;
     const uint32_t num_tiles_tail =
@@ -7305,6 +9288,209 @@ bool combine_rows_with_blinders_to_device_fp(const Seed256& prf_seed,
     }
 
     DeviceBuf<ExtField> d_w(static_cast<size_t>(m_rows), "malloc comb_blinders d_w");
+    StreamPairSyncGuard sync_guard{compute_stream.get(), copy_stream.get()};
+    check_cuda(cudaMemcpyAsync(d_w.get(), w_row.data(), static_cast<size_t>(m_rows) * sizeof(ExtField),
+                               cudaMemcpyHostToDevice, compute_stream.get()),
+               "H2D comb_blinders d_w");
+
+    // Direct narrow-codec compact combiner: zero 64-bit Fp inflation, writes d_out_k_poly ONCE!
+    if (compact_source != nullptr && d_data_opt == nullptr && k_data > 0ULL) {
+        const size_t total_elems = static_cast<size_t>(m_rows * k_data);
+        auto read = compact_source->lock_device_segments_in_range(0, total_elems);
+        StreamPairSyncGuard read_sync_guard{compute_stream.get(), copy_stream.get()};
+        const auto segs = read.segments();
+
+        struct DevSlice {
+            const uint8_t* ptr;
+            size_t col_start;
+            size_t col_len;
+            ExtField w;
+            FpCodec codec;
+        };
+        struct HostJob {
+            const uint8_t* bytes;
+            uint64_t elem_offset;
+            uint64_t elem_count;
+            FpCodec codec;
+        };
+
+        std::vector<CompactCombineRowDesc> full_descs;
+        std::vector<DevSlice> dev_slices;
+        std::vector<HostJob> host_jobs;
+        bool any_dev = false;
+
+        for (const auto& seg : segs) {
+            if (seg.codec == FpCodec::IMPLICIT_ZERO || seg.count == 0) continue;
+            const size_t width = CompactFpRowSource::bytes_per_element(seg.codec);
+            const size_t start = std::min(seg.offset, total_elems);
+            const size_t stop = std::min(seg.offset + seg.count, total_elems);
+            if (stop <= start) continue;
+            const size_t len = stop - start;
+            if (seg.device_bytes != nullptr) {
+                any_dev = true;
+                const uint8_t* base = static_cast<const uint8_t*>(seg.device_bytes) + (start - seg.offset) * width;
+                uint64_t cur = start;
+                const uint64_t end = stop;
+                const uint8_t* ptr = base;
+                const uint64_t first_col = cur % k_data;
+                if (first_col != 0ULL) {
+                    const uint64_t take = std::min<uint64_t>(end - cur, k_data - first_col);
+                    const uint64_t r = cur / k_data;
+                    if (!w_row[static_cast<size_t>(r)].is_zero()) {
+                        dev_slices.push_back(DevSlice{ptr, static_cast<size_t>(first_col), static_cast<size_t>(take),
+                                                      w_row[static_cast<size_t>(r)], seg.codec});
+                    }
+                    cur += take;
+                    ptr += static_cast<size_t>(take) * width;
+                }
+                while (cur + k_data <= end) {
+                    const uint64_t r = cur / k_data;
+                    if (!w_row[static_cast<size_t>(r)].is_zero()) {
+                        full_descs.push_back(CompactCombineRowDesc{ptr, w_row[static_cast<size_t>(r)], seg.codec});
+                    }
+                    cur += k_data;
+                    ptr += static_cast<size_t>(k_data) * width;
+                }
+                if (cur < end) {
+                    const uint64_t take = end - cur;
+                    const uint64_t r = cur / k_data;
+                    if (!w_row[static_cast<size_t>(r)].is_zero()) {
+                        dev_slices.push_back(DevSlice{ptr, 0ULL, static_cast<size_t>(take),
+                                                      w_row[static_cast<size_t>(r)], seg.codec});
+                    }
+                }
+            } else {
+                const uint8_t* ptr = seg.bytes.data() + (start - seg.offset) * width;
+                host_jobs.push_back(HostJob{ptr, start, len, seg.codec});
+            }
+        }
+
+        if (any_dev) read.mark_cuda_work();
+
+        const unsigned grid_k = static_cast<unsigned>(std::min<uint64_t>((k_data + 255ULL) / 256ULL, 65535ULL));
+        if (!full_descs.empty()) {
+            if (k_poly > static_cast<size_t>(k_data)) {
+                check_cuda(cudaMemsetAsync(d_out_k_poly + static_cast<size_t>(k_data), 0,
+                                           (k_poly - static_cast<size_t>(k_data)) * sizeof(ExtField),
+                                           compute_stream.get()),
+                           "memset comb_compact tail");
+            }
+            DeviceBuf<CompactCombineRowDesc> d_descs(full_descs.size(), "malloc comb_compact d_descs");
+            check_cuda(cudaMemcpyAsync(d_descs.get(), full_descs.data(),
+                                       full_descs.size() * sizeof(CompactCombineRowDesc),
+                                       cudaMemcpyHostToDevice, compute_stream.get()),
+                       "H2D comb_compact d_descs");
+            combine_compact_full_rows_fp_kernel<true><<<grid_k, 256, 0, compute_stream.get()>>>(
+                d_descs.get(), static_cast<uint32_t>(full_descs.size()), static_cast<size_t>(k_data), d_out_k_poly);
+            check_cuda(cudaGetLastError(), "combine_compact_full_rows_fp_kernel");
+            check_cuda(cudaStreamSynchronize(compute_stream.get()), "sync comb_compact full_descs");
+        } else {
+            check_cuda(cudaMemsetAsync(d_out_k_poly, 0, k_poly * sizeof(ExtField), compute_stream.get()),
+                       "memset comb_compact d_out");
+        }
+
+        for (const auto& sl : dev_slices) {
+            const unsigned sgrid = static_cast<unsigned>(std::min<size_t>((sl.col_len + 255ULL) / 256ULL, 65535ULL));
+            combine_compact_slice_fp_kernel<<<sgrid, 256, 0, compute_stream.get()>>>(
+                sl.ptr, sl.col_start, sl.col_len, sl.w, sl.codec, d_out_k_poly);
+            check_cuda(cudaGetLastError(), "combine_compact_slice_fp_kernel dev");
+        }
+
+        if (!host_jobs.empty()) {
+            size_t max_job_bytes = 0;
+            size_t total_host_bytes = 0;
+            for (const auto& j : host_jobs) {
+                const size_t b = static_cast<size_t>(j.elem_count) * CompactFpRowSource::bytes_per_element(j.codec);
+                max_job_bytes = std::max(max_job_bytes, b);
+                total_host_bytes += b;
+            }
+            const size_t cap = std::min<size_t>(32ULL << 20, max_job_bytes);
+            const size_t slot_bytes = std::max<size_t>(4096ULL * 8ULL, cap);
+            const bool use_dbuf = (total_host_bytes > slot_bytes) &&
+                                  (2ULL * slot_bytes <= std::max<size_t>(staging.bytes, 64ULL << 20));
+            DeviceBuf<uint8_t> d_stage[2];
+            d_stage[0] = DeviceBuf<uint8_t>(slot_bytes, "malloc comb_compact stage0");
+            if (use_dbuf) d_stage[1] = DeviceBuf<uint8_t>(slot_bytes, "malloc comb_compact stage1");
+            bool slot_used[2] = {false, false};
+            int cur_slot = 0;
+
+            for (const auto& job : host_jobs) {
+                const size_t width = CompactFpRowSource::bytes_per_element(job.codec);
+                const uint64_t step_elems = std::max<uint64_t>(1ULL, static_cast<uint64_t>(slot_bytes / width));
+                for (uint64_t off = 0ULL; off < job.elem_count; off += step_elems) {
+                    const uint64_t take = std::min<uint64_t>(step_elems, job.elem_count - off);
+                    const int s = use_dbuf ? cur_slot : 0;
+                    if (slot_used[s]) {
+                        check_cuda(cudaStreamWaitEvent(copy_stream.get(), compute_done[s].get(), 0),
+                                   "wait comb_compact compute_done");
+                    }
+                    h2d_fast_stream(d_stage[s].get(), job.bytes + static_cast<size_t>(off) * width,
+                                    static_cast<size_t>(take) * width, copy_stream.get(), "H2D comb_compact chunk");
+                    check_cuda(cudaEventRecord(h2d_done[s].get(), copy_stream.get()), "record comb_compact h2d");
+                    check_cuda(cudaStreamWaitEvent(compute_stream.get(), h2d_done[s].get(), 0), "wait comb_compact h2d");
+
+                    uint64_t cur = job.elem_offset + off;
+                    const uint64_t end = cur + take;
+                    const uint8_t* ptr = d_stage[s].get();
+                    const uint64_t first_col = cur % k_data;
+                    if (first_col != 0ULL) {
+                        const uint64_t sl = std::min<uint64_t>(end - cur, k_data - first_col);
+                        const uint64_t r = cur / k_data;
+                        if (!w_row[static_cast<size_t>(r)].is_zero()) {
+                            const unsigned sg = static_cast<unsigned>(std::min<uint64_t>((sl + 255ULL) / 256ULL, 65535ULL));
+                            combine_compact_slice_fp_kernel<<<sg, 256, 0, compute_stream.get()>>>(
+                                ptr, static_cast<size_t>(first_col), static_cast<size_t>(sl),
+                                w_row[static_cast<size_t>(r)], job.codec, d_out_k_poly);
+                            check_cuda(cudaGetLastError(), "combine_compact_slice_fp_kernel host0");
+                        }
+                        cur += sl;
+                        ptr += static_cast<size_t>(sl) * width;
+                    }
+                    if (cur < end && (end - cur) >= k_data) {
+                        const uint64_t full_rows = (end - cur) / k_data;
+                        const uint64_t r0 = cur / k_data;
+                        combine_compact_strided_rows_fp_kernel<<<grid_k, 256, 0, compute_stream.get()>>>(
+                            ptr, static_cast<size_t>(full_rows), static_cast<size_t>(k_data), width,
+                            d_w.get() + r0, job.codec, d_out_k_poly);
+                        check_cuda(cudaGetLastError(), "combine_compact_strided_rows_fp_kernel host");
+                        cur += full_rows * k_data;
+                        ptr += static_cast<size_t>(full_rows * k_data) * width;
+                    }
+                    if (cur < end) {
+                        const uint64_t sl = end - cur;
+                        const uint64_t r = cur / k_data;
+                        if (!w_row[static_cast<size_t>(r)].is_zero()) {
+                            const unsigned sg = static_cast<unsigned>(std::min<uint64_t>((sl + 255ULL) / 256ULL, 65535ULL));
+                            combine_compact_slice_fp_kernel<<<sg, 256, 0, compute_stream.get()>>>(
+                                ptr, 0ULL, static_cast<size_t>(sl),
+                                w_row[static_cast<size_t>(r)], job.codec, d_out_k_poly);
+                            check_cuda(cudaGetLastError(), "combine_compact_slice_fp_kernel host1");
+                        }
+                    }
+                    check_cuda(cudaEventRecord(compute_done[s].get(), compute_stream.get()),
+                               "record comb_compact compute_done");
+                    slot_used[s] = true;
+                    cur_slot ^= 1;
+                }
+            }
+            check_cuda(cudaStreamSynchronize(copy_stream.get()), "sync comb_compact host copy");
+            check_cuda(cudaStreamSynchronize(compute_stream.get()), "sync comb_compact host compute");
+        }
+
+        if (b_tail > 0ULL) {
+            const KeyedBlake3Init ks = make_keyed_blake3_init(prf_seed);
+            const unsigned grid = static_cast<unsigned>((b_tail + 255ULL) / 256ULL);
+            combine_rows_blinders_fp_kernel<<<grid, 256, 0, compute_stream.get()>>>(
+                ks, tree_id, m_rows, b_tail, d_w.get(), d_out_k_poly + k_msg);
+            check_cuda(cudaGetLastError(), "combine_rows_blinders_fp_kernel");
+        }
+        check_cuda(cudaStreamSynchronize(copy_stream.get()), "sync comb_compact copy");
+        check_cuda(cudaStreamSynchronize(compute_stream.get()), "sync comb_compact compute");
+        read_sync_guard.release();
+        sync_guard.release();
+        return true;
+    }
+
     DeviceBuf<Fp> d_data_slots[2];
     const uint64_t chunk_rows = staging.rows;
     const bool use_double_buf = staging.slots == 2;
@@ -7314,12 +9500,8 @@ bool combine_rows_with_blinders_to_device_fp(const Seed256& prf_seed,
             d_data_slots[1] = DeviceBuf<Fp>(static_cast<size_t>(chunk_rows * k_data), "malloc comb_blinders d_data_fp1");
         }
     }
-    StreamPairSyncGuard sync_guard{compute_stream.get(), copy_stream.get()};
     check_cuda(cudaMemsetAsync(d_out_k_poly, 0, k_poly * sizeof(ExtField), compute_stream.get()),
                "memset comb_blinders d_out_fp");
-    check_cuda(cudaMemcpyAsync(d_w.get(), w_row.data(), static_cast<size_t>(m_rows) * sizeof(ExtField),
-                               cudaMemcpyHostToDevice, compute_stream.get()),
-               "H2D comb_blinders d_w");
 
     if (k_data > 0ULL) {
         const unsigned grid = static_cast<unsigned>((k_data + 255ULL) / 256ULL);
@@ -7544,6 +9726,234 @@ void combine_rows_with_blinders_to_device_fp_dual(const Seed256& prf_seed0,
 
     DeviceBuf<ExtField> d_w0(static_cast<size_t>(m_rows), "malloc comb_blinders_dual d_w0");
     DeviceBuf<ExtField> d_w1(static_cast<size_t>(m_rows), "malloc comb_blinders_dual d_w1");
+    StreamPairSyncGuard sync_guard{compute_stream.get(), copy_stream.get()};
+    check_cuda(cudaMemcpyAsync(d_w0.get(), w_row0.data(), static_cast<size_t>(m_rows) * sizeof(ExtField),
+                               cudaMemcpyHostToDevice, compute_stream.get()),
+               "H2D comb_blinders_dual d_w0");
+    check_cuda(cudaMemcpyAsync(d_w1.get(), w_row1.data(), static_cast<size_t>(m_rows) * sizeof(ExtField),
+                               cudaMemcpyHostToDevice, compute_stream.get()),
+               "H2D comb_blinders_dual d_w1");
+
+    // Direct narrow-codec dual compact combiner: reads compact bytes ONCE for BOTH trees!
+    if (compact_source != nullptr && d_data_opt == nullptr && k_data > 0ULL) {
+        const size_t total_elems = static_cast<size_t>(m_rows * k_data);
+        auto read = compact_source->lock_device_segments_in_range(0, total_elems);
+        StreamPairSyncGuard read_sync_guard{compute_stream.get(), copy_stream.get()};
+        const auto segs = read.segments();
+
+        struct DevSlice {
+            const uint8_t* ptr;
+            size_t col_start;
+            size_t col_len;
+            ExtField w0;
+            ExtField w1;
+            FpCodec codec;
+        };
+        struct HostJob {
+            const uint8_t* bytes;
+            uint64_t elem_offset;
+            uint64_t elem_count;
+            FpCodec codec;
+        };
+
+        std::vector<CompactCombineDualRowDesc> full_descs;
+        std::vector<DevSlice> dev_slices;
+        std::vector<HostJob> host_jobs;
+        bool any_dev = false;
+
+        for (const auto& seg : segs) {
+            if (seg.codec == FpCodec::IMPLICIT_ZERO || seg.count == 0) continue;
+            const size_t width = CompactFpRowSource::bytes_per_element(seg.codec);
+            const size_t start = std::min(seg.offset, total_elems);
+            const size_t stop = std::min(seg.offset + seg.count, total_elems);
+            if (stop <= start) continue;
+            const size_t len = stop - start;
+            if (seg.device_bytes != nullptr) {
+                any_dev = true;
+                const uint8_t* base = static_cast<const uint8_t*>(seg.device_bytes) + (start - seg.offset) * width;
+                uint64_t cur = start;
+                const uint64_t end = stop;
+                const uint8_t* ptr = base;
+                const uint64_t first_col = cur % k_data;
+                if (first_col != 0ULL) {
+                    const uint64_t take = std::min<uint64_t>(end - cur, k_data - first_col);
+                    const uint64_t r = cur / k_data;
+                    const ExtField a = w_row0[static_cast<size_t>(r)];
+                    const ExtField b = w_row1[static_cast<size_t>(r)];
+                    if (!a.is_zero() || !b.is_zero()) {
+                        dev_slices.push_back(DevSlice{ptr, static_cast<size_t>(first_col), static_cast<size_t>(take),
+                                                      a, b, seg.codec});
+                    }
+                    cur += take;
+                    ptr += static_cast<size_t>(take) * width;
+                }
+                while (cur + k_data <= end) {
+                    const uint64_t r = cur / k_data;
+                    const ExtField a = w_row0[static_cast<size_t>(r)];
+                    const ExtField b = w_row1[static_cast<size_t>(r)];
+                    if (!a.is_zero() || !b.is_zero()) {
+                        full_descs.push_back(CompactCombineDualRowDesc{ptr, a, b, seg.codec});
+                    }
+                    cur += k_data;
+                    ptr += static_cast<size_t>(k_data) * width;
+                }
+                if (cur < end) {
+                    const uint64_t take = end - cur;
+                    const uint64_t r = cur / k_data;
+                    const ExtField a = w_row0[static_cast<size_t>(r)];
+                    const ExtField b = w_row1[static_cast<size_t>(r)];
+                    if (!a.is_zero() || !b.is_zero()) {
+                        dev_slices.push_back(DevSlice{ptr, 0ULL, static_cast<size_t>(take), a, b, seg.codec});
+                    }
+                }
+            } else {
+                const uint8_t* ptr = seg.bytes.data() + (start - seg.offset) * width;
+                host_jobs.push_back(HostJob{ptr, start, len, seg.codec});
+            }
+        }
+
+        if (any_dev) read.mark_cuda_work();
+
+        const unsigned grid_k = static_cast<unsigned>(std::min<uint64_t>((k_data + 255ULL) / 256ULL, 65535ULL));
+        if (!full_descs.empty()) {
+            if (k_poly0 > static_cast<size_t>(k_data)) {
+                check_cuda(cudaMemsetAsync(d_out0 + static_cast<size_t>(k_data), 0,
+                                           (k_poly0 - static_cast<size_t>(k_data)) * sizeof(ExtField),
+                                           compute_stream.get()),
+                           "memset comb_compact_dual tail0");
+            }
+            if (k_poly1 > static_cast<size_t>(k_data)) {
+                check_cuda(cudaMemsetAsync(d_out1 + static_cast<size_t>(k_data), 0,
+                                           (k_poly1 - static_cast<size_t>(k_data)) * sizeof(ExtField),
+                                           compute_stream.get()),
+                           "memset comb_compact_dual tail1");
+            }
+            DeviceBuf<CompactCombineDualRowDesc> d_descs(full_descs.size(), "malloc comb_compact_dual d_descs");
+            check_cuda(cudaMemcpyAsync(d_descs.get(), full_descs.data(),
+                                       full_descs.size() * sizeof(CompactCombineDualRowDesc),
+                                       cudaMemcpyHostToDevice, compute_stream.get()),
+                       "H2D comb_compact_dual d_descs");
+            combine_compact_full_rows_fp_dual_kernel<true><<<grid_k, 256, 0, compute_stream.get()>>>(
+                d_descs.get(), static_cast<uint32_t>(full_descs.size()), static_cast<size_t>(k_data), d_out0, d_out1);
+            check_cuda(cudaGetLastError(), "combine_compact_full_rows_fp_dual_kernel");
+            check_cuda(cudaStreamSynchronize(compute_stream.get()), "sync comb_compact_dual full_descs");
+        } else {
+            check_cuda(cudaMemsetAsync(d_out0, 0, k_poly0 * sizeof(ExtField), compute_stream.get()),
+                       "memset comb_compact_dual d_out0");
+            check_cuda(cudaMemsetAsync(d_out1, 0, k_poly1 * sizeof(ExtField), compute_stream.get()),
+                       "memset comb_compact_dual d_out1");
+        }
+
+        for (const auto& sl : dev_slices) {
+            const unsigned sgrid = static_cast<unsigned>(std::min<size_t>((sl.col_len + 255ULL) / 256ULL, 65535ULL));
+            combine_compact_slice_fp_dual_kernel<<<sgrid, 256, 0, compute_stream.get()>>>(
+                sl.ptr, sl.col_start, sl.col_len, sl.w0, sl.w1, sl.codec, d_out0, d_out1);
+            check_cuda(cudaGetLastError(), "combine_compact_slice_fp_dual_kernel dev");
+        }
+
+        if (!host_jobs.empty()) {
+            size_t max_job_bytes = 0;
+            size_t total_host_bytes = 0;
+            for (const auto& j : host_jobs) {
+                const size_t b = static_cast<size_t>(j.elem_count) * CompactFpRowSource::bytes_per_element(j.codec);
+                max_job_bytes = std::max(max_job_bytes, b);
+                total_host_bytes += b;
+            }
+            const size_t slot_bytes = std::max<size_t>(4096ULL * 8ULL, std::min<size_t>(32ULL << 20, max_job_bytes));
+            const bool use_dbuf = (total_host_bytes > slot_bytes);
+            DeviceBuf<uint8_t> d_stage[2];
+            d_stage[0] = DeviceBuf<uint8_t>(slot_bytes, "malloc comb_compact_dual stage0");
+            if (use_dbuf) d_stage[1] = DeviceBuf<uint8_t>(slot_bytes, "malloc comb_compact_dual stage1");
+            bool slot_used[2] = {false, false};
+            int cur_slot = 0;
+
+            for (const auto& job : host_jobs) {
+                const size_t width = CompactFpRowSource::bytes_per_element(job.codec);
+                const uint64_t step_elems = std::max<uint64_t>(1ULL, static_cast<uint64_t>(slot_bytes / width));
+                for (uint64_t off = 0ULL; off < job.elem_count; off += step_elems) {
+                    const uint64_t take = std::min<uint64_t>(step_elems, job.elem_count - off);
+                    const int s = use_dbuf ? cur_slot : 0;
+                    if (slot_used[s]) {
+                        check_cuda(cudaStreamWaitEvent(copy_stream.get(), compute_done[s].get(), 0),
+                                   "wait comb_compact_dual compute_done");
+                    }
+                    h2d_fast_stream(d_stage[s].get(), job.bytes + static_cast<size_t>(off) * width,
+                                    static_cast<size_t>(take) * width, copy_stream.get(), "H2D comb_compact_dual chunk");
+                    check_cuda(cudaEventRecord(h2d_done[s].get(), copy_stream.get()), "record comb_compact_dual h2d");
+                    check_cuda(cudaStreamWaitEvent(compute_stream.get(), h2d_done[s].get(), 0),
+                               "wait comb_compact_dual h2d");
+
+                    uint64_t cur = job.elem_offset + off;
+                    const uint64_t end = cur + take;
+                    const uint8_t* ptr = d_stage[s].get();
+                    const uint64_t first_col = cur % k_data;
+                    if (first_col != 0ULL) {
+                        const uint64_t sl = std::min<uint64_t>(end - cur, k_data - first_col);
+                        const uint64_t r = cur / k_data;
+                        const ExtField a = w_row0[static_cast<size_t>(r)];
+                        const ExtField b = w_row1[static_cast<size_t>(r)];
+                        if (!a.is_zero() || !b.is_zero()) {
+                            const unsigned sg = static_cast<unsigned>(std::min<uint64_t>((sl + 255ULL) / 256ULL, 65535ULL));
+                            combine_compact_slice_fp_dual_kernel<<<sg, 256, 0, compute_stream.get()>>>(
+                                ptr, static_cast<size_t>(first_col), static_cast<size_t>(sl), a, b, job.codec, d_out0, d_out1);
+                            check_cuda(cudaGetLastError(), "combine_compact_slice_fp_dual_kernel host0");
+                        }
+                        cur += sl;
+                        ptr += static_cast<size_t>(sl) * width;
+                    }
+                    if (cur < end && (end - cur) >= k_data) {
+                        const uint64_t full_rows = (end - cur) / k_data;
+                        const uint64_t r0 = cur / k_data;
+                        combine_compact_strided_rows_fp_dual_kernel<<<grid_k, 256, 0, compute_stream.get()>>>(
+                            ptr, static_cast<size_t>(full_rows), static_cast<size_t>(k_data), width,
+                            d_w0.get() + r0, d_w1.get() + r0, job.codec, d_out0, d_out1);
+                        check_cuda(cudaGetLastError(), "combine_compact_strided_rows_fp_dual_kernel host");
+                        cur += full_rows * k_data;
+                        ptr += static_cast<size_t>(full_rows * k_data) * width;
+                    }
+                    if (cur < end) {
+                        const uint64_t sl = end - cur;
+                        const uint64_t r = cur / k_data;
+                        const ExtField a = w_row0[static_cast<size_t>(r)];
+                        const ExtField b = w_row1[static_cast<size_t>(r)];
+                        if (!a.is_zero() || !b.is_zero()) {
+                            const unsigned sg = static_cast<unsigned>(std::min<uint64_t>((sl + 255ULL) / 256ULL, 65535ULL));
+                            combine_compact_slice_fp_dual_kernel<<<sg, 256, 0, compute_stream.get()>>>(
+                                ptr, 0ULL, static_cast<size_t>(sl), a, b, job.codec, d_out0, d_out1);
+                            check_cuda(cudaGetLastError(), "combine_compact_slice_fp_dual_kernel host1");
+                        }
+                    }
+                    check_cuda(cudaEventRecord(compute_done[s].get(), compute_stream.get()),
+                               "record comb_compact_dual compute_done");
+                    slot_used[s] = true;
+                    cur_slot ^= 1;
+                }
+            }
+            check_cuda(cudaStreamSynchronize(copy_stream.get()), "sync comb_compact_dual host copy");
+            check_cuda(cudaStreamSynchronize(compute_stream.get()), "sync comb_compact_dual host compute");
+        }
+
+        if (b_tail0 > 0ULL) {
+            const KeyedBlake3Init ks0 = make_keyed_blake3_init(prf_seed0);
+            const unsigned grid = static_cast<unsigned>((b_tail0 + 255ULL) / 256ULL);
+            combine_rows_blinders_fp_kernel<<<grid, 256, 0, compute_stream.get()>>>(
+                ks0, tree_id0, m_rows, b_tail0, d_w0.get(), d_out0 + k_msg0);
+            check_cuda(cudaGetLastError(), "combine_rows_blinders_fp_kernel dual0");
+        }
+        if (b_tail1 > 0ULL) {
+            const KeyedBlake3Init ks1 = make_keyed_blake3_init(prf_seed1);
+            const unsigned grid = static_cast<unsigned>((b_tail1 + 255ULL) / 256ULL);
+            combine_rows_blinders_fp_kernel<<<grid, 256, 0, compute_stream.get()>>>(
+                ks1, tree_id1, m_rows, b_tail1, d_w1.get(), d_out1 + k_msg1);
+            check_cuda(cudaGetLastError(), "combine_rows_blinders_fp_kernel dual1");
+        }
+        check_cuda(cudaStreamSynchronize(copy_stream.get()), "sync comb_compact_dual copy");
+        check_cuda(cudaStreamSynchronize(compute_stream.get()), "sync comb_compact_dual compute");
+        read_sync_guard.release();
+        sync_guard.release();
+        return;
+    }
+
     DeviceBuf<Fp> d_data_slots[2];
     const size_t segments = compact_source ? compact_source->segments_in_range(0, m_rows * k_data).size() : 0;
     const auto staging = detail::plan_pcs_u0_staging(m_rows, k_data * sizeof(Fp), d_data_opt != nullptr, segments, 2);
@@ -7555,18 +9965,11 @@ void combine_rows_with_blinders_to_device_fp_dual(const Seed256& prf_seed0,
             d_data_slots[1] = DeviceBuf<Fp>(static_cast<size_t>(chunk_rows * k_data), "malloc comb_blinders_dual d_data1");
         }
     }
-    StreamPairSyncGuard sync_guard{compute_stream.get(), copy_stream.get()};
 
     check_cuda(cudaMemsetAsync(d_out0, 0, k_poly0 * sizeof(ExtField), compute_stream.get()),
                "memset comb_blinders_dual d_out0");
     check_cuda(cudaMemsetAsync(d_out1, 0, k_poly1 * sizeof(ExtField), compute_stream.get()),
                "memset comb_blinders_dual d_out1");
-    check_cuda(cudaMemcpyAsync(d_w0.get(), w_row0.data(), static_cast<size_t>(m_rows) * sizeof(ExtField),
-                               cudaMemcpyHostToDevice, compute_stream.get()),
-               "H2D comb_blinders_dual d_w0");
-    check_cuda(cudaMemcpyAsync(d_w1.get(), w_row1.data(), static_cast<size_t>(m_rows) * sizeof(ExtField),
-                               cudaMemcpyHostToDevice, compute_stream.get()),
-               "H2D comb_blinders_dual d_w1");
 
     if (k_data > 0ULL) {
         const unsigned grid = static_cast<unsigned>((k_data + 255ULL) / 256ULL);
@@ -8156,7 +10559,7 @@ bool cuda_commit_master_tree_impl(const JointMatrixLayout& layout,
     const size_t active_len = static_cast<size_t>(std::max<uint64_t>(k_data, b_tail));
     size_t packed_stride = 0;
     if constexpr (!kIsExt) {
-        if (!coset_fold_tail && coeffs_out_optional.empty()) packed_stride = master_fp_packed_stride(layout);
+        if (coeffs_out_optional.empty()) packed_stride = master_fp_packed_stride(layout);
     }
     const uint64_t coeff_stride = packed_stride != 0 ? packed_stride : k_msg;
     const uint64_t data_bytes = m_rows * k_data * sizeof(T);
@@ -8407,12 +10810,59 @@ bool cuda_commit_master_tree_impl(const JointMatrixLayout& layout,
             static_cast<size_t>(planes * 8ULL * state_stride), "malloc commit d_state_cv");
     }
 
+    // Fused direct decode + pretranspose when all compact segments are already device-resident!
+    // Eliminates d_in_stage[0..1] (up to 8.58 GiB VRAM) and 139+ GiB of intermediate Fp HBM3 traffic!
+    std::optional<CompactFpRowSource::DeviceRead> full_compact_read;
+    DeviceBuf<CompactSegmentDesc> d_all_compact_descs;
+    uint32_t num_all_compact_descs = 0U;
+    bool direct_compact_pack = false;
+    if constexpr (!kIsExt) {
+        if (compact_source != nullptr && packed_stride != 0 && k_data > 0ULL &&
+            !has_existing_d_data && !keep_gpu_data) {
+            auto read = compact_source->lock_device_segments_in_range(0, static_cast<size_t>(m_rows * k_data));
+            const auto segs = read.segments();
+            const bool all_res = std::all_of(segs.begin(), segs.end(), [](const auto& seg) {
+                return seg.device_bytes != nullptr || seg.codec == FpCodec::IMPLICIT_ZERO;
+            });
+            if (all_res) {
+                std::vector<CompactSegmentDesc> h_descs;
+                h_descs.reserve(2 * segs.size() + 2);
+                const size_t total_el = static_cast<size_t>(m_rows * k_data);
+                size_t filled = 0;
+                for (const auto& seg : segs) {
+                    const size_t off = std::min(seg.offset, total_el);
+                    const size_t end = std::min(seg.offset + seg.count, total_el);
+                    if (off > filled) {
+                        h_descs.push_back({nullptr, filled, off - filled, 0U, FpCodec::IMPLICIT_ZERO});
+                    }
+                    if (end > off) {
+                        h_descs.push_back({static_cast<const uint8_t*>(seg.device_bytes), off, end - off, 0U, seg.codec});
+                    }
+                    filled = std::max(filled, end);
+                }
+                if (filled < total_el) {
+                    h_descs.push_back({nullptr, filled, total_el - filled, 0U, FpCodec::IMPLICIT_ZERO});
+                }
+                if (!h_descs.empty() && h_descs.size() <= static_cast<size_t>(UINT32_MAX)) {
+                    d_all_compact_descs = DeviceBuf<CompactSegmentDesc>(h_descs.size(), "malloc direct compact pack descs");
+                    check_cuda(cudaMemcpy(d_all_compact_descs.get(), h_descs.data(),
+                                          h_descs.size() * sizeof(CompactSegmentDesc), cudaMemcpyHostToDevice),
+                               "H2D direct compact pack descs");
+                    num_all_compact_descs = static_cast<uint32_t>(h_descs.size());
+                    read.mark_cuda_work();
+                    full_compact_read.emplace(std::move(read));
+                    direct_compact_pack = true;
+                }
+            }
+        }
+    }
+
     // 1- or 2-slot device staging for async H2D/compute overlap when !keep_gpu_data && !has_existing_d_data!
     // Even 1 staging slot unlocks full H2D/compute overlap because unpack (~1 ms) frees d_in_stage[0]
     // immediately while compute_stream spends hundreds of ms on RS encode + BLAKE3 leaf hashing.
     const uint64_t free_after_ws = static_cast<uint64_t>(cuda_query_free_vram_bytes());
     const bool want_stage =
-        (!keep_gpu_data && !has_existing_d_data && k_data > 0ULL &&
+        (!direct_compact_pack && !keep_gpu_data && !has_existing_d_data && k_data > 0ULL &&
          (chunks.size() > 1 || outer_coset_step < rate_inv));
     const auto count_stage_slots = [&](uint64_t leaf_bytes) {
         if (want_stage) {
@@ -8532,58 +10982,79 @@ bool cuda_commit_master_tree_impl(const JointMatrixLayout& layout,
                 }
             }
 
-            // 1. Acquire device pointer to compact [0..k_data) for chunk ci
-            const T* d_chunk_in = nullptr;
-            if (has_existing_d_data) {
-                d_chunk_in = existing_d_data_opt + static_cast<size_t>(ch.row_start * k_data);
-            } else if (keep_gpu_data) {
-                d_chunk_in = d_full_data.get() + static_cast<size_t>(ch.row_start * k_data);
-            } else if (stage_slots > 0) {
-                check_cuda(cudaStreamWaitEvent(compute_stream.get(), stage_h2d_done[cur_slot].get(), 0),
-                           "wait commit stage_h2d");
-                d_chunk_in = d_in_stage[cur_slot].get();
-            } else {
-                if (ci > 0 || outer_c0 > 0U) {
-                    check_cuda(cudaStreamSynchronize(compute_stream.get()), "sync before reuse d_rs_scratch");
-                }
-                row_upload.copy(d_rs_scratch.get(), ch.row_start, cr, copy_stream.get(), "H2D commit data chunk");
-                if (compact_source != nullptr) {
-                    check_cuda(cudaStreamSynchronize(copy_stream.get()), "sync compact commit input");
-                }
-                d_chunk_in = d_rs_scratch.get();
-            }
-
-            // Prepare active coefficients once per chunk. The first NTT stage supplies the zero tail.
+            // 1. Acquire device pointer to compact [0..k_data) for chunk ci (or fuse decode + pretranspose directly!)
             if constexpr (!kIsExt) {
-                if (packed_stride != 0) {
-                    cuda_pack_fp_rs_coefficients(d_chunk_in, d_coset_cw.get(), d_coeffs.get(),
-                                                  cr, k_data, active_len, k_msg, compute_stream.get());
+                if (direct_compact_pack) {
+                    const uint32_t log_n2_p = log_k_msg - (log_k_msg / 2U);
+                    const uint64_t n2_p = 1ULL << log_n2_p;
+                    const uint64_t active_rows_p = packed_stride >> log_n2_p;
+                    const uint64_t tx = (n2_p + 31ULL) >> 5U;
+                    const uint64_t ty = (active_rows_p + 31ULL) >> 5U;
+                    const uint64_t total_tiles = cr * tx * ty;
+                    const unsigned grid = static_cast<unsigned>(std::min<uint64_t>(total_tiles, 1ULL << 20));
+                    if (grid > 0U) {
+                        pack_resident_compact_fp_rs_kernel<<<grid, dim3(32, 8), 0, compute_stream.get()>>>(
+                            d_all_compact_descs.get(), num_all_compact_descs,
+                            ch.row_start, cr, k_data, b_tail,
+                            packed_stride, active_rows_p, log_n2_p,
+                            d_coeffs.get(), coset_fold_tail ? d_base_prefix.get() : nullptr);
+                        check_cuda(cudaGetLastError(), "pack_resident_compact_fp_rs_kernel");
+                    }
                 }
             }
-            if (need_zero_pad_tail) {
-                const uint64_t total_c = cr * k_msg;
-                const unsigned grid = static_cast<unsigned>(std::min<uint64_t>((total_c + 255ULL) / 256ULL, 65535ULL));
-                unpack_data_and_zero_pad_kernel<T, true><<<grid, 256, 0, compute_stream.get()>>>(
-                    d_chunk_in, d_coeffs.get(), cr, k_data, 0ULL, k_msg);
-                check_cuda(cudaGetLastError(), "unpack_data_and_zero_pad_kernel<true>");
-            } else if (packed_stride == 0 && k_data > 0ULL) {
-                const uint64_t total_c = cr * k_data;
-                const unsigned grid = static_cast<unsigned>(std::min<uint64_t>((total_c + 255ULL) / 256ULL, 65535ULL));
-                unpack_data_and_zero_pad_kernel<T, false><<<grid, 256, 0, compute_stream.get()>>>(
-                    d_chunk_in, d_coeffs.get(), cr, k_data, 0ULL, k_msg);
-                check_cuda(cudaGetLastError(), "unpack_data_and_zero_pad_kernel<false>");
-            }
-            if (coset_fold_tail) {
-                const uint64_t total_bl = cr * b_tail;
-                const unsigned grid = static_cast<unsigned>(std::min<uint64_t>((total_bl + 255ULL) / 256ULL, 65535ULL));
-                save_base_prefix_kernel<T><<<grid, 256, 0, compute_stream.get()>>>(
-                    d_chunk_in, d_base_prefix.get(), cr, k_data, b_tail);
-                check_cuda(cudaGetLastError(), "save_base_prefix_kernel");
-            }
-            if (stage_slots > 0) {
-                check_cuda(cudaEventRecord(stage_unpack_done[cur_slot].get(), compute_stream.get()),
-                           "record commit stage_unpack_done");
-                stage_slot_used[cur_slot] = true;
+            if (!direct_compact_pack) {
+                const T* d_chunk_in = nullptr;
+                if (has_existing_d_data) {
+                    d_chunk_in = existing_d_data_opt + static_cast<size_t>(ch.row_start * k_data);
+                } else if (keep_gpu_data) {
+                    d_chunk_in = d_full_data.get() + static_cast<size_t>(ch.row_start * k_data);
+                } else if (stage_slots > 0) {
+                    check_cuda(cudaStreamWaitEvent(compute_stream.get(), stage_h2d_done[cur_slot].get(), 0),
+                               "wait commit stage_h2d");
+                    d_chunk_in = d_in_stage[cur_slot].get();
+                } else {
+                    if (ci > 0 || outer_c0 > 0U) {
+                        check_cuda(cudaStreamSynchronize(compute_stream.get()), "sync before reuse d_rs_scratch");
+                    }
+                    row_upload.copy(d_rs_scratch.get(), ch.row_start, cr, copy_stream.get(), "H2D commit data chunk");
+                    if (compact_source != nullptr) {
+                        check_cuda(cudaStreamSynchronize(copy_stream.get()), "sync compact commit input");
+                    }
+                    d_chunk_in = d_rs_scratch.get();
+                }
+
+                // Prepare active coefficients once per chunk. The first NTT stage supplies the zero tail.
+                if constexpr (!kIsExt) {
+                    if (packed_stride != 0) {
+                        cuda_pack_fp_rs_coefficients(d_chunk_in, d_coset_cw.get(), d_coeffs.get(),
+                                                      cr, k_data, active_len, k_msg, compute_stream.get());
+                    }
+                }
+                if (need_zero_pad_tail) {
+                    const uint64_t total_c = cr * k_msg;
+                    const unsigned grid = static_cast<unsigned>(std::min<uint64_t>((total_c + 255ULL) / 256ULL, 65535ULL));
+                    unpack_data_and_zero_pad_kernel<T, true><<<grid, 256, 0, compute_stream.get()>>>(
+                        d_chunk_in, d_coeffs.get(), cr, k_data, 0ULL, k_msg);
+                    check_cuda(cudaGetLastError(), "unpack_data_and_zero_pad_kernel<true>");
+                } else if (packed_stride == 0 && k_data > 0ULL) {
+                    const uint64_t total_c = cr * k_data;
+                    const unsigned grid = static_cast<unsigned>(std::min<uint64_t>((total_c + 255ULL) / 256ULL, 65535ULL));
+                    unpack_data_and_zero_pad_kernel<T, false><<<grid, 256, 0, compute_stream.get()>>>(
+                        d_chunk_in, d_coeffs.get(), cr, k_data, 0ULL, k_msg);
+                    check_cuda(cudaGetLastError(), "unpack_data_and_zero_pad_kernel<false>");
+                }
+                if (coset_fold_tail) {
+                    const uint64_t total_bl = cr * b_tail;
+                    const unsigned grid = static_cast<unsigned>(std::min<uint64_t>((total_bl + 255ULL) / 256ULL, 65535ULL));
+                    save_base_prefix_kernel<T><<<grid, 256, 0, compute_stream.get()>>>(
+                        d_chunk_in, d_base_prefix.get(), cr, k_data, b_tail);
+                    check_cuda(cudaGetLastError(), "save_base_prefix_kernel");
+                }
+                if (stage_slots > 0) {
+                    check_cuda(cudaEventRecord(stage_unpack_done[cur_slot].get(), compute_stream.get()),
+                               "record commit stage_unpack_done");
+                    stage_slot_used[cur_slot] = true;
+                }
             }
 
             // 3. Fill deterministic keyed-BLAKE3 blinding tails R_r[0..b_tail) directly on GPU!
@@ -8635,15 +11106,30 @@ bool cuda_commit_master_tree_impl(const JointMatrixLayout& layout,
                     const unsigned fgrid = static_cast<unsigned>(std::min<uint64_t>((total_bl + 255ULL) / 256ULL, 65535ULL));
                     for (uint32_t gc = 0U; gc < gc_cnt; ++gc) {
                         const Fp shift = omega_r.pow(c0 + gc);
-                        fold_tail_into_coeffs_kernel<T><<<fgrid, 256, 0, compute_stream.get()>>>(
-                            d_base_prefix.get(), d_tail.get(), d_coeffs.get(), cr, b_tail, k_msg, shift);
-                        check_cuda(cudaGetLastError(), "fold_tail_into_coeffs_kernel master");
                         T* d_cw_slice = d_coset_cw.get() + static_cast<size_t>(gc) * static_cast<size_t>(cr * k_msg);
                         if constexpr (!kIsExt) {
-                            cuda_rs_encode_cosets_device_fused_fp(
-                                d_coeffs.get(), cr, active_len, k_msg, rate_inv, c0 + gc, 1U, d_cw_slice,
-                                d_rs_scratch.get(), skip_final_transpose, out_log_n1, out_log_n2, compute_stream.get());
+                            if (packed_stride != 0) {
+                                const uint32_t log_n2_p = log_k_msg - (log_k_msg / 2U);
+                                const uint64_t active_rows_p = packed_stride >> log_n2_p;
+                                fold_tail_into_pretransposed_coeffs_kernel<<<fgrid, 256, 0, compute_stream.get()>>>(
+                                    d_base_prefix.get(), d_tail.get(), d_coeffs.get(),
+                                    cr, b_tail, packed_stride, active_rows_p, log_n2_p, shift);
+                                check_cuda(cudaGetLastError(), "fold_tail_into_pretransposed_coeffs_kernel master");
+                                cuda_rs_encode_cosets_pretransposed_fp(
+                                    d_coeffs.get(), cr, active_len, k_msg, rate_inv, c0 + gc, 1U, d_cw_slice,
+                                    d_rs_scratch.get(), skip_final_transpose, out_log_n1, out_log_n2, compute_stream.get());
+                            } else {
+                                fold_tail_into_coeffs_kernel<Fp><<<fgrid, 256, 0, compute_stream.get()>>>(
+                                    d_base_prefix.get(), d_tail.get(), d_coeffs.get(), cr, b_tail, k_msg, shift);
+                                check_cuda(cudaGetLastError(), "fold_tail_into_coeffs_kernel master");
+                                cuda_rs_encode_cosets_device_fused_fp(
+                                    d_coeffs.get(), cr, active_len, k_msg, rate_inv, c0 + gc, 1U, d_cw_slice,
+                                    d_rs_scratch.get(), skip_final_transpose, out_log_n1, out_log_n2, compute_stream.get());
+                            }
                         } else {
+                            fold_tail_into_coeffs_kernel<ExtField><<<fgrid, 256, 0, compute_stream.get()>>>(
+                                d_base_prefix.get(), d_tail.get(), d_coeffs.get(), cr, b_tail, k_msg, shift);
+                            check_cuda(cudaGetLastError(), "fold_tail_into_coeffs_kernel master");
                             cuda_rs_encode_cosets_device_fused_ext(
                                 d_coeffs.get(), static_cast<size_t>(cr), active_len, static_cast<size_t>(k_msg),
                                 rate_inv, c0 + gc, 1U, d_cw_slice, d_rs_scratch.get(),
@@ -8820,6 +11306,8 @@ bool cuda_commit_master_tree_impl(const JointMatrixLayout& layout,
     check_cuda(cudaStreamSynchronize(compute_stream.get()), "sync commit leaf hash");
     check_cuda(cudaStreamSynchronize(copy_stream.get()), "sync commit copy stream");
     sync_guard.release();
+    full_compact_read.reset();
+    d_all_compact_descs.reset();
     row_upload.release_scratch();
     d_leaf_slice.reset();
     d_in_stage[0].reset();
@@ -9053,7 +11541,7 @@ bool cuda_commit_master_tree_dual_fp(const JointMatrixLayout& layout0, const See
     size_t packed_strides[2] = {};
     uint64_t coeff_stride = 0;
     for (size_t t = 0; t < 2; ++t) {
-        if (b_tails[t] == 0ULL && (rate_inv > 1 || active_lens[t] <= 3 * k_msg / 4)) {
+        if (b_tails[t] <= k_data && (rate_inv > 1 || active_lens[t] <= 3 * k_msg / 4)) {
             packed_strides[t] = cuda_fp_rs_packed_stride(active_lens[t], k_msg);
         }
         coeff_stride = std::max<uint64_t>(coeff_stride, packed_strides[t] == 0 ? k_msg : packed_strides[t]);
@@ -9280,13 +11768,25 @@ bool cuda_commit_master_tree_dual_fp(const JointMatrixLayout& layout0, const See
                     const unsigned fgrid = static_cast<unsigned>(std::min<uint64_t>((total_bl + 255ULL) / 256ULL, 65535ULL));
                     for (uint32_t gc = 0U; gc < gc_cnt; ++gc) {
                         const Fp shift = omega_r.pow(c0 + gc);
-                        fold_tail_into_coeffs_kernel<Fp><<<fgrid, 256, 0, compute_stream.get()>>>(
-                            d_base_prefix.get(), d_tail.get(), d_coeffs.get(), cr, b_tails[t], k_msg, shift);
-                        check_cuda(cudaGetLastError(), "fold_tail_into_coeffs_kernel dual");
                         Fp* d_cw_slice = d_coset_cw.get() + static_cast<size_t>(gc) * static_cast<size_t>(cr * k_msg);
-                        cuda_rs_encode_cosets_device_fused_fp(
-                            d_coeffs.get(), cr, active_lens[t], k_msg, rate_inv, c0 + gc, 1U, d_cw_slice,
-                            d_rs_scratch.get(), true, out_log_n1, out_log_n2, compute_stream.get());
+                        if (packed_strides[t] != 0) {
+                            const uint32_t log_n2_p = log_k_msg - (log_k_msg / 2U);
+                            const uint64_t active_rows_p = packed_strides[t] >> log_n2_p;
+                            fold_tail_into_pretransposed_coeffs_kernel<<<fgrid, 256, 0, compute_stream.get()>>>(
+                                d_base_prefix.get(), d_tail.get(), d_coeffs.get(),
+                                cr, b_tails[t], packed_strides[t], active_rows_p, log_n2_p, shift);
+                            check_cuda(cudaGetLastError(), "fold_tail_into_pretransposed_coeffs_kernel dual");
+                            cuda_rs_encode_cosets_pretransposed_fp(
+                                d_coeffs.get(), cr, active_lens[t], k_msg, rate_inv, c0 + gc, 1U, d_cw_slice,
+                                d_rs_scratch.get(), true, out_log_n1, out_log_n2, compute_stream.get());
+                        } else {
+                            fold_tail_into_coeffs_kernel<Fp><<<fgrid, 256, 0, compute_stream.get()>>>(
+                                d_base_prefix.get(), d_tail.get(), d_coeffs.get(), cr, b_tails[t], k_msg, shift);
+                            check_cuda(cudaGetLastError(), "fold_tail_into_coeffs_kernel dual");
+                            cuda_rs_encode_cosets_device_fused_fp(
+                                d_coeffs.get(), cr, active_lens[t], k_msg, rate_inv, c0 + gc, 1U, d_cw_slice,
+                                d_rs_scratch.get(), true, out_log_n1, out_log_n2, compute_stream.get());
+                        }
                     }
                 } else if (packed_strides[t] != 0) {
                     cuda_rs_encode_cosets_pretransposed_fp(
@@ -9479,7 +11979,7 @@ bool cuda_commit_aux_tree_ext(uint32_t tree_tag,
     }
 
     const uint64_t free_vram = static_cast<uint64_t>(cuda_query_free_vram_bytes());
-    constexpr uint64_t kHeadroom = 1ULL << 30;
+    constexpr uint64_t kHeadroom = 512ULL << 20;
     if (free_vram <= kHeadroom) return false;
     const uint64_t usable = free_vram - kHeadroom;
 
@@ -9546,18 +12046,25 @@ bool cuda_commit_aux_tree_ext(uint32_t tree_tag,
     const Fp omega_r = (log_rate_inv > 0U) ? primitive_root_of_unity(log_rate_inv) : Fp::one();
 
     const bool skip_final_transpose = cw_out_optional.empty();
+    if (coset_fold_tail) {
+        const uint64_t total_f = static_cast<uint64_t>(num_rows) * k_msg;
+        const unsigned pgrid = static_cast<unsigned>(std::min<uint64_t>((total_f + 255ULL) / 256ULL, 65535ULL));
+        copy_strided_ext_prefix_kernel<<<pgrid, 256>>>(
+            d_coeffs, d_fold_coeffs.get(), num_rows, k_msg, log_k_msg, b_tail);
+        check_cuda(cudaGetLastError(), "copy_strided_ext_prefix_kernel aux");
+    }
     for (uint32_t c0 = 0U; c0 < rate_inv; c0 += coset_batch) {
         const uint32_t gc_cnt = std::min<uint32_t>(coset_batch, rate_inv - c0);
         uint32_t out_log_n1 = 0U;
         uint32_t out_log_n2 = log_k_msg;
         if (coset_fold_tail) {
-            const uint64_t total_f = static_cast<uint64_t>(num_rows) * k_msg;
-            const unsigned fgrid = static_cast<unsigned>(std::min<uint64_t>((total_f + 255ULL) / 256ULL, 65535ULL));
+            const uint64_t total_t = static_cast<uint64_t>(num_rows) * b_tail;
+            const unsigned tgrid = static_cast<unsigned>(std::min<uint64_t>((total_t + 255ULL) / 256ULL, 65535ULL));
             for (uint32_t gc = 0U; gc < gc_cnt; ++gc) {
                 const Fp shift = omega_r.pow(c0 + gc);
-                fold_strided_ext_coeffs_kernel<<<fgrid, 256>>>(
-                    d_coeffs, d_fold_coeffs.get(), num_rows, k_msg, b_tail, shift);
-                check_cuda(cudaGetLastError(), "fold_strided_ext_coeffs_kernel aux");
+                fold_strided_ext_tail_only_kernel<<<tgrid, 256>>>(
+                    d_coeffs, d_fold_coeffs.get(), num_rows, k_msg, log_k_msg, b_tail, shift);
+                check_cuda(cudaGetLastError(), "fold_strided_ext_tail_only_kernel aux");
                 ExtField* d_cw_slice =
                     d_coset_cw.get() + static_cast<size_t>(gc) * static_cast<size_t>(num_rows) * static_cast<size_t>(k_msg);
                 cuda_rs_encode_cosets_device_fused_ext(
@@ -9648,8 +12155,8 @@ bool cuda_commit_aux_tree_ext(uint32_t tree_tag,
     result_out.gpu_tree_nodes.reset();
     result_out.gpu_tree_is_half = false;
 
-    const uint64_t aux_full_floor = std::max<uint64_t>(16ULL << 30, keep_reserve);
-    const uint64_t aux_half_floor = std::max<uint64_t>(12ULL << 30, keep_reserve);
+    const uint64_t aux_full_floor = std::max<uint64_t>(6ULL << 30, keep_reserve);
+    const uint64_t aux_half_floor = std::max<uint64_t>(4ULL << 30, keep_reserve);
     bool aux_gpu_full_tree = gpu_full_tree;
     if (!aux_gpu_full_tree) {
         const uint64_t free_after = static_cast<uint64_t>(cuda_query_free_vram_bytes());
@@ -9658,7 +12165,7 @@ bool cuda_commit_aux_tree_ext(uint32_t tree_tag,
                                    ((free_after - leaves_only_bytes) >= aux_full_floor);
         const bool can_keep_half = allow_gpu_resident_tree && (n_code >= (1ULL << 22)) &&
                                    (free_after >= aux_half_floor);
-        if (free_after >= full_tree_bytes + (1ULL << 30) && (can_keep_full || !can_keep_half)) {
+        if (free_after >= full_tree_bytes + (512ULL << 20) && (can_keep_full || !can_keep_half)) {
             d_tree_buf = DeviceBuf<uint8_t>(static_cast<size_t>(full_tree_bytes), "malloc aux promote d_tree");
             check_cuda(cudaMemcpy(d_tree_buf.get() + static_cast<size_t>(n_code) * 32ULL,
                                   d_leaves_only.get(), static_cast<size_t>(leaves_only_bytes),
@@ -10002,17 +12509,22 @@ bool cuda_commit_aux_b0_b1_ext_internal(uint32_t tree_tag,
     const bool skip_final_transpose = cw_out_optional.empty();
     uint32_t cw_log_n1 = 0;
     uint32_t cw_log_n2 = log_k_msg;
+    if (coset_fold_tail) {
+        check_cuda(cudaMemcpyAsync(d_b0_folded.get(), d_b0, static_cast<size_t>(k_msg) * sizeof(ExtField),
+                                   cudaMemcpyDeviceToDevice),
+                   "D2D b0 prefix");
+    }
     for (uint32_t c0 = 0U; c0 < rate_inv; c0 += coset_batch) {
         const uint32_t gc_cnt = std::min<uint32_t>(coset_batch, rate_inv - c0);
         uint32_t out_log_n1 = 0U;
         uint32_t out_log_n2 = log_k_msg;
         if (coset_fold_tail) {
-            const unsigned fgrid = static_cast<unsigned>(std::min<uint64_t>((k_msg + 255ULL) / 256ULL, 65535ULL));
+            const unsigned tgrid = static_cast<unsigned>(std::min<uint64_t>((b_tail + 255ULL) / 256ULL, 65535ULL));
             for (uint32_t gc = 0U; gc < gc_cnt; ++gc) {
                 const Fp shift = omega_r.pow(c0 + gc);
-                fold_strided_ext_coeffs_kernel<<<fgrid, 256>>>(
-                    d_b0, d_b0_folded.get(), 1U, k_msg, b_tail, shift);
-                check_cuda(cudaGetLastError(), "fold_strided_ext_coeffs_kernel b0");
+                fold_strided_ext_tail_only_kernel<<<tgrid, 256>>>(
+                    d_b0, d_b0_folded.get(), 1U, k_msg, log_k_msg, b_tail, shift);
+                check_cuda(cudaGetLastError(), "fold_strided_ext_tail_only_kernel b0");
                 ExtField* d_cw_slice = d_coset_cw.get() + static_cast<size_t>(gc) * static_cast<size_t>(k_msg);
                 cuda_rs_encode_cosets_device_fused_ext(
                     d_b0_folded.get(), 1, static_cast<size_t>(k_msg), static_cast<size_t>(k_msg), rate_inv,
@@ -10219,6 +12731,587 @@ bool cuda_commit_aux_b0_b1_ext(uint32_t tree_tag,
 
 namespace {
 
+void launch_imma_tensor_dots_codec(FpCodec codec,
+                                   const ImmaCodecRun* d_runs,
+                                   uint32_t num_runs,
+                                   uint64_t total_tiles,
+                                   const uint32_t* d_B_planes,
+                                   const ExtField* d_eq_hi12,
+                                   uint64_t n_hi12,
+                                   const uint32_t* d_orig_qis,
+                                   uint32_t batch_q,
+                                   uint32_t n_blks,
+                                   uint64_t m_rows,
+                                   ExtField* d_all_dots,
+                                   cudaStream_t stream) {
+    if (num_runs == 0U || total_tiles == 0ULL || batch_q == 0U || m_rows == 0ULL) return;
+    const uint64_t total_groups = (total_tiles + 15ULL) >> 4U;
+    const uint32_t gpb = choose_imma_groups_per_block(total_groups);
+    const uint64_t blocks_x = (total_groups + gpb - 1ULL) / gpb;
+    const uint32_t blocks_y = (n_blks + kImmaQueryWarps - 1U) / kImmaQueryWarps;
+    const dim3 grid(static_cast<unsigned>(blocks_x), blocks_y);
+    const unsigned threads = 32U * kImmaQueryWarps;
+    switch (codec) {
+        case FpCodec::U8:
+            imma_tensor_dots_compact_kernel<FpCodec::U8><<<grid, threads, 0, stream>>>(
+                d_runs, num_runs, total_tiles, gpb, d_B_planes, d_eq_hi12, n_hi12,
+                d_orig_qis, batch_q, n_blks, m_rows, d_all_dots);
+            break;
+        case FpCodec::U16:
+            imma_tensor_dots_compact_kernel<FpCodec::U16><<<grid, threads, 0, stream>>>(
+                d_runs, num_runs, total_tiles, gpb, d_B_planes, d_eq_hi12, n_hi12,
+                d_orig_qis, batch_q, n_blks, m_rows, d_all_dots);
+            break;
+        case FpCodec::U32:
+            imma_tensor_dots_compact_kernel<FpCodec::U32><<<grid, threads, 0, stream>>>(
+                d_runs, num_runs, total_tiles, gpb, d_B_planes, d_eq_hi12, n_hi12,
+                d_orig_qis, batch_q, n_blks, m_rows, d_all_dots);
+            break;
+        case FpCodec::I32_MOD_P:
+            imma_tensor_dots_compact_kernel<FpCodec::I32_MOD_P><<<grid, threads, 0, stream>>>(
+                d_runs, num_runs, total_tiles, gpb, d_B_planes, d_eq_hi12, n_hi12,
+                d_orig_qis, batch_q, n_blks, m_rows, d_all_dots);
+            break;
+        case FpCodec::PACKED_INT20_SIGNED:
+            imma_tensor_dots_compact_kernel<FpCodec::PACKED_INT20_SIGNED><<<grid, threads, 0, stream>>>(
+                d_runs, num_runs, total_tiles, gpb, d_B_planes, d_eq_hi12, n_hi12,
+                d_orig_qis, batch_q, n_blks, m_rows, d_all_dots);
+            break;
+        case FpCodec::PACKED_INT20_BIAS_LO16:
+            imma_tensor_dots_compact_kernel<FpCodec::PACKED_INT20_BIAS_LO16><<<grid, threads, 0, stream>>>(
+                d_runs, num_runs, total_tiles, gpb, d_B_planes, d_eq_hi12, n_hi12,
+                d_orig_qis, batch_q, n_blks, m_rows, d_all_dots);
+            break;
+        case FpCodec::PACKED_INT20_BIAS_HI4:
+            imma_tensor_dots_compact_kernel<FpCodec::PACKED_INT20_BIAS_HI4><<<grid, threads, 0, stream>>>(
+                d_runs, num_runs, total_tiles, gpb, d_B_planes, d_eq_hi12, n_hi12,
+                d_orig_qis, batch_q, n_blks, m_rows, d_all_dots);
+            break;
+        case FpCodec::FP64:
+            imma_tensor_dots_compact_kernel<FpCodec::FP64><<<grid, threads, 0, stream>>>(
+                d_runs, num_runs, total_tiles, gpb, d_B_planes, d_eq_hi12, n_hi12,
+                d_orig_qis, batch_q, n_blks, m_rows, d_all_dots);
+            break;
+        case FpCodec::IMPLICIT_ZERO:
+            return;
+    }
+    check_cuda(cudaGetLastError(), "imma_tensor_dots_compact_kernel");
+}
+
+void cuda_matrix_row_dots_tensor_batch_fp_imma(std::span<const Fp> data_row_major,
+                                               size_t m_rows,
+                                               size_t row_stride,
+                                               std::span<const TensorDotQuery> queries,
+                                               const Fp* d_data_opt,
+                                               const CompactFpRowSource* compact_source) {
+    const size_t num_q = queries.size();
+    if (d_data_opt == nullptr && compact_source == nullptr) {
+        ARCHZKP_CHECK(data_row_major.size() == m_rows * row_stride);
+    }
+    struct GroupItem {
+        size_t orig_qi = 0;
+        size_t col_offset = 0;
+        uint32_t active_bits = 0;
+    };
+    std::vector<GroupItem> items(num_q);
+    for (size_t qi = 0; qi < num_q; ++qi) {
+        const auto& qr = queries[qi];
+        ARCHZKP_CHECK(qr.active_pt.size() == qr.active_bits);
+        ARCHZKP_CHECK(qr.out_dots.size() >= m_rows);
+        const size_t span_len = size_t(1) << qr.active_bits;
+        ARCHZKP_CHECK(qr.col_offset <= row_stride && span_len <= row_stride - qr.col_offset);
+        items[qi] = GroupItem{qi, qr.col_offset, qr.active_bits};
+    }
+    std::sort(items.begin(), items.end(), [](const GroupItem& a, const GroupItem& b) {
+        if (a.col_offset != b.col_offset) return a.col_offset < b.col_offset;
+        if (a.active_bits != b.active_bits) return a.active_bits < b.active_bits;
+        return a.orig_qi < b.orig_qi;
+    });
+
+    std::optional<CompactFpRowSource::DeviceRead> compact_read;
+    if (compact_source != nullptr && d_data_opt == nullptr) {
+        compact_read.emplace(compact_source->lock_device_segments_in_range(0, m_rows * row_stride));
+        const auto segs = compact_read->segments();
+        if (std::any_of(segs.begin(), segs.end(), [](const auto& s) { return s.device_bytes != nullptr; })) {
+            compact_read->mark_cuda_work();
+        }
+    }
+
+    ScopedCudaStream compute_stream(cudaStreamNonBlocking);
+    ScopedCudaStream copy_stream(cudaStreamNonBlocking);
+    StreamPairSyncGuard sync_guard{compute_stream.get(), copy_stream.get()};
+
+    DeviceBuf<ExtField> d_all_dots(num_q * m_rows, "malloc imma_tdot d_all_dots");
+    check_cuda(cudaMemsetAsync(d_all_dots.get(), 0, num_q * m_rows * sizeof(ExtField), compute_stream.get()),
+               "memset imma_tdot d_all_dots");
+
+    constexpr size_t kImmaMaxTensorBatch = 64ULL;
+    size_t idx = 0;
+    while (idx < num_q) {
+        const size_t col_offset = items[idx].col_offset;
+        const uint32_t active_bits = items[idx].active_bits;
+        const size_t span_len = size_t(1) << active_bits;
+        const bool use_imma = (active_bits >= 12U);
+        const uint32_t log_lo = use_imma ? 12U : active_bits;
+        const uint32_t log_hi = active_bits - log_lo;
+        const uint64_t n_hi12 = 1ULL << log_hi;
+
+        size_t run_end = idx + 1;
+        while (run_end < num_q && (run_end - idx) < kImmaMaxTensorBatch &&
+               items[run_end].col_offset == col_offset &&
+               items[run_end].active_bits == active_bits) {
+            ++run_end;
+        }
+        const uint32_t batch_q = static_cast<uint32_t>(run_end - idx);
+        const uint32_t n_blks = (batch_q + 1U) / 2U;
+
+        std::vector<ExtField> h_eq_lo12(static_cast<size_t>(batch_q) * kImmaTileK, ExtField::zero());
+        std::vector<ExtField> h_eq_hi12(static_cast<size_t>(batch_q) * static_cast<size_t>(n_hi12), ExtField::one());
+        std::vector<uint32_t> h_orig_qis(batch_q);
+        for (uint32_t b = 0U; b < batch_q; ++b) {
+            const size_t oqi = items[idx + b].orig_qi;
+            h_orig_qis[b] = static_cast<uint32_t>(oqi);
+            const auto& qr = queries[oqi];
+            const auto eq_lo = build_eq_table(qr.active_pt.first(log_lo));
+            std::memcpy(h_eq_lo12.data() + static_cast<size_t>(b) * kImmaTileK,
+                        eq_lo.data(), eq_lo.size() * sizeof(ExtField));
+            if (log_hi > 0U) {
+                const auto eq_hi = build_eq_table(qr.active_pt.subspan(log_lo, log_hi));
+                std::memcpy(h_eq_hi12.data() + static_cast<size_t>(b) * static_cast<size_t>(n_hi12),
+                            eq_hi.data(), eq_hi.size() * sizeof(ExtField));
+            }
+        }
+
+        DeviceBuf<ExtField> d_eq_lo12(h_eq_lo12.size(), "malloc imma_tdot d_eq_lo12");
+        DeviceBuf<ExtField> d_eq_hi12(h_eq_hi12.size(), "malloc imma_tdot d_eq_hi12");
+        DeviceBuf<uint32_t> d_orig_qis(batch_q, "malloc imma_tdot d_orig_qis");
+        h2d_fast_stream(d_eq_lo12.get(), h_eq_lo12.data(), h_eq_lo12.size() * sizeof(ExtField),
+                        compute_stream.get(), "H2D imma_tdot d_eq_lo12");
+        h2d_fast_stream(d_eq_hi12.get(), h_eq_hi12.data(), h_eq_hi12.size() * sizeof(ExtField),
+                        compute_stream.get(), "H2D imma_tdot d_eq_hi12");
+        check_cuda(cudaMemcpyAsync(d_orig_qis.get(), h_orig_qis.data(), batch_q * sizeof(uint32_t),
+                                   cudaMemcpyHostToDevice, compute_stream.get()),
+                   "H2D imma_tdot d_orig_qis");
+
+        DeviceBuf<uint32_t> d_B_planes;
+        if (use_imma) {
+            d_B_planes = DeviceBuf<uint32_t>(static_cast<size_t>(kImmaNumKt) * n_blks * 512ULL,
+                                             "malloc imma_tdot d_B_planes");
+            const unsigned vblocks = (kImmaNumKt * n_blks * 8U + 255U) / 256U;
+            build_tensor_eq_planes_kernel<<<vblocks, 256, 0, compute_stream.get()>>>(
+                d_eq_lo12.get(), batch_q, n_blks, d_B_planes.get());
+            check_cuda(cudaGetLastError(), "build_tensor_eq_planes_kernel");
+        }
+
+        // Partition active window [r * row_stride + col_offset .. + span_len) across all rows r in [0, m_rows):
+        std::vector<ImmaCodecRun> res_runs[8];
+        std::vector<TensorDotPartialSpan> dev_partials;
+
+        struct HostFullRowJob {
+            const uint8_t* base_bytes;
+            size_t start_row;
+            size_t num_rows;
+            size_t src_row_stride_elems;
+            FpCodec codec;
+        };
+        struct HostAlignedTileJob {
+            const uint8_t* h_ptr;
+            uint32_t row;
+            uint32_t tile_hi_start;
+            uint32_t num_tiles;
+            FpCodec codec;
+        };
+        struct HostPartialJob {
+            const uint8_t* h_ptr;
+            uint32_t row;
+            uint32_t tile_hi;
+            uint32_t lo_start;
+            uint32_t len;
+            FpCodec codec;
+        };
+        std::vector<HostFullRowJob> host_full_jobs;
+        std::vector<HostAlignedTileJob> host_tile_jobs;
+        std::vector<HostPartialJob> host_partial_jobs;
+
+        auto classify_row_slice = [&](uint32_t r, size_t rel_lo, size_t rel_hi,
+                                      const uint8_t* ptr, bool is_dev, FpCodec codec, size_t width) {
+            if (rel_hi <= rel_lo) return;
+            if (!use_imma) {
+                if (is_dev) {
+                    dev_partials.push_back(TensorDotPartialSpan{
+                        ptr, r, 0U, static_cast<uint32_t>(rel_lo), static_cast<uint32_t>(rel_hi - rel_lo), codec});
+                } else {
+                    host_partial_jobs.push_back(HostPartialJob{
+                        ptr, r, 0U, static_cast<uint32_t>(rel_lo), static_cast<uint32_t>(rel_hi - rel_lo), codec});
+                }
+                return;
+            }
+            size_t cur = rel_lo;
+            const uint8_t* cur_ptr = ptr;
+            if ((cur & (kImmaTileK - 1U)) != 0U) {
+                const uint32_t tile_hi = static_cast<uint32_t>(cur >> 12U);
+                const uint32_t lo_start = static_cast<uint32_t>(cur & (kImmaTileK - 1U));
+                const size_t take = std::min<size_t>(rel_hi - cur, kImmaTileK - lo_start);
+                if (is_dev) {
+                    dev_partials.push_back(TensorDotPartialSpan{
+                        cur_ptr, r, tile_hi, lo_start, static_cast<uint32_t>(take), codec});
+                } else {
+                    host_partial_jobs.push_back(HostPartialJob{
+                        cur_ptr, r, tile_hi, lo_start, static_cast<uint32_t>(take), codec});
+                }
+                cur += take;
+                cur_ptr += take * width;
+            }
+            const size_t full_tiles = (rel_hi - cur) >> 12U;
+            if (full_tiles > 0) {
+                const uint32_t tile_hi_start = static_cast<uint32_t>(cur >> 12U);
+                if (is_dev) {
+                    auto& vec = res_runs[static_cast<uint8_t>(codec)];
+                    const uint64_t prev_end = vec.empty() ? 0ULL : vec.back().end_tile;
+                    vec.push_back(ImmaCodecRun{
+                        cur_ptr, full_tiles * kImmaTileK, full_tiles * kImmaTileK,
+                        tile_hi_start, r, static_cast<uint32_t>(full_tiles), prev_end + full_tiles});
+                } else {
+                    host_tile_jobs.push_back(HostAlignedTileJob{
+                        cur_ptr, r, tile_hi_start, static_cast<uint32_t>(full_tiles), codec});
+                }
+                cur += full_tiles * kImmaTileK;
+                cur_ptr += full_tiles * kImmaTileK * width;
+            }
+            if (cur < rel_hi) {
+                const uint32_t tile_hi = static_cast<uint32_t>(cur >> 12U);
+                const size_t take = rel_hi - cur;
+                if (is_dev) {
+                    dev_partials.push_back(TensorDotPartialSpan{
+                        cur_ptr, r, tile_hi, 0U, static_cast<uint32_t>(take), codec});
+                } else {
+                    host_partial_jobs.push_back(HostPartialJob{
+                        cur_ptr, r, tile_hi, 0U, static_cast<uint32_t>(take), codec});
+                }
+            }
+        };
+
+        if (d_data_opt != nullptr) {
+            const uint8_t* base = reinterpret_cast<const uint8_t*>(d_data_opt + col_offset);
+            if (use_imma) {
+                res_runs[static_cast<uint8_t>(FpCodec::FP64)].push_back(ImmaCodecRun{
+                    base, row_stride, span_len, 0ULL, 0U,
+                    static_cast<uint32_t>(n_hi12), static_cast<uint64_t>(m_rows) * n_hi12});
+            } else {
+                dev_partials.reserve(m_rows);
+                for (size_t r = 0; r < m_rows; ++r) {
+                    dev_partials.push_back(TensorDotPartialSpan{
+                        base + r * row_stride * sizeof(Fp), static_cast<uint32_t>(r), 0U, 0U,
+                        static_cast<uint32_t>(span_len), FpCodec::FP64});
+                }
+            }
+        } else if (compact_read.has_value()) {
+            const size_t total_elems = m_rows * row_stride;
+            for (const auto& seg : compact_read->segments()) {
+                if (seg.codec == FpCodec::IMPLICIT_ZERO || seg.count == 0) continue;
+                const size_t width = CompactFpRowSource::bytes_per_element(seg.codec);
+                const size_t s_begin = std::min(seg.offset, total_elems);
+                const size_t s_end = std::min(seg.offset + seg.count, total_elems);
+                if (s_end <= s_begin) continue;
+                const bool is_dev = (seg.device_bytes != nullptr);
+                const uint8_t* seg_base =
+                    (is_dev ? static_cast<const uint8_t*>(seg.device_bytes) : seg.bytes.data()) +
+                    (s_begin - seg.offset) * width;
+
+                const size_t r_first = s_begin / row_stride;
+                const size_t r_last = (s_end - 1) / row_stride;
+                const size_t first_col = s_begin - r_first * row_stride;
+                const size_t last_end_col = s_end - r_last * row_stride;
+
+                if (r_first == r_last) {
+                    const size_t row_s = std::max(first_col, col_offset);
+                    const size_t row_e = std::min(last_end_col, col_offset + span_len);
+                    if (row_e > row_s) {
+                        const uint8_t* ptr = seg_base + (row_s - first_col) * width;
+                        classify_row_slice(static_cast<uint32_t>(r_first), row_s - col_offset, row_e - col_offset,
+                                           ptr, is_dev, seg.codec, width);
+                    }
+                } else {
+                    const size_t r_full_a = (first_col <= col_offset) ? r_first : (r_first + 1);
+                    const size_t r_full_b = (last_end_col >= col_offset + span_len) ? (r_last + 1) : r_last;
+
+                    if (r_first < r_full_a) {
+                        const size_t row_s = first_col;
+                        const size_t row_e = col_offset + span_len;
+                        if (row_e > row_s) {
+                            classify_row_slice(static_cast<uint32_t>(r_first), row_s - col_offset, row_e - col_offset,
+                                               seg_base, is_dev, seg.codec, width);
+                        }
+                    }
+                    if (r_full_a < r_full_b) {
+                        const size_t full_cnt = r_full_b - r_full_a;
+                        const uint8_t* ptr = seg_base + (r_full_a * row_stride + col_offset - s_begin) * width;
+                        if (use_imma) {
+                            if (is_dev) {
+                                auto& vec = res_runs[static_cast<uint8_t>(seg.codec)];
+                                const uint64_t prev_end = vec.empty() ? 0ULL : vec.back().end_tile;
+                                vec.push_back(ImmaCodecRun{
+                                    ptr, row_stride, span_len, 0ULL, static_cast<uint32_t>(r_full_a),
+                                    static_cast<uint32_t>(n_hi12),
+                                    prev_end + static_cast<uint64_t>(full_cnt) * n_hi12});
+                            } else {
+                                host_full_jobs.push_back(
+                                    HostFullRowJob{ptr, r_full_a, full_cnt, row_stride, seg.codec});
+                            }
+                        } else {
+                            for (size_t dr = 0; dr < full_cnt; ++dr) {
+                                const uint8_t* rptr = ptr + dr * row_stride * width;
+                                if (is_dev) {
+                                    dev_partials.push_back(TensorDotPartialSpan{
+                                        rptr, static_cast<uint32_t>(r_full_a + dr), 0U, 0U,
+                                        static_cast<uint32_t>(span_len), seg.codec});
+                                } else {
+                                    host_partial_jobs.push_back(HostPartialJob{
+                                        rptr, static_cast<uint32_t>(r_full_a + dr), 0U, 0U,
+                                        static_cast<uint32_t>(span_len), seg.codec});
+                                }
+                            }
+                        }
+                    }
+                    if (r_last >= r_full_b) {
+                        const size_t row_s = col_offset;
+                        const size_t row_e = std::min(last_end_col, col_offset + span_len);
+                        if (row_e > row_s) {
+                            const uint8_t* ptr = seg_base + (r_last * row_stride + row_s - s_begin) * width;
+                            classify_row_slice(static_cast<uint32_t>(r_last), row_s - col_offset, row_e - col_offset,
+                                               ptr, is_dev, seg.codec, width);
+                        }
+                    }
+                }
+            }
+        } else {
+            const uint8_t* base = reinterpret_cast<const uint8_t*>(data_row_major.data() + col_offset);
+            if (use_imma) {
+                host_full_jobs.push_back(HostFullRowJob{base, 0, m_rows, row_stride, FpCodec::FP64});
+            } else {
+                host_partial_jobs.reserve(m_rows);
+                for (size_t r = 0; r < m_rows; ++r) {
+                    host_partial_jobs.push_back(HostPartialJob{
+                        base + r * row_stride * sizeof(Fp), static_cast<uint32_t>(r), 0U, 0U,
+                        static_cast<uint32_t>(span_len), FpCodec::FP64});
+                }
+            }
+        }
+
+        // Execute Pass 1: Device-resident IMMA runs
+        if (use_imma) {
+            std::vector<ImmaCodecRun> flat_runs;
+            uint32_t codec_off[8] = {};
+            uint32_t codec_cnt[8] = {};
+            uint64_t codec_tiles[8] = {};
+            for (int ci = 0; ci < 8; ++ci) {
+                codec_off[ci] = static_cast<uint32_t>(flat_runs.size());
+                codec_cnt[ci] = static_cast<uint32_t>(res_runs[ci].size());
+                if (!res_runs[ci].empty()) {
+                    codec_tiles[ci] = res_runs[ci].back().end_tile;
+                    flat_runs.insert(flat_runs.end(), res_runs[ci].begin(), res_runs[ci].end());
+                }
+            }
+            if (!flat_runs.empty()) {
+                DeviceBuf<ImmaCodecRun> d_runs_all(flat_runs.size(), "malloc imma_tdot d_runs_res");
+                check_cuda(cudaMemcpyAsync(d_runs_all.get(), flat_runs.data(),
+                                           flat_runs.size() * sizeof(ImmaCodecRun),
+                                           cudaMemcpyHostToDevice, compute_stream.get()),
+                           "H2D imma_tdot d_runs_res");
+                for (int ci = 0; ci < 8; ++ci) {
+                    if (codec_cnt[ci] == 0U) continue;
+                    launch_imma_tensor_dots_codec(
+                        static_cast<FpCodec>(ci), d_runs_all.get() + codec_off[ci], codec_cnt[ci],
+                        codec_tiles[ci], d_B_planes.get(), d_eq_hi12.get(), n_hi12,
+                        d_orig_qis.get(), batch_q, n_blks, m_rows, d_all_dots.get(), compute_stream.get());
+                }
+                check_cuda(cudaStreamSynchronize(compute_stream.get()), "sync imma_tdot resident runs");
+            }
+        }
+
+        // Execute Pass 2: Device-resident partial/small spans
+        if (!dev_partials.empty()) {
+            DeviceBuf<TensorDotPartialSpan> d_sp(dev_partials.size(), "malloc imma_tdot d_dev_partials");
+            check_cuda(cudaMemcpyAsync(d_sp.get(), dev_partials.data(),
+                                       dev_partials.size() * sizeof(TensorDotPartialSpan),
+                                       cudaMemcpyHostToDevice, compute_stream.get()),
+                       "H2D imma_tdot dev_partials");
+            const dim3 grid(static_cast<unsigned>(dev_partials.size()), batch_q);
+            tensor_dot_partial_spans_kernel<<<grid, 256, 0, compute_stream.get()>>>(
+                d_sp.get(), static_cast<uint32_t>(dev_partials.size()),
+                d_eq_lo12.get(), d_eq_hi12.get(), n_hi12,
+                d_orig_qis.get(), batch_q, m_rows, d_all_dots.get());
+            check_cuda(cudaGetLastError(), "tensor_dot_partial_spans_kernel dev");
+            check_cuda(cudaStreamSynchronize(compute_stream.get()), "sync imma_tdot dev_partials");
+        }
+
+        // Execute Pass 3: Host-backed IMMA full-row & aligned-tile jobs (double-buffered <= 64 MiB compact staging!)
+        if (use_imma && (!host_full_jobs.empty() || !host_tile_jobs.empty())) {
+            const size_t free_vram = cuda_query_free_vram_bytes();
+            const size_t slot_bytes = std::min<size_t>(64ULL << 20, std::max<size_t>(4ULL << 20, free_vram / 8ULL));
+            const bool use_dbuf = (2ULL * slot_bytes + (64ULL << 20) <= free_vram);
+            DeviceBuf<uint8_t> d_stage[2];
+            DeviceBuf<ImmaCodecRun> d_stage_run[2];
+            d_stage[0] = DeviceBuf<uint8_t>(slot_bytes, "malloc imma_tdot stage0");
+            d_stage_run[0] = DeviceBuf<ImmaCodecRun>(1, "malloc imma_tdot stage_run0");
+            if (use_dbuf) {
+                d_stage[1] = DeviceBuf<uint8_t>(slot_bytes, "malloc imma_tdot stage1");
+                d_stage_run[1] = DeviceBuf<ImmaCodecRun>(1, "malloc imma_tdot stage_run1");
+            }
+            ScopedCudaEvent h2d_done[2];
+            ScopedCudaEvent compute_done[2];
+            bool slot_used[2] = {false, false};
+            int cur_slot = 0;
+            ImmaCodecRun h_stage_run[2] = {};
+            std::vector<uint8_t> pack_buf;
+
+            auto dispatch_staged_run = [&](const uint8_t* h_src, size_t bytes, const ImmaCodecRun& run_tmpl, FpCodec codec) {
+                const int s = use_dbuf ? cur_slot : 0;
+                if (slot_used[s]) {
+                    check_cuda(cudaStreamWaitEvent(copy_stream.get(), compute_done[s].get(), 0),
+                               "wait imma_tdot compute_done");
+                }
+                h2d_fast_stream(d_stage[s].get(), h_src, bytes, copy_stream.get(), "H2D imma_tdot stage");
+                h_stage_run[s] = run_tmpl;
+                h_stage_run[s].base_ptr = d_stage[s].get();
+                check_cuda(cudaMemcpyAsync(d_stage_run[s].get(), &h_stage_run[s], sizeof(ImmaCodecRun),
+                                           cudaMemcpyHostToDevice, copy_stream.get()),
+                           "H2D imma_tdot stage_run");
+                check_cuda(cudaEventRecord(h2d_done[s].get(), copy_stream.get()), "record imma_tdot h2d");
+                check_cuda(cudaStreamWaitEvent(compute_stream.get(), h2d_done[s].get(), 0), "wait imma_tdot h2d");
+                launch_imma_tensor_dots_codec(
+                    codec, d_stage_run[s].get(), 1U, h_stage_run[s].end_tile,
+                    d_B_planes.get(), d_eq_hi12.get(), n_hi12,
+                    d_orig_qis.get(), batch_q, n_blks, m_rows, d_all_dots.get(), compute_stream.get());
+                check_cuda(cudaEventRecord(compute_done[s].get(), compute_stream.get()), "record imma_tdot compute");
+                slot_used[s] = true;
+                cur_slot ^= 1;
+            };
+
+            for (const auto& job : host_full_jobs) {
+                const size_t width = CompactFpRowSource::bytes_per_element(job.codec);
+                const size_t row_bytes = span_len * width;
+                if (job.src_row_stride_elems == span_len && row_bytes <= slot_bytes) {
+                    const size_t rows_per_chunk = std::max<size_t>(1, slot_bytes / row_bytes);
+                    for (size_t dr = 0; dr < job.num_rows; dr += rows_per_chunk) {
+                        const size_t cnt = std::min(rows_per_chunk, job.num_rows - dr);
+                        const ImmaCodecRun r{
+                            nullptr, span_len, span_len, 0ULL,
+                            static_cast<uint32_t>(job.start_row + dr), static_cast<uint32_t>(n_hi12),
+                            static_cast<uint64_t>(cnt) * n_hi12};
+                        dispatch_staged_run(job.base_bytes + dr * row_bytes, cnt * row_bytes, r, job.codec);
+                    }
+                } else if (row_bytes <= slot_bytes) {
+                    const size_t rows_per_chunk = std::max<size_t>(1, slot_bytes / row_bytes);
+                    for (size_t dr = 0; dr < job.num_rows; dr += rows_per_chunk) {
+                        const size_t cnt = std::min(rows_per_chunk, job.num_rows - dr);
+                        pack_buf.resize(cnt * row_bytes);
+                        for (size_t i = 0; i < cnt; ++i) {
+                            std::memcpy(pack_buf.data() + i * row_bytes,
+                                        job.base_bytes + (dr + i) * job.src_row_stride_elems * width,
+                                        row_bytes);
+                        }
+                        const ImmaCodecRun r{
+                            nullptr, span_len, span_len, 0ULL,
+                            static_cast<uint32_t>(job.start_row + dr), static_cast<uint32_t>(n_hi12),
+                            static_cast<uint64_t>(cnt) * n_hi12};
+                        dispatch_staged_run(pack_buf.data(), cnt * row_bytes, r, job.codec);
+                        check_cuda(cudaStreamSynchronize(copy_stream.get()), "sync imma_tdot pack_buf");
+                    }
+                } else {
+                    const size_t tiles_per_chunk = std::max<size_t>(1, slot_bytes / (kImmaTileK * width));
+                    for (size_t dr = 0; dr < job.num_rows; ++dr) {
+                        const uint8_t* rptr = job.base_bytes + dr * job.src_row_stride_elems * width;
+                        for (uint64_t t0 = 0; t0 < n_hi12; t0 += tiles_per_chunk) {
+                            const uint64_t nt = std::min<uint64_t>(tiles_per_chunk, n_hi12 - t0);
+                            const ImmaCodecRun r{
+                                nullptr, nt * kImmaTileK, nt * kImmaTileK, t0,
+                                static_cast<uint32_t>(job.start_row + dr), static_cast<uint32_t>(nt), nt};
+                            dispatch_staged_run(rptr + static_cast<size_t>(t0 * kImmaTileK) * width,
+                                                static_cast<size_t>(nt * kImmaTileK) * width, r, job.codec);
+                        }
+                    }
+                }
+            }
+            for (const auto& tj : host_tile_jobs) {
+                const size_t width = CompactFpRowSource::bytes_per_element(tj.codec);
+                const size_t tiles_per_chunk = std::max<size_t>(1, slot_bytes / (kImmaTileK * width));
+                for (uint32_t dt = 0; dt < tj.num_tiles; dt += static_cast<uint32_t>(tiles_per_chunk)) {
+                    const uint32_t nt = static_cast<uint32_t>(std::min<size_t>(tiles_per_chunk, tj.num_tiles - dt));
+                    const ImmaCodecRun r{
+                        nullptr, static_cast<uint64_t>(nt) * kImmaTileK, static_cast<uint64_t>(nt) * kImmaTileK,
+                        static_cast<uint64_t>(tj.tile_hi_start + dt), tj.row, nt, nt};
+                    dispatch_staged_run(tj.h_ptr + static_cast<size_t>(dt) * kImmaTileK * width,
+                                        static_cast<size_t>(nt) * kImmaTileK * width, r, tj.codec);
+                }
+            }
+            check_cuda(cudaStreamSynchronize(copy_stream.get()), "sync imma_tdot host copy");
+            check_cuda(cudaStreamSynchronize(compute_stream.get()), "sync imma_tdot host compute");
+        }
+
+        // Execute Pass 4: Host-backed partial/small spans (pack only active bytes <= 32 MiB/batch!)
+        if (!host_partial_jobs.empty()) {
+            constexpr size_t kMaxBatchBytes = 32ULL << 20;
+            std::vector<uint8_t> h_bytes;
+            std::vector<TensorDotPartialSpan> h_spans;
+            size_t ji = 0;
+            while (ji < host_partial_jobs.size()) {
+                h_bytes.clear();
+                h_spans.clear();
+                while (ji < host_partial_jobs.size()) {
+                    const auto& hp = host_partial_jobs[ji];
+                    const size_t width = CompactFpRowSource::bytes_per_element(hp.codec);
+                    const size_t b = static_cast<size_t>(hp.len) * width;
+                    const size_t off = (h_bytes.size() + 7ULL) & ~size_t(7);
+                    if (!h_spans.empty() && off + b > kMaxBatchBytes) break;
+                    h_bytes.resize(off + b, 0U);
+                    std::memcpy(h_bytes.data() + off, hp.h_ptr, b);
+                    h_spans.push_back(TensorDotPartialSpan{
+                        reinterpret_cast<const uint8_t*>(off), hp.row, hp.tile_hi, hp.lo_start, hp.len, hp.codec});
+                    ++ji;
+                }
+                DeviceBuf<uint8_t> d_pb(h_bytes.size(), "malloc imma_tdot host_partial_bytes");
+                DeviceBuf<TensorDotPartialSpan> d_sp(h_spans.size(), "malloc imma_tdot host_partial_spans");
+                for (auto& sp : h_spans) {
+                    sp.ptr = d_pb.get() + reinterpret_cast<uintptr_t>(sp.ptr);
+                }
+                h2d_fast_stream(d_pb.get(), h_bytes.data(), h_bytes.size(), compute_stream.get(),
+                                "H2D imma_tdot host_partial_bytes");
+                check_cuda(cudaMemcpyAsync(d_sp.get(), h_spans.data(),
+                                           h_spans.size() * sizeof(TensorDotPartialSpan),
+                                           cudaMemcpyHostToDevice, compute_stream.get()),
+                           "H2D imma_tdot host_partial_spans");
+                const dim3 grid(static_cast<unsigned>(h_spans.size()), batch_q);
+                tensor_dot_partial_spans_kernel<<<grid, 256, 0, compute_stream.get()>>>(
+                    d_sp.get(), static_cast<uint32_t>(h_spans.size()),
+                    d_eq_lo12.get(), d_eq_hi12.get(), n_hi12,
+                    d_orig_qis.get(), batch_q, m_rows, d_all_dots.get());
+                check_cuda(cudaGetLastError(), "tensor_dot_partial_spans_kernel host");
+                check_cuda(cudaStreamSynchronize(compute_stream.get()), "sync imma_tdot host_partials");
+            }
+        }
+
+        // Always sync compute_stream before group-local d_eq_lo12/d_eq_hi12/d_B_planes/d_orig_qis destruct
+        // (essential when all spans are IMPLICIT_ZERO so Passes 1..4 did not sync!).
+        check_cuda(cudaStreamSynchronize(compute_stream.get()), "sync imma_tdot group");
+        idx = run_end;
+    }
+
+    std::vector<ExtField> h_all_dots(num_q * m_rows);
+    check_cuda(cudaStreamSynchronize(compute_stream.get()), "sync imma_tdot final compute");
+    check_cuda(cudaStreamSynchronize(copy_stream.get()), "sync imma_tdot final copy");
+    sync_guard.release();
+    compact_read.reset();
+    check_cuda(cudaMemcpy(h_all_dots.data(), d_all_dots.get(),
+                          num_q * m_rows * sizeof(ExtField), cudaMemcpyDeviceToHost),
+               "D2H imma_tdot all_dots");
+    for (size_t qi = 0; qi < num_q; ++qi) {
+        std::memcpy(queries[qi].out_dots.data(),
+                    h_all_dots.data() + qi * m_rows,
+                    m_rows * sizeof(ExtField));
+    }
+}
+
 template <typename T>
 void cuda_matrix_row_dots_tensor_batch_impl(std::span<const T> data_row_major,
                                             size_t m_rows,
@@ -10228,6 +13321,13 @@ void cuda_matrix_row_dots_tensor_batch_impl(std::span<const T> data_row_major,
                                             const CompactFpRowSource* compact_source = nullptr) {
     constexpr bool kIsExt = std::is_same_v<T, ExtField>;
     if (m_rows == 0 || queries.empty()) return;
+    if constexpr (!kIsExt) {
+        if (device_supports_imma_sm80()) {
+            cuda_matrix_row_dots_tensor_batch_fp_imma(
+                data_row_major, m_rows, row_stride, queries, d_data_opt, compact_source);
+            return;
+        }
+    }
     RowTileUpload<T> row_upload(data_row_major, m_rows, row_stride, compact_source);
 
     const size_t num_q = queries.size();
@@ -10599,12 +13699,19 @@ CudaCodeSwitchWorkspace::CudaCodeSwitchWorkspace(CudaCodeSwitchWorkspace&& other
       d_u_cur_(other.d_u_cur_),
       d_q_cur_(other.d_q_cur_),
       d_mat_(other.d_mat_),
+      mat_hold_(std::move(other.mat_hold_)),
       d_u_alt_(other.d_u_alt_),
       d_q_alt_(other.d_q_alt_),
       mat_cap_(other.mat_cap_),
-      alt_cap_(other.alt_cap_),
+      u_alt_cap_(other.u_alt_cap_),
+      q_alt_cap_(other.q_alt_cap_),
+      u_in_mat_(other.u_in_mat_),
       u_in_alt_(other.u_in_alt_),
-      q_in_alt_(other.q_in_alt_) {
+      q_in_alt_(other.q_in_alt_),
+      u_deinterleaved_(other.u_deinterleaved_),
+      q_deinterleaved_(other.q_deinterleaved_),
+      deinterleaved_f_(other.deinterleaved_f_),
+      deinterleaved_l_next_(other.deinterleaved_l_next_) {
     other.active_ = false;
     other.b0_bytes_ = 0;
     other.u_cur_bytes_ = 0;
@@ -10619,7 +13726,15 @@ CudaCodeSwitchWorkspace::CudaCodeSwitchWorkspace(CudaCodeSwitchWorkspace&& other
     other.d_u_alt_ = nullptr;
     other.d_q_alt_ = nullptr;
     other.mat_cap_ = 0;
-    other.alt_cap_ = 0;
+    other.u_alt_cap_ = 0;
+    other.q_alt_cap_ = 0;
+    other.u_in_mat_ = false;
+    other.u_in_alt_ = false;
+    other.q_in_alt_ = false;
+    other.u_deinterleaved_ = false;
+    other.q_deinterleaved_ = false;
+    other.deinterleaved_f_ = 0;
+    other.deinterleaved_l_next_ = 0;
 }
 
 CudaCodeSwitchWorkspace& CudaCodeSwitchWorkspace::operator=(CudaCodeSwitchWorkspace&& other) noexcept {
@@ -10641,12 +13756,19 @@ CudaCodeSwitchWorkspace& CudaCodeSwitchWorkspace::operator=(CudaCodeSwitchWorksp
         d_u_cur_ = other.d_u_cur_;
         d_q_cur_ = other.d_q_cur_;
         d_mat_ = other.d_mat_;
+        mat_hold_ = std::move(other.mat_hold_);
         d_u_alt_ = other.d_u_alt_;
         d_q_alt_ = other.d_q_alt_;
         mat_cap_ = other.mat_cap_;
-        alt_cap_ = other.alt_cap_;
+        u_alt_cap_ = other.u_alt_cap_;
+        q_alt_cap_ = other.q_alt_cap_;
+        u_in_mat_ = other.u_in_mat_;
         u_in_alt_ = other.u_in_alt_;
         q_in_alt_ = other.q_in_alt_;
+        u_deinterleaved_ = other.u_deinterleaved_;
+        q_deinterleaved_ = other.q_deinterleaved_;
+        deinterleaved_f_ = other.deinterleaved_f_;
+        deinterleaved_l_next_ = other.deinterleaved_l_next_;
         other.active_ = false;
         other.b0_bytes_ = 0;
         other.u_cur_bytes_ = 0;
@@ -10661,22 +13783,41 @@ CudaCodeSwitchWorkspace& CudaCodeSwitchWorkspace::operator=(CudaCodeSwitchWorksp
         other.d_u_alt_ = nullptr;
         other.d_q_alt_ = nullptr;
         other.mat_cap_ = 0;
-        other.alt_cap_ = 0;
+        other.u_alt_cap_ = 0;
+        other.q_alt_cap_ = 0;
+        other.u_in_mat_ = false;
+        other.u_in_alt_ = false;
+        other.q_in_alt_ = false;
+        other.u_deinterleaved_ = false;
+        other.q_deinterleaved_ = false;
+        other.deinterleaved_f_ = 0;
+        other.deinterleaved_l_next_ = 0;
     }
     return *this;
 }
 
 void CudaCodeSwitchWorkspace::release_fold_buffers() noexcept {
-    if (d_u_cur_ != nullptr || d_q_cur_ != nullptr || d_mat_ != nullptr ||
+    if (d_u_cur_ != nullptr || d_q_cur_ != nullptr || mat_hold_ != nullptr ||
         d_u_alt_ != nullptr || d_q_alt_ != nullptr) {
         (void)cudaStreamSynchronize(0);
     }
     if (d_u_cur_ != nullptr) { pcs_gpu_arena_free(d_u_cur_, u_cur_bytes_, device_); d_u_cur_ = nullptr; u_cur_bytes_ = 0; }
     if (d_q_cur_ != nullptr) { pcs_gpu_arena_free(d_q_cur_, q_cur_bytes_, device_); d_q_cur_ = nullptr; q_cur_bytes_ = 0; }
-    if (d_mat_ != nullptr) { pcs_gpu_arena_free(d_mat_, mat_bytes_, device_); d_mat_ = nullptr; mat_cap_ = 0; mat_bytes_ = 0; }
+    mat_hold_.reset();
+    d_mat_ = nullptr;
+    mat_cap_ = 0;
+    mat_bytes_ = 0;
     if (d_u_alt_ != nullptr) { pcs_gpu_arena_free(d_u_alt_, u_alt_bytes_, device_); d_u_alt_ = nullptr; u_alt_bytes_ = 0; }
     if (d_q_alt_ != nullptr) { pcs_gpu_arena_free(d_q_alt_, q_alt_bytes_, device_); d_q_alt_ = nullptr; q_alt_bytes_ = 0; }
-    alt_cap_ = 0;
+    u_alt_cap_ = 0;
+    q_alt_cap_ = 0;
+    u_in_mat_ = false;
+    u_in_alt_ = false;
+    q_in_alt_ = false;
+    u_deinterleaved_ = false;
+    q_deinterleaved_ = false;
+    deinterleaved_f_ = 0;
+    deinterleaved_l_next_ = 0;
 }
 
 void CudaCodeSwitchWorkspace::release_all() noexcept {
@@ -10985,15 +14126,47 @@ ExtField CudaCodeSwitchWorkspace::eval_u0_ood(ExtField z_ood) const {
 void CudaCodeSwitchWorkspace::download_current_state(uint64_t l_cur,
                                                      std::vector<ExtField>& u_cur_out,
                                                      std::vector<ExtField>& q_cur_out) const {
-    ARCHZKP_CHECK(active_ && d_u_cur_ != nullptr && d_q_cur_ != nullptr);
+    ARCHZKP_CHECK(active_);
     u_cur_out.resize(static_cast<size_t>(l_cur));
     q_cur_out.resize(static_cast<size_t>(l_cur));
-    check_cuda(cudaMemcpy(u_cur_out.data(), d_u_cur_, static_cast<size_t>(l_cur) * sizeof(ExtField),
-                          cudaMemcpyDeviceToHost),
-               "D2H cs fallback u_cur");
-    check_cuda(cudaMemcpy(q_cur_out.data(), d_q_cur_, static_cast<size_t>(l_cur) * sizeof(ExtField),
-                          cudaMemcpyDeviceToHost),
-               "D2H cs fallback q_cur");
+    if (u_deinterleaved_) {
+        ARCHZKP_CHECK(d_mat_ != nullptr && deinterleaved_f_ > 0U);
+        const size_t F = static_cast<size_t>(deinterleaved_f_);
+        const size_t ln = static_cast<size_t>(deinterleaved_l_next_);
+        std::vector<ExtField> tmp(F * ln);
+        d2h_fast(tmp.data(), d_mat_, tmp.size() * sizeof(ExtField), "D2H cs fallback u_deint");
+        for (size_t c = 0; c < ln; ++c) {
+            for (size_t s = 0; s < F; ++s) {
+                const size_t idx = c * F + s;
+                if (idx < static_cast<size_t>(l_cur)) {
+                    u_cur_out[idx] = tmp[s * ln + c];
+                }
+            }
+        }
+    } else {
+        ARCHZKP_CHECK(d_u_cur_ != nullptr);
+        d2h_fast(u_cur_out.data(), d_u_cur_, static_cast<size_t>(l_cur) * sizeof(ExtField),
+                 "D2H cs fallback u_cur");
+    }
+    if (q_deinterleaved_) {
+        ARCHZKP_CHECK(d_q_alt_ != nullptr && deinterleaved_f_ > 0U);
+        const size_t F = static_cast<size_t>(deinterleaved_f_);
+        const size_t ln = static_cast<size_t>(deinterleaved_l_next_);
+        std::vector<ExtField> tmp(F * ln);
+        d2h_fast(tmp.data(), d_q_alt_, tmp.size() * sizeof(ExtField), "D2H cs fallback q_deint");
+        for (size_t c = 0; c < ln; ++c) {
+            for (size_t s = 0; s < F; ++s) {
+                const size_t idx = c * F + s;
+                if (idx < static_cast<size_t>(l_cur)) {
+                    q_cur_out[idx] = tmp[s * ln + c];
+                }
+            }
+        }
+    } else {
+        ARCHZKP_CHECK(d_q_cur_ != nullptr);
+        d2h_fast(q_cur_out.data(), d_q_cur_, static_cast<size_t>(l_cur) * sizeof(ExtField),
+                 "D2H cs fallback q_cur");
+    }
 }
 
 void CudaCodeSwitchWorkspace::add_ood_pin(ExtField alpha_ood, ExtField z_ood) {
@@ -11058,131 +14231,209 @@ bool CudaCodeSwitchWorkspace::begin_fold_round(uint32_t fold_factor,
                                                GpuCommitResult& fold_commit_out,
                                                std::shared_ptr<void>& gpu_fold_coeffs_out,
                                                std::vector<ExtField>& host_fold_coeffs_out) {
-    ARCHZKP_CHECK(active_ && d_u_cur_ != nullptr && d_q_cur_ != nullptr);
+    ARCHZKP_CHECK(active_);
     const uint64_t l_next = k_next + b_next;
     const size_t f_elems = static_cast<size_t>(fold_factor) * static_cast<size_t>(l_next);
     const size_t mat_elems = (static_cast<size_t>(fold_factor) + 1ULL) * static_cast<size_t>(l_next);
     ARCHZKP_CHECK(f_elems >= static_cast<size_t>(l_cur));
     const size_t pad_cnt = f_elems - static_cast<size_t>(l_cur);
     ARCHZKP_CHECK(pad_cnt <= 16ULL && q_pad_tail.size() == pad_cnt);
-    ARCHZKP_CHECK((static_cast<size_t>(l_cur) + pad_cnt) * sizeof(ExtField) <= u_cur_bytes_);
-    ARCHZKP_CHECK((static_cast<size_t>(l_cur) + pad_cnt) * sizeof(ExtField) <= q_cur_bytes_);
 
-    if (mat_cap_ < mat_elems || alt_cap_ < f_elems) {
-        const size_t need_mat = (mat_cap_ < mat_elems) ? mat_elems * sizeof(ExtField) : 0ULL;
-        const size_t need_alt = (alt_cap_ < f_elems) ? 2ULL * f_elems * sizeof(ExtField) : 0ULL;
-        const size_t free_vram = cuda_query_free_vram_bytes();
-        if (free_vram < need_mat + need_alt + (512ULL << 20)) {
-            return false;
+    auto launch_deinterleave = [&](const ExtField* src, ExtField* dst) {
+        if (fold_factor <= 16U && is_pow2_u64(fold_factor)) {
+            const uint32_t log_f = log2_exact_u64(fold_factor);
+            const size_t num_tiles = static_cast<size_t>((l_next + 15ULL) >> 4U);
+            const unsigned grid = static_cast<unsigned>(std::min<size_t>(num_tiles, 65535ULL));
+            cs_deinterleave_single_tiled16_kernel<<<grid, 256>>>(
+                src, static_cast<size_t>(l_next), log_f, dst);
+            check_cuda(cudaGetLastError(), "cs_deinterleave_single_tiled16_kernel");
+        } else {
+            const unsigned grid = static_cast<unsigned>(std::min<size_t>((f_elems + 255ULL) / 256ULL, 65535ULL));
+            cs_deinterleave_single_generic_kernel<<<grid, 256>>>(
+                src, static_cast<size_t>(l_next), fold_factor, dst);
+            check_cuda(cudaGetLastError(), "cs_deinterleave_single_generic_kernel");
         }
-    }
-    if (mat_cap_ < mat_elems) {
-        if (d_mat_ != nullptr) {
+    };
+
+    // 1. Deinterleave u_cur -> d_mat_[0..F-1], generate B^(r) at d_mat_[F], and IMMEDIATELY free d_u_cur_.
+    //    (Idempotent on retry if a prior call returned false after deinterleaving!)
+    if (!u_deinterleaved_) {
+        ARCHZKP_CHECK(d_u_cur_ != nullptr);
+        ARCHZKP_CHECK((static_cast<size_t>(l_cur) + pad_cnt) * sizeof(ExtField) <= u_cur_bytes_);
+        if (mat_hold_ != nullptr) {
             (void)cudaStreamSynchronize(0);
-            pcs_gpu_arena_free(d_mat_, mat_bytes_, device_);
+            mat_hold_.reset();
             d_mat_ = nullptr;
             mat_cap_ = 0;
             mat_bytes_ = 0;
+        }
+        const size_t need_mat = mat_elems * sizeof(ExtField);
+        if (cuda_query_free_vram_bytes() < need_mat + (256ULL << 20)) {
+            return false;
         }
         void* raw = nullptr;
         int dev = device_;
-        if (pcs_gpu_arena_alloc(&raw, mat_elems * sizeof(ExtField), mat_bytes_, dev) != cudaSuccess || dev != device_) {
-            if (raw != nullptr) pcs_gpu_arena_free(raw, mat_bytes_, dev);
-            d_mat_ = nullptr;
-            mat_cap_ = 0;
-            mat_bytes_ = 0;
+        size_t alloc_b = 0;
+        if (pcs_gpu_arena_alloc(&raw, need_mat, alloc_b, dev) != cudaSuccess || dev != device_) {
+            if (raw != nullptr) pcs_gpu_arena_free(raw, alloc_b, dev);
             return false;
         }
+        mat_hold_ = make_gpu_buf_shared(raw, alloc_b, dev);
         d_mat_ = static_cast<ExtField*>(raw);
         mat_cap_ = mat_elems;
-    }
-    if (alt_cap_ < f_elems) {
-        if (d_u_alt_ != nullptr || d_q_alt_ != nullptr) {
-            (void)cudaStreamSynchronize(0);
-        }
-        if (d_u_alt_ != nullptr) { pcs_gpu_arena_free(d_u_alt_, u_alt_bytes_, device_); d_u_alt_ = nullptr; u_alt_bytes_ = 0; }
-        if (d_q_alt_ != nullptr) { pcs_gpu_arena_free(d_q_alt_, q_alt_bytes_, device_); d_q_alt_ = nullptr; q_alt_bytes_ = 0; }
-        alt_cap_ = 0;
-        void* raw_u = nullptr;
-        int dev_u = device_;
-        if (pcs_gpu_arena_alloc(&raw_u, f_elems * sizeof(ExtField), u_alt_bytes_, dev_u) != cudaSuccess || dev_u != device_) {
-            if (raw_u != nullptr) pcs_gpu_arena_free(raw_u, u_alt_bytes_, dev_u);
-            d_u_alt_ = nullptr;
-            u_alt_bytes_ = 0;
-            return false;
-        }
-        d_u_alt_ = static_cast<ExtField*>(raw_u);
-        void* raw_q = nullptr;
-        int dev_q = device_;
-        if (pcs_gpu_arena_alloc(&raw_q, f_elems * sizeof(ExtField), q_alt_bytes_, dev_q) != cudaSuccess || dev_q != device_) {
-            if (raw_q != nullptr) pcs_gpu_arena_free(raw_q, q_alt_bytes_, dev_q);
-            pcs_gpu_arena_free(d_u_alt_, u_alt_bytes_, device_);
-            d_u_alt_ = nullptr;
-            u_alt_bytes_ = 0;
-            d_q_alt_ = nullptr;
-            q_alt_bytes_ = 0;
-            return false;
-        }
-        d_q_alt_ = static_cast<ExtField*>(raw_q);
-        alt_cap_ = f_elems;
-    }
+        mat_bytes_ = alloc_b;
 
-    // 0. Virtual zero-padding of d_u_cur_[l_cur..F*l_next) and exact OOD geometric tail of d_q_cur_[l_cur..F*l_next).
-    if (pad_cnt > 0) {
-        check_cuda(cudaMemset(d_u_cur_ + static_cast<size_t>(l_cur), 0, pad_cnt * sizeof(ExtField)),
-                   "memset cs u_cur pad");
-        check_cuda(cudaMemcpy(d_q_cur_ + static_cast<size_t>(l_cur), q_pad_tail.data(),
-                              pad_cnt * sizeof(ExtField), cudaMemcpyHostToDevice),
-                   "H2D cs q_pad_tail");
-    }
+        if (pad_cnt > 0) {
+            check_cuda(cudaMemset(d_u_cur_ + static_cast<size_t>(l_cur), 0, pad_cnt * sizeof(ExtField)),
+                       "memset cs u_cur pad");
+        }
+        launch_deinterleave(d_u_cur_, d_mat_);
+        const KeyedBlake3Init ks = make_keyed_blake3_init(hedged_session_seed);
+        const unsigned bgrid = static_cast<unsigned>(std::min<uint64_t>((l_next + 255ULL) / 256ULL, 65535ULL));
+        fill_ext_stream_blinders_kernel<<<bgrid, 256>>>(
+            ks, br_stream, 0ULL, l_next, d_mat_ + f_elems);
+        check_cuda(cudaGetLastError(), "fill_ext_stream_blinders_kernel cs B_r");
 
-    // 1. Deinterleave d_u_cur_ -> d_mat_[0..F-1] and d_q_cur_ -> d_q_alt_[0..F-1] (row length l_next) in HBM3!
-    if (fold_factor <= 16U && (l_next >= 16ULL) && ((l_next & 15ULL) == 0ULL)) {
-        const uint32_t log_f = log2_exact_u64(fold_factor);
-        const size_t num_tiles = static_cast<size_t>(l_next >> 4U);
-        const unsigned grid = static_cast<unsigned>(std::min<size_t>(num_tiles, 65535ULL));
-        cs_deinterleave_uq_tiled16_kernel<<<grid, 256>>>(
-            d_u_cur_, d_q_cur_, static_cast<size_t>(l_next), log_f, d_mat_, d_q_alt_);
-        check_cuda(cudaGetLastError(), "cs_deinterleave_uq_tiled16_kernel");
+        check_cuda(cudaStreamSynchronize(0), "sync cs u deinterleave");
+        pcs_gpu_arena_free(d_u_cur_, u_cur_bytes_, device_);
+        d_u_cur_ = nullptr;
+        u_cur_bytes_ = 0;
+        u_deinterleaved_ = true;
+        deinterleaved_f_ = fold_factor;
+        deinterleaved_l_next_ = l_next;
     } else {
-        const unsigned grid = static_cast<unsigned>(std::min<size_t>((f_elems + 255ULL) / 256ULL, 65535ULL));
-        cs_deinterleave_uq_generic_kernel<<<grid, 256>>>(
-            d_u_cur_, d_q_cur_, static_cast<size_t>(l_next), fold_factor, d_mat_, d_q_alt_);
-        check_cuda(cudaGetLastError(), "cs_deinterleave_uq_generic_kernel");
+        ARCHZKP_CHECK(d_mat_ != nullptr && deinterleaved_f_ == fold_factor && deinterleaved_l_next_ == l_next);
     }
 
-    // 2. Fill blinding row B^(r) at d_mat_[F * l_next .. (F+1) * l_next) via keyed BLAKE3!
-    const KeyedBlake3Init ks = make_keyed_blake3_init(hedged_session_seed);
-    const unsigned bgrid = static_cast<unsigned>(std::min<uint64_t>((l_next + 255ULL) / 256ULL, 65535ULL));
-    fill_ext_stream_blinders_kernel<<<bgrid, 256>>>(
-        ks, br_stream, 0ULL, l_next, d_mat_ + f_elems);
-    check_cuda(cudaGetLastError(), "fill_ext_stream_blinders_kernel cs B_r");
+    // 2. Deinterleave q_cur -> d_q_alt_[0..F-1] and IMMEDIATELY free d_q_cur_.
+    //    Reclaims both d_u_cur_ and d_q_cur_ (3.22 GiB on Tree 1) before aux tree commit!
+    if (!q_deinterleaved_) {
+        ARCHZKP_CHECK(d_q_cur_ != nullptr);
+        ARCHZKP_CHECK((static_cast<size_t>(l_cur) + pad_cnt) * sizeof(ExtField) <= q_cur_bytes_);
+        if (q_alt_cap_ < f_elems) {
+            if (d_q_alt_ != nullptr) {
+                (void)cudaStreamSynchronize(0);
+                pcs_gpu_arena_free(d_q_alt_, q_alt_bytes_, device_);
+                d_q_alt_ = nullptr;
+                q_alt_cap_ = 0;
+                q_alt_bytes_ = 0;
+            }
+            const size_t need_q = f_elems * sizeof(ExtField);
+            if (cuda_query_free_vram_bytes() < need_q + (256ULL << 20)) {
+                return false;
+            }
+            void* raw_q = nullptr;
+            int dev_q = device_;
+            if (pcs_gpu_arena_alloc(&raw_q, need_q, q_alt_bytes_, dev_q) != cudaSuccess || dev_q != device_) {
+                if (raw_q != nullptr) pcs_gpu_arena_free(raw_q, q_alt_bytes_, dev_q);
+                d_q_alt_ = nullptr;
+                q_alt_bytes_ = 0;
+                return false;
+            }
+            d_q_alt_ = static_cast<ExtField*>(raw_q);
+            q_alt_cap_ = f_elems;
+        }
+        if (pad_cnt > 0) {
+            check_cuda(cudaMemcpy(d_q_cur_ + static_cast<size_t>(l_cur), q_pad_tail.data(),
+                                  pad_cnt * sizeof(ExtField), cudaMemcpyHostToDevice),
+                       "H2D cs q_pad_tail");
+        }
+        launch_deinterleave(d_q_cur_, d_q_alt_);
+        check_cuda(cudaStreamSynchronize(0), "sync cs q deinterleave");
+        pcs_gpu_arena_free(d_q_cur_, q_cur_bytes_, device_);
+        d_q_cur_ = nullptr;
+        q_cur_bytes_ = 0;
+        q_deinterleaved_ = true;
+    } else {
+        ARCHZKP_CHECK(d_q_alt_ != nullptr && deinterleaved_f_ == fold_factor && deinterleaved_l_next_ == l_next);
+    }
+
+    if (d_u_alt_ != nullptr) {
+        pcs_gpu_arena_free(d_u_alt_, u_alt_bytes_, device_);
+        d_u_alt_ = nullptr;
+        u_alt_cap_ = 0;
+        u_alt_bytes_ = 0;
+    }
 
     // 3. Commit fold tree DIRECTLY from d_mat_ in-VRAM with coset-folded tail (k_next, b_next)!
+    fold_commit_out = GpuCommitResult{};
     if (!cuda_commit_aux_tree_ext(fold_tree_tag, fold_factor + 1U, k_next, b_next, rate_inv,
                                   hedged_session_seed, {}, d_mat_, {},
                                   /*allow_gpu_resident_tree=*/true, fold_commit_out, keep_reserve)) {
+        fold_commit_out = GpuCommitResult{};
         return false;
     }
 
-    // 4. Save d_mat_ snapshot for Step 4 open_columns (keep in VRAM if headroom permits, else host!)
+    // 4. Allocate slim ping-pong buffers AFTER aux commit frees its 3*mat scratch!
+    //    Step b=0 reads directly from d_mat_[0..F-1] (zero 1.61 GiB D2D copy!) and writes F/2 rows to d_u_cur_/d_q_cur_.
+    const size_t cur_cap = std::max<size_t>(
+        static_cast<size_t>(l_next) + 16ULL,
+        static_cast<size_t>(fold_factor >> 1U) * static_cast<size_t>(l_next));
+    const size_t u_alt_need = (fold_factor >= 4U)
+        ? (static_cast<size_t>(fold_factor >> 2U) * static_cast<size_t>(l_next))
+        : 0ULL;
+    {
+        void* raw_u = nullptr;
+        int dev_u = device_;
+        if (pcs_gpu_arena_alloc(&raw_u, cur_cap * sizeof(ExtField), u_cur_bytes_, dev_u) != cudaSuccess || dev_u != device_) {
+            if (raw_u != nullptr) pcs_gpu_arena_free(raw_u, u_cur_bytes_, dev_u);
+            u_cur_bytes_ = 0;
+            fold_commit_out = GpuCommitResult{};
+            return false;
+        }
+        d_u_cur_ = static_cast<ExtField*>(raw_u);
+    }
+    {
+        void* raw_q = nullptr;
+        int dev_q = device_;
+        if (pcs_gpu_arena_alloc(&raw_q, cur_cap * sizeof(ExtField), q_cur_bytes_, dev_q) != cudaSuccess || dev_q != device_) {
+            if (raw_q != nullptr) pcs_gpu_arena_free(raw_q, q_cur_bytes_, dev_q);
+            q_cur_bytes_ = 0;
+            pcs_gpu_arena_free(d_u_cur_, u_cur_bytes_, device_);
+            d_u_cur_ = nullptr;
+            u_cur_bytes_ = 0;
+            fold_commit_out = GpuCommitResult{};
+            return false;
+        }
+        d_q_cur_ = static_cast<ExtField*>(raw_q);
+    }
+    if (u_alt_need > 0ULL) {
+        void* raw_ua = nullptr;
+        int dev_ua = device_;
+        if (pcs_gpu_arena_alloc(&raw_ua, u_alt_need * sizeof(ExtField), u_alt_bytes_, dev_ua) != cudaSuccess || dev_ua != device_) {
+            if (raw_ua != nullptr) pcs_gpu_arena_free(raw_ua, u_alt_bytes_, dev_ua);
+            u_alt_bytes_ = 0;
+            pcs_gpu_arena_free(d_u_cur_, u_cur_bytes_, device_);
+            d_u_cur_ = nullptr;
+            u_cur_bytes_ = 0;
+            pcs_gpu_arena_free(d_q_cur_, q_cur_bytes_, device_);
+            d_q_cur_ = nullptr;
+            q_cur_bytes_ = 0;
+            fold_commit_out = GpuCommitResult{};
+            return false;
+        }
+        d_u_alt_ = static_cast<ExtField*>(raw_ua);
+        u_alt_cap_ = u_alt_need;
+    }
+
+    // 5. Save d_mat_ snapshot for Step 4 open_columns (zero-copy shared ownership when VRAM permits, else D2H!).
     gpu_fold_coeffs_out.reset();
     host_fold_coeffs_out.clear();
     const uint64_t mat_bytes = mat_elems * sizeof(ExtField);
-    const uint64_t free_now = static_cast<uint64_t>(cuda_query_free_vram_bytes());
-    if (free_now >= mat_bytes + std::max<uint64_t>(16ULL << 30, keep_reserve)) {
-        DeviceBuf<ExtField> d_saved(mat_elems, "malloc cs saved fold_coeffs");
-        check_cuda(cudaMemcpy(d_saved.get(), d_mat_, mat_bytes, cudaMemcpyDeviceToDevice), "D2D cs saved fold_coeffs");
-        gpu_fold_coeffs_out = d_saved.release_shared();
+    const uint64_t free_after_round = static_cast<uint64_t>(cuda_query_free_vram_bytes()) +
+                                      static_cast<uint64_t>(u_alt_bytes_) +
+                                      static_cast<uint64_t>(q_alt_bytes_);
+    if (free_after_round >= std::max<uint64_t>(4ULL << 30, keep_reserve)) {
+        gpu_fold_coeffs_out = mat_hold_;
     } else {
         host_fold_coeffs_out.resize(mat_elems);
         d2h_fast(host_fold_coeffs_out.data(), d_mat_, mat_bytes, "D2H cs saved fold_coeffs");
     }
 
-    // 5. Copy d_mat_[0..F-1] -> d_u_alt_ so d_mat_[F] (B^(r)) stays intact during ping-pong folding!
-    check_cuda(cudaMemcpy(d_u_alt_, d_mat_, f_elems * sizeof(ExtField), cudaMemcpyDeviceToDevice),
-               "D2D cs d_mat -> d_u_alt");
-    u_in_alt_ = true;
+    u_deinterleaved_ = false;
+    q_deinterleaved_ = false;
+    u_in_mat_ = true;
+    u_in_alt_ = false;
     q_in_alt_ = true;
     return true;
 }
@@ -11193,7 +14444,7 @@ void CudaCodeSwitchWorkspace::fold_sc_evals(uint32_t cur_rows,
                                             ExtField& h1_out,
                                             ExtField& h2_out) {
     const uint32_t half = cur_rows >> 1U;
-    const ExtField* u_src = u_in_alt_ ? d_u_alt_ : d_u_cur_;
+    const ExtField* u_src = u_in_mat_ ? d_mat_ : (u_in_alt_ ? d_u_alt_ : d_u_cur_);
     const ExtField* q_src = q_in_alt_ ? d_q_alt_ : d_q_cur_;
     const uint32_t grid = static_cast<uint32_t>(std::min<uint64_t>((l_next + 255ULL) / 256ULL, 512ULL));
     DeviceBuf<ExtField> d_part(static_cast<size_t>(grid) * 3ULL, "malloc cs sc partials");
@@ -11215,15 +14466,19 @@ void CudaCodeSwitchWorkspace::fold_sc_evals(uint32_t cur_rows,
 
 void CudaCodeSwitchWorkspace::fold_sc_step(uint32_t cur_rows, uint64_t l_next, ExtField gb) {
     const uint32_t half = cur_rows >> 1U;
-    const ExtField* u_src = u_in_alt_ ? d_u_alt_ : d_u_cur_;
+    const ExtField* u_src = u_in_mat_ ? d_mat_ : (u_in_alt_ ? d_u_alt_ : d_u_cur_);
     const ExtField* q_src = q_in_alt_ ? d_q_alt_ : d_q_cur_;
-    ExtField* u_dst = u_in_alt_ ? d_u_cur_ : d_u_alt_;
+    ExtField* u_dst = (u_in_mat_ || u_in_alt_) ? d_u_cur_ : d_u_alt_;
     ExtField* q_dst = q_in_alt_ ? d_q_cur_ : d_q_alt_;
-    const size_t total = static_cast<size_t>(half) * static_cast<size_t>(l_next);
-    const unsigned grid = static_cast<unsigned>(std::min<size_t>((total + 255ULL) / 256ULL, 65535ULL));
+    const unsigned grid = static_cast<unsigned>(std::min<uint64_t>((l_next + 255ULL) / 256ULL, 65535ULL));
     cs_fold_rows_kernel<<<grid, 256>>>(u_src, q_src, half, static_cast<size_t>(l_next), gb, u_dst, q_dst);
     check_cuda(cudaGetLastError(), "cs_fold_rows_kernel");
-    u_in_alt_ = !u_in_alt_;
+    if (u_in_mat_) {
+        u_in_mat_ = false;
+        u_in_alt_ = false;
+    } else {
+        u_in_alt_ = !u_in_alt_;
+    }
     q_in_alt_ = !q_in_alt_;
 }
 
@@ -11235,7 +14490,7 @@ ExtField CudaCodeSwitchWorkspace::compute_tau_r(uint32_t fold_factor, uint64_t l
 
 void CudaCodeSwitchWorkspace::finish_fold_round(uint32_t fold_factor, uint64_t l_next, ExtField lam_r) {
     const ExtField* b_r = d_mat_ + static_cast<size_t>(fold_factor) * static_cast<size_t>(l_next);
-    const ExtField* u_row0 = u_in_alt_ ? d_u_alt_ : d_u_cur_;
+    const ExtField* u_row0 = u_in_mat_ ? d_mat_ : (u_in_alt_ ? d_u_alt_ : d_u_cur_);
     const ExtField* q_row0 = q_in_alt_ ? d_q_alt_ : d_q_cur_;
     const unsigned grid = static_cast<unsigned>(std::min<uint64_t>((l_next + 255ULL) / 256ULL, 65535ULL));
     if (u_row0 == d_u_cur_) {
@@ -11249,6 +14504,26 @@ void CudaCodeSwitchWorkspace::finish_fold_round(uint32_t fold_factor, uint64_t l
         check_cuda(cudaMemcpy(d_q_cur_, q_row0, static_cast<size_t>(l_next) * sizeof(ExtField), cudaMemcpyDeviceToDevice),
                    "D2D cs q_row0 -> d_q_cur");
     }
+    check_cuda(cudaStreamSynchronize(0), "sync finish_fold_round");
+    mat_hold_.reset();
+    d_mat_ = nullptr;
+    mat_cap_ = 0;
+    mat_bytes_ = 0;
+    if (d_u_alt_ != nullptr) {
+        pcs_gpu_arena_free(d_u_alt_, u_alt_bytes_, device_);
+        d_u_alt_ = nullptr;
+        u_alt_cap_ = 0;
+        u_alt_bytes_ = 0;
+    }
+    if (d_q_alt_ != nullptr) {
+        pcs_gpu_arena_free(d_q_alt_, q_alt_bytes_, device_);
+        d_q_alt_ = nullptr;
+        q_alt_cap_ = 0;
+        q_alt_bytes_ = 0;
+    }
+    u_in_mat_ = false;
+    u_in_alt_ = false;
+    q_in_alt_ = false;
 }
 
 void CudaCodeSwitchWorkspace::extract_base(uint64_t l_base,

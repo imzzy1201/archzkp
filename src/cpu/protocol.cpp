@@ -2,14 +2,98 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <limits>
+#include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
+
+#if defined(ARCHZKP_CUDA_ENABLED)
+#include <cuda_runtime.h>
+#endif
 
 namespace archzkp {
 
 namespace {
+
+static bool archzkp_profile_enabled() noexcept {
+    static const bool enabled = []() noexcept {
+        const char* env = std::getenv("ARCHZKP_PROFILE");
+        return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
+    }();
+    return enabled;
+}
+
+inline void clear_cuda_sticky_error() noexcept {
+#if defined(ARCHZKP_CUDA_ENABLED)
+    (void)cudaGetLastError();
+#endif
+}
+
+inline uint64_t sat_add_u64(uint64_t a, uint64_t b) noexcept {
+    return (a > std::numeric_limits<uint64_t>::max() - b)
+               ? std::numeric_limits<uint64_t>::max()
+               : (a + b);
+}
+
+inline uint64_t sat_mul_u64(uint64_t a, uint64_t b) noexcept {
+    if (a == 0ULL || b == 0ULL) return 0ULL;
+    return (a > std::numeric_limits<uint64_t>::max() / b)
+               ? std::numeric_limits<uint64_t>::max()
+               : (a * b);
+}
+
+std::optional<uint64_t> query_available_host_ram_bytes() noexcept {
+#if defined(__linux__)
+    std::optional<uint64_t> avail;
+    {
+        std::ifstream meminfo("/proc/meminfo");
+        std::string key;
+        uint64_t kb = 0ULL;
+        std::string unit;
+        while (meminfo >> key >> kb) {
+            std::getline(meminfo, unit);
+            if (key == "MemAvailable:") {
+                avail = sat_mul_u64(kb, 1024ULL);
+                break;
+            }
+        }
+    }
+    auto read_cgroup_u64 = [](const char* path, uint64_t& out) noexcept -> bool {
+        std::ifstream ifs(path);
+        if (!ifs) return false;
+        std::string tok;
+        if (!(ifs >> tok) || tok.empty() || tok == "max") return false;
+        uint64_t val = 0ULL;
+        for (char c : tok) {
+            if (c < '0' || c > '9') return false;
+            const uint64_t d = static_cast<uint64_t>(c - '0');
+            if (val > (std::numeric_limits<uint64_t>::max() - d) / 10ULL) return false;
+            val = val * 10ULL + d;
+        }
+        out = val;
+        return true;
+    };
+    auto apply_cgroup_cap = [&](const char* max_path, const char* cur_path) noexcept {
+        uint64_t lim = 0ULL;
+        uint64_t cur = 0ULL;
+        if (read_cgroup_u64(max_path, lim) && lim < (1ULL << 60) && read_cgroup_u64(cur_path, cur)) {
+            const uint64_t cg_avail = (lim > cur) ? (lim - cur) : 0ULL;
+            avail = avail.has_value() ? std::min<uint64_t>(*avail, cg_avail) : cg_avail;
+        }
+    };
+    apply_cgroup_cap("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current");
+    apply_cgroup_cap("/sys/fs/cgroup/memory/memory.limit_in_bytes",
+                     "/sys/fs/cgroup/memory/memory.usage_in_bytes");
+    return avail;
+#else
+    return std::nullopt;
+#endif
+}
 
 inline size_t inference_header_bytes(const TierConfig& tier) noexcept {
     return 8ULL                                  // AZKPIN03 magic
@@ -422,6 +506,8 @@ bool detail::cuda_vm_fits_free_vram(const StaticModelBundle& model, uint32_t max
     if (cuda::cuda_query_free_vram_bytes() >= req_vram) return true;
     cuda::cuda_iop_release_device_scratch();
     cuda::cuda_pools_release_device_scratch();
+    cuda::cuda_release_iop_arena();
+    cuda::cuda_release_pools_arena();
     release_gpu_arena();
     return cuda::cuda_query_free_vram_bytes() >= req_vram;
 #else
@@ -429,6 +515,97 @@ bool detail::cuda_vm_fits_free_vram(const StaticModelBundle& model, uint32_t max
     (void)max_seq_len;
     return false;
 #endif
+}
+
+uint64_t detail::estimate_minimal_online_bus_bytes(const TierConfig& tier,
+                                                   const TokenizerSpec& tok,
+                                                   uint32_t T) noexcept {
+    const uint64_t T64 = static_cast<uint64_t>(T);
+    const uint64_t D64 = static_cast<uint64_t>(tier.D);
+    const uint64_t td = sat_mul_u64(T64, D64);
+    const uint64_t tt = sat_mul_u64(T64, T64);
+    const uint64_t vpad = static_cast<uint64_t>(tok.V_pad);
+
+    uint64_t bytes = 0ULL;
+    // 1D T vectors: tok, q_tok, r_tok, mu_chk, win, z_star (6 * u32/i32)
+    bytes = sat_add_u64(bytes, sat_mul_u64(T64, 24ULL));
+    // Global activation bus X: S_cap * T * D * 4
+    bytes = sat_add_u64(bytes, sat_mul_u64(static_cast<uint64_t>(tier.S_cap), sat_mul_u64(td, 4ULL)));
+    // EmbedPool: wid_emb (B_emb_max * T * 4) + Y_emb (B_emb_max * T * D * 4)
+    bytes = sat_add_u64(bytes, sat_mul_u64(static_cast<uint64_t>(tier.B_emb_max), sat_mul_u64(T64, 4ULL)));
+    bytes = sat_add_u64(bytes, sat_mul_u64(static_cast<uint64_t>(tier.B_emb_max), sat_mul_u64(td, 4ULL)));
+    // Greedy: Z_logit (i32) + delta_greedy (i64) = 12 bytes per (T * V_pad)
+    bytes = sat_add_u64(bytes, sat_mul_u64(sat_mul_u64(T64, vpad), 12ULL));
+    // LinearPool (minimal_online_bus=true): Acc_lin (N_lin * T * D * 8); Q/Res/Z/Y_lin are empty
+    bytes = sat_add_u64(bytes, sat_mul_u64(static_cast<uint64_t>(tier.N_lin), sat_mul_u64(td, 8ULL)));
+    // RMSNorm: 4 * i32 (16B/td) + 2 * u64 (16B/B_norm*T) + 6 * u64 (48B/G_norm*T)
+    bytes = sat_add_u64(bytes, sat_mul_u64(static_cast<uint64_t>(tier.B_norm), sat_mul_u64(td, 16ULL)));
+    bytes = sat_add_u64(bytes, sat_mul_u64(static_cast<uint64_t>(tier.B_norm), sat_mul_u64(T64, 16ULL)));
+    bytes = sat_add_u64(bytes, sat_mul_u64(static_cast<uint64_t>(tier.G_norm), sat_mul_u64(T64, 48ULL)));
+    // RoPE: U_rope + Y_rope (8B/td) + 7 half-width u32/i32 tables (28B per T*(D/2) = 14B/td)
+    bytes = sat_add_u64(bytes, sat_mul_u64(static_cast<uint64_t>(tier.B_rope), sat_mul_u64(td, 22ULL)));
+    // SwiGLU: U_gate, V_up, S_silu, Y_swiglu (4 * i32 = 16B/td)
+    bytes = sat_add_u64(bytes, sat_mul_u64(static_cast<uint64_t>(tier.B_swiglu), sat_mul_u64(td, 16ULL)));
+    // Attention (minimal_online_bus=true; b_out & m_keep empty):
+    //   3D: 5*i32 (Q/K/V/Q_hat/O_attn = 20B) + 2*i64 (Acc_attn/rem_attn = 16B) = 36B/td
+    //   2D(T): m_max/Z_attn (16B) + j_peak (4B) = 20B/T
+    //   2D(T*T): 7*u32 (M_win/d_in/d_out/b_big/u_idx/raw_exp/E_attn = 28B) + 4*i64 (S_qk/r_qk/u_diff/d_big = 32B) = 60B/tt
+    bytes = sat_add_u64(bytes, sat_mul_u64(static_cast<uint64_t>(tier.B_attn), sat_mul_u64(td, 36ULL)));
+    bytes = sat_add_u64(bytes, sat_mul_u64(static_cast<uint64_t>(tier.B_attn), sat_mul_u64(T64, 20ULL)));
+    bytes = sat_add_u64(bytes, sat_mul_u64(static_cast<uint64_t>(tier.B_attn), sat_mul_u64(tt, 60ULL)));
+
+    // Conservative 2 MiB THP extent rounding & metadata margin (~2% + 64 MiB for large buses)
+    const uint64_t thp_margin = (bytes >= (64ULL << 20)) ? (64ULL << 20) : 0ULL;
+    bytes = sat_add_u64(bytes, bytes / 50ULL);
+    bytes = sat_add_u64(bytes, thp_margin);
+    return std::max<uint64_t>(bytes, 1ULL);
+}
+
+uint32_t detail::choose_batch_wave_end(const TierConfig& tier,
+                                       const TokenizerSpec& tok,
+                                       std::span<const SessionDims> batch_sdims,
+                                       uint32_t w_begin) noexcept {
+    const uint32_t B = static_cast<uint32_t>(batch_sdims.size());
+    if (w_begin >= B) return B;
+
+    // Optional explicit wave-size override (e.g., for testing multi-wave proving on small tiers)
+    if (const char* env = std::getenv("ARCHZKP_BATCH_WAVE_SIZE"); env != nullptr && env[0] != '\0') {
+        char* endp = nullptr;
+        const unsigned long long v = std::strtoull(env, &endp, 10);
+        if (endp != env && *endp == '\0' && v >= 1ULL) {
+            const uint64_t k = std::min<uint64_t>(v, static_cast<uint64_t>(B - w_begin));
+            return w_begin + static_cast<uint32_t>(k);
+        }
+    }
+
+    const std::optional<uint64_t> avail_ram_opt = query_available_host_ram_bytes();
+    constexpr uint64_t kDefaultWaveCapBytes = 32ULL << 30;  // Safe 32 GiB cap when host RAM is unknown
+    constexpr uint64_t kMinHeadroomBytes = 8ULL << 30;      // Minimum 8 GiB OS/Stage-A reserve
+
+    uint64_t wave_bytes = 0ULL;
+    uint64_t wave_max_item = 0ULL;
+    uint32_t w_end = w_begin;
+    while (w_end < B) {
+        const uint64_t item_bytes = estimate_minimal_online_bus_bytes(tier, tok, batch_sdims[w_end].T);
+        const uint64_t next_max_item = std::max<uint64_t>(wave_max_item, item_bytes);
+        uint64_t eff_budget = kDefaultWaveCapBytes;
+        if (avail_ram_opt.has_value()) {
+            const uint64_t avail_ram = *avail_ram_opt;
+            const uint64_t headroom = std::max<uint64_t>(kMinHeadroomBytes, sat_mul_u64(3ULL, next_max_item));
+            if (avail_ram > headroom) {
+                eff_budget = std::min<uint64_t>(avail_ram - headroom, (avail_ram / 100ULL) * 65ULL);
+            } else {
+                eff_budget = 0ULL;
+            }
+        }
+        if (w_end > w_begin && sat_add_u64(wave_bytes, item_bytes) > eff_budget) {
+            break;
+        }
+        wave_bytes = sat_add_u64(wave_bytes, item_bytes);
+        wave_max_item = next_max_item;
+        ++w_end;
+    }
+    return std::max<uint32_t>(w_begin + 1U, w_end);
 }
 
 bool constant_time_digest_eq(const Digest256& a, const Digest256& b) noexcept {
@@ -762,9 +939,13 @@ ProveInferenceResult prove_inference(const StaticModelBundle& model,
     }
 
     // 4. Compute exact full BatchWitnessBus (GPU or CPU) if not supplied
+    const bool prof_on = archzkp_profile_enabled();
     BatchWitnessBus owned_bus;
     const BatchWitnessBus* bus_ptr = precomputed_bus;
     double vm_ms = 0.0;
+    double vm_ctor_ms = 0.0;
+    double vm_run_ms = 0.0;
+    double vm_dtor_ms = 0.0;
     if (bus_ptr == nullptr) {
         const auto t0 = std::chrono::steady_clock::now();
         bool ran_cuda = false;
@@ -776,14 +957,26 @@ ProveInferenceResult prove_inference(const StaticModelBundle& model,
             }
             if (fits_vm) {
                 auto run_gpu_vm = [&]() {
-                    CudaVmEngine engine(model, tok, sdims.T);
-                    const auto kmode = (model.tier.D == 128U)
-                                           ? CudaLinearKernelMode::PTX_IMMA_3X3
-                                           : CudaLinearKernelMode::DENSE_SCALAR;
-                    owned_bus = engine.run_batch_witness(prompt, response, max_new_tokens, kmode,
-                                                         /*materialize_aux_tables=*/true,
-                                                         /*minimal_online_bus=*/true);
-                    ran_cuda = true;
+                    std::chrono::steady_clock::time_point tc0{}, tc1{}, tr1{}, td1{};
+                    if (prof_on) tc0 = std::chrono::steady_clock::now();
+                    {
+                        CudaVmEngine engine(model, tok, sdims.T);
+                        if (prof_on) tc1 = std::chrono::steady_clock::now();
+                        const auto kmode = (model.tier.D == 128U)
+                                               ? CudaLinearKernelMode::PTX_IMMA_3X3
+                                               : CudaLinearKernelMode::DENSE_SCALAR;
+                        owned_bus = engine.run_batch_witness(prompt, response, max_new_tokens, kmode,
+                                                             /*materialize_aux_tables=*/true,
+                                                             /*minimal_online_bus=*/true);
+                        if (prof_on) tr1 = std::chrono::steady_clock::now();
+                        ran_cuda = true;
+                    }
+                    if (prof_on) {
+                        td1 = std::chrono::steady_clock::now();
+                        vm_ctor_ms += std::chrono::duration<double, std::milli>(tc1 - tc0).count();
+                        vm_run_ms += std::chrono::duration<double, std::milli>(tr1 - tc1).count();
+                        vm_dtor_ms += std::chrono::duration<double, std::milli>(td1 - tr1).count();
+                    }
                 };
                 try {
                     run_gpu_vm();
@@ -791,10 +984,13 @@ ProveInferenceResult prove_inference(const StaticModelBundle& model,
                     if (std::strstr(ex.what(), "cuda") == nullptr && std::strstr(ex.what(), "CUDA") == nullptr) {
                         throw;
                     }
+                    clear_cuda_sticky_error();
                     if (!model.w_packed_empty() && static_tree_ptr != nullptr) {
 #if defined(ARCHZKP_CUDA_ENABLED)
                         cuda::cuda_iop_release_device_scratch();
                         cuda::cuda_pools_release_device_scratch();
+                        cuda::cuda_release_iop_arena();
+                        cuda::cuda_release_pools_arena();
 #endif
                         release_gpu_arena();
                         const_cast<JointMasterTree*>(static_tree_ptr)->release_compact_device_cache();
@@ -806,6 +1002,7 @@ ProveInferenceResult prove_inference(const StaticModelBundle& model,
                                     std::strstr(ex2.what(), "CUDA") == nullptr) {
                                     throw;
                                 }
+                                clear_cuda_sticky_error();
                             }
                         }
                     }
@@ -813,7 +1010,12 @@ ProveInferenceResult prove_inference(const StaticModelBundle& model,
             }
         }
         if (!ran_cuda) {
+            std::chrono::steady_clock::time_point tc0{};
+            if (prof_on) tc0 = std::chrono::steady_clock::now();
             owned_bus = run_batch_witness_cpu(model, tok, prompt, response, max_new_tokens, true);
+            if (prof_on) {
+                vm_run_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
+            }
         }
         const auto t1 = std::chrono::steady_clock::now();
         vm_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -821,11 +1023,17 @@ ProveInferenceResult prove_inference(const StaticModelBundle& model,
     }
     ARCHZKP_CHECK(bus_ptr->has_aux_tables && bus_ptr->T == sdims.T && bus_ptr->K_pad == sdims.K_pad);
 
+    double static_tree_ms = 0.0;
     if (static_tree_ptr == nullptr) {
+        std::chrono::steady_clock::time_point st0{};
+        if (prof_on) st0 = std::chrono::steady_clock::now();
         owned_static_tree = load_or_commit_static_master_tree(
             model, replica_cm, vhdr, replica_vault_dir, regime, prefer_cuda);
         static_tree_ptr = &owned_static_tree;
         validate_static_tree();
+        if (prof_on) {
+            static_tree_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - st0).count();
+        }
     }
 
     // 5. Atomic fsync'd quota consumption IMMEDIATELY BEFORE any online commitment or PCS opening!
@@ -862,6 +1070,14 @@ ProveInferenceResult prove_inference(const StaticModelBundle& model,
 
     const auto p1 = std::chrono::steady_clock::now();
     const double prove_ms = std::chrono::duration<double, std::milli>(p1 - p0).count();
+    if (prof_on) {
+        std::fprintf(stderr,
+                     "[ARCHZKP_PROFILE] prove_inference tier=%s T=%u precomputed_bus=%d "
+                     "vm_ctor_ms=%.3f vm_run_ms=%.3f vm_dtor_ms=%.3f static_tree_ms=%.3f "
+                     "stage_a_ms=%.3f stage_b_ms=%.3f total_prove_ms=%.3f\n",
+                     model.tier.tier_id.c_str(), sdims.T, (precomputed_bus != nullptr) ? 1 : 0,
+                     vm_ctor_ms, vm_run_ms, vm_dtor_ms, static_tree_ms, prove_ms, 0.0, prove_ms);
+    }
 
     // 6. Self-check exact symbolic byte manifest match (zero-allocation byte count, avoids double serialize)!
     const size_t expected_bytes = compute_symbolic_inference_bytes(
@@ -1163,7 +1379,8 @@ ProveBatchInferenceResult prove_inference_batch(
     bool prefer_cuda,
     const JointMasterTree* cached_static_tree,
     std::span<const BatchWitnessBus> precomputed_buses,
-    BatchWitnessGeneratorFn witness_gen_fn) {
+    BatchWitnessGeneratorFn witness_gen_fn,
+    std::vector<BatchWitnessBus>* precomputed_initial_wave_disposable) {
     // 1. Strict pre-validation BEFORE consuming the batch's single quota unit
     const uint32_t max_batch = max_batch_infer_size_for_regime(regime);
     if (requests.empty() || requests.size() > max_batch) {
@@ -1171,12 +1388,25 @@ ProveBatchInferenceResult prove_inference_batch(
             "prove_inference_batch: batch size must be in [1, " + std::to_string(max_batch) + "]");
     }
     const uint32_t B = static_cast<uint32_t>(requests.size());
+    const uint32_t precomputed_wave0_len =
+        (precomputed_initial_wave_disposable != nullptr)
+            ? static_cast<uint32_t>(precomputed_initial_wave_disposable->size())
+            : 0U;
     if (!precomputed_buses.empty() && precomputed_buses.size() != requests.size()) {
         throw std::invalid_argument("prove_inference_batch: precomputed_buses size must match requests size");
     }
     if (!precomputed_buses.empty() && static_cast<bool>(witness_gen_fn)) {
         throw std::invalid_argument(
             "prove_inference_batch: pass at most one of precomputed_buses or witness_gen_fn");
+    }
+    if (precomputed_wave0_len > 0U && (!precomputed_buses.empty() || static_cast<bool>(witness_gen_fn))) {
+        throw std::invalid_argument(
+            "prove_inference_batch: precomputed_initial_wave_disposable cannot be combined with "
+            "precomputed_buses or witness_gen_fn");
+    }
+    if (precomputed_wave0_len > B) {
+        throw std::invalid_argument(
+            "prove_inference_batch: precomputed_initial_wave_disposable size exceeds requests size");
     }
 
     replica_cm.validate();
@@ -1214,6 +1444,9 @@ ProveBatchInferenceResult prove_inference_batch(
         if (!precomputed_buses.empty()) {
             const auto& bus = precomputed_buses[b];
             ARCHZKP_CHECK(bus.has_aux_tables && bus.T == sd.T && bus.K_pad == sd.K_pad);
+        } else if (b < precomputed_wave0_len) {
+            const auto& bus = (*precomputed_initial_wave_disposable)[b];
+            ARCHZKP_CHECK(bus.has_aux_tables && bus.T == sd.T && bus.K_pad == sd.K_pad);
         }
         batch_sdims.push_back(sd);
     }
@@ -1243,12 +1476,14 @@ ProveBatchInferenceResult prove_inference_batch(
     }
 
     // 3. Validate or build shared Tree 0 (BEFORE consuming quota)
-    if (model.w_packed_empty() &&
-        (cached_static_tree == nullptr || (precomputed_buses.empty() && !static_cast<bool>(witness_gen_fn)))) {
+    const bool needs_internal_vm =
+        precomputed_buses.empty() && !static_cast<bool>(witness_gen_fn) && (precomputed_wave0_len < B);
+    if (model.w_packed_empty() && (cached_static_tree == nullptr || needs_internal_vm)) {
         throw std::invalid_argument(
             "prove_inference_batch: released weights require cached_static_tree and precomputed_buses or witness_gen_fn");
     }
 
+    const bool prof_on = archzkp_profile_enabled();
     JointMasterTree owned_static_tree;
     const JointMasterTree* static_tree_ptr = cached_static_tree;
     auto validate_static_tree = [&] {
@@ -1262,13 +1497,19 @@ ProveBatchInferenceResult prove_inference_batch(
                 "prove_inference_batch: reconstructed/cached static tree static_ood_evals mismatch with replica_cm");
         }
     };
+    double static_tree_ms = 0.0;
     if (static_tree_ptr != nullptr) {
         validate_static_tree();
     } else {
+        std::chrono::steady_clock::time_point st0{};
+        if (prof_on) st0 = std::chrono::steady_clock::now();
         owned_static_tree = load_or_commit_static_master_tree(
             model, replica_cm, vhdr, replica_vault_dir, regime, prefer_cuda);
         static_tree_ptr = &owned_static_tree;
         validate_static_tree();
+        if (prof_on) {
+            static_tree_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - st0).count();
+        }
     }
 
     if (model.w_packed_empty()) {
@@ -1288,6 +1529,21 @@ ProveBatchInferenceResult prove_inference_batch(
 
     // 4. Consume 1 SINGLE atomic fsync'd quota unit for the ENTIRE Batch = B proof!
     const uint64_t query_idx = vault.consume_query_quota();
+
+    // Exception-safety guard: unwind transient GPU scratch & clear sticky CUDA error if an exception
+    // escapes after quota consumption (normal return keeps GPU arena & ST_W cache hot).
+    struct BatchCudaUnwindGuard {
+        bool active = true;
+        ~BatchCudaUnwindGuard() noexcept {
+            if (active) {
+#if defined(ARCHZKP_CUDA_ENABLED)
+                cuda::cuda_iop_release_device_scratch();
+                cuda::cuda_pools_release_device_scratch();
+                (void)cudaGetLastError();
+#endif
+            }
+        }
+    } cuda_unwind_guard;
 
     const auto t_prove_start = std::chrono::steady_clock::now();
     const Digest256 rep_digest = replica_cm.commitment_digest();
@@ -1336,6 +1592,9 @@ ProveBatchInferenceResult prove_inference_batch(
         stage_b_mask_layout, sb_mask_tree.root());
     tr_hdr.absorb_u64("batch_ctx", 1ULL);
     const Digest256 batch_ctx = tr_hdr.state();
+    const double bridge_commit_ms = prof_on
+        ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_prove_start).count()
+        : 0.0;
 
     BatchInferenceProof proof;
     proof.protocol_version = PROTOCOL_VERSION;
@@ -1354,83 +1613,25 @@ ProveBatchInferenceResult prove_inference_batch(
     proof.stage_b_mask_root = sb_mask_tree.root();
     proof.stage_a.resize(B);
 
-    // 6. Stage A: Sequential O(1)-RAM / O(1)-VRAM per-request online proving loop
+    // 6. Stage A: RAM-budgeted wave VM reuse (1 CudaVmEngine per wave -> zero arena/ST_W cache thrashing!)
     std::vector<std::vector<TableEvalClaimTerm>> all_static_terms(B);
     std::vector<Digest256> end_digs(B);
     double vm_ms_total = 0.0;
+    double vm_ctor_ms_total = 0.0;
+    double vm_run_ms_total = 0.0;
+    double vm_dtor_ms_total = 0.0;
     double stage_a_ms_total = 0.0;
 
-    for (uint32_t b = 0; b < B; ++b) {
+    auto run_stage_a_item = [&](uint32_t b,
+                                const BatchWitnessBus& bus_ref,
+                                BatchWitnessBus* disposable_ptr,
+                                double item_vm_ctor_ms,
+                                double item_vm_run_ms,
+                                double item_vm_dtor_ms,
+                                double item_vm_ms) {
         const auto& req = requests[b];
         const auto& sd = batch_sdims[b];
-
-        BatchWitnessBus owned_bus;
-        const BatchWitnessBus* bus_ptr = nullptr;
-        BatchWitnessBus* disposable_ptr = nullptr;
-
-        if (!precomputed_buses.empty()) {
-            bus_ptr = &precomputed_buses[b];
-        } else {
-            const auto vm_t0 = std::chrono::steady_clock::now();
-            if (static_cast<bool>(witness_gen_fn)) {
-                owned_bus = witness_gen_fn(static_cast<size_t>(b));
-            } else {
-                bool ran_cuda = false;
-                if (prefer_cuda && cuda_vm_available()) {
-                    bool fits_vm = detail::cuda_vm_fits_free_vram(model, sd.T);
-                    if (!fits_vm && !model.w_packed_empty() && static_tree_ptr != nullptr) {
-                        const_cast<JointMasterTree*>(static_tree_ptr)->release_compact_device_cache();
-                        fits_vm = detail::cuda_vm_fits_free_vram(model, sd.T);
-                    }
-                    if (fits_vm) {
-                        auto run_gpu_vm = [&]() {
-                            CudaVmEngine engine(model, tok, sd.T);
-                            const auto kmode = (model.tier.D == 128U)
-                                                   ? CudaLinearKernelMode::PTX_IMMA_3X3
-                                                   : CudaLinearKernelMode::DENSE_SCALAR;
-                            owned_bus = engine.run_batch_witness(req.prompt, req.response, req.max_new_tokens, kmode,
-                                                                 /*materialize_aux_tables=*/true,
-                                                                 /*minimal_online_bus=*/true);
-                            ran_cuda = true;
-                        };
-                        try {
-                            run_gpu_vm();
-                        } catch (const std::exception& ex) {
-                            if (std::strstr(ex.what(), "cuda") == nullptr &&
-                                std::strstr(ex.what(), "CUDA") == nullptr) {
-                                throw;
-                            }
-                            if (!model.w_packed_empty() && static_tree_ptr != nullptr) {
-#if defined(ARCHZKP_CUDA_ENABLED)
-                                cuda::cuda_iop_release_device_scratch();
-                                cuda::cuda_pools_release_device_scratch();
-#endif
-                                release_gpu_arena();
-                                const_cast<JointMasterTree*>(static_tree_ptr)->release_compact_device_cache();
-                                if (detail::cuda_vm_fits_free_vram(model, sd.T)) {
-                                    try {
-                                        run_gpu_vm();
-                                    } catch (const std::exception& ex2) {
-                                        if (std::strstr(ex2.what(), "cuda") == nullptr &&
-                                            std::strstr(ex2.what(), "CUDA") == nullptr) {
-                                            throw;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if (!ran_cuda) {
-                    owned_bus = run_batch_witness_cpu(model, tok, req.prompt, req.response, req.max_new_tokens, true);
-                }
-            }
-            const auto vm_t1 = std::chrono::steady_clock::now();
-            vm_ms_total += std::chrono::duration<double, std::milli>(vm_t1 - vm_t0).count();
-            ARCHZKP_CHECK(owned_bus.has_aux_tables && owned_bus.T == sd.T && owned_bus.K_pad == sd.K_pad);
-            bus_ptr = &owned_bus;
-            disposable_ptr = &owned_bus;
-        }
+        ARCHZKP_CHECK(bus_ref.has_aux_tables && bus_ref.T == sd.T && bus_ref.K_pad == sd.K_pad);
 
         const auto sa_t0 = std::chrono::steady_clock::now();
         Transcript tr_b("AZKP_BATCH_STAGE_A_V3");
@@ -1446,14 +1647,206 @@ ProveBatchInferenceResult prove_inference_batch(
 
         auto stg_out = detail::prove_online_pools_batch_stage_a(
             model, auth_tok, *static_tree_ptr, replica_cm, bridge_tree, m_bridge[b], b,
-            *bus_ptr, req.prompt, req.response, regime, online_prf_seed_b, session_seed_b,
+            bus_ref, req.prompt, req.response, regime, online_prf_seed_b, session_seed_b,
             tr_b, prefer_cuda, disposable_ptr);
+        if (disposable_ptr != nullptr) {
+            *disposable_ptr = BatchWitnessBus{};
+        }
         proof.stage_a[b] = std::move(stg_out.proof);
         all_static_terms[b] = std::move(stg_out.static_terms);
         end_digs[b] = stg_out.end_digest;
 
         const auto sa_t1 = std::chrono::steady_clock::now();
-        stage_a_ms_total += std::chrono::duration<double, std::milli>(sa_t1 - sa_t0).count();
+        const double item_sa_ms = std::chrono::duration<double, std::milli>(sa_t1 - sa_t0).count();
+        stage_a_ms_total += item_sa_ms;
+        if (prof_on) {
+            std::fprintf(stderr,
+                         "[ARCHZKP_PROFILE] prove_inference_batch item=%u/%u tier=%s T=%u "
+                         "vm_ctor_ms=%.3f vm_run_ms=%.3f vm_dtor_ms=%.3f vm_ms=%.3f stage_a_ms=%.3f\n",
+                         b, B, model.tier.tier_id.c_str(), sd.T,
+                         item_vm_ctor_ms, item_vm_run_ms, item_vm_dtor_ms, item_vm_ms, item_sa_ms);
+        }
+    };
+
+    if (!precomputed_buses.empty() || static_cast<bool>(witness_gen_fn)) {
+        for (uint32_t b = 0; b < B; ++b) {
+            if (!precomputed_buses.empty()) {
+                run_stage_a_item(b, precomputed_buses[b], nullptr, 0.0, 0.0, 0.0, 0.0);
+            } else {
+                const auto vm_t0 = std::chrono::steady_clock::now();
+                BatchWitnessBus owned_bus = witness_gen_fn(static_cast<size_t>(b));
+                const double item_vm_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - vm_t0).count();
+                vm_ms_total += item_vm_ms;
+                vm_run_ms_total += item_vm_ms;
+                run_stage_a_item(b, owned_bus, &owned_bus, 0.0, item_vm_ms, 0.0, item_vm_ms);
+            }
+        }
+    } else {
+        // Optional caller-supplied precomputed disposable initial wave [0, precomputed_wave0_len)
+        for (uint32_t b = 0; b < precomputed_wave0_len; ++b) {
+            auto& bus = (*precomputed_initial_wave_disposable)[b];
+            run_stage_a_item(b, bus, &bus, 0.0, 0.0, 0.0, 0.0);
+        }
+
+        const auto kmode = (model.tier.D == 128U)
+                               ? CudaLinearKernelMode::PTX_IMMA_3X3
+                               : CudaLinearKernelMode::DENSE_SCALAR;
+        uint32_t wave_idx = 0U;
+        for (uint32_t w_begin = precomputed_wave0_len; w_begin < B; ++wave_idx) {
+            const bool use_gpu_vm = prefer_cuda && cuda_vm_available();
+            const uint32_t w_end = use_gpu_vm
+                                       ? detail::choose_batch_wave_end(model.tier, tok, batch_sdims, w_begin)
+                                       : (w_begin + 1U);
+            const uint32_t wave_len = w_end - w_begin;
+            uint32_t wave_max_T = 2U;
+            for (uint32_t b = w_begin; b < w_end; ++b) {
+                if (batch_sdims[b].T > wave_max_T) wave_max_T = batch_sdims[b].T;
+            }
+
+            std::vector<BatchWitnessBus> wave_buses(wave_len);
+            std::vector<double> item_vm_run_ms(wave_len, 0.0);
+            std::vector<uint8_t> ran_cuda(wave_len, 0U);
+            double wave_vm_ctor_ms = 0.0;
+            double wave_vm_dtor_ms = 0.0;
+
+            double wave_vm_wall_ms = 0.0;
+            if (use_gpu_vm) {
+                const auto wave_vm_t0 = std::chrono::steady_clock::now();
+                bool fits_vm = detail::cuda_vm_fits_free_vram(model, wave_max_T);
+                if (!fits_vm && !model.w_packed_empty() && static_tree_ptr != nullptr) {
+                    const_cast<JointMasterTree*>(static_tree_ptr)->release_compact_device_cache();
+                    fits_vm = detail::cuda_vm_fits_free_vram(model, wave_max_T);
+                }
+                if (fits_vm) {
+                    std::unique_ptr<CudaVmEngine> engine;
+                    auto construct_engine = [&]() {
+                        std::chrono::steady_clock::time_point tc0{};
+                        if (prof_on) tc0 = std::chrono::steady_clock::now();
+                        engine = std::make_unique<CudaVmEngine>(model, tok, wave_max_T);
+                        if (prof_on) {
+                            wave_vm_ctor_ms += std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - tc0).count();
+                        }
+                    };
+                    auto destroy_engine = [&]() {
+                        if (!engine) return;
+                        std::chrono::steady_clock::time_point td0{};
+                        if (prof_on) td0 = std::chrono::steady_clock::now();
+                        engine.reset();
+                        if (prof_on) {
+                            wave_vm_dtor_ms += std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - td0).count();
+                        }
+                    };
+
+                    try {
+                        construct_engine();
+                    } catch (const std::exception& ex) {
+                        if (std::strstr(ex.what(), "cuda") == nullptr &&
+                            std::strstr(ex.what(), "CUDA") == nullptr) {
+                            throw;
+                        }
+                        clear_cuda_sticky_error();
+                        if (!model.w_packed_empty() && static_tree_ptr != nullptr) {
+#if defined(ARCHZKP_CUDA_ENABLED)
+                            cuda::cuda_iop_release_device_scratch();
+                            cuda::cuda_pools_release_device_scratch();
+                            cuda::cuda_release_iop_arena();
+                            cuda::cuda_release_pools_arena();
+#endif
+                            release_gpu_arena();
+                            const_cast<JointMasterTree*>(static_tree_ptr)->release_compact_device_cache();
+                            if (detail::cuda_vm_fits_free_vram(model, wave_max_T)) {
+                                try {
+                                    construct_engine();
+                                } catch (const std::exception& ex2) {
+                                    if (std::strstr(ex2.what(), "cuda") == nullptr &&
+                                        std::strstr(ex2.what(), "CUDA") == nullptr) {
+                                        throw;
+                                    }
+                                    clear_cuda_sticky_error();
+                                    destroy_engine();
+                                }
+                            }
+                        }
+                    }
+
+                    if (engine) {
+                        for (uint32_t k = 0U; k < wave_len; ++k) {
+                            const uint32_t b = w_begin + k;
+                            const auto& req = requests[b];
+                            try {
+                                const auto tr0 = std::chrono::steady_clock::now();
+                                wave_buses[k] = engine->run_batch_witness(
+                                    req.prompt, req.response, req.max_new_tokens, kmode,
+                                    /*materialize_aux_tables=*/true,
+                                    /*minimal_online_bus=*/true);
+                                item_vm_run_ms[k] = std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - tr0).count();
+                                ran_cuda[k] = 1U;
+                            } catch (const std::exception& ex) {
+                                if (std::strstr(ex.what(), "cuda") == nullptr &&
+                                    std::strstr(ex.what(), "CUDA") == nullptr) {
+                                    throw;
+                                }
+                                clear_cuda_sticky_error();
+                                destroy_engine();
+                                break;
+                            }
+                        }
+                        // Destroy CudaVmEngine ONCE before Stage A so GPU arena & ST_W cache stay resident!
+                        destroy_engine();
+                    }
+                }
+                wave_vm_wall_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - wave_vm_t0).count();
+            }
+
+            vm_ms_total += wave_vm_wall_ms;
+            vm_ctor_ms_total += wave_vm_ctor_ms;
+            vm_dtor_ms_total += wave_vm_dtor_ms;
+            double wave_gpu_run_sum_ms = 0.0;
+            for (uint32_t k = 0U; k < wave_len; ++k) {
+                wave_gpu_run_sum_ms += item_vm_run_ms[k];
+            }
+            vm_run_ms_total += wave_gpu_run_sum_ms;
+            const double wave_vm_overhead_ms =
+                std::max(0.0, wave_vm_wall_ms - (wave_vm_ctor_ms + wave_gpu_run_sum_ms + wave_vm_dtor_ms));
+
+            if (prof_on) {
+                std::fprintf(stderr,
+                             "[ARCHZKP_PROFILE] prove_inference_batch wave=%u range=[%u,%u) K=%u max_T=%u "
+                             "vm_ctor_ms=%.3f vm_run_ms=%.3f vm_dtor_ms=%.3f vm_wall_ms=%.3f\n",
+                             wave_idx, w_begin, w_end, wave_len, wave_max_T,
+                             wave_vm_ctor_ms, wave_gpu_run_sum_ms, wave_vm_dtor_ms, wave_vm_wall_ms);
+            }
+
+            // Run Stage A for ALL K items back-to-back with ZERO VM/arena/ST_W evictions, freeing each bus immediately!
+            // Any item not completed on GPU runs run_batch_witness_cpu lazily one-at-a-time here so full CPU
+            // BatchWitnessBus allocations never stack concurrently across the wave (O(1) peak CPU fallback RAM).
+            for (uint32_t k = 0U; k < wave_len; ++k) {
+                const uint32_t b = w_begin + k;
+                if (ran_cuda[k] == 0U) {
+                    const auto& req = requests[b];
+                    const auto tc0 = std::chrono::steady_clock::now();
+                    wave_buses[k] = run_batch_witness_cpu(model, tok, req.prompt, req.response, req.max_new_tokens, true);
+                    const double cpu_vm_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - tc0).count();
+                    item_vm_run_ms[k] = cpu_vm_ms;
+                    vm_ms_total += cpu_vm_ms;
+                    vm_run_ms_total += cpu_vm_ms;
+                }
+                const double item_ctor = (k == 0U) ? wave_vm_ctor_ms : 0.0;
+                const double item_dtor = (k == 0U) ? wave_vm_dtor_ms : 0.0;
+                const double item_vm = item_vm_run_ms[k] + item_ctor + item_dtor +
+                                       ((k == 0U) ? wave_vm_overhead_ms : 0.0);
+                run_stage_a_item(b, wave_buses[k], &wave_buses[k],
+                                 item_ctor, item_vm_run_ms[k], item_dtor, item_vm);
+            }
+
+            w_begin = w_end;
+        }
     }
 
     // 7. Stage B: Single shared PCS opening over (Tree 0, T_bridge, T_stage_b_mask)
@@ -1489,6 +1882,18 @@ ProveBatchInferenceResult prove_inference_batch(
     const auto sb_t1 = std::chrono::steady_clock::now();
     const double stage_b_ms = std::chrono::duration<double, std::milli>(sb_t1 - sb_t0).count();
     const double total_prove_ms = std::chrono::duration<double, std::milli>(sb_t1 - t_prove_start).count() - vm_ms_total;
+    if (prof_on) {
+        const double wall_batch_ms = std::chrono::duration<double, std::milli>(sb_t1 - t_prove_start).count();
+        std::fprintf(stderr,
+                     "[ARCHZKP_PROFILE] prove_inference_batch summary B=%u tier=%s "
+                     "static_tree_ms=%.3f bridge_commit_ms=%.3f "
+                     "vm_ctor_ms=%.3f vm_run_ms=%.3f vm_dtor_ms=%.3f vm_total_ms=%.3f "
+                     "stage_a_ms=%.3f stage_b_ms=%.3f total_prove_ms=%.3f wall_batch_ms=%.3f\n",
+                     B, model.tier.tier_id.c_str(),
+                     static_tree_ms, bridge_commit_ms,
+                     vm_ctor_ms_total, vm_run_ms_total, vm_dtor_ms_total, vm_ms_total,
+                     stage_a_ms_total, stage_b_ms, std::max(0.0, total_prove_ms), wall_batch_ms);
+    }
 
     // 8. Self-check exact symbolic byte manifest match (0-bit architecture-hiding invariant)
     const size_t expected_bytes = compute_symbolic_batch_inference_bytes(
@@ -1508,6 +1913,7 @@ ProveBatchInferenceResult prove_inference_batch(
     res.stage_a_ms = stage_a_ms_total;
     res.stage_b_ms = stage_b_ms;
     res.prove_ms = std::max(0.0, total_prove_ms);
+    cuda_unwind_guard.active = false;
     return res;
 }
 

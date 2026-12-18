@@ -5,9 +5,11 @@
 #include <atomic>
 #include <bit>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -129,6 +131,14 @@ template class AlignedBuffer<ExtField>;
 template class AlignedBuffer<Digest256>;
 
 namespace {
+static bool archzkp_profile_enabled() noexcept {
+    static const bool enabled = []() noexcept {
+        const char* env = std::getenv("ARCHZKP_PROFILE");
+        return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
+    }();
+    return enabled;
+}
+
 std::atomic<bool>& gpu_arena_flag() noexcept {
     static std::atomic<bool> flag = []() noexcept {
         const char* env = std::getenv("ARCHZKP_GPU_ARENA");
@@ -4759,6 +4769,9 @@ void JointMasterTree::materialize_row_ext(uint64_t row_idx, std::span<ExtField> 
 }
 
 void JointMasterTree::finish_commit_fp([[maybe_unused]] uint64_t merkle_keep_reserve) {
+    const bool prof_on = archzkp_profile_enabled();
+    std::chrono::steady_clock::time_point prof_t0{}, prof_t_pm1{}, prof_t_core1{};
+    if (prof_on) prof_t0 = std::chrono::steady_clock::now();
     const auto& layout = layout_;
     const auto& prf_seed = prf_seed_;
     const bool prefer_cuda = prefer_cuda_;
@@ -4798,6 +4811,7 @@ void JointMasterTree::finish_commit_fp([[maybe_unused]] uint64_t merkle_keep_res
         rs_encode_rows_ext_vram_safe(periodic_mask_coeffs_, 1, k_zk, layout.rate_inv,
                                      periodic_mask_cw_, prefer_cuda);
     }
+    if (prof_on) prof_t_pm1 = std::chrono::steady_clock::now();
 
     // Cache full coeffs_fp_ / codeword_fp_ on host ONLY for small unit-test trees (<= 2^18 coeffs)
     // or when executing the CPU path; GPU-resident trees open directly from gpu_data_ without host copies!
@@ -4854,8 +4868,22 @@ void JointMasterTree::finish_commit_fp([[maybe_unused]] uint64_t merkle_keep_res
             if (existing_d_data == nullptr) {
                 gpu_data_ = std::move(gpu_res.gpu_data);
             }
+            if (prof_on) prof_t_core1 = std::chrono::steady_clock::now();
             if (layout.has_static_ood_anchor) {
                 compute_static_ood_anchor();
+            }
+            if (prof_on) {
+                const auto prof_t_end = std::chrono::steady_clock::now();
+                const double periodic_ms = std::chrono::duration<double, std::milli>(prof_t_pm1 - prof_t0).count();
+                const double core_ms = std::chrono::duration<double, std::milli>(prof_t_core1 - prof_t_pm1).count();
+                const double ood_ms = std::chrono::duration<double, std::milli>(prof_t_end - prof_t_core1).count();
+                const double total_ms = std::chrono::duration<double, std::milli>(prof_t_end - prof_t0).count();
+                std::fprintf(stderr,
+                             "[ARCHZKP_PROFILE] commit_tree type=fp path=gpu tree_id=%u m_rows=%zu k_data=%zu "
+                             "n_code=%zu rate_inv=%u compact=%d periodic_ms=%.3f core_ms=%.3f "
+                             "static_ood_ms=%.3f ntt_merkle_total=%.3f\n",
+                             layout.tree_id, m_rows, k_data, n_code, layout.rate_inv,
+                             compact_source_ ? 1 : 0, periodic_ms, core_ms, ood_ms, total_ms);
             }
             return;
         }
@@ -5031,8 +5059,22 @@ void JointMasterTree::finish_commit_fp([[maybe_unused]] uint64_t merkle_keep_res
 
     build_merkle_tree_vram_safe(leaves, tree_nodes_, prefer_cuda);
     root_ = tree_nodes_[1];
+    if (prof_on) prof_t_core1 = std::chrono::steady_clock::now();
     if (layout.has_static_ood_anchor) {
         compute_static_ood_anchor();
+    }
+    if (prof_on) {
+        const auto prof_t_end = std::chrono::steady_clock::now();
+        const double periodic_ms = std::chrono::duration<double, std::milli>(prof_t_pm1 - prof_t0).count();
+        const double core_ms = std::chrono::duration<double, std::milli>(prof_t_core1 - prof_t_pm1).count();
+        const double ood_ms = std::chrono::duration<double, std::milli>(prof_t_end - prof_t_core1).count();
+        const double total_ms = std::chrono::duration<double, std::milli>(prof_t_end - prof_t0).count();
+        std::fprintf(stderr,
+                     "[ARCHZKP_PROFILE] commit_tree type=fp path=cpu tree_id=%u m_rows=%zu k_data=%zu "
+                     "n_code=%zu rate_inv=%u compact=%d periodic_ms=%.3f core_ms=%.3f "
+                     "static_ood_ms=%.3f ntt_merkle_total=%.3f\n",
+                     layout.tree_id, m_rows, k_data, n_code, layout.rate_inv,
+                     compact_source_ ? 1 : 0, periodic_ms, core_ms, ood_ms, total_ms);
     }
 }
 
@@ -5257,6 +5299,9 @@ JointMasterTree JointMasterTree::commit_fp(const JointMatrixLayout& layout,
 }
 
 void JointMasterTree::finish_commit_ext() {
+    const bool prof_on = archzkp_profile_enabled();
+    std::chrono::steady_clock::time_point prof_t0{}, prof_t_pm1{}, prof_t_core1{};
+    if (prof_on) prof_t0 = std::chrono::steady_clock::now();
     const auto& layout = layout_;
     const auto& prf_seed = prf_seed_;
     const bool prefer_cuda = prefer_cuda_;
@@ -5295,6 +5340,7 @@ void JointMasterTree::finish_commit_ext() {
         rs_encode_rows_ext_vram_safe(periodic_mask_coeffs_, 1, k_zk, layout.rate_inv,
                                      periodic_mask_cw_, prefer_cuda);
     }
+    if (prof_on) prof_t_pm1 = std::chrono::steady_clock::now();
 
     bool will_try_gpu = false;
 #if defined(ARCHZKP_CUDA_ENABLED)
@@ -5330,8 +5376,22 @@ void JointMasterTree::finish_commit_ext() {
             gpu_tree_is_half_ = gpu_res.gpu_tree_is_half;
             host_merkle_tiles_ = std::move(gpu_res.host_merkle_tiles);
             gpu_data_ = std::move(gpu_res.gpu_data);
+            if (prof_on) prof_t_core1 = std::chrono::steady_clock::now();
             if (layout.has_static_ood_anchor) {
                 compute_static_ood_anchor();
+            }
+            if (prof_on) {
+                const auto prof_t_end = std::chrono::steady_clock::now();
+                const double periodic_ms = std::chrono::duration<double, std::milli>(prof_t_pm1 - prof_t0).count();
+                const double core_ms = std::chrono::duration<double, std::milli>(prof_t_core1 - prof_t_pm1).count();
+                const double ood_ms = std::chrono::duration<double, std::milli>(prof_t_end - prof_t_core1).count();
+                const double total_ms = std::chrono::duration<double, std::milli>(prof_t_end - prof_t0).count();
+                std::fprintf(stderr,
+                             "[ARCHZKP_PROFILE] commit_tree type=ext path=gpu tree_id=%u m_rows=%zu k_data=%zu "
+                             "n_code=%zu rate_inv=%u compact=0 periodic_ms=%.3f core_ms=%.3f "
+                             "static_ood_ms=%.3f ntt_merkle_total=%.3f\n",
+                             layout.tree_id, m_rows, k_data, n_code, layout.rate_inv,
+                             periodic_ms, core_ms, ood_ms, total_ms);
             }
             return;
         }
@@ -5500,8 +5560,22 @@ void JointMasterTree::finish_commit_ext() {
 
     build_merkle_tree_vram_safe(leaves, tree_nodes_, prefer_cuda);
     root_ = tree_nodes_[1];
+    if (prof_on) prof_t_core1 = std::chrono::steady_clock::now();
     if (layout.has_static_ood_anchor) {
         compute_static_ood_anchor();
+    }
+    if (prof_on) {
+        const auto prof_t_end = std::chrono::steady_clock::now();
+        const double periodic_ms = std::chrono::duration<double, std::milli>(prof_t_pm1 - prof_t0).count();
+        const double core_ms = std::chrono::duration<double, std::milli>(prof_t_core1 - prof_t_pm1).count();
+        const double ood_ms = std::chrono::duration<double, std::milli>(prof_t_end - prof_t_core1).count();
+        const double total_ms = std::chrono::duration<double, std::milli>(prof_t_end - prof_t0).count();
+        std::fprintf(stderr,
+                     "[ARCHZKP_PROFILE] commit_tree type=ext path=cpu tree_id=%u m_rows=%zu k_data=%zu "
+                     "n_code=%zu rate_inv=%u compact=0 periodic_ms=%.3f core_ms=%.3f "
+                     "static_ood_ms=%.3f ntt_merkle_total=%.3f\n",
+                     layout.tree_id, m_rows, k_data, n_code, layout.rate_inv,
+                     periodic_ms, core_ms, ood_ms, total_ms);
     }
 }
 
@@ -7236,10 +7310,13 @@ detail::PcsU0Staging detail::plan_pcs_u0_staging(uint64_t rows, uint64_t row_byt
     if (dense_resident || rows == 0 || row_bytes == 0) return staging;
 
     if (compact_segments != 0) {
-        // Narrow input can use up to four bytes per Fp. A segment can also have a zero gap before it.
-        staging.bytes += std::min(kCompactDecodeBytes, rows * row_bytes / 2);
+        // Direct narrow-codec combiner reads resident compact segments in place (zero 64-bit Fp staging!)
+        // and streams any host-backed segments through at most 64 MiB compact staging + per-row descriptors.
+        staging.bytes += std::min<uint64_t>(kCompactDecodeBytes, rows * row_bytes);
+        staging.bytes += rows * 64ULL;
         const uint64_t descriptors = 2 * compact_segments + 1;
         if (descriptors > kInlineCompactSegments) staging.bytes += descriptors * kCompactDescriptorBytes;
+        return staging;
     }
     constexpr uint64_t kTarget = 2ULL << 30;
     const uint64_t slot_budget = budget > staging.bytes ? budget - staging.bytes : 0;
@@ -7266,9 +7343,17 @@ uint64_t pcs_b0_rows_bytes(const JointMatrixLayout& layout) noexcept {
 }
 
 uint64_t pcs_fold_workspace_bytes(const CodeSwitchStepShape& step) noexcept {
-    const uint64_t mat = (step.fold_factor + 1ULL) * step.l_next() * sizeof(ExtField);
-    // Alternate u/q, coefficient matrix, two coset buffers and leaf staging.
-    return 2 * step.l_cur() * sizeof(ExtField) + 3 * mat + step.n_next * sizeof(Digest256) + (1ULL << 30);
+    const uint64_t l_cur = step.l_cur();
+    const uint64_t l_next = step.l_next();
+    const uint64_t f_next = static_cast<uint64_t>(step.fold_factor) * l_next;
+    const uint64_t mat = (static_cast<uint64_t>(step.fold_factor) + 1ULL) * l_next * sizeof(ExtField);
+    const uint64_t coeffs_kmsg = (static_cast<uint64_t>(step.fold_factor) + 1ULL) * step.k_next * sizeof(ExtField);
+    // Split u/q deinterleave frees d_u_cur_ & d_q_cur_ before aux commit and avoids full-size d_u_alt_.
+    const uint64_t deint_delta = mat + (f_next - l_cur) * sizeof(ExtField) + (256ULL << 20);
+    const uint64_t aux_ws = ((step.b_next > 0ULL) ? 3ULL : 2ULL) * coeffs_kmsg +
+                            step.n_next * sizeof(Digest256) + (512ULL << 20);
+    const uint64_t post_deint_delta = (2ULL * f_next + l_next - 2ULL * l_cur) * sizeof(ExtField);
+    return std::max(deint_delta, post_deint_delta + aux_ws);
 }
 
 }  // namespace
@@ -7676,6 +7761,25 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
     ARCHZKP_CHECK(!finalized_);
     ARCHZKP_CHECK(!trees_.empty());
 
+    const bool prof_on = archzkp_profile_enabled();
+    std::chrono::steady_clock::time_point prof_t_start{}, prof_t_s1_0{}, prof_t_s2_0{}, prof_t_s3_0{},
+        prof_t_s4_0{}, prof_t_pow1{}, prof_t_mopen1{}, prof_t_fopen1{};
+    double prof_step1_rowmerge_ms = 0.0;
+    double prof_step2_b0_ms = 0.0;
+    double prof_step3_cs_ms = 0.0;
+    double prof_step4_pow_ms = 0.0;
+    double prof_step4_mopen_ms = 0.0;
+    double prof_step4_fopen_ms = 0.0;
+    double prof_step4_b0open_ms = 0.0;
+    std::vector<double> prof_rm_t, prof_b0_t, prof_cs_t, prof_mopen_t;
+    if (prof_on) {
+        prof_t_start = std::chrono::steady_clock::now();
+        prof_rm_t.assign(trees_.size(), 0.0);
+        prof_b0_t.assign(trees_.size(), 0.0);
+        prof_cs_t.assign(trees_.size(), 0.0);
+        prof_mopen_t.assign(trees_.size(), 0.0);
+    }
+
     const size_t num_trees = trees_.size();
     const bool has_mask = has_mask_tree();
     const size_t k_zk = has_mask ? static_cast<size_t>(trees_[mask_tree_idx_]->layout().k_zk) : 0ULL;
@@ -7763,6 +7867,7 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
     std::vector<std::vector<ExtField>> mc_tree(num_trees, std::vector<ExtField>(k_zk, ExtField::zero()));
 
     // Step 1: Per-tree Row-Merge ZK Sum-Check (single-pass deduplicated GPU/OpenMP row projections!)
+    if (prof_on) prof_t_s1_0 = std::chrono::steady_clock::now();
     // Detect shared backing data matrices (e.g. Replica Link master + replica) to deduplicate a_proj RowDots!
     bool has_shared_backing_trees = false;
     for (size_t t1 = 0; t1 < num_trees && !has_shared_backing_trees; ++t1) {
@@ -7782,6 +7887,8 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
 
     std::vector<TreeClaimCache> tree_caches(num_trees);
     for (size_t t = 0; t < num_trees; ++t) {
+        std::chrono::steady_clock::time_point trm0{};
+        if (prof_on) trm0 = std::chrono::steady_clock::now();
         const auto& lay = trees_[t]->layout();
         auto& tp = proof.tree_proofs[t];
         const bool is_non_last = (t + 1 < num_trees);
@@ -7861,6 +7968,10 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
                 }
             }
         }
+        if (prof_on) {
+            prof_rm_t[t] = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - trm0).count();
+        }
     }
 
     // Combine all trees' post-row-merge equations with powers of random rho_merge (prevents cross-tree cancellation!)
@@ -7880,6 +7991,10 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
     }
 
     // Step 2: Sample & commit blinding polynomials B_{0, t} (and B_1 on mask tree)
+    if (prof_on) {
+        prof_t_s2_0 = std::chrono::steady_clock::now();
+        prof_step1_rowmerge_ms = std::chrono::duration<double, std::milli>(prof_t_s2_0 - prof_t_s1_0).count();
+    }
     // Hedge session_seed_ with current post-Step-1 transcript state to eliminate two-time-pad reuse of B_{0,t} / B_1.
     Seed256 hedged_session_seed{};
     {
@@ -7948,6 +8063,8 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
     std::vector<ExtField> static_ood_zs(num_trees, ExtField::zero());
     proof.tau_init = ExtField::zero();
     for (size_t t = 0; t < num_trees; ++t) {
+        std::chrono::steady_clock::time_point tb0{};
+        if (prof_on) tb0 = std::chrono::steady_clock::now();
         const auto& lay = trees_[t]->layout();
         const size_t k_poly = static_cast<size_t>(lay.k_poly);
 #if defined(ARCHZKP_CUDA_ENABLED)
@@ -8053,6 +8170,10 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
                 tree_caches[t].tensor_groups.clear();
                 tree_caches[t].tensor_groups.shrink_to_fit();
                 proof.tau_init += b0_dot_q;
+                if (prof_on) {
+                    prof_b0_t[t] = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - tb0).count();
+                }
                 continue;
             }
         }
@@ -8093,6 +8214,10 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
         tree_caches[t].tensor_groups.clear();
         tree_caches[t].tensor_groups.shrink_to_fit();
         proof.tau_init += ExtField::dot_n(b0_polys[t], q_col_trees[t]);
+        if (prof_on) {
+            prof_b0_t[t] = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - tb0).count();
+        }
     }
     if (has_mask) {
         proof.tau_init += ExtField::dot_n(b1_poly, mc_final);
@@ -8113,6 +8238,10 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
     }
 
     // Step 3: Recursive 16x Fold + Code-Switch Commit & Fold Rounds (Pass 1)
+    if (prof_on) {
+        prof_t_s3_0 = std::chrono::steady_clock::now();
+        prof_step2_b0_ms = std::chrono::duration<double, std::milli>(prof_t_s3_0 - prof_t_s2_0).count();
+    }
     std::vector<std::vector<AuxExtTree>> fold_trees(num_trees);
     ExtField v0_sum_prev = ExtField::zero();
 
@@ -8168,6 +8297,8 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
 #endif
 
     for (size_t t = 0; t < num_trees; ++t) {
+        std::chrono::steady_clock::time_point tcs0{};
+        if (prof_on) tcs0 = std::chrono::steady_clock::now();
         const auto& lay = trees_[t]->layout();
         auto& tp = proof.tree_proofs[t];
         const auto& sched = all_sched[t];
@@ -8484,12 +8615,18 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
                 };
                 bool ok = begin_fold();
                 if (!ok) {
+                    fold_res = cuda::GpuCommitResult{};
+                    gpu_fold_coeffs.reset();
+                    host_fold_coeffs.clear();
                     for (auto& cw : b0_codewords) cw.reset();
                     evict_compact_if_needed(pcs_fold_workspace_bytes(sched[r]));
                     ok = begin_fold();
                 }
                 if (!ok) {
                     // Graceful CPU fallback if VRAM tightened mid-session (LOW #2; keeps d_b0_ alive for Step 4!)
+                    fold_res = cuda::GpuCommitResult{};
+                    gpu_fold_coeffs.reset();
+                    host_fold_coeffs.clear();
                     std::vector<ExtField> u_fb;
                     std::vector<ExtField> q_fb;
                     cs_ws[t].download_current_state(l_cur, u_fb, q_fb);
@@ -8552,6 +8689,10 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
                 ARCHZKP_CHECK(ExtField::dot_n(tp.base_poly, q_base) == v_cur);
                 tr.absorb_ext_vec("pcs/t" + std::to_string(t) + "/base_poly", tp.base_poly);
                 cs_ws[t].release_fold_buffers();
+            }
+            if (prof_on) {
+                prof_cs_t[t] = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - tcs0).count();
             }
             continue;
         }
@@ -8621,9 +8762,17 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
         }
 
         run_cpu_cs_from(0ULL, u_cur, q_cur, v_cur, prover_ood_claims);
+        if (prof_on) {
+            prof_cs_t[t] = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - tcs0).count();
+        }
     }
 
     // Step 4: Fiat-Shamir PoW Grinding + Lifted Collision-Free Coset Column Openings (Pass 2)
+    if (prof_on) {
+        prof_t_s4_0 = std::chrono::steady_clock::now();
+        prof_step3_cs_ms = std::chrono::duration<double, std::milli>(prof_t_s4_0 - prof_t_s3_0).count();
+    }
     // For tiny test difficulties (1..14 bits), a deterministic sequential scan via verify_pow takes <0.05 ms
     // and always returns the exact minimum valid nonce regardless of OpenMP/CUDA thread scheduling;
     // production difficulties (>= 15 bits) use the full parallel CPU/CUDA grinder.
@@ -8635,6 +8784,10 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
         proof.pow_nonce = nonce;
     } else {
         proof.pow_nonce = tr.grind_pow("pcs/open_pow", regime_.pow_bits, prefer_cuda_);
+    }
+    if (prof_on) {
+        prof_t_pow1 = std::chrono::steady_clock::now();
+        prof_step4_pow_ms = std::chrono::duration<double, std::milli>(prof_t_pow1 - prof_t_s4_0).count();
     }
 
     // Pre-squeeze column indices in exact tree order 0..num_trees-1 using each tree's layered q_t & cap_t.
@@ -8774,10 +8927,20 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
     for (size_t t = 0; t < num_trees; ++t) {
         auto& tp = proof.tree_proofs[t];
         if (!master_opened[t]) {
+            std::chrono::steady_clock::time_point tm0{};
+            if (prof_on) tm0 = std::chrono::steady_clock::now();
             trees_[t]->open_columns(all_col0[t], tree_cap[t], tp.master_merkle,
                                     tp.master_opened_fp, tp.master_opened_ext, tp.master_opened_periodic,
                                     prefer_cuda_ ? 1 : 0);
+            if (prof_on) {
+                prof_mopen_t[t] = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - tm0).count();
+            }
         }
+    }
+    if (prof_on) {
+        prof_t_mopen1 = std::chrono::steady_clock::now();
+        prof_step4_mopen_ms = std::chrono::duration<double, std::milli>(prof_t_mopen1 - prof_t_pow1).count();
     }
 
     for (size_t t = 0; t < num_trees; ++t) {
@@ -8796,6 +8959,10 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
                 col_r, cap_t, tp.rounds[r].merkle, tp.rounds[r].opened_cols, prefer_cuda_);
             fold_trees[t][r].release();
         }
+    }
+    if (prof_on) {
+        prof_t_fopen1 = std::chrono::steady_clock::now();
+        prof_step4_fopen_ms = std::chrono::duration<double, std::milli>(prof_t_fopen1 - prof_t_mopen1).count();
     }
 
     for (size_t t = 0; t < num_trees; ++t) {
@@ -8902,6 +9069,32 @@ BatSigmaPcsProof ProverPcsSession::finalize_and_prove(Transcript& tr) {
             }
         }
         b0_trees[t].release();
+    }
+
+    if (prof_on) {
+        const auto prof_t_end = std::chrono::steady_clock::now();
+        prof_step4_b0open_ms = std::chrono::duration<double, std::milli>(prof_t_end - prof_t_fopen1).count();
+        const double step2_b0_cs_ms = prof_step2_b0_ms + prof_step3_cs_ms;
+        const double step4_eval_ms = std::chrono::duration<double, std::milli>(prof_t_end - prof_t_s4_0).count();
+        const double total_pcs_ms = std::chrono::duration<double, std::milli>(prof_t_end - prof_t_start).count();
+        std::fprintf(stderr,
+                     "[ARCHZKP_PROFILE] pcs_finalize trees=%zu claims=%zu "
+                     "pcs_step1_rowmerge=%.3f pcs_step2_b0_cs=%.3f (b0=%.3f cs=%.3f) "
+                     "pcs_step4_eval=%.3f (pow=%.3f master_open=%.3f fold_open=%.3f b0_open=%.3f) "
+                     "total_pcs_ms=%.3f\n",
+                     num_trees, claims_.size(),
+                     prof_step1_rowmerge_ms, step2_b0_cs_ms, prof_step2_b0_ms, prof_step3_cs_ms,
+                     step4_eval_ms, prof_step4_pow_ms, prof_step4_mopen_ms, prof_step4_fopen_ms,
+                     prof_step4_b0open_ms, total_pcs_ms);
+        std::fprintf(stderr, "[ARCHZKP_PROFILE] pcs_trees");
+        for (size_t t = 0; t < num_trees; ++t) {
+            const auto& lay = trees_[t]->layout();
+            std::fprintf(stderr, " t%zu(id=%u,m=%llu,k=%llu,rm=%.2f,b0=%.2f,cs=%.2f,mo=%.2f)",
+                         t, lay.tree_id, static_cast<unsigned long long>(lay.m_rows),
+                         static_cast<unsigned long long>(lay.k_data),
+                         prof_rm_t[t], prof_b0_t[t], prof_cs_t[t], prof_mopen_t[t]);
+        }
+        std::fprintf(stderr, "\n");
     }
 
     return proof;

@@ -20,6 +20,10 @@
 #include <cwctype>
 #endif
 
+#if defined(ARCHZKP_CUDA_ENABLED)
+#include <cuda_runtime.h>
+#endif
+
 namespace {
 
 void print_usage(const char* prog) {
@@ -526,7 +530,8 @@ int main(int argc, char** argv) {
 
             // Pre-validate every batch row's prompt & explicit response bounds before model/VM work.
             bool any_auto = false;
-            uint32_t max_gen_len = 2U;
+            uint32_t max_auto_len = 2U;
+            uint32_t max_all_len = 2U;
             for (size_t b = 0; b < rows.size(); ++b) {
                 const auto& row = rows[b];
                 if (row.prompt.empty() || row.prompt.size() >= model.tier.T_max) {
@@ -554,32 +559,81 @@ int main(int argc, char** argv) {
                         2ULL, static_cast<uint64_t>(row.prompt.size()) + static_cast<uint64_t>(eff_max_new));
                     const uint32_t req_len = static_cast<uint32_t>(std::min<uint64_t>(
                         archzkp::next_pow2_u64(need_len), static_cast<uint64_t>(model.tier.T_max)));
-                    if (req_len > max_gen_len) {
-                        max_gen_len = req_len;
-                    }
+                    if (req_len > max_auto_len) max_auto_len = req_len;
+                    if (req_len > max_all_len) max_all_len = req_len;
                 } else {
                     tok.validate_online_io(row.prompt, row.response, row.max_new_tokens, model.tier);
+                    const auto sd = archzkp::SessionDims::compute(
+                        static_cast<uint32_t>(row.prompt.size()),
+                        static_cast<uint32_t>(row.response.size()),
+                        model.tier.T_max);
+                    if (sd.T > max_all_len) max_all_len = sd.T;
                 }
             }
 
             // 1. Validate model bundle upfront before any VM or tree work.
             (void)model.validate_and_compute_static_digest(tok);
 
-            // 2. Resolve any AUTO greedy responses BEFORE committing Tree 0 / running batch prover,
-            //    and destroy CudaVmEngine immediately afterwards so VRAM never overlaps with Tree 0.
+            // 2. Resolve any AUTO greedy responses BEFORE committing Tree 0 / running batch prover.
+            //    When CUDA is used, reuse the SAME CudaVmEngine to materialize Wave 0's BatchWitnessBuses
+            //    before destroying it, avoiding redundant 24 GiB weight H2D uploads while keeping zero VRAM
+            //    overlap with Tree 0 commitment.
+            std::vector<archzkp::BatchRequestSpec> requests;
+            std::vector<archzkp::SessionDims> batch_sdims;
+            std::vector<archzkp::BatchWitnessBus> precomputed_wave0;
+            double cli_vm_witness_ms = 0.0;
+            uint64_t total_tokens = 0ULL;
+            uint64_t total_T = 0ULL;
+
+            auto finalize_requests_and_sdims = [&]() {
+                requests.clear();
+                batch_sdims.clear();
+                requests.reserve(rows.size());
+                batch_sdims.reserve(rows.size());
+                total_tokens = 0ULL;
+                total_T = 0ULL;
+                for (const auto& row : rows) {
+                    tok.validate_online_io(row.prompt, row.response, row.max_new_tokens, model.tier);
+                    const auto sdims = archzkp::SessionDims::compute(
+                        static_cast<uint32_t>(row.prompt.size()),
+                        static_cast<uint32_t>(row.response.size()),
+                        model.tier.T_max);
+                    total_tokens += static_cast<uint64_t>(row.prompt.size()) +
+                                    static_cast<uint64_t>(row.response.size());
+                    total_T += static_cast<uint64_t>(sdims.T);
+                    batch_sdims.push_back(sdims);
+                    archzkp::BatchRequestSpec req;
+                    req.prompt = row.prompt;
+                    req.response = row.response;
+                    req.max_new_tokens = row.max_new_tokens;
+                    req.client_nonce = row.client_nonce;
+                    requests.push_back(std::move(req));
+                }
+            };
+
             if (any_auto) {
                 std::unique_ptr<archzkp::CudaVmEngine> cuda_eng;
+                uint32_t eng_max_len = 0U;
                 const auto kmode = (model.tier.D == 128U)
                                        ? archzkp::CudaLinearKernelMode::PTX_IMMA_3X3
                                        : archzkp::CudaLinearKernelMode::DENSE_SCALAR;
-                if (prefer_cuda && archzkp::cuda_vm_available() &&
-                    archzkp::detail::cuda_vm_fits_free_vram(model, max_gen_len)) {
-                    try {
-                        cuda_eng = std::make_unique<archzkp::CudaVmEngine>(model, tok, max_gen_len);
-                    } catch (const std::exception& ex) {
-                        if (std::strstr(ex.what(), "cuda") == nullptr &&
-                            std::strstr(ex.what(), "CUDA") == nullptr) {
-                            throw;
+                if (prefer_cuda && archzkp::cuda_vm_available()) {
+                    if (archzkp::detail::cuda_vm_fits_free_vram(model, max_all_len)) {
+                        eng_max_len = max_all_len;
+                    } else if (archzkp::detail::cuda_vm_fits_free_vram(model, max_auto_len)) {
+                        eng_max_len = max_auto_len;
+                    }
+                    if (eng_max_len > 0U) {
+                        try {
+                            cuda_eng = std::make_unique<archzkp::CudaVmEngine>(model, tok, eng_max_len);
+                        } catch (const std::exception& ex) {
+                            if (std::strstr(ex.what(), "cuda") == nullptr &&
+                                std::strstr(ex.what(), "CUDA") == nullptr) {
+                                throw;
+                            }
+#if defined(ARCHZKP_CUDA_ENABLED)
+                            (void)cudaGetLastError();
+#endif
                         }
                     }
                 }
@@ -599,6 +653,9 @@ int main(int argc, char** argv) {
                                 std::strstr(ex.what(), "CUDA") == nullptr) {
                                 throw;
                             }
+#if defined(ARCHZKP_CUDA_ENABLED)
+                            (void)cudaGetLastError();
+#endif
                             cuda_eng.reset();
                         }
                     }
@@ -619,27 +676,44 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-            }
 
-            std::vector<archzkp::BatchRequestSpec> requests;
-            requests.reserve(rows.size());
-            uint64_t total_tokens = 0ULL;
-            uint64_t total_T = 0ULL;
-            for (const auto& row : rows) {
-                tok.validate_online_io(row.prompt, row.response, row.max_new_tokens, model.tier);
-                const auto sdims = archzkp::SessionDims::compute(
-                    static_cast<uint32_t>(row.prompt.size()),
-                    static_cast<uint32_t>(row.response.size()),
-                    model.tier.T_max);
-                total_tokens += static_cast<uint64_t>(row.prompt.size()) +
-                                static_cast<uint64_t>(row.response.size());
-                total_T += static_cast<uint64_t>(sdims.T);
-                archzkp::BatchRequestSpec req;
-                req.prompt = row.prompt;
-                req.response = row.response;
-                req.max_new_tokens = row.max_new_tokens;
-                req.client_nonce = row.client_nonce;
-                requests.push_back(std::move(req));
+                finalize_requests_and_sdims();
+
+                // Reuse the already-loaded CudaVmEngine for Wave 0 witness generation before destroying it!
+                if (cuda_eng) {
+                    const uint32_t w0_end = archzkp::detail::choose_batch_wave_end(
+                        model.tier, tok, batch_sdims, 0U);
+                    uint32_t w0_max_T = 2U;
+                    for (uint32_t b = 0U; b < w0_end; ++b) {
+                        if (batch_sdims[b].T > w0_max_T) w0_max_T = batch_sdims[b].T;
+                    }
+                    if (w0_end > 0U && w0_max_T <= eng_max_len) {
+                        try {
+                            const auto wt0 = std::chrono::steady_clock::now();
+                            precomputed_wave0.reserve(w0_end);
+                            for (uint32_t b = 0U; b < w0_end; ++b) {
+                                precomputed_wave0.push_back(cuda_eng->run_batch_witness(
+                                    requests[b].prompt, requests[b].response, requests[b].max_new_tokens,
+                                    kmode, /*materialize_aux_tables=*/true, /*minimal_online_bus=*/true));
+                            }
+                            cli_vm_witness_ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - wt0).count();
+                        } catch (const std::exception& ex) {
+                            if (std::strstr(ex.what(), "cuda") == nullptr &&
+                                std::strstr(ex.what(), "CUDA") == nullptr) {
+                                throw;
+                            }
+#if defined(ARCHZKP_CUDA_ENABLED)
+                            (void)cudaGetLastError();
+#endif
+                            precomputed_wave0.clear();
+                            cli_vm_witness_ms = 0.0;
+                        }
+                    }
+                    cuda_eng.reset();
+                }
+            } else {
+                finalize_requests_and_sdims();
             }
 
             if (!has_seed) online_seed = archzkp::generate_csprng_seed();
@@ -647,7 +721,9 @@ int main(int argc, char** argv) {
 
             const auto res = archzkp::prove_inference_batch(
                 model, tok, replica_cm, replica_vault_dir, requests, regime,
-                online_seed, session_seed, prefer_cuda);
+                online_seed, session_seed, prefer_cuda, nullptr, {}, {},
+                precomputed_wave0.empty() ? nullptr : &precomputed_wave0);
+            const double eff_vm_ms = cli_vm_witness_ms + res.vm_witness_ms;
 
             res.proof.save_to_file(out_proof_path);
             if (!out_resp_path.empty()) {
@@ -684,7 +760,7 @@ int main(int argc, char** argv) {
                       << " query_index=" << res.query_index
                       << " proof_bytes=" << res.proof_bytes
                       << " avg_proof_bytes_per_req=" << avg_proof_bytes_per_req
-                      << " vm_ms=" << res.vm_witness_ms
+                      << " vm_ms=" << eff_vm_ms
                       << " stage_a_ms=" << res.stage_a_ms
                       << " stage_b_ms=" << res.stage_b_ms
                       << " prove_ms=" << res.prove_ms
@@ -696,7 +772,7 @@ int main(int argc, char** argv) {
                       << ",\"prove_ms\":" << res.prove_ms
                       << ",\"stage_a_ms\":" << res.stage_a_ms
                       << ",\"stage_b_ms\":" << res.stage_b_ms
-                      << ",\"vm_witness_ms\":" << res.vm_witness_ms
+                      << ",\"vm_witness_ms\":" << eff_vm_ms
                       << ",\"tok_per_s\":" << tok_per_s
                       << ",\"proof_bytes\":" << res.proof_bytes
                       << ",\"avg_proof_bytes_per_req\":" << avg_proof_bytes_per_req
@@ -783,6 +859,9 @@ int main(int argc, char** argv) {
                     if (std::strstr(ex.what(), "cuda") == nullptr && std::strstr(ex.what(), "CUDA") == nullptr) {
                         throw;
                     }
+#if defined(ARCHZKP_CUDA_ENABLED)
+                    (void)cudaGetLastError();
+#endif
                 }
             }
             if (!have_response) {

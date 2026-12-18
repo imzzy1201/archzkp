@@ -249,11 +249,26 @@ struct ProveBatchInferenceResult {
     double prove_ms = 0.0;
 };
 
+namespace detail {
+
+// Accurate host RAM estimate for a single minimal_online_bus=true BatchWitnessBus (bytes).
+uint64_t estimate_minimal_online_bus_bytes(const TierConfig& tier,
+                                           const TokenizerSpec& tok,
+                                           uint32_t T) noexcept;
+
+// Choose wave end index w_end in [w_begin + 1, batch_sdims.size()] fitting safely within available host RAM.
+uint32_t choose_batch_wave_end(const TierConfig& tier,
+                               const TokenizerSpec& tok,
+                               std::span<const SessionDims> batch_sdims,
+                               uint32_t w_begin) noexcept;
+
+}  // namespace detail
+
 // Prove a batch of 1 <= B <= 65536 autoregressive inference requests in a single aggregated AZKPBT03 proof
-// with O(1) peak VRAM/RAM and 1 single replica vault quota unit consumed for the entire batch.
-// When `precomputed_buses` is empty, each request's BatchWitnessBus is generated sequentially on the fly
-// (via `witness_gen_fn` if non-empty, else via CudaVmEngine / run_batch_witness_cpu) and destroyed immediately
-// at the end of Stage-A iteration b.
+// with RAM-budgeted wave VM reuse (1 CudaVmEngine per wave, keeping GPU arena & ST_W cache resident across
+// all Stage-A items in the wave) and 1 single replica vault quota unit consumed for the entire batch.
+// When `precomputed_buses` is empty and `witness_gen_fn` is empty, requests are processed in RAM-budgeted
+// waves of size K (optionally consuming caller-supplied disposable buses for an initial wave [0, K0)).
 ProveBatchInferenceResult prove_inference_batch(
     const StaticModelBundle& model,
     const TokenizerSpec& tok,
@@ -266,7 +281,8 @@ ProveBatchInferenceResult prove_inference_batch(
     bool prefer_cuda = true,
     const JointMasterTree* cached_static_tree = nullptr,
     std::span<const BatchWitnessBus> precomputed_buses = {},
-    BatchWitnessGeneratorFn witness_gen_fn = {});
+    BatchWitnessGeneratorFn witness_gen_fn = {},
+    std::vector<BatchWitnessBus>* precomputed_initial_wave_disposable = nullptr);
 
 // Pure-CPU verifier for a single aggregated BatchInferenceProof (AZKPBT03).
 void verify_inference_batch(const Digest256& expected_replica_digest,
